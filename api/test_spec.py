@@ -138,11 +138,107 @@ class SpecTest(unittest.TestCase):
         self.assertIn(pack, card["description"])
         self.assertIn("item_unavailable", card["description"])
 
-    def test_gamma_documents_already_subscribed_and_the_deletion_refusal(self):
-        # server controller/gamma_controller.go: a Gamma plan or Gamma renewal
-        # is refused, and a plan's status is covered, with already_subscribed
-        # (the owner, 2026-11-11: never charge twice for the same period);
-        # account deletion waits for a Gamma charge in flight
+    def test_agents_are_not_sold_ur_pro(self):
+        # the owner, 2026-12-18: "agents don't buy UR pro. They buy teams with
+        # x402". The server lists and quotes no Pro month (server
+        # controller/x402_agent_refusal.go)
+        schemas = self.spec["components"]["schemas"]
+        paths = self.spec["paths"]
+        create = paths["/network/auth-client"]["post"]
+        purchase = paths["/x402/purchase"]["post"]["description"]
+        for name, text in (
+            ("auth-client", create["description"]),
+            ("auth-client 402", create["responses"]["402"]["description"]),
+            ("purchase", purchase),
+        ):
+            with self.subTest(text=name):
+                words = " ".join(text.split())
+                self.assertNotIn("terms for a Pro month", words)
+                self.assertNotIn("can buy `pro_1month`", words)
+                self.assertNotIn("of a Pro month", words)
+                self.assertIn("Team month", words)
+        self.assertIn("`pro_1month` is not sold", purchase)
+        skus = " ".join(paths["/x402/skus"]["get"]["description"].split())
+        self.assertNotIn("pro_1month", skus)
+        self.assertIn("a person can add a plan at https://ur.io", skus)
+        self.assertIn(
+            "Never `pro_1month`",
+            schemas["X402Sku"]["properties"]["sku_id"]["description"],
+        )
+        services = paths["/pay/gamma/services.json"]["get"]["responses"]["200"]
+        document = services["content"]["application/json"]["examples"]["document"]
+        self.assertNotIn("UR Pro", document["value"]["description"])
+
+    def test_guest_pays_first_and_adds_a_sign_in_after(self):
+        # server controller/purchase_guest.go: no route refuses a guest's
+        # purchase. A client learns from the balance that it can pay, and that
+        # what it paid for has no sign-in yet
+        for path, route in self.spec["paths"].items():
+            for method, operation in route.items():
+                if isinstance(operation, dict):
+                    with self.subTest(path=path, method=method):
+                        self.assertNotIn("guest_sign_in_required", operation.get("description", ""))
+        schemas = self.spec["components"]["schemas"]
+        balance = schemas["SubscriptionBalanceResult"]
+        for field in ("guest_can_pay", "paid_without_sign_in"):
+            with self.subTest(field=field):
+                self.assertEqual("boolean", balance["properties"][field]["type"])
+                self.assertNotIn(field, balance.get("required", []))
+        # a sign-in of another account leaves both accounts as they are
+        add_auth_error = schemas["AddAuthResult"]["properties"]["error"]
+        self.assertIn("`sign_in_in_use`", add_auth_error["properties"]["code"]["description"])
+
+    def test_plan_change_names_what_a_confirmation_sends_back(self):
+        # server controller/subscription_stripe_plan_change.go: the change
+        # charges exactly the amount the preview showed, or nothing
+        paths = self.spec["paths"]
+        schemas = self.spec["components"]["schemas"]
+        preview = schemas["StripePlanChangePreviewResult"]["properties"]
+        args = schemas["StripePlanChangeArgs"]
+        self.assertEqual({"plan", "proration_time", "amount_due"}, set(args["required"]))
+        for field in ("proration_time", "amount_due"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    {k: v for k, v in preview[field].items() if k != "description"},
+                    {k: v for k, v in args["properties"][field].items() if k != "description"},
+                )
+        example = paths["/subscription/stripe/plan-change/preview"]["post"]["responses"]["200"]
+        shown = example["content"]["application/json"]["examples"]["tenDaysUsed"]["value"]
+        self.assertEqual(
+            shown["price"]["amount_micros"] - shown["credit"]["amount_micros"],
+            shown["amount_due"]["amount_micros"],
+        )
+        sent = paths["/subscription/stripe/plan-change"]["post"]["requestBody"]["content"]["application/json"]["example"]
+        self.assertEqual(shown["amount_due"], sent["amount_due"])
+        self.assertEqual(shown["proration_time"], sent["proration_time"])
+
+    def test_card_plan_is_sold_beside_another_plan(self):
+        # server controller/subscription_stripe_paid_ahead.go: a card plan is
+        # refused only beside a card plan, and starts after the days already
+        # paid for. What was paid has a field of its own in the balance, since
+        # clients name the payment
+        balance = self.spec["components"]["schemas"]["SubscriptionBalanceResult"]
+        for field in ("crypto_other_plan", "card_other_plan", "gamma_other_plan"):
+            with self.subTest(field=field):
+                self.assertEqual("#/components/schemas/CryptoOtherPlan", balance["properties"][field]["$ref"])
+                self.assertNotIn(field, balance["required"])
+        self.assertEqual("date-time", balance["properties"]["paid_time_end"]["format"])
+        self.assertNotIn("paid_time_end", balance["required"])
+        self.assertEqual("boolean", balance["properties"]["store_overlap_added"]["type"])
+        self.assertNotIn("store_overlap_added", balance["required"])
+        for path in ("/stripe/create-checkout-session", "/subscription/stripe/payment-sheet"):
+            with self.subTest(path=path):
+                description = " ".join(self.spec["paths"][path]["post"]["description"].split())
+                self.assertIn("sold beside any plan that is not a card plan", description)
+
+    def test_gamma_documents_the_second_purchase_and_the_deletion_refusal(self):
+        # server controller/gamma_controller.go: a Gamma plan is sold beside
+        # another Pro plan and starts after its paid days (the owner,
+        # 2026-12-22), and is never refused for a Gamma charge being made: it
+        # waits for that one, and expires with payment_in_progress when it
+        # takes too long. A plan's status is covered, with already_subscribed,
+        # only while another Gamma plan charge pays for the same days. Account
+        # deletion waits for a Gamma charge in flight
         schemas = self.spec["components"]["schemas"]
         paths = self.spec["paths"]
         code = schemas["GammaPaymentError"]["properties"]["code"]
@@ -150,11 +246,15 @@ class SpecTest(unittest.TestCase):
         self.assertIn("already_subscribed", code["description"])
 
         intent = paths["/pay/gamma/intent"]["post"]
-        self.assertIn("already_subscribed", intent["description"])
         self.assertIn("replaces it", intent["description"])
+        intent_text = " ".join(intent["description"].split())
+        self.assertIn("sold beside any other plan", intent_text)
+        self.assertIn("plan is sold as a second purchase", intent_text)
+        self.assertIn("a request with a key of its own is a second purchase", intent_text)
+        self.assertIn("`gamma_other_plan`", intent["description"])
         examples = intent["responses"]["200"]["content"]["application/json"]["examples"]
-        self.assertEqual("already_subscribed", examples["renewalBeingCharged"]["value"]["error"]["code"])
-        self.assertEqual("already_subscribed", examples["otherProRenews"]["value"]["error"]["code"])
+        self.assertNotIn("renewalBeingCharged", examples)
+        self.assertNotIn("otherProRenews", examples)
 
         status = paths["/pay/gamma/status"]["post"]
         self.assertIn("covered", status["description"])
@@ -162,12 +262,13 @@ class SpecTest(unittest.TestCase):
         covered = status["responses"]["200"]["content"]["application/json"]["examples"]["covered"]["value"]
         self.assertEqual("seen", covered["status"])
         self.assertEqual("already_subscribed", covered["error"]["code"])
+        ended = status["responses"]["200"]["content"]["application/json"]["examples"]["waitEnded"]["value"]
+        self.assertEqual("expired", ended["status"])
+        self.assertEqual("payment_in_progress", ended["error"]["code"])
+        self.assertIn(ended["error"]["code"], code["enum"])
 
         settings = paths["/pay/gamma/settings"]["post"]
-        self.assertIn("already_subscribed", settings["description"])
-        refused = settings["responses"]["200"]["content"]["application/json"]["examples"]["otherProRenews"]["value"]
-        self.assertEqual(False, refused["auto_renew"])
-        self.assertEqual("already_subscribed", refused["error"]["code"])
+        self.assertNotIn("already_subscribed", settings["description"])
 
         delete = paths["/auth/network-delete"]["post"]
         self.assertIn("Pay with Gamma charge in flight", delete["description"])
@@ -205,7 +306,6 @@ class SpecTest(unittest.TestCase):
         self.assertEqual("renew", charging["charging"][0]["purpose"])
         self.assertEqual("confirming", charging["charging"][0]["status"])
         self.assertIn("charged this once", charging["notice"])
-        self.assertEqual([], examples["otherProRenews"]["value"]["charging"])
         defaults = settings["get"]["responses"]["200"]["content"]["application/json"]["examples"]["defaults"]["value"]
         self.assertEqual([], defaults["charging"])
 

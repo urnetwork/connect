@@ -276,6 +276,10 @@ func TestExtenderAdmissionClosesASubnetPastItsRefusalsAtAccept(t *testing.T) {
 	if server.closedAtAccept(remoteAddr) {
 		t.Fatal("a refilled refusal still closed the subnet at accept")
 	}
+	// the one that was closed is counted, and nothing else here
+	if stats, expectedStats := server.ConnectionStats(), (ExtenderConnectionStats{RefusedAtAcceptCount: 1}); stats != expectedStats {
+		t.Fatalf("the counts are %+v, expected %+v", stats, expectedStats)
+	}
 }
 
 // The subnet table holds its bound: once full of subnets of the window, a new

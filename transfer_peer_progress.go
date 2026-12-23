@@ -25,6 +25,11 @@ package connect
 // can fill the queue for another half minute before the acknowledgements
 // behind them arrive.
 //
+// One frame does not count: the peer's report that it cannot open what this
+// client sealed (EncryptedControlUnknownWrapNack). It shows no delivery: the
+// sends it answers arrived, and no acknowledgement of them is on its way. An
+// exchange that recovers the session arrives as frames that count.
+//
 // A peer that is gone sends nothing more. Once the queue toward the device has
 // drained, nothing arrives, and the lifetime ends the full or short bound after
 // the last arrival (Client.exitTimerDeadline). A peer that keeps resending
@@ -35,14 +40,30 @@ package connect
 // lifetime on its own acknowledgements, as before, and stamps nothing.
 
 import (
+	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Whether this client's send-ack lifetimes follow its peers' progress: a
 // window client, whose owner gives link evidence.
 func (self *Client) followsPeerProgress() bool {
 	return self != nil && self.settings != nil && self.settings.linkEvidence != nil
+}
+
+// Whether a Pack carries nothing but the peer's report that it cannot open
+// what this client sealed.
+func unknownWrapReport(pack *protocol.Pack) bool {
+	return 0 < len(pack.GetFrames()) && !slices.ContainsFunc(pack.Frames, func(frame *protocol.Frame) bool {
+		if frame.GetMessageType() != protocol.MessageType_TransferEncryptedControl {
+			return true
+		}
+		ec := &protocol.EncryptedControl{}
+		return ProtoUnmarshal(frame.MessageBytes, ec) != nil ||
+			ec.ControlType != protocol.EncryptedControlType_EncryptedControlUnknownWrapNack
+	})
 }
 
 // Records that a frame from peer arrived. Runs on the receive pump; a stamp is

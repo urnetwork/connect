@@ -1280,6 +1280,10 @@ paths:
         with connected apps and tools.
         The code is tied to the caller session,
         and will be expired with any of the caller's sessions.
+        With neither `uses` nor `duration_minutes` it redeems once and lives a
+        minute: enough for an app to open a page already signed in to its
+        account. Pass it in the page's URL fragment, never in its path or
+        query, which the browser's history and servers' logs keep.
         This is a subset of an OAuth flow. For the full OAuth 2.1 / OpenID
         Connect flow see the `/oauth` routes.
 
@@ -1525,7 +1529,9 @@ paths:
         Refusals come back in the result `error` as a 200. A well-formed
         wallet signature that does not verify for `wallet_address` over the
         challenge (in practice the wallet signed with another account than
-        the address entered) has `error.code` `signature_mismatch`.
+        the address entered) has `error.code` `signature_mismatch`. A sign-in
+        that belongs to another account has `sign_in_in_use`: neither account
+        changes, and the caller keeps its network with everything paid on it.
       operationId: authAddAuth
       security:
         - BearerAuth: []
@@ -2039,14 +2045,24 @@ paths:
 
         An agent that pays over x402 may ask for the terms instead of the
         error: with the request header `X-UR-X402: 1`, a refusal with
-        `error.upgrade_required` answers HTTP 402 with the terms for a Pro
-        month when x402 inline payments are enabled and a price can be
-        quoted, so the agent can pay and retry the same request with
+        `error.upgrade_required` answers HTTP 402 with the terms for a Team
+        month (`team_1month`) when x402 sells it (`/x402/skus` lists it), so
+        the agent can pay and retry the same request with
         `PAYMENT-SIGNATURE` (x402 v2) or `X-PAYMENT` (x402 v1) (see `/x402`).
+        Agents are not sold UR Pro. Where no Team month is sold the answer is
+        the 200 with the error: data packs and compute credit do not lift a
+        plan limit, so they are not quoted for one.
         x402 has no header a client sends before it is quoted, so without
         `X-UR-X402: 1` every refusal is the 200 with the error, which the
         apps, the browser extension and ur.io prompt on. A request that
         carries a payment is never quoted again.
+
+        An agent's `error.message` offers no UR Pro. To a caller that sends
+        `X-UR-X402: 1` or a payment, that signs in with an API key, or whose
+        network is an agent's own sign-up, it states the same limit, what
+        x402 sells an agent now, and that a person can add a plan at
+        https://ur.io. The messages quoted below are the ones people's
+        clients get.
 
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
@@ -2068,14 +2084,16 @@ paths:
           `error.client_limit_exceeded` and the message "Your plan allows 5
           new proxies a minute. Try again in a minute, or upgrade to UR Pro
           for more." A Pro network's message stops after "Try again in a
-          minute".
+          minute". `error.retry_after_seconds` is the time until the network
+          may create again, 1 to 60.
         For a free network both refusals also set `error.upgrade_required`,
         so they answer the way the plan limit above does: 200 with the
-        error, or HTTP 402 with the terms for a Pro month to a caller that
-        asks for them with `X-UR-X402: 1`. Only a new proxy is refused: the
-        network's existing proxies keep working, those over a lowered cap
-        too, and the network can create again once it holds fewer than its
-        cap. A re-auth of an existing client counts toward neither limit.
+        error, or HTTP 402 with the terms for a Team month, once sold, to a
+        caller that asks for them with `X-UR-X402: 1`. Only a new proxy is
+        refused: the network's existing proxies keep working, those over a
+        lowered cap too, and the network can create again once it holds
+        fewer than its cap. A re-auth of an existing client counts toward
+        neither limit.
 
         A network on an Embed plan has a per-network client allowance that
         sets both client limits and its active proxy cap.
@@ -2111,13 +2129,14 @@ paths:
         whose exit IP no other unique-exit proxy of the network shares (an
         exact IPv4 address, or an IPv6 /64). It counts toward the active
         proxy cap and the create rate like any hosted proxy. Its create is
-        refused before anything is created, and without spending the cap or
-        the rate, when:
+        refused before anything is created, and without spending the cap,
+        when one of these is true. Only the last, without an exit, counts
+        toward the create rate, like a create:
         - the network is not on UR Pro: `error.upgrade_required` with the
           message "Unique exit IPs are a UR Pro feature. Upgrade to UR Pro to
-          create unique-exit proxies." (HTTP 402 with the terms for a Pro
-          month to a caller that asks with `X-UR-X402: 1`, like the plan
-          limit above)
+          create unique-exit proxies." (HTTP 402 with the terms for a Team
+          month, once sold, to a caller that asks with `X-UR-X402: 1`, like
+          the plan limit above)
         - the location names one provider (`connect_location_id.client_id`):
           "A unique exit picks its own provider: use a country, region, city,
           group or best available location."
@@ -2131,7 +2150,8 @@ paths:
 
         `proxy_config.exit_class` and `exit_location_ids` are refused in
         the same way, before anything is created and without spending the
-        cap or the rate, when:
+        cap, when one of these is true. Only a residential exit that is not
+        available counts toward the create rate:
         - `exit_class` is not `residential`: 'exit_class must be
           "residential".'
         - the network is not on UR Pro: `error.upgrade_required` with the
@@ -2179,10 +2199,10 @@ paths:
         "402":
           description: |
             The caller asked for x402 terms (`X-UR-X402: 1`), a plan limit
-            that UR Pro lifts refused the request (`error.upgrade_required`),
-            and x402 inline payments are enabled: the terms for a Pro month,
-            in x402 v2 in the `PAYMENT-REQUIRED` header and in x402 v1 as the
-            body. Their `error` is the refusal's message, then the price and,
+            that a plan lifts refused the request (`error.upgrade_required`),
+            and x402 sells a Team month: its terms, in x402 v2 in the
+            `PAYMENT-REQUIRED` header and in x402 v1 as the body. Their
+            `error` is the refusal's message for an agent, then the price and,
             since x402 clients refuse a payment over $1 by default, the cap to
             allow. Pay, then retry the same request with `PAYMENT-SIGNATURE`
             (v2) or `X-PAYMENT` (v1) (see `/x402/purchase`). A payment that
@@ -4571,8 +4591,10 @@ paths:
         an API key or a client token. No other request reads a credential.
         Without one, or for a network that is not on UR Pro, the answer is
         200 with `error.upgrade_required`, the message "Residential-only
-        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
-        and no providers. A credential that does not verify is a 401, and an
+        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class."
+        (an agent's names no plan to buy, and says that a person can add one
+        at https://ur.io), and no providers. A credential that does not
+        verify is a 401, and an
         `exit_class` other than `residential` is a 400 that says so.
 
         A request with `carrier` keeps only discovered providers whose exit
@@ -5778,6 +5800,121 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/plan-change/preview:
+    post:
+      tags: [Subscription]
+      summary: Preview the change to yearly
+      description: |
+        What it costs now to change the network's monthly card plan to the
+        yearly one: the year's price less the unused days of the month already
+        paid for. Changes nothing. Show the customer these amounts, and send
+        `proration_time` and `amount_due` back unchanged to
+        /subscription/stripe/plan-change within 30 minutes.
+
+        The year costs what it costs in the price tier the plan was bought at.
+        It starts now, or when other Pro the network has already paid for ends,
+        and `end_time` is its end. A month that was itself paid ahead (it was
+        bought beside another plan) has no unused days to take off: `credit` is
+        absent, and the year starts after the month.
+
+        A refusal returns `error` with a 200 (StripePlanChangeError).
+      operationId: stripePlanChangePreview
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripePlanChangePreviewArgs"
+            example:
+              plan: yearly
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripePlanChangePreviewResult"
+              examples:
+                tenDaysUsed:
+                  summary: 20 days of a $5 month are left
+                  value:
+                    amount_due: {amount_micros: 36670000, currency: USD}
+                    price: {amount_micros: 40000000, currency: USD}
+                    credit: {amount_micros: 3330000, currency: USD}
+                    credit_end_time: "2027-01-11T18:00:00Z"
+                    end_time: "2027-12-22T18:00:00Z"
+                    renew_price: {amount_micros: 40000000, currency: USD}
+                    proration_time: "2026-12-22T18:00:00Z"
+                noCardPlan:
+                  summary: Nothing to change; open the usual checkout
+                  value:
+                    error:
+                      code: plan_change_unavailable
+                      reason: no_card_plan
+                      message: There is no monthly card plan to change.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /subscription/stripe/plan-change:
+    post:
+      tags: [Subscription]
+      summary: Change to yearly
+      description: |
+        Charge the plan's card the amount the customer confirmed, and change the
+        monthly card plan to the yearly one. The subscription stays the same
+        one: one plan, one renewal.
+
+        `status` is `changed` once it is paid. It is `confirm` when the bank
+        wants to confirm the payment: open `confirm_url`, Stripe's page for this
+        invoice, and poll /subscription/balance. The plan stays monthly until
+        then, and for good when it isn't confirmed within 23 hours.
+
+        Exactly `amount_due` is charged. When the change no longer costs that,
+        or `proration_time` is more than 30 minutes old, nothing is charged
+        (`quote_expired`): preview it again and ask the customer again. A
+        declined card charges nothing and leaves the monthly plan as it is
+        (`card_declined`).
+
+        Sending the same `proration_time` and `amount_due` again charges
+        nothing more and gives the same answer, also after a lost answer.
+      operationId: stripePlanChange
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripePlanChangeArgs"
+            example:
+              plan: yearly
+              proration_time: "2026-12-22T18:00:00Z"
+              amount_due: {amount_micros: 36670000, currency: USD}
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripePlanChangeResult"
+              examples:
+                changed:
+                  value:
+                    status: changed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
   /subscription/cancel:
     post:
       tags: [Subscription]
@@ -6187,12 +6324,16 @@ paths:
         the asset, from which an agent sets its client's per-payment cap:
         x402 clients refuse a payment over $1 by default.
 
-        The skus are `pro_1month`, `data_1tib`, `data_10tib` and
-        `data_256gib`. `data_256gib` is 256 GiB of data for $0.75 (`amount`
+        The skus are the data packs (`data_1tib`, `data_10tib` and
+        `data_256gib`) and, once sold, the Team month (`team_1month`), a
+        further seat (`team_seat_1month`) and compute credit
+        (`compute_credit_<N>`). UR Pro is not sold to agents and is not
+        listed: a person can add a plan at https://ur.io.
+        `data_256gib` is 256 GiB of data for $0.75 (`amount`
         "750000"): the pack for clients with a $1 per-payment cap, such as
         Cloudflare Agents' `withX402Client`, which cannot raise it. It is
         sold only over x402 and with Gamma, and it adds data only: it does
-        not lift a limit that UR Pro lifts.
+        not lift a limit that a plan lifts.
       operationId: x402Skus
       security: []
       responses:
@@ -6241,7 +6382,7 @@ paths:
               schema:
                 type: object
         "400":
-          description: An unknown sku, or one an agent without an account may not buy.
+          description: An unknown sku, UR Pro (`pro_1month`), or one an agent without an account may not buy.
         "402":
           description: The sku's x402 terms (v2 in the PAYMENT-REQUIRED header, v1 in the body).
         "409":
@@ -6297,7 +6438,8 @@ paths:
         Without a network session (owner 2026-12-18, "Yes, 402 before
         sign-in"), the agents' skus are quoted and sold: a Team month, data
         packs and compute credit, never `pro_1month` and no seat. With no
-        body the Team month is quoted. The v2 terms declare the Bazaar's
+        body the Team month is quoted, or a data pack until it is sold. The
+        v2 terms declare the Bazaar's
         discovery extension (`extensions.bazaar`) and the service's metadata
         with a PNG icon. A payment, within the paid agent sign-ups' daily
         budget (429 before anything moves when it is reached), makes an
@@ -6328,7 +6470,12 @@ paths:
         `POST /network/auth-client`, where an agent meets the plan's limits,
         for an agent that asks for terms with `X-UR-X402: 1`. An agent that
         did not ask reads `error.upgrade_required` there and can buy
-        `pro_1month` here, then retry, or pay on its auth-client retry.
+        `team_1month` here once it is sold, then retry.
+
+        `pro_1month` is not sold: a request for its terms is answered 400
+        with what is. A payment for its terms that an earlier version quoted
+        is settled and granted in full until 2027-01-31; after that it is
+        answered 400 and nothing is charged.
 
         With an idempotency key: a 402 is not kept, so the paid retry may
         carry the key of the request that asked for the terms; the payment
@@ -6470,7 +6617,7 @@ paths:
                   value:
                     version: 1
                     name: URnetwork
-                    description: A decentralized VPN and proxy network. UR Pro plans and data, paid from an SN25 gamma deposit or over x402, entirely by API.
+                    description: A decentralized VPN and proxy network. A person pays for a plan or data from an SN25 gamma deposit; an agent buys what the x402 catalog lists. Both work entirely by API.
                     publishers:
                       - netuid: 25
                         hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
@@ -6719,37 +6866,37 @@ paths:
 
         A plan is never charged for days another Pro payment pays for:
 
-        - Beside another Pro subscription that renews (the App Store, Google
-          Play, or a card subscription, also one whose renewal Stripe is still
-          retrying), a plan is refused (`already_subscribed`); a prepaid
-          crypto year refuses nothing. A plan started before such a
-          subscription began waits while it pays for the days the plan would
-          buy, and is charged only if it ends before the purchase expires.
+        - A plan is sold beside any other plan, and starts when the days
+          already paid for end, or at the payment when that is later. A free
+          trial delays nothing. Once the plan is paid, the server turns the
+          renewal of the other plan off where it can (a card or Google Play
+          plan); `gamma_other_plan` in /subscription/balance names it, and
+          says when only the customer can cancel it (the App Store).
         - A plan bought while the network's Gamma renewal (or an automatic
           upgrade at the client limit) waits to be charged replaces it: the
           renewal waits while the purchase is open, is voided once the
           purchase is paid, and goes ahead if the purchase expires unpaid.
         - While a Gamma payment for the network's Pro plan is being charged
           (its renewal, an upgrade at the client limit, or another plan), a
-          plan is refused (`already_subscribed`): that spend may still land,
-          so it cannot be voided. Asking again for the purchase being charged
-          returns it. Check again in a few minutes.
-        - A plan purchase made before another Gamma plan of the network was
-          paid is never charged: of two plans opened together, the first the
-          deposit can pay is charged and the other is not. Its status says so
-          (`already_subscribed`).
+          plan is sold as a second purchase. It is charged right after that
+          one, and starts when that one's paid time ends; if that one fails,
+          it is charged alone. If that one takes longer than 5 minutes, this
+          one expires and nothing is taken for it (`payment_in_progress` in
+          its status). The plan being charged is asked for again, and
+          returned, by a request without an idempotency key, with its own
+          key, or with a `coldkey`; a request with a key of its own is a
+          second purchase. The welcome offer is sold once.
+        - A plan purchase made before the charge of another Gamma plan of the
+          network began is never charged once that one is paid: of two plans
+          opened together, the first the deposit can pay is charged and the
+          other is not. Its status says so (`already_subscribed`).
 
-        Otherwise a plan bought while the network has a paid Gamma plan starts
-        at once, as an upgrade; the rest of the paid term is not carried over.
         A data pack is not Pro, and is sold beside any of these.
 
         A refusal returns `error` with a 200 (GammaPaymentError):
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
-        says why), `plan_unavailable`, `item_unavailable`,
-        `guest_sign_in_required` (plans only), `offer_unavailable`,
-        `already_subscribed` (plans only: another Pro subscription renews, or
-        a Gamma payment for the network's Pro plan is being charged),
+        says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
         `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
         account belongs to another coldkey), `rate_limited` or
         `start_failed`.
@@ -6871,18 +7018,6 @@ paths:
                     error:
                       code: asset_unavailable
                       message: "Minting gamma is paused: the chain's TAO/USD price is more than 300 blocks old. Try again later, or pay with TAO or x402."
-                renewalBeingCharged:
-                  summary: A plan while the Gamma renewal is being charged
-                  value:
-                    error:
-                      code: already_subscribed
-                      message: "A Gamma payment for your Pro plan is being charged now (its renewal, an upgrade at your client limit, or a plan you bought), so no Gamma payment was started: paying for a plan as well would charge you twice for the same days. Check again in a few minutes, once it is paid."
-                otherProRenews:
-                  summary: A plan beside another Pro subscription that renews
-                  value:
-                    error:
-                      code: already_subscribed
-                      message: "You already have a Pro subscription that renews, so no Gamma payment was started: paying with Gamma as well would charge you twice for the same days. Cancel that subscription, then pay with Gamma once it has ended."
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
@@ -6937,15 +7072,17 @@ paths:
           `credit_failed`: the spend landed and the credit keeps failing).
         - `confirming`: our spend is pending or landed and the credit is
           being written, or the deposit covers the price and the next biller
-          run spends it.
+          run spends it. Also a second purchase that is charged right after
+          the one being charged now.
         - `expired`: past `expires_at` with nothing spent (`quote_expired`).
-          Unspent gamma stays in the deposit for the next purchase.
+          Unspent gamma stays in the deposit for the next purchase. A second
+          purchase that waited 5 minutes for the one being charged expires
+          early, with `error.code` `payment_in_progress`: try again in a few
+          minutes, or pay another way.
         - covered, a plan only: `seen` (`pending` with no gamma at the hotkey
           yet) with `error.code` `already_subscribed`. Another payment pays
           for the days the plan would buy, so it is not charged now, whatever
-          the deposit holds; `error.message` says which: another Pro
-          subscription pays for or still bills those days (the plan is charged
-          only if that one ends before `expires_at`), another Gamma payment for
+          the deposit holds; `error.message` says which: another Gamma payment for
           the network's Pro plan is being charged (if that one is paid, this
           one is not), or another Gamma plan was paid after this purchase
           started (it is never charged; unspent gamma stays in the deposit).
@@ -7035,6 +7172,17 @@ paths:
                     error:
                       code: already_subscribed
                       message: "Another Gamma payment for your Pro plan was paid after this one was started, so this one is not charged: both would pay for the same days."
+                waitEnded:
+                  summary: A second purchase that waited too long for the first
+                  value:
+                    intent_id: 0b6f2f7e-4f1c-4a8e-9d1a-1f6a2b3c4d5e
+                    status: expired
+                    plan: yearly
+                    amount_gamma: "40"
+                    remaining_gamma: "0"
+                    error:
+                      code: payment_in_progress
+                      message: "Your last payment with Gamma is taking longer than usual, so this one was canceled. Nothing was taken for it. Try again in a few minutes, or pay another way."
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -7113,12 +7261,9 @@ paths:
         decimal amount of gamma; "0" or "" removes it). A field left out is
         unchanged. The answer is the settings as they now are; a refusal
         returns `error` and applies nothing in the request:
-        `item_unavailable`, `invalid_request`, or `already_subscribed` for
-        `auto_renew: true` while another Pro subscription of the network
-        renews (the App Store, Google Play, or a card subscription, also one
-        whose renewal Stripe is still retrying): both would bill the same
-        days. That answer carries the settings unchanged. Turning automatic
-        renewal off is always allowed. Network credential only.
+        `item_unavailable` or `invalid_request`. Automatic renewal can be
+        turned on beside another Pro subscription: it charges nothing for days
+        that one pays for (see GET). Network credential only.
 
         Turning a switch off cancels the open automatic charges it governs
         that are not yet sent to the chain: the renewal waiting at the end of
@@ -7173,21 +7318,6 @@ paths:
                         amount_gamma: "5"
                         status: confirming
                     notice: "The renewal of your plan (URnetwork Pro monthly, 5 gamma) was already being charged when you turned this off. A payment already sent to the chain can't be recalled, so it can still be charged this once, but none after it while the switch is off."
-                otherProRenews:
-                  summary: Renewal not turned on beside another renewing subscription
-                  value:
-                    auto_renew: false
-                    auto_topup: true
-                    topup_item_id: data_1tib
-                    monthly_limit_gamma: ""
-                    month_spent_gamma: "0"
-                    renew_plan: monthly
-                    deposit_hotkey: "<deposit_hotkey>"
-                    deposit_hotkeys: ["<deposit_hotkey>"]
-                    charging: []
-                    error:
-                      code: already_subscribed
-                      message: "You have another Pro subscription that renews, so Gamma renewal was not turned on: both would charge you for the same days. Cancel that subscription, then turn Gamma renewal on once it has ended."
         "401":
           description: Missing or invalid bearer token.
         "403":
@@ -7256,8 +7386,10 @@ paths:
         at the gamma price of the 1 TiB data pack, rounded down to a whole
         MiB (`data_bytes`); with `plan` (`monthly` or `yearly`) it buys that
         Pro plan at the caller's price, when the claimable amount covers it,
-        and the rest stays claimable. Credit follows within a minute: poll
-        /pay/gamma/status with `intent_id` and `status_token`.
+        and the rest stays claimable. A claimed plan starts when the days
+        already paid for end, and turns another plan's renewal off, as a
+        purchase does (/pay/gamma/intent). Credit follows within a minute:
+        poll /pay/gamma/status with `intent_id` and `status_token`.
 
         One hotkey's claims are serialized, so the same gamma is claimed
         once; a second claim answers `nothing_to_claim`. Refusals return
@@ -7265,9 +7397,8 @@ paths:
         challenge for this hotkey and service), `claim_expired`,
         `signature_invalid`, `deposit_hotkey`, `nothing_to_claim`,
         `insufficient_gamma` (the plan costs more than is claimable),
-        `plan_unavailable`, `already_subscribed` (another Pro subscription
-        renews, or a Gamma plan charge is in flight), `asset_unavailable`,
-        `rate_limited`, `start_failed`.
+        `plan_unavailable`, `asset_unavailable`, `rate_limited`,
+        `start_failed`.
 
         A signed challenge claims once for each `plan`: a claim sent again
         with the same challenge and plan, with any idempotency key or none, is
@@ -9371,9 +9502,9 @@ paths:
       summary: Create a Solana Pay intent for Pro
       description: |
         When paying for a subscription with Solana, we track the order through this intent.
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too: `offer_unavailable`,
+        A legacy guest network (no sign-in method) can pay, as with every other
+        way to pay (`guest_can_pay` in /subscription/balance). A refusal carries
+        its own `error.code` (PurchaseError): `offer_unavailable`,
         `plan_unavailable` or `start_failed`.
 
         The plan starts where the Pro the network has already paid for ends,
@@ -9477,9 +9608,8 @@ paths:
         ephemeral key is the network's Stripe customer's, so an Embed
         network's client JWT is refused (403); a network JWT, an API key and
         a client JWT of any other network are served.
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError); a payment that
-        could not be started with `start_failed`.
+        A payment that could not be started is refused with `error.code`
+        `start_failed` (PurchaseError).
       operationId: stripePaymentIntent
       security:
         - BearerAuth: []
@@ -10034,8 +10164,8 @@ paths:
         one of `plan` and `item_id`), `asset_unavailable` (the asset is off or
         not configured, or cannot be quoted right now), `plan_unavailable` (a
         plan the asset does not sell, `monthly` included), `item_unavailable`,
-        `guest_sign_in_required` (plans only), `offer_unavailable`
-        (`yearly_onboarding` without a redeemable welcome offer),
+        `offer_unavailable` (`yearly_onboarding` without a redeemable welcome
+        offer),
         `rate_limited` (too many invoices from this network this minute) or
         `start_failed`.
       operationId: cryptoPaymentIntent
@@ -11006,8 +11136,7 @@ paths:
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
         the same bearer (a network JWT or an API key; an Embed network's
-        client JWT is refused with 403, as there), and a guest account
-        may buy, since the codes are the delivery. The request is that of
+        client JWT is refused with 403, as there). The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
         cards and the friend emails; plus `coldkey`, as /pay/gamma/intent
@@ -11043,8 +11172,13 @@ paths:
         A voided purchase reads `review` with `review_reason` `voided` on
         /pay/gamma/status, and its order stays `pending` and no longer
         counts toward the daily friend emails. While an earlier gift's spend
-        is in flight (sent to the chain, or landed and being credited), a new
-        gift purchase is refused with `payment_in_progress`.
+        is in flight (sent to the chain, or landed and being credited), it is
+        not voided: a gift with an idempotency key of its own is a second
+        purchase, charged right after that one, or in its place if it fails.
+        If that one takes longer than 5 minutes, the new one expires and
+        nothing is taken for it (`payment_in_progress` in its status). A
+        request without a key, or with a `coldkey`, may be the same gift
+        asked for again, and is refused with `payment_in_progress`.
         /pay/gift/gamma-cancel voids an order's purchase, for paying another
         way.
 
@@ -11078,9 +11212,9 @@ paths:
         `deposit_coldkey_mismatch` (every hotkey of the account belongs to
         another coldkey; ask again with `coldkey`), `rate_limited` (too many
         attempts from this address or this account, or too many open Gamma
-        purchases), `payment_in_progress` (an earlier gift's Gamma payment is
-        still being processed; try again in a few minutes) or
-        `start_failed`.
+        purchases), `payment_in_progress` (without an idempotency key, or with
+        a `coldkey`: an earlier gift's Gamma payment is still being processed;
+        try again in a few minutes) or `start_failed`.
 
         Its answer commits with the order's purchase, as /pay/gamma/intent's
         does. A repeat of a key whose request made the order gets the order,
@@ -11355,12 +11489,12 @@ paths:
 
         - An order whose purchase can still be charged: neither paid nor
           voided, before its `expires_at` (`purchase.status.status` `pending`
-          or `seen`). An account has one at a time, since a new gift purchase
-          voids it.
+          or `seen`, or `confirming` once the deposit covers it). An account
+          has one at a time, since a new gift purchase voids it.
         - An order whose purchase is being charged: its spend sent to the
           chain, or landed and being credited (`confirming`, or `review` with
-          `review_reason` `credit_failed`), also past its `expires_at`. A new
-          gift purchase is refused with `payment_in_progress` meanwhile.
+          `review_reason` `credit_failed`), also past its `expires_at`. A
+          gift bought meanwhile is charged right after it.
         - An order paid in the last day (`status` `paid`): giving again would
           be a second order, charged too when the deposit covers it.
 
@@ -11622,10 +11756,23 @@ paths:
         The subscription is granted by the `invoice.paid` webhook, never by the
         client; the client only polls /subscription/balance afterwards.
 
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too, for example `already_subscribed`,
-        `plan_unavailable` or `start_failed`.
+        A plan is sold beside any plan that is not a card plan, and refused
+        beside one (`already_subscribed`). Its first period starts when the
+        days the network has already paid for end, or at the payment when that
+        is later, and Stripe's next charge moves to the end of that period. A
+        free trial delays nothing. The server then turns the renewal of the
+        other plan off where it can (Google Play, Gamma); `card_other_plan` in
+        /subscription/balance names it, and says when only the customer can
+        cancel it (the App Store).
+
+        A card plan refuses another one once it is paid. While its first
+        payment is still being taken, or its checkout is still open, a new one
+        is sold. If both are paid, both are credited, one after the other; the
+        one credited last goes on, and the other's renewal is turned off and
+        named in `card_other_plan`.
+
+        A refusal carries its own `error.code` (PurchaseError), for example
+        `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripeCreateCheckoutSession
       security:
         - BearerAuth: []
@@ -13032,8 +13179,11 @@ paths:
         that authorized a fleet hotkey. When the network chose this device, the answer
         carries its binding, the hotkey's signature and the coldkey's authorization, all
         of which the device checks itself before it signs (sdk `sn_fleet_device.go`).
-        While binding is closed the answer says so and carries no work. Client tokens
-        only.
+        While binding is closed the answer says so and carries no work. Asking is also
+        what makes the network's claim count this device as one that could fill a spot,
+        unless it says it pinned another coldkey or hotkey than the authorization's: then
+        the answer carries the authorization alone, for the device to see what changed.
+        Client tokens only.
       operationId: snFleetDevice
       security:
         - BearerAuth: []
@@ -13041,7 +13191,19 @@ paths:
         - name: need_consent
           in: query
           required: false
-          description: "`1` when the device has no pinned coldkey: the answer carries the network's newest consent, as it was signed."
+          description: "`1` when the device has no pinned coldkey: the answer carries the network's newest consent, as it was signed. It also resets the device: one that left or refused may be chosen again."
+          schema:
+            type: string
+        - name: coldkey
+          in: query
+          required: false
+          description: The coldkey this device pinned, as 0x-hex of 32 bytes. Left out with no pin.
+          schema:
+            type: string
+        - name: hotkey
+          in: query
+          required: false
+          description: The hotkey this device pinned, as 0x-hex of 32 bytes. Left out with no pin.
           schema:
             type: string
       responses:
@@ -13218,8 +13380,12 @@ paths:
       summary: The network's one top-up
       description: |
         Sends the network's coldkey what registering costs: the live burn plus its fee,
-        once per network, only for a network the app prompts to claim. It fails closed with
-        no funded key, and when the burn has spiked. The network owner's session only.
+        once per network, only for a network the app prompts to claim. It needs a stored
+        hotkey authorization, a device that could fill the spot (`counts.checked`) and
+        registering to be open (`register_after_block`), when it is asked for and again
+        when it is sent. One that certainly paid nothing
+        can be asked for again an hour later. It fails closed with no funded key, and when
+        the burn has spiked. The network owner's session only.
       operationId: snFleetTopUp
       security:
         - BearerAuth: []
@@ -14654,10 +14820,14 @@ paths:
         /network/auth-client`); any credential is accepted.
 
         A report the server refuses (a `report_id` that is not 32 lower case
-        hex digits, an unknown `platform`, `source` or `kind`, or a report
-        larger than 256 KiB as stored) refuses the whole call with a 400, and
-        the refusal is final: the client forgets the report and does not send
-        it again. Budgeted per caller address (30 calls an hour): over budget
+        hex digits, an unknown `platform`, `source` or `kind`, a report that
+        does not say what happened, or one larger than 256 KiB as stored)
+        refuses the whole call with a 400, and the refusal is final: the client
+        forgets the report and does not send it again. A report says what
+        happened with at least one of an exception type, code, name or class, a
+        signal, a termination reason, a hang duration, or a frame with its
+        `binary_name` or `binary_uuid`; the app, os and device alone do not.
+        Budgeted per caller address (30 calls an hour): over budget
         the response is 429 with a Retry-After header. On a 429, a 503 or no
         answer the client tries the report three times, 15 s apart, and then
         again at its next start, without asking the user again.
@@ -14963,16 +15133,17 @@ paths:
         Android flavors, Windows and Linux; never the play flavor or
         iOS/macOS). The server creates or reuses the Stripe customer
         (metadata `network_id`) and the subscription at the caller's
-        regional tier price: the yearly plan with the 14-day trial and, when
+        regional tier price: the yearly plan with the 14-day trial (none beside
+        Pro the network already paid for: it is charged at once) and, when
         the caller's welcome offer is redeemable, the 25% coupon applied
         server-side; the monthly plan without a trial and, when the caller
         holds an active Stripe win-back offer (`winback_offer` on
         /subscription/balance), its discount on the first month, applied
         server-side (`winback_offer_applied`). The sheet confirms
-        the returned intent: a SetupIntent for the yearly plan
+        the returned intent: a SetupIntent for a purchase with a trial
         (`intent_type: setup`, `setup_intent_client_secret`) or the first
-        invoice's PaymentIntent for the monthly plan (`intent_type: payment`,
-        `payment_intent_client_secret`). Configure the sheet with
+        invoice's PaymentIntent for one without (`intent_type: payment`,
+        `payment_intent_client_secret`; also a yearly plan with no trial). Configure the sheet with
         `customer_id`, `ephemeral_key_secret` and `publishable_key`; pass the
         Stripe API version the mobile SDK requires as `stripe_version`. The
         ephemeral key is the network's Stripe customer's, so an Embed
@@ -14985,10 +15156,12 @@ paths:
         the trial ends and the tier is recorded on the subscription.
         Calling again replaces a pending, unfinished sheet.
 
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too, for example `already_subscribed`,
-        `plan_unavailable` or `start_failed`.
+        A plan is sold beside any plan that is not a card plan, with its days
+        and next charge after the ones already paid for, as in
+        /stripe/create-checkout-session.
+
+        A refusal carries its own `error.code` (PurchaseError), for example
+        `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripePaymentSheet
       security:
         - BearerAuth: []
@@ -15088,7 +15261,10 @@ paths:
         the publishable key, the welcome-offer coupon id when the caller's
         offer is redeemable, and `yearly_trial_days`: the free trial the
         yearly plan's subscription starts with, the number Checkout and the
-        payment sheet start it with (0 for none; the monthly plan has none).
+        payment sheet start it with. It is 0 for none: the purchase is then
+        charged at once. The monthly plan has none, and nor has a network with
+        Pro it already paid for (`paid_time_end` in the balance), whose year
+        starts where that ends.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -16803,10 +16979,11 @@ components:
             failed and the proxy waits for a new one (the replacement caps,
             or `manual` and `strict` replace modes until
             `/network/proxy/rotate-exit`). `no_supply`: the exit failed and
-            no other unique exit is available in the location yet; the
-            proxy is retried automatically in `auto` mode. `pending`, for a
-            `strict` proxy only: its new exit, after a create or a rotate,
-            is not confirmed yet. The new exit carries nothing until it is;
+            no other unique exit is available in the location yet; an
+            `auto` proxy is retried automatically, and goes back to its own
+            exit, with the same `exit_id`, if that answers again first.
+            `pending`, for a `strict` proxy only: its new exit, after a
+            create or a rotate, is not confirmed yet. The new exit carries nothing until it is;
             after a rotate the old exit can still carry traffic for up to
             about 20 seconds first.
 
@@ -18491,16 +18668,17 @@ components:
               description: |
                 A unique-exit create (`proxy_config.unique_exit`) found no
                 exit in the location that the network does not already hold.
-                Nothing was created, and neither the proxy cap nor the create
-                rate was spent: try another location, or best available.
+                Nothing was created and the proxy cap was not spent, but the
+                attempt counts toward the create rate: try another location,
+                or best available.
               type: boolean
             no_residential_supply:
               description: |
                 A residential-locked create (`proxy_config.exit_class`)
                 without `unique_exit` found no residential exit where the
-                proxy draws. Nothing was created, and neither the proxy cap
-                nor the create rate was spent: try another location, or
-                later.
+                proxy draws. Nothing was created and the proxy cap was not
+                spent, but the attempt counts toward the create rate: try
+                another location, or later.
               type: boolean
             wg_preshared_key_unavailable:
               description: |
@@ -18516,6 +18694,12 @@ components:
                 neither the proxy cap nor the create rate was spent: try again
                 in a few minutes.
               type: boolean
+            retry_after_seconds:
+              description: |
+                Set when the hosted proxy create rate refused: the seconds
+                until the network may create again, 1 to 60. Absent for the
+                active proxy cap, which time does not free.
+              type: integer
             message:
               type: string
 
@@ -21489,10 +21673,28 @@ components:
             seedphrase sign-in): a legacy guest network. Read from the live
             auth methods on every call, so it stays true after a token refresh
             (which signs every jwt without the `guest_mode` claim) and turns
-            false as soon as a login method is added with /auth/add-auth. A
-            client must not sell a plan to a guest network: nothing can sign
-            back in to it. Absent from older
-            servers, where a client falls back to the jwt `guest_mode` claim.
+            false as soon as a login method is added with /auth/add-auth.
+            Absent from older servers, where a client falls back to the jwt
+            `guest_mode` claim.
+        guest_can_pay:
+          type: boolean
+          description: |
+            True with `guest`: every purchase takes this network's payment, and
+            the client asks for a sign-in after it (`paid_without_sign_in`).
+            Absent otherwise. A server that does not send it beside `guest`
+            refuses the purchase with `guest_sign_in_required`, so the client
+            adds the sign-in first there.
+        paid_without_sign_in:
+          type: boolean
+          description: |
+            True while the network has something paid (a plan of any store, a
+            card's free trial included, or paid data) and nothing signs back in
+            to it: no wallet, seedphrase or SSO sign-in, and no email or phone
+            whose code was entered. What was paid for is then lost with the
+            device. The client asks for a sign-in right after the payment and
+            at every start, and warns before it signs out. An email or phone
+            added with /auth/add-auth counts once its code is entered, so
+            `guest` can be false while this is still true. Absent when false.
         price_tier:
           $ref: "#/components/schemas/PriceTier"
         onboarding_offer:
@@ -21552,12 +21754,43 @@ components:
           $ref: "#/components/schemas/CryptoTerm"
         crypto_other_plan:
           description: |
-            Another Pro plan of the network that renewed when its crypto plan
-            was credited: turned off by the server, or for the customer to
-            cancel. Absent before the credit, when no other plan renewed, when
-            the customer had canceled it already, and from older servers. With
-            several plans, one that still renews is named first.
+            Another Pro plan of the network that renewed when a plan it paid
+            for with a coin was credited: turned off by the server, or for the
+            customer to cancel. Absent before the credit, when no other plan
+            renewed, when the customer had canceled it already, and from older
+            servers. With several plans, one that still renews is named first.
           $ref: "#/components/schemas/CryptoOtherPlan"
+        card_other_plan:
+          description: |
+            The same after a card plan was credited; its `credit_time` is that
+            of the card payment. Its `store` is `stripe` when two card plans
+            were paid; it is then left out while a payment of the plan that
+            goes on fails (`payment_past_due`).
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        gamma_other_plan:
+          description: |
+            The same after a plan paid with gamma was credited; its
+            `credit_time` is that of the gamma payment.
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        paid_time_end:
+          type: string
+          format: date-time
+          description: |
+            When a plan bought now by card, with a coin or with gamma would
+            start, while Pro the network has already paid for pushes it back.
+            Absent when nothing does (no plan, or only a free trial, a free
+            grant or a grace period), and from older servers. A store purchase
+            starts when it is made.
+        store_overlap_added:
+          type: boolean
+          description: |
+            True from a server that adds the days of an App Store or Google
+            Play plan that were paid for already to the end of the paid time:
+            the store charges for its plan from the day it is bought, and every
+            charged period adds its own overlap once, a free trial none. A
+            refund takes its days back. Offer a store's plan to a network with
+            Pro only while this is true; older servers leave it out, and there
+            the overlapping days are lost.
 
     Subscription:
       type: object
@@ -21965,13 +22198,15 @@ components:
           description: |
             A stable code for the refusal, so a client can pick a localized
             message or flow. One of:
-            `guest_sign_in_required`: the network is a legacy guest network
-            with no sign-in method, so nothing could sign back in to a plan
-            bought on it. Add a sign-in method (POST /auth/add-auth) first;
-            the apps open their add-sign-in sheet. Store-verified purchases
-            and webhooks are never refused this way.
-            `already_subscribed`: the network already has an active Pro
-            subscription; nothing was charged.
+            `guest_sign_in_required`: only from a server that does not send
+            `guest_can_pay` in /subscription/balance. The network is a legacy
+            guest network with no sign-in method. Add one (POST
+            /auth/add-auth) first.
+            `already_subscribed`: Stripe still bills a card plan of the
+            network; nothing was charged. A canceled one, or any other plan, is
+            no reason to refuse a new one. A Pro checkout the network paid
+            in the last two days and that is not credited yet is credited
+            first. One whose payment is still being taken refuses nothing.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the data pack cannot be sold now.
@@ -22020,9 +22255,10 @@ components:
             purchase was voided is not counted.
             `payment_in_progress`: an earlier gift's Gamma payment is still
             being processed (sent to the chain, or landed and being
-            credited), so a new gift purchase with Gamma
-            (/pay/gift/gamma-intent), or the cancel of that purchase
-            (/pay/gift/gamma-cancel), must wait; try again in a few minutes.
+            credited), so the same gift asked for again without an
+            idempotency key (/pay/gift/gamma-intent), or the cancel of that
+            purchase (/pay/gift/gamma-cancel), must wait; try again in a few
+            minutes.
             `incorrect_cvc`: a Stripe trial's card failed its CVC check when
             it was attached, so the trial did not start, no Pro was credited,
             and the card is never charged. Only the purchase report
@@ -23463,6 +23699,7 @@ components:
           type: number
         trial_days:
           type: integer
+          description: the free trial this purchase starts with, in days; 0 is none, and the card is charged when the sheet is confirmed
         trial_end_at:
           type: string
           format: date-time
@@ -23510,8 +23747,10 @@ components:
           type: integer
           description: |
             the free trial the yearly plan's subscription starts with, in
-            days, as Checkout and the payment sheet start it; 0 is no trial.
-            The monthly plan has none.
+            days, as Checkout and the payment sheet start it for this
+            network; 0 is no trial, and the purchase is charged at once.
+            While `paid_time_end` is set in the balance it is 0. The monthly
+            plan has none.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -24940,7 +25179,12 @@ components:
                 practice the wallet signed with another account than the
                 address entered, or signed other text. Sign the issued
                 challenge with the entered address. The challenge is not used
-                up. Absent from older servers and for every other refusal;
+                up.
+                `sign_in_in_use`: the sign-in belongs to another account.
+                Neither account changes. Offer another sign-in, and never sign
+                in to the other account by itself: a guest's paid network is
+                lost with this device's session.
+                Absent from older servers and for every other refusal;
                 clients fall back to `message` for an absent or unknown code.
               type: string
             message:
@@ -27932,6 +28176,9 @@ components:
         hotkey_signature:
           description: 0x-hex hotkey signature over the binding's digest.
           type: string
+        leave_again:
+          description: "This device left, and its binding is still open past this epoch with no revocation on its way: it sends its Leave again. Absent when there is nothing to send."
+          type: boolean
 
     SnFleetDeviceSignatureArgs:
       type: object
@@ -28040,7 +28287,11 @@ components:
         - bound
         - refused
         - still_to_update
+        - checked
       properties:
+        checked:
+          description: Devices that could be chosen for a spot now, that is ones that can sign, asked for work recently and can be measured. An app that reads 0, or no value from an older server, registers nothing and asks for no top-up, since the spot would stay empty.
+          type: integer
         chosen:
           type: integer
         ready:
@@ -28086,6 +28337,7 @@ components:
         - next_epoch_start_block
         - register_after_block
         - register_before_block
+        - no_device
         - counts
         - top_up
       properties:
@@ -28114,9 +28366,16 @@ components:
         next_epoch_start_block:
           type: integer
         register_after_block:
+          description: |
+            Registering this network's hotkey opens at this block and closes after
+            `register_before_block`. It can be more than an epoch away. Until then a claim
+            only authorizes, which is free, and a top-up is refused.
           type: integer
         register_before_block:
           type: integer
+        no_device:
+          description: "`counts.checked` is 0 and every online device has had its turn to ask since the authorization, so waiting longer won't help: a device has to be updated, started or reset."
+          type: boolean
         manifest:
           $ref: "#/components/schemas/SnFleetManifestState"
         hotkey_work:
@@ -30673,12 +30932,150 @@ components:
           items:
             $ref: "#/components/schemas/CryptoPaymentAsset"
 
+    SubscriptionPrice:
+      type: object
+      description: An amount of money, exactly.
+      required:
+        - amount_micros
+        - currency
+      properties:
+        amount_micros:
+          type: integer
+          format: int64
+          description: |
+            The amount in millionths of the currency's unit: 39.99 is 39990000.
+        currency:
+          type: string
+          description: ISO 4217, upper case.
+    StripePlanChangePreviewArgs:
+      type: object
+      required:
+        - plan
+      properties:
+        plan:
+          type: string
+          description: The plan to change to.
+          enum:
+            - yearly
+    StripePlanChangePreviewResult:
+      type: object
+      description: The cost of the change, or `error`.
+      properties:
+        amount_due:
+          description: |
+            What the card is charged when the change is confirmed. Send it back
+            unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        price:
+          description: The year's price, with a discount the plan carries.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        credit:
+          description: |
+            What was taken off for the unused days of the month. Absent when
+            there are none.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        credit_end_time:
+          type: string
+          format: date-time
+          description: When that month would have ended. Absent without `credit`.
+        end_time:
+          type: string
+          format: date-time
+          description: When the year ends and the plan renews.
+        renew_price:
+          description: What the plan renews at, a year.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        proration_time:
+          type: string
+          format: date-time
+          description: |
+            The second the amount was worked out for. Send it back unchanged.
+        error:
+          $ref: "#/components/schemas/StripePlanChangeError"
+    StripePlanChangeArgs:
+      type: object
+      required:
+        - plan
+        - proration_time
+        - amount_due
+      properties:
+        plan:
+          type: string
+          description: The plan to change to.
+          enum:
+            - yearly
+        proration_time:
+          type: string
+          format: date-time
+          description: As the preview answered it.
+        amount_due:
+          description: As the preview answered it, and the customer confirmed it.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripePlanChangeResult:
+      type: object
+      description: What became of the change, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `changed`: it is paid, and the plan is yearly. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`.
+          enum:
+            - changed
+            - confirm
+        confirm_url:
+          type: string
+          description: Stripe's page for the change's invoice, with `confirm`.
+        error:
+          $ref: "#/components/schemas/StripePlanChangeError"
+    StripePlanChangeError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          description: |
+            `plan_change_unavailable`: there is no card plan to change (`reason`
+            `no_card_plan`); a new plan is sold by the usual checkout.
+            `already_subscribed`: the plan is yearly already, or its last
+            payment failed and is still open (`reason`); nothing was charged.
+            `quote_expired`: the amount is no longer the one shown; nothing was
+            charged. `card_declined`: nothing was charged, and the plan stays
+            monthly. `payment_unknown`: a payment was started, and Stripe has
+            not said how it ended; read the plan again before another attempt.
+            `plan_unavailable`: the yearly plan has no price now.
+            `start_failed`: Stripe could not be asked; nothing was charged, and
+            a retry may work. `invalid_request`: a field is missing or another
+            plan is named.
+          enum:
+            - plan_change_unavailable
+            - already_subscribed
+            - quote_expired
+            - card_declined
+            - payment_unknown
+            - plan_unavailable
+            - start_failed
+            - invalid_request
+        message:
+          type: string
+        reason:
+          type: string
+          description: |
+            Why, with `plan_change_unavailable` and `already_subscribed`; absent
+            otherwise.
+          enum:
+            - no_card_plan
+            - already_yearly
+            - past_due
     CryptoOtherPlan:
       type: object
       description: |
-        A plan that renews beside a credited crypto plan. The server turns its
-        renewal off where it can (a card plan or trial, Google Play, Gamma);
-        only the customer can cancel one in the App Store.
+        A plan that renews beside another one that was just credited. The
+        server turns its renewal off where it can (a card plan or
+        trial, Google Play, Gamma); only the customer can cancel one in the App
+        Store.
       required:
         - store
         - trial
@@ -30708,7 +31105,7 @@ components:
           type: string
           format: date-time
           description: |
-            When the crypto payment was credited. The same for every answer
+            When the new plan's payment was credited. The same for every answer
             about it, so a client can remember that a notice was closed.
         end_time:
           type: string
@@ -31300,6 +31697,13 @@ components:
               transaction_id:
                 type: string
                 description: The store handle for support; invoice id, original transaction id, purchase token, payment reference or crypto invoice id.
+              paid_ahead:
+                type: boolean
+                description: |
+                  True for a card plan that was bought beside other paid Pro,
+                  until the end of the days it bought: they start after that
+                  Pro. Changing such a month to yearly takes nothing off the
+                  price, and the year starts after it. Left out otherwise.
               crypto_asset:
                 type: string
                 description: |
@@ -32590,9 +32994,10 @@ components:
       properties:
         sku_id:
           description: |
-            `pro_1month`, `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
+            `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
             for $0.75, the pack for clients with a $1 per-payment cap, sold
-            only over x402 and with Gamma).
+            only over x402 and with Gamma), and once sold `team_1month`,
+            `team_seat_1month` or `compute_credit_<N>`. Never `pro_1month`.
           type: string
         description:
           type: string
@@ -32604,7 +33009,7 @@ components:
             it (USDC has 6 decimals: "5000000" is $5.00).
           type: string
         pro:
-          description: True for the Pro-month sku, which grants the Pro entitlement. The data skus never do.
+          description: Always false in the catalog, which does not sell UR Pro.
           type: boolean
         byte_count:
           type: integer
@@ -35121,11 +35526,9 @@ components:
             The PurchaseError codes `invalid_request`, `asset_unavailable`,
             `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
             `guest_sign_in_required`, `invalid_email`, `rate_limited`,
-            `start_failed` and `quote_expired`; `already_subscribed`: a plan
-            (or Gamma renewal) refused, or a plan's status covered, because
-            another payment pays for or bills the same days (another Pro
-            subscription that renews, or another Gamma payment for the
-            network's Pro plan); and Gamma's own:
+            `start_failed` and `quote_expired`; `already_subscribed`: a plan's
+            status covered, because another Gamma payment for the network's Pro
+            plan pays for the same days; and Gamma's own:
             `insufficient_gamma`: the deposit holds, or held when we spent,
             less gamma than the price.
             `daily_cap_exceeded`: the deposit's daily spend cap does not
@@ -35154,12 +35557,14 @@ components:
             to `mint_liquidity_exceeded`, `SlippageTooHigh` (less than the
             mint's minimum) to `mint_slippage`, `TaoUsdPriceUnavailable` and
             `GammaDisabled` to `asset_unavailable`.
+            /pay/gamma/status, and /pay/gift/gamma-intent for a gift asked for
+            again: `payment_in_progress`, an earlier Gamma payment of the
+            account is still being processed. In a status, this purchase
+            waited 5 minutes for it and expired; nothing was taken for it.
             /pay/gift/gamma-intent only, a gift order refused, as PurchaseError
             describes each: `gift_sales_closed`, `invalid_quantity`,
             `invalid_recipients`, `invalid_send_on`, `message_too_long`,
-            `gift_note_has_link`, `gift_daily_limit`, and
-            `payment_in_progress` (an earlier gift's Gamma payment is still
-            being processed).
+            `gift_note_has_link` and `gift_daily_limit`.
           enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
         message:
           type: string
