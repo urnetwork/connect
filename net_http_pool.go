@@ -10,9 +10,11 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -252,13 +254,23 @@ type clientHttpPoolConn struct {
 	// look silent.
 	receiveMonotonic atomic.Int64
 	receiveWall      atomic.Int64
+	// the socket is closed, or a read met its end or an error that is not a
+	// deadline's: it carries no answer any more
+	ended atomic.Bool
+	// the first dial that failed for the GETs that this connection failed as
+	// it died (redialDeadConn)
+	redialErr atomic.Pointer[error]
 }
 
-// Stamps the time data arrived.
+// Stamps the time data arrived, and notes the socket's end before the
+// transport above learns of it.
 func (self *clientHttpPoolConn) Read(b []byte) (int, error) {
 	n, err := self.Conn.Read(b)
 	if 0 < n {
 		self.stampReceive()
+	}
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		self.ended.Store(true)
 	}
 	return n, err
 }
@@ -313,6 +325,7 @@ func (self clientHttpPoolConnStamp) receivedSince() bool {
 // Deregistration and the underlying close never hold the same lock scope.
 func (self *clientHttpPoolConn) Close() error {
 	self.once.Do(func() {
+		self.ended.Store(true)
 		func() {
 			self.pool.stateLock.Lock()
 			defer self.pool.stateLock.Unlock()

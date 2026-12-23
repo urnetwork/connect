@@ -41,13 +41,30 @@ type canceledBodyWindowTest struct {
 	conns      []net.Conn
 	// closed, the server reads nothing more from its connections so far
 	deaf atomic.Pointer[chan struct{}]
-	stop func()
+	// set, what comes on the connections so far is lost, as on a path that
+	// went dark
+	dark atomic.Pointer[atomic.Bool]
+	// how many times every connection there is ends, each once the server has
+	// endRequestCount requests, which it leaves unanswered
+	endCount        atomic.Int64
+	endRequestCount int64
+	// how many of the next requests have their stream alone reset, unanswered
+	abortCount atomic.Int64
+	// what a dial takes, and whether the server refuses it
+	dialTime time.Duration
+	away     atomic.Bool
+	// the dials begun, those refused too, and the most at once
+	dialStartCount   atomic.Int64
+	dialingCount     atomic.Int64
+	dialingMostCount atomic.Int64
+	stop             func()
 }
 
 // A server's end of a connection that stops reading as the gate closes.
 type canceledBodyWindowTestDeafConn struct {
 	net.Conn
 	deaf   chan struct{}
+	dark   *atomic.Bool
 	closed chan struct{}
 	once   sync.Once
 }
@@ -59,7 +76,11 @@ func (self *canceledBodyWindowTestDeafConn) Read(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	default:
 	}
-	return self.Conn.Read(b)
+	n, err := self.Conn.Read(b)
+	for err == nil && self.dark.Load() {
+		n, err = self.Conn.Read(b)
+	}
+	return n, err
 }
 
 func (self *canceledBodyWindowTestDeafConn) Close() error {
@@ -87,12 +108,24 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 	}
 	deaf := make(chan struct{})
 	test.deaf.Store(&deaf)
+	test.dark.Store(&atomic.Bool{})
 	certificate, rootCas := bodyLedgerTestCertificate(t)
 	listener := newBodyLedgerTestPipeListener()
 	httpServer := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			test.requestCount.Add(1)
+			requestCount := test.requestCount.Add(1)
 			defer test.requestCount.Add(-1)
+			if 0 < test.endCount.Load() {
+				if requestCount == test.endRequestCount {
+					test.endCount.Add(-1)
+					test.endConns()
+				}
+				<-r.Context().Done()
+				return
+			}
+			if 0 <= test.abortCount.Add(-1) {
+				panic(http.ErrAbortHandler)
+			}
 			byteCount, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
 			func() {
 				test.stateLock.Lock()
@@ -143,6 +176,15 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 		minimumWeight: 1,
 		settings:      settings,
 		dialTlsContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+			test.dialStartCount.Add(1)
+			defer test.dialingCount.Add(-1)
+			if dialingCount := test.dialingCount.Add(1); test.dialingMostCount.Load() < dialingCount {
+				test.dialingMostCount.Store(dialingCount)
+			}
+			time.Sleep(test.dialTime)
+			if test.away.Load() {
+				return nil, net.ErrClosed
+			}
 			conn, peer := net.Pipe()
 			func() {
 				test.stateLock.Lock()
@@ -150,7 +192,7 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 				test.conns = append(test.conns, peer)
 			}()
 			select {
-			case listener.conns <- &canceledBodyWindowTestDeafConn{Conn: peer, deaf: *test.deaf.Load(), closed: make(chan struct{})}:
+			case listener.conns <- &canceledBodyWindowTestDeafConn{Conn: peer, deaf: *test.deaf.Load(), dark: test.dark.Load(), closed: make(chan struct{})}:
 			case <-listener.closed:
 				return nil, net.ErrClosed
 			case <-ctx.Done():
@@ -180,6 +222,16 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 		<-served
 	}
 	return test
+}
+
+// Closes the server's end of every connection there is.
+func (self *canceledBodyWindowTest) endConns() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, conn := range self.conns {
+		conn.Close()
+	}
+	self.conns = nil
 }
 
 func (self *canceledBodyWindowTest) get(ctx context.Context, query string) ([]byte, error) {
