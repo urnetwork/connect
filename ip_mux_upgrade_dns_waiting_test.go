@@ -117,6 +117,80 @@ func TestDnsPageQuestionsPastThePipelinesAreAnsweredWithoutARetry(t *testing.T) 
 	t.Run("default", page)
 }
 
+// Root cause: the tunnel's resolver had 12 request slots, two of them the hedges', and
+// the low tier held 160 questions, so a page that asks for 64 of its 250 names at a time
+// had 32 questions dropped, each to its client's retry, and the rest answered at ten a
+// round trip. Pinned, on the dns shares of the packet tunnel and of a phone with twice
+// its memory: a page of 250 names is answered from its first queries, and within the
+// round trips that 22 questions each need.
+func TestDnsPageOfManyNamesIsAnsweredWithoutARetry(t *testing.T) {
+	const nameCount = 250
+	const openNameCount = 64
+	const slotCount = 22
+	const roundTripTime = 100 * time.Millisecond
+	page := func(tier string, dnsShareByteCount ByteCount) {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
+				settings.Dns.MemoryTarget = NewMemoryTarget(dnsShareByteCount)
+			})
+			defer harness.close()
+			harness.warm(9000)
+			harness.cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				select {
+				case <-time.After(roundTripTime):
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+				return servers.roundTrip(request)
+			})
+			questions := dnsPageQuestions(servers, nameCount)
+			questionsPerName := len(questions) / nameCount
+
+			// a name asks its questions once, and the next name takes its place
+			// when all of them are answered
+			startTime := time.Now()
+			bound := roundTripTime * time.Duration((len(questions)+slotCount-1)/slotCount+questionsPerName)
+			openNames := map[int]bool{}
+			nextNameIndex := 0
+			answeredNameCount := 0
+			for answeredNameCount < nameCount && time.Since(startTime) < bound {
+				for len(openNames) < openNameCount && nextNameIndex < nameCount {
+					for _, question := range questions[questionsPerName*nextNameIndex : questionsPerName*(nextNameIndex+1)] {
+						harness.send(question.name, question.qType, question.id)
+					}
+					openNames[nextNameIndex] = true
+					nextNameIndex += 1
+				}
+				time.Sleep(roundTripTime / 10)
+				synctest.Wait()
+				for nameIndex := range openNames {
+					answered := true
+					for _, question := range questions[questionsPerName*nameIndex : questionsPerName*(nameIndex+1)] {
+						if _, ok := harness.reply(question.id); !ok {
+							answered = false
+						}
+					}
+					if answered {
+						delete(openNames, nameIndex)
+						answeredNameCount += 1
+					}
+				}
+			}
+			if answeredNameCount < nameCount {
+				t.Errorf("%s: %d of a page's %d names were answered in %v without a retry", tier, answeredNameCount, nameCount, bound)
+			}
+			if inflightCount, waitingCount, chargeByteCount := dnsQuestionCounts(harness.mux); inflightCount != 0 || waitingCount != 0 || chargeByteCount != 0 {
+				t.Errorf("%s: %d pipelines, %d waiting questions and %d bytes counted after the page", tier, inflightCount, waitingCount, chargeByteCount)
+			}
+		})
+	}
+	withMemoryBoundIosProcessMemoryBudget(t, func() { page("the packet tunnel", 1536*1024) })
+	page("a phone of 64 MiB", 3*1024*1024)
+}
+
 // The questions that wait are bounded and counted: each holds a responder's charge for
 // every query that asked it and no pipeline, a retransmit attaches nothing, a question
 // past MaxWaitingQueries is dropped, and once the path answers every question that

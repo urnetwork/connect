@@ -157,11 +157,10 @@ func TestDnsCappedFanOutDemotesItsStalledServers(t *testing.T) {
 // The tunnel DoH's and the host fallback's request slots, server stagger and
 // hedging come from the mux's DNS settings (DnsUpgradeSettings.DohHttpWaveSize,
 // DohHttpConcurrencyFloor, DohServerWarmStagger, DohServerRaceMaxInFlight,
-// DohServerHedgeReserve, DohMaxServersPerQuery and the Fallback ones): the
-// defaults are the values the mux fixed before, the wave caps the count the
-// memory target allows, the floor is the count without one, and non-positive
-// values leave the target's count, or with neither the DoH cache's default,
-// and the DoH default of the others.
+// DohServerHedgeReserve, DohMaxServersPerQuery and the
+// Fallback ones): the wave caps the count the memory target allows, the floor
+// is the count without one, and non-positive values leave the target's count,
+// or with neither the DoH cache's default, and the DoH default of the others.
 func TestDnsUpgradeSettingsSizeTheMuxDohCaches(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -186,7 +185,7 @@ func TestDnsUpgradeSettingsSizeTheMuxDohCaches(t *testing.T) {
 		{
 			label:     "the defaults with a device's memory target",
 			configure: func(dns *DnsUpgradeSettings) { dns.MemoryTarget = target() },
-			tunnel:    dohCaps{slotCount: 12, warmStagger: 350 * time.Millisecond, raceMaxInFlight: 1, hedgeReserve: 2, maxServersPerQuery: 2},
+			tunnel:    dohCaps{slotCount: 24, warmStagger: 350 * time.Millisecond, raceMaxInFlight: 1, hedgeReserve: 2, maxServersPerQuery: 2},
 			fallback:  dohCaps{slotCount: 12, maxServersPerQuery: 2},
 		},
 		{

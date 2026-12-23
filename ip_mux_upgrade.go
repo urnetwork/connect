@@ -428,13 +428,17 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			DohTlsTimeout:           8 * time.Second,
 			DohHttp2ReadIdleTimeout: 10 * time.Second,
 			DohHttp2PingTimeout:     5 * time.Second,
-			// a browser origin wave is commonly A + AAAA + HTTPS for several
-			// names in parallel; admitting 32 requests let those records (and
-			// their server hedges) compete with the page's TCP handshakes and
-			// payload on the same P2P congestion window. Twelve keeps four
-			// complete three-record origins moving per wave without turning
-			// the resolver into a second bulk workload
-			DohHttpWaveSize: 12,
+			// a browser asks A, AAAA and HTTPS for several names in parallel,
+			// and a page of news has 250 names: at 12 requests a round trip,
+			// ten without the hedges' slots, its questions alone took 7.5 s at
+			// 100 ms, and an ordinary page's eight names three round trips.
+			// 24 answer those eight in two and halve the rest. A request and
+			// its answer are a few hundred bytes, so a full wave is a few
+			// packets a round trip beside the page's own: in the full tunnel
+			// at 50 Mbit/s and 100 ms the pages around it start as fast as
+			// with 12 (server connect/perfvar,
+			// TestFullTunH1Sdk32PagesAroundAPageWithManyNames)
+			DohHttpWaveSize: 24,
 			// deliberately above a healthy selected-peer DNS RTT: the former
 			// 100 ms fired a redundant second-server request for nearly every
 			// real-device query once a multi-origin page put modest load on
@@ -486,8 +490,9 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// goroutines, where 96 of 32 held 3.5 MB
 			MaxInflightQueries:       MemoryLowTierCount(defaultMaxInflightDnsQueries, 32),
 			MaxRespondersPerQuestion: MemoryLowTierCount(defaultMaxDnsRespondersPerQuestion, 8),
-			// with the low tier's 32 pipelines, a page of 53 names asked three
-			// ways at once; 128 waiting questions hold about 0.1 MB
+			// with the low tier's 32 pipelines, a page of 96 names asked three
+			// ways at once, where a browser asks for up to 64 at a time; 256
+			// waiting questions hold about 0.2 MB
 			MaxWaitingQueries: defaultMaxWaitingDnsQueries,
 			// handicapped local fallback, when the owner enables it: if the tunnel-DoH hasn't
 			// answered within 1s, also resolve over the local host egress. A real multi-origin Android page exposed the
@@ -554,7 +559,7 @@ const (
 	// defaultMaxInflightDnsQueries is the DnsUpgradeSettings.MaxInflightQueries default.
 	defaultMaxInflightDnsQueries = 96
 	// defaultMaxWaitingDnsQueries is the DnsUpgradeSettings.MaxWaitingQueries default.
-	defaultMaxWaitingDnsQueries = 128
+	defaultMaxWaitingDnsQueries = 256
 	// defaultMaxDnsRespondersPerQuestion is the DnsUpgradeSettings.MaxRespondersPerQuestion
 	// default.
 	defaultMaxDnsRespondersPerQuestion = 32
@@ -2021,6 +2026,13 @@ func (self *UpgradeMux) coldDohProbeNeeded() bool {
 // not open speculative DoH connections or retain their retry workers.
 func (self *UpgradeMux) dnsUpgradeEnabled() bool {
 	return dnsResolverSettings(self.settings.Load()) != nil
+}
+
+// AnswersDns reports whether the mux answers its host's DNS questions itself. A
+// question then opens no flow: it is one of at most MaxInflightQueries pipelines and
+// MaxWaitingQueries waiting questions (DnsUpgradeSettings), whatever its host asks.
+func (self *UpgradeMux) AnswersDns() bool {
+	return self.dnsUpgradeEnabled()
 }
 
 // ensureColdProber starts at most one background warm-probe worker. A cold mux
