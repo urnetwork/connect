@@ -38,9 +38,13 @@ class SpecTest(unittest.TestCase):
         self.assertEqual({"plans", "price_list"}, set(tiers["required"]))
         fields = tiers["properties"]
         self.assertEqual(
-            {"plans", "price_list", "network_plan", "sales_open", "may_buy", "period", "paygo", "requests"},
+            {"plans", "price_list", "network_plan", "sales_open", "may_buy", "period", "paygo", "other_plan", "requests"},
             set(fields),
         )
+        other = fields["other_plan"]
+        self.assertEqual({"tier", "market", "renewal", "end_ms"}, set(other["properties"]))
+        self.assertEqual(set(other["properties"]), set(other["required"]))
+        self.assertEqual(["on", "stopping", "off"], other["properties"]["renewal"]["enum"])
         self.assertEqual("#/components/schemas/ComputePaygoStatus", fields["paygo"]["$ref"])
         self.assertEqual((6, 6), (fields["plans"]["minItems"], fields["plans"]["maxItems"]))
         self.assertEqual(
@@ -117,7 +121,13 @@ class SpecTest(unittest.TestCase):
         )
         self.assertEqual(set(status["properties"]), set(status["required"]))
         self.assertNotIn("$ref", read["responses"]["403"])
-        self.assertEqual("#/components/responses/ClientJwtRefused", change["responses"]["403"]["$ref"])
+        # a client JWT is refused in plain text, and the compute route's own refusals have a code
+        refused = change["responses"]["403"]["content"]
+        self.assertEqual({"application/json", "text/plain"}, set(refused))
+        self.assertEqual("#/components/schemas/ComputeApiRefusal", refused["application/json"]["schema"]["$ref"])
+        client = self.spec["components"]["responses"]["ClientJwtRefused"]["content"]["text/plain"]
+        self.assertEqual(client, refused["text/plain"])
+        self.assertIn("guest_sign_in_required", change["responses"]["403"]["description"])
         self.assertTrue(change["requestBody"]["required"])
         off, on = change["requestBody"]["content"]["application/json"]["schema"]["oneOf"]
         for variant in (off, on):
