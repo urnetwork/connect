@@ -25,12 +25,14 @@ const dohRefreshTestDelay = 200 * time.Millisecond
 
 // A synthetic resolver behind a cache. Its request number n, from 1, is
 // answered with the address 198.51.100.n for ttl seconds, or with answers[n-1]
-// where set, or fails while failing is set.
+// where set. It fails while failing is set, and gets no answer at all if it
+// began while hanging was.
 type dohRefreshTestResolver struct {
 	cache        *DohCache
 	requestCount atomic.Int32
 	ttl          atomic.Uint32
 	failing      atomic.Bool
+	hanging      atomic.Bool
 	hosts        chan string
 	// set before the first lookup
 	answers [][]netip.Addr
@@ -48,6 +50,10 @@ func newDohRefreshTestResolver(t *testing.T, fraction float64) *dohRefreshTestRe
 	resolver.cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 		index := resolver.requestCount.Add(1)
 		resolver.hosts <- request.URL.Host
+		if resolver.hanging.Load() {
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		}
 		select {
 		case <-time.After(dohRefreshTestDelay):
 		case <-request.Context().Done():
@@ -247,17 +253,19 @@ func TestDohCacheRefreshThatFailsChangesNothing(t *testing.T) {
 	})
 }
 
-// A lookup that joins the resolution after the old answer's end takes its
-// answer, and one whose joined resolution fails resolves for itself.
-func TestDohCacheLookupJoinsARefreshButNotItsFailure(t *testing.T) {
+// No lookup waits for the resolution ahead of the end: once the old answer has
+// ended, one waits for its own, whatever became of the other.
+func TestDohCacheLookupAfterTheEndWaitsForItsOwnResolution(t *testing.T) {
 	for _, c := range []struct {
-		label   string
-		failing bool
-		index   byte
-		wait    time.Duration
+		label string
+		// the last lookup in the old answer's lifetime, before its end
+		ahead time.Duration
+		// what the resolution it starts meets
+		meet func(resolver *dohRefreshTestResolver)
 	}{
-		{"an answer", false, 2, dohRefreshTestDelay / 2},
-		{"a failure", true, 3, dohRefreshTestDelay/2 + dohRefreshTestDelay},
+		{"it is halfway", dohRefreshTestDelay / 2, func(*dohRefreshTestResolver) {}},
+		{"it failed", 10 * time.Second, func(resolver *dohRefreshTestResolver) { resolver.failing.Store(true) }},
+		{"it hangs", 10 * time.Second, func(resolver *dohRefreshTestResolver) { resolver.hanging.Store(true) }},
 	} {
 		t.Run(c.label, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -265,15 +273,52 @@ func TestDohCacheLookupJoinsARefreshButNotItsFailure(t *testing.T) {
 				defer resolver.cache.Close()
 				startTime := time.Now()
 				resolver.check(t, "first", 1, dohRefreshTestDelay)
-				// the resolution is halfway when the old answer ends
-				time.Sleep(time.Until(startTime.Add(300*time.Second - dohRefreshTestDelay/2 + time.Millisecond)))
-				resolver.failing.Store(c.failing)
+				time.Sleep(time.Until(startTime.Add(300*time.Second - c.ahead)))
+				c.meet(resolver)
 				resolver.check(t, "in the last quarter", 1, 0)
-				time.Sleep(dohRefreshTestDelay / 2)
-				time.AfterFunc(dohRefreshTestDelay/2+time.Millisecond, func() {
-					resolver.failing.Store(false)
-				})
-				resolver.check(t, "after the end", c.index, c.wait)
+				time.Sleep(time.Until(startTime.Add(300*time.Second + time.Millisecond)))
+				synctest.Wait()
+				earlyCount := resolver.requestCount.Load()
+				if earlyCount < 2 {
+					t.Fatalf("no resolution ahead of the end (%d requests)", earlyCount)
+				}
+				resolver.failing.Store(false)
+				resolver.hanging.Store(false)
+				resolver.check(t, "after the end", byte(earlyCount+1), dohRefreshTestDelay)
+				resolver.checkRequestCount(t, "after the end", earlyCount+1)
+			})
+		})
+	}
+}
+
+// A resolver that says ahead of the end that the name has no address takes none
+// away that is still good. After the end its word counts as for any lookup.
+func TestDohCacheRefreshTakesNoGoodAddressAway(t *testing.T) {
+	for _, c := range []struct {
+		label string
+		third []netip.Addr
+		index byte
+	}{
+		{"the address is back at the end", dohRefreshTestAddrs(3), 3},
+		{"the name is gone at the end", dohRefreshTestAddrs(), 0},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				resolver := newDohRefreshTestResolver(t, 0.25)
+				defer resolver.cache.Close()
+				resolver.answers = [][]netip.Addr{dohRefreshTestAddrs(1), dohRefreshTestAddrs(), c.third}
+				startTime := time.Now()
+				resolver.check(t, "first", 1, dohRefreshTestDelay)
+				time.Sleep(time.Until(startTime.Add(240 * time.Second)))
+				resolver.check(t, "in the last quarter", 1, 0)
+				for range 11 {
+					time.Sleep(5 * time.Second)
+					resolver.check(t, "after the empty answer", 1, 0)
+				}
+				resolver.checkRequestCount(t, "after the empty answer", 2)
+				time.Sleep(time.Until(startTime.Add(301 * time.Second)))
+				resolver.check(t, "after the end", c.index, dohRefreshTestDelay)
+				resolver.checkRequestCount(t, "after the end", 3)
 			})
 		})
 	}
@@ -346,7 +391,9 @@ func TestDohCacheCloseEndsARefresh(t *testing.T) {
 // used before, while the site still answers with one of them: whatever the
 // order drawn, the new addresses come after those. Dials still spread over all
 // the addresses in use, and reach every address of the answer when none before
-// it connects. Only an answer without any address in use moves them all.
+// it connects. An answer without any address in use moves them all, and is then
+// left to its end, so a site that answers with others each time moves no more
+// often than without a resolution ahead of the end.
 func TestDohCacheRefreshKeepsTheAddressesInUse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		resolver := newDohRefreshTestResolver(t, 0.25)
@@ -355,14 +402,18 @@ func TestDohCacheRefreshKeepsTheAddressesInUse(t *testing.T) {
 			label  string
 			answer []netip.Addr
 			first  []netip.Addr
+			moved  bool
 		}{
-			{"the first answer", dohRefreshTestAddrs(1, 2, 3, 4), dohRefreshTestAddrs(1, 2, 3, 4)},
-			{"the same addresses", dohRefreshTestAddrs(1, 2, 3, 4), dohRefreshTestAddrs(1, 2, 3, 4)},
-			{"two addresses replaced", dohRefreshTestAddrs(3, 4, 5, 6), dohRefreshTestAddrs(3, 4)},
-			{"one of the two replaced", dohRefreshTestAddrs(4, 5, 6, 7), dohRefreshTestAddrs(4)},
-			{"none left of those in use", dohRefreshTestAddrs(5, 6, 8), dohRefreshTestAddrs(5, 6, 8)},
-			{"one address", dohRefreshTestAddrs(8), dohRefreshTestAddrs(8)},
-			{"another one address", dohRefreshTestAddrs(9), dohRefreshTestAddrs(9)},
+			{"the first answer", dohRefreshTestAddrs(1, 2, 3, 4), dohRefreshTestAddrs(1, 2, 3, 4), false},
+			{"the same addresses", dohRefreshTestAddrs(1, 2, 3, 4), dohRefreshTestAddrs(1, 2, 3, 4), false},
+			{"two addresses replaced", dohRefreshTestAddrs(3, 4, 5, 6), dohRefreshTestAddrs(3, 4), false},
+			{"one of the two replaced", dohRefreshTestAddrs(4, 5, 6, 7), dohRefreshTestAddrs(4), false},
+			{"none left of those in use", dohRefreshTestAddrs(5, 6, 8), dohRefreshTestAddrs(5, 6, 8), true},
+			{"one address of those", dohRefreshTestAddrs(8), dohRefreshTestAddrs(8), false},
+			{"another address", dohRefreshTestAddrs(9), dohRefreshTestAddrs(9), true},
+			{"another one again", dohRefreshTestAddrs(10), dohRefreshTestAddrs(10), true},
+			{"the same one", dohRefreshTestAddrs(10), dohRefreshTestAddrs(10), false},
+			{"the same one again", dohRefreshTestAddrs(10), dohRefreshTestAddrs(10), false},
 		}
 		for _, step := range steps {
 			resolver.answers = append(resolver.answers, step.answer)
@@ -385,12 +436,16 @@ func TestDohCacheRefreshKeepsTheAddressesInUse(t *testing.T) {
 				t.Errorf("%s: the dials began at %v, want them spread over %v", step.label, firsts, step.first)
 			}
 			resolver.checkRequestCount(t, step.label, int32(i+1))
-			// the last quarter: one more dial, still on this answer, has the
-			// next one fetched
+			// one more dial in the last quarter, still on this answer
 			time.Sleep(240 * time.Second)
 			resolver.dialOrder(t, 0)
 			time.Sleep(time.Second)
-			synctest.Wait()
+			if step.moved {
+				resolver.checkRequestCount(t, step.label+", in the last quarter", int32(i+1))
+				time.Sleep(60 * time.Second)
+			} else {
+				resolver.checkRequestCount(t, step.label+", in the last quarter", int32(i+2))
+			}
 		}
 	})
 }

@@ -14,10 +14,15 @@ package connect
 //   - a name no lookup asks for is never resolved again
 //   - each answer gets one such resolution, whether it succeeds or not, and a
 //     cache runs one at a time, so a lookup that waits keeps the request slots
-//   - an address in use stays in use while the site still answers with it: a
-//     dial tries it before the addresses that are new (DohResult.kept). A
-//     device without the site's name ties the site to its exit by address, so
-//     a new address could mean another exit
+//   - it ends when the old answer does, and it brings addresses or changes
+//     nothing: a failure, or a resolver that says the name has none, leaves the
+//     old answer to its end. No lookup waits for it longer than for its own
+//
+// A device without the site's name ties the site to its exit by address, so a
+// new address can mean another exit. DohResult.follow keeps the addresses in use
+// in use: a dial tries them before the new ones while the site still answers
+// with them, and a site that answers with others each time is left to its
+// answers' ends.
 
 import (
 	"context"
@@ -33,40 +38,56 @@ func (self *DohResult) refreshDue(now time.Time, fraction float64) bool {
 	if fraction <= 0 || self.Response != nil || len(self.AddrExpirations) == 0 {
 		return false
 	}
+	end := self.addrEnd()
+	ahead := time.Duration(min(fraction, 1) * float64(end.Sub(self.Time)))
+	return !now.Before(end.Add(-ahead))
+}
+
+// When the first address of the answer expires, and the answer with it. Zero
+// without addresses.
+func (self *DohResult) addrEnd() time.Time {
 	var end time.Time
 	for _, expireTime := range self.AddrExpirations {
 		if end.IsZero() || expireTime.Before(end) {
 			end = expireTime
 		}
 	}
-	ahead := time.Duration(min(fraction, 1) * float64(end.Sub(self.Time)))
-	return !now.Before(end.Add(-ahead))
+	return end
 }
 
-// The addresses of next, the answer that replaces this one, that dials of the
-// name already use: those this answer had, or of those the ones it kept itself.
-// nil when next has none of them or no other, since no order is needed then.
-func (self *DohResult) keptBy(next *DohResult) []netip.Addr {
-	used := self.kept
+// follow has this answer, before it is cached, keep to the addresses that dials
+// of the name already use: those previous had, or of those the ones it kept
+// itself. previous is the answer it replaces, which had its resolution ahead of
+// its end. With none of them left the site answers with other addresses each
+// time, and a resolution ahead of this answer's end would only move it sooner,
+// so it gets none. A later answer that shares an address gets one again.
+//
+// An address in use that no longer connects is still tried first until the site
+// drops it, which costs each dial one fallback delay.
+func (self *DohResult) follow(previous *DohResult) {
+	if len(previous.AddrExpirations) == 0 || len(self.AddrExpirations) == 0 {
+		return
+	}
+	used := previous.kept
 	if len(used) == 0 {
-		used = self.Addrs()
+		used = previous.Addrs()
 	}
 	kept := slices.DeleteFunc(slices.Clone(used), func(addr netip.Addr) bool {
-		_, ok := next.AddrExpirations[addr]
+		_, ok := self.AddrExpirations[addr]
 		return !ok
 	})
-	if len(kept) == 0 || len(kept) == len(next.AddrExpirations) {
-		return nil
+	if len(kept) == 0 {
+		self.refreshTaken = true
+	} else if len(kept) < len(self.AddrExpirations) {
+		self.kept = kept
 	}
-	return kept
 }
 
 // takeRefreshLocked claims the one resolution ahead of the end of r, the
 // cached answer of q that serves a lookup now, and returns its flight for
 // refresh to run. nil when it isn't due, was claimed before, or would take
 // more than its share: another one runs, or no resolution slot is free. The
-// flight is the key's single flight, which a lookup after the old answer's end
-// joins.
+// flight is the key's single flight, so no lookup resolves the name beside it.
 func (self *DohCache) takeRefreshLocked(q DohKey, r *DohResult, now time.Time) *dohFlight {
 	if r.refreshTaken || self.refreshing || self.settings.RequestTimeout <= 0 ||
 		!r.refreshDue(now, self.settings.RefreshAheadFraction) {
@@ -87,12 +108,14 @@ func (self *DohCache) takeRefreshLocked(q DohKey, r *DohResult, now time.Time) *
 	return fl
 }
 
-// refresh runs the claimed resolution of q in the background, within
-// RequestTimeout, the cache's lifetime and the network path it starts on. An
-// answer replaces the cached one as any resolution's does. A failure changes
-// nothing: the old answer serves until its end, and a lookup that joined the
-// flight after that resolves for itself.
-func (self *DohCache) refresh(q DohKey, fl *dohFlight) {
+// refresh runs the claimed resolution of q in the background until oldEnd, the
+// end of the old answer, and within RequestTimeout, the cache's lifetime and the
+// network path it starts on. Addresses replace the cached ones as any
+// resolution's do. Without them the old answer serves until its end (resolve).
+// The end cancels the resolution, as a caller that leaves does, and is no
+// deadline that the servers missed. A lookup that joined the flight at that
+// moment resolves for itself.
+func (self *DohCache) refresh(q DohKey, fl *dohFlight, oldEnd time.Time) {
 	end := func() {
 		<-self.resolveSem
 		// lets a joined lookup lead its own resolution (queryResult)
@@ -115,6 +138,7 @@ func (self *DohCache) refresh(q DohKey, fl *dohFlight) {
 		defer lifecycleDone()
 		ctx, cancel := context.WithTimeout(lifecycleCtx, self.settings.RequestTimeout)
 		defer cancel()
+		defer time.AfterFunc(time.Until(oldEnd), cancel).Stop()
 		fl.setResult(self.resolve(ctx, q, time.Now()))
 	})
 }

@@ -1877,7 +1877,9 @@ func (self *DohCache) NetworkChanged() {
 // a canceled one does. For a resolver over the host network whose owner
 // decides when it may ask the host at all (the mux's fallback,
 // DnsUpgradeSettings.FallbackUntilTunnelReady): an ask after the change could
-// come after that owner's window closed.
+// come after that owner's window closed. Such a cache sets no
+// DohSettings.RefreshAheadFraction: a lookup that joined a resolution ahead of
+// an answer's end would ask again.
 func (self *DohCache) networkChangedWithoutRetry() {
 	self.lifecycle.networkChanged(context.Canceled)
 	self.CloseIdleConnections()
@@ -2592,6 +2594,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	var hit bool
 	var hitResult dohLookupResult
 	var refresh *dohFlight
+	var refreshEnd time.Time
 	var staleAddrs []netip.Addr
 	func() {
 		self.stateLock.Lock()
@@ -2604,6 +2607,9 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				// authoritative, and no network resolution produced it now
 				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.kept, authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
 				refresh = self.takeRefreshLocked(q, r, now)
+				if refresh != nil {
+					refreshEnd = r.addrEnd()
+				}
 				return
 			}
 			if r.staleUsable(now) {
@@ -2625,7 +2631,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	}()
 	if hit {
 		if refresh != nil {
-			self.refresh(q, refresh)
+			self.refresh(q, refresh, refreshEnd)
 		}
 		return hitResult, false
 	}
@@ -3034,8 +3040,13 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			defer self.stateLock.Unlock()
 
 			if previous := self.queryResultExpiration[q]; previous != nil && previous.refreshTaken {
-				kept = previous.keptBy(r)
-				r.kept = kept
+				if r.Miss && previous.Valid(time.Now(), self.settings.MissExpiration) {
+					// a resolution ahead of the end (net_http_doh_refresh.go)
+					// takes no address that is still good
+					return
+				}
+				r.follow(previous)
+				kept = r.kept
 			}
 			// the answer is the newest, so the caps evict older ones first
 			self.storeLocked(q, r, now)
@@ -5724,9 +5735,10 @@ type DohResult struct {
 	// still counts as a block answer delivered.
 	Blocked bool
 	// This answer had its one resolution ahead of its end
-	// (DohCache.takeRefreshLocked). Guarded by the cache's stateLock.
+	// (DohCache.takeRefreshLocked), or gets none (follow). Guarded by the
+	// cache's stateLock.
 	refreshTaken bool
-	// The addresses a dial tries before the answer's others (keptBy). Set
+	// The addresses a dial tries before the answer's others (follow). Set
 	// before the answer is cached and not changed after.
 	kept []netip.Addr
 	// A raw response entry (DohCache.storeForward): the response wire as it
