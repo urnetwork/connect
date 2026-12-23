@@ -297,11 +297,16 @@ func TestFixedIpBackupFollowsAnExitThatIsBackButSilent(t *testing.T) {
 			for range 5 {
 				network.add(false, false)
 			}
-			network.setListed(fixedExit, true)
 			if backupLost {
+				// the platform answers the fixed exit again as the window asks
+				// for the exits it lost, ahead of its next recheck
 				network.cutWindowClient(window.unorderedClients()[0].ClientId())
+				window.awaitLoss(t)
+				network.setListed(fixedExit, true)
+			} else {
+				network.setListed(fixedExit, true)
+				window.awaitLoss(t)
 			}
-			window.awaitLoss(t)
 			start := time.Now()
 			providerIds, exit := window.awaitExit(t, window.settings.PingTimeout+5*time.Second, nil)
 			if exit != backup || !slices.Equal(providerIds, []Id{fixedExit, backup}) {
