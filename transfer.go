@@ -1194,7 +1194,11 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		MaxPeerSequenceCount: defaultPeerReceiveSequenceLimit,
 		// one head of each of a busy provider's clients' lanes
 		ImmediateHistoryMaxCount: defaultReceiveImmediateHistoryLimit,
-		GapTimeout:               60 * time.Second,
+		// see the fields' comments for how these were sized
+		SuccessorPackMaxCount:     4,
+		SuccessorPeerMaxByteCount: kib(32),
+		SuccessorBudget:           NewTransferMemoryBudget(kib(256)),
+		GapTimeout:                60 * time.Second,
 		// at most the idle timeout of the data lanes and server-role
 		// sequences a peer sends (SendBufferSettings.DataLaneIdleTimeout), so
 		// this sequence has ended when that peer reopens one as a new head
@@ -6187,7 +6191,8 @@ type SendBufferSettings struct {
 	// band. 120 s is the platform resident's own receive idle timeout
 	// (ReceiveBufferSettings.IdleTimeout): a sequence that retired sooner and
 	// reopened while the resident's receive sequence lived would have its
-	// first Pack dropped by the resident's receive (ReceiveBuffer.Pack) and
+	// first Pack dropped by a resident that keeps none for it
+	// (ReceiveBufferSettings.SuccessorPackMaxCount), as older ones do, and
 	// resent at the cold resend floor (MinResendInterval, 2 s), a close report
 	// or key or provide sync 2 s late (owner, 2026-12-17: 120 s over 30 s).
 	// Non-positive uses IdleTimeout.
@@ -6197,12 +6202,12 @@ type SendBufferSettings struct {
 	// lane zero's session, so there is no handshake. Never below the peer's
 	// receive idle timeout (ReceiveBufferSettings.IdleTimeout, 120 s): a
 	// sequence that retires while its peer's receive sequence lives reopens
-	// as a new head, which the peer's shared receive drops until the old
-	// sequence has exited (ReceiveBuffer.Pack), so its first Pack waits for a
-	// resend at the cold resend floor (MinResendInterval, 2 s). At the peer's
-	// timeout the peer's sequence, idle since its last receive, before this
-	// sequence's last acknowledgement arrived, ends first. Non-positive uses
-	// IdleTimeout.
+	// as a new head. The peer keeps its first Packs until the old sequence has
+	// exited (ReceiveBufferSettings.SuccessorPackMaxCount); an older peer drops
+	// them, so its first Pack waits for a resend at the cold resend floor
+	// (MinResendInterval, 2 s). At the peer's timeout the peer's sequence, idle
+	// since its last receive, before this sequence's last acknowledgement
+	// arrived, ends first. Non-positive uses IdleTimeout.
 	DataLaneIdleTimeout time.Duration
 	// A server-role lane zero: a provider's replies and the EncryptedControl
 	// carriers of a session a peer opened. Its traffic follows the peer's, and
@@ -17210,6 +17215,31 @@ type ReceiveBufferSettings struct {
 	// ledger (up to 3.5 KiB, with its receipt ranges), so a phone's memory
 	// target takes 256. A nonpositive value uses the default, 1024.
 	ImmediateHistoryMaxCount int
+	// The first Packs of a sequence that replaces another on its lane are kept
+	// while the older one ends, so that a peer that starts again waits for no
+	// resend (receiveSuccessor). What is kept is counted in the receive memory
+	// and takes no room from another Pack. A Pack past one of these bounds is
+	// dropped, and its sender sends it again. A nonpositive bound or no budget
+	// keeps none.
+	//
+	// Packs of one sequence: what it sends before its first acknowledgement, a
+	// handshake message or an identity proof and the first application
+	// messages. Of a sequence seen to be replaced, one or two arrived too early.
+	SuccessorPackMaxCount int
+	// Bytes of one peer over all its lanes. The largest Pack a sequence opens
+	// with, a post-quantum identity proof sent again, takes 17 KiB with the
+	// pool roots of its frame and message; the rest is for those behind it.
+	SuccessorPeerMaxByteCount ByteCount
+	// Bytes of all peers, over every client that shares the budget, as a
+	// device's clients share PackQueueBudget. The default, 256 KiB, holds the
+	// first message of a handshake, 5 KiB, from about 50 peers that come back
+	// at once. The older sequences end within milliseconds, and the room is
+	// free again. A 32 MiB device runs up to nine clients, eight of them window
+	// clients with two peers each, the exit and the platform: with a budget
+	// each they could keep 768 KiB, so they share one. It bounds only: the
+	// memory is counted in PackQueueBudget, or in ReceiveQueueBudget without
+	// one.
+	SuccessorBudget *TransferMemoryBudget
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
 	GapTimeout       time.Duration
@@ -17573,6 +17603,13 @@ type ReceiveBuffer struct {
 	// activeReceiveSequences retains workers through their final Pack-channel
 	// drain, which occurs after their public head/index entries are removed.
 	activeReceiveSequences map[*ReceiveSequence]bool
+	// Kept first Packs per lane whose older sequence still ends; nil until the
+	// first.
+	receiveSuccessors map[receiveSequenceHeadKey]*receiveSuccessor
+	// what they hold for each peer
+	receiveSuccessorPeerByteCounts map[Id]ByteCount
+	// ended workers that hand over, whose place their successor takes
+	handingOverCount int
 	// Bounded successful immediate receipts outlive ordinary worker retirement.
 	immediateHistories map[receiveSequenceHeadKey]*receiveImmediateHistory
 	// the live sequence holding each open receive contract, for the
@@ -17844,6 +17881,20 @@ func (self *ReceiveBuffer) Pack(receivePack *ReceivePack, timeout time.Duration)
 				continue
 			}
 
+			keep := func() {
+				kept := self.keepSuccessorPackWithLock(headKey, receivePack)
+				self.mutex.Unlock()
+				if !kept {
+					self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
+					receivePack.messagePoolReturn()
+				}
+			}
+			if timeout == 0 && self.receiveSuccessors[headKey] != nil {
+				// behind the Packs already kept
+				keep()
+				return nil
+			}
+
 			if headReceiveSequenceId, headOk := self.headReceiveSequenceIds[headKey]; headOk {
 				if receivePack.SequenceId.LessThan(headReceiveSequenceId.SequenceId) {
 					// drop older sequences for source
@@ -17884,15 +17935,16 @@ func (self *ReceiveBuffer) Pack(receivePack *ReceivePack, timeout time.Duration)
 					continue
 				}
 				headReceiveSequence.Cancel()
-				self.mutex.Unlock()
 				if timeout == 0 {
 					// Do not install the replacement until the old worker has
-					// finished. Dropping this Pack is safe: it was not admitted,
-					// and its sender retains it until a Transfer ACK arrives.
-					self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
-					receivePack.messagePoolReturn()
+					// finished, and do not wait for it here. Its first Packs are
+					// kept for that moment. Dropping one is safe: it was not
+					// admitted, and its sender retains it until a Transfer ACK
+					// arrives.
+					keep()
 					return nil
 				}
+				self.mutex.Unlock()
 
 				// Sequence shutdown must finish before replacement for this
 				// source. Wait outside the buffer-wide map lock so other peers
@@ -17917,7 +17969,7 @@ func (self *ReceiveBuffer) Pack(receivePack *ReceivePack, timeout time.Duration)
 			if limit <= 0 {
 				limit = defaultPeerReceiveSequenceLimit
 			}
-			if !headKey.Source.IsControlSource() && len(self.activeReceiveSequences) >= limit {
+			if !headKey.Source.IsControlSource() && len(self.activeReceiveSequences)-self.handingOverCount >= limit {
 				self.mutex.Unlock()
 				self.client.recordReceivePackHandoffDrop(receivePack.MessageByteCount)
 				receivePack.messagePoolReturn()
@@ -18013,6 +18065,7 @@ func (self *ReceiveBuffer) runReceiveSequence(
 ) {
 	cleanup := false
 	defer func() {
+		self.handOverToSuccessor(headKey)
 		self.mutex.Lock()
 		delete(self.activeReceiveSequences, receiveSequence)
 		if ledger := self.client.memoryOwnerLedger; ledger != nil {
@@ -18046,6 +18099,141 @@ func (self *ReceiveBuffer) runReceiveSequence(
 		}()
 		receiveSequence.Run()
 	})
+}
+
+// The first Packs of the newest sequence on a lane, in arrival order, kept
+// while the worker of the one it replaces ends. That worker owns the entry's
+// end: an entry exists only while its handover is still to come or runs.
+// SuccessorPackMaxCount and the settings behind it bound what is kept.
+type receiveSuccessor struct {
+	sequenceId  Id
+	packs       []receiveSuccessorPack
+	handingOver bool
+}
+
+// A kept Pack. Its memory is counted in budget and not admitted: no other Pack
+// is refused for it.
+type receiveSuccessorPack struct {
+	receivePack *ReceivePack
+	byteCount   ByteCount
+	budget      *TransferMemoryBudget
+}
+
+// Keeps a Pack for the sequence that follows on its lane, and reports whether
+// it took ownership. The newest sequence wins.
+func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHeadKey, receivePack *ReceivePack) bool {
+	settings := self.receiveBufferSettings
+	successor := self.receiveSuccessors[headKey]
+	if successor == nil {
+		successor = &receiveSuccessor{sequenceId: receivePack.SequenceId}
+	} else if receivePack.SequenceId.LessThan(successor.sequenceId) {
+		return false
+	} else if successor.sequenceId != receivePack.SequenceId {
+		self.dropSuccessorPacksWithLock(headKey, successor)
+		successor.sequenceId = receivePack.SequenceId
+	}
+	peerId := headKey.Source.SourceId
+	byteCount := receivePack.receiveQueueByteCount()
+	if settings.SuccessorPackMaxCount <= len(successor.packs) ||
+		settings.SuccessorPeerMaxByteCount-self.receiveSuccessorPeerByteCounts[peerId] < byteCount ||
+		receivePack.ingressSequence != nil ||
+		slices.ContainsFunc(successor.packs, func(kept receiveSuccessorPack) bool {
+			return kept.receivePack.Pack != nil && receivePack.Pack != nil &&
+				slices.Equal(kept.receivePack.Pack.MessageId, receivePack.Pack.MessageId)
+		}) {
+		return false
+	}
+	budget := settings.PackQueueBudget
+	if budget == nil {
+		budget = settings.ReceiveQueueBudget
+	}
+	if !receivePack.receiveMemoryOwned && budget != nil && budget.Available() < byteCount {
+		return false
+	}
+	if settings.SuccessorBudget == nil || !settings.SuccessorBudget.TryReserve(byteCount) {
+		return false
+	}
+	if receivePack.receiveMemoryOwned {
+		// the claim it came with, which it takes again at the handover
+		item := &receivePack.decodedOwner.receiveItem
+		budget = item.memoryBudget
+		item.memoryBudget = nil
+		budget.Release(byteCount)
+	}
+	budget.Count(byteCount)
+	successor.packs = append(successor.packs, receiveSuccessorPack{
+		receivePack: receivePack,
+		byteCount:   byteCount,
+		budget:      budget,
+	})
+	if self.receiveSuccessors == nil {
+		self.receiveSuccessors = map[receiveSequenceHeadKey]*receiveSuccessor{}
+		self.receiveSuccessorPeerByteCounts = map[Id]ByteCount{}
+	}
+	self.receiveSuccessors[headKey] = successor
+	self.receiveSuccessorPeerByteCounts[peerId] += byteCount
+	return true
+}
+
+// Takes the oldest kept Pack out. Caller owns it.
+func (self *ReceiveBuffer) takeSuccessorPackWithLock(headKey receiveSequenceHeadKey, successor *receiveSuccessor) receiveSuccessorPack {
+	kept := successor.packs[0]
+	successor.packs = slices.Delete(successor.packs, 0, 1)
+	kept.budget.Uncount(kept.byteCount)
+	self.receiveBufferSettings.SuccessorBudget.Release(kept.byteCount)
+	peerId := headKey.Source.SourceId
+	if remaining := self.receiveSuccessorPeerByteCounts[peerId] - kept.byteCount; 0 < remaining {
+		self.receiveSuccessorPeerByteCounts[peerId] = remaining
+	} else {
+		delete(self.receiveSuccessorPeerByteCounts, peerId)
+	}
+	return kept
+}
+
+func (self *ReceiveBuffer) dropSuccessorPacksWithLock(headKey receiveSequenceHeadKey, successor *receiveSuccessor) {
+	for 0 < len(successor.packs) {
+		kept := self.takeSuccessorPackWithLock(headKey, successor)
+		self.client.recordReceivePackHandoffDrop(kept.receivePack.MessageByteCount)
+		kept.receivePack.messagePoolReturn()
+	}
+}
+
+// Opens the sequence that follows on the lane with the Packs kept for it. An
+// ended worker calls it, after it has delivered what it held and recorded its
+// contracts, and before it is done, so that closing the buffer joins it.
+func (self *ReceiveBuffer) handOverToSuccessor(headKey receiveSequenceHeadKey) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	successor := self.receiveSuccessors[headKey]
+	if successor == nil || successor.handingOver {
+		return
+	}
+	successor.handingOver = true
+	self.handingOverCount += 1
+	for 0 < len(successor.packs) {
+		kept := self.takeSuccessorPackWithLock(headKey, successor)
+		self.mutex.Unlock()
+		if !self.admitSuccessorPack(kept) {
+			self.client.recordReceivePackHandoffDrop(kept.receivePack.MessageByteCount)
+			kept.receivePack.messagePoolReturn()
+		}
+		self.mutex.Lock()
+	}
+	self.handingOverCount -= 1
+	delete(self.receiveSuccessors, headKey)
+}
+
+// Hands a kept Pack to its sequence as an arriving one, and reports whether it
+// was taken. Not on the shared receive loop, so it may wait.
+func (self *ReceiveBuffer) admitSuccessorPack(kept receiveSuccessorPack) bool {
+	if kept.receivePack.receiveMemoryOwned {
+		if !kept.budget.TryReserve(kept.byteCount) {
+			return false
+		}
+		kept.receivePack.decodedOwner.receiveItem.memoryBudget = kept.budget
+	}
+	success, err := self.Pack(kept.receivePack, self.receiveBufferSettings.WriteTimeout)
+	return success && err == nil
 }
 
 func (self *ReceiveBuffer) ReceiveQueueSizeAndMessageTypes(source TransferPath, sequenceId Id) (int, ByteCount, []protocol.MessageType) {
@@ -18096,6 +18284,11 @@ func (self *ReceiveBuffer) endSourceAndWait(sourceId Id, closeContracts bool) {
 		for id, sequence := range self.receiveSequences {
 			if id.Source.SourceId == sourceId {
 				sequences[sequence] = true
+			}
+		}
+		for headKey, successor := range self.receiveSuccessors {
+			if headKey.Source.SourceId == sourceId {
+				self.dropSuccessorPacksWithLock(headKey, successor)
 			}
 		}
 	}()

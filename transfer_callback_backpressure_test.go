@@ -108,11 +108,11 @@ func TestSendSequenceCloseCallbackBackpressureIsDestinationLocal(t *testing.T) {
 	}
 }
 
-// TestReceiveSequenceReplacementDropsWithoutWaiting models a receive worker
-// parked in a callback. A newer generation cancels that worker but drops its
-// first Pack instead of parking the shared receive pump on worker exit. The
-// sender retains the Pack until Transfer acknowledges a later retry.
-func TestReceiveSequenceReplacementDropsWithoutWaiting(t *testing.T) {
+// TestReceiveSequenceReplacementReturnsWithoutWaiting models a receive worker
+// parked in a callback. A newer generation cancels that worker, and its first
+// Pack is kept for that worker's exit instead of parking the shared receive
+// pump on it.
+func TestReceiveSequenceReplacementReturnsWithoutWaiting(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	settings := DefaultClientSettings()
@@ -154,6 +154,8 @@ func TestReceiveSequenceReplacementDropsWithoutWaiting(t *testing.T) {
 		delete(receiveBuffer.receiveSequences, oldId)
 		delete(receiveBuffer.headReceiveSequenceIds, headKey)
 		receiveBuffer.mutex.Unlock()
+		// as the parked worker does at its end
+		receiveBuffer.handOverToSuccessor(headKey)
 	}()
 
 	transferFrameBytes := MessagePoolGet(1)
@@ -192,7 +194,7 @@ func TestReceiveSequenceReplacementDropsWithoutWaiting(t *testing.T) {
 	case result := <-replacementResult:
 		if result.err != nil || !result.success {
 			t.Fatalf(
-				"nonblocking replacement drop = (%t, %v), want accepted drop",
+				"nonblocking replacement = (%t, %v), want it taken",
 				result.success,
 				result.err,
 			)
@@ -206,9 +208,14 @@ func TestReceiveSequenceReplacementDropsWithoutWaiting(t *testing.T) {
 	default:
 		t.Fatal("new generation did not retire the old receive sequence")
 	}
-	if stats := client.ReceiveStats(); stats.PackHandoffDropCount != 1 ||
-		stats.PackHandoffDropByteCount != 0 || stats.AckHandoffDropCount != 0 {
-		t.Fatalf("replacement receive stats = %+v", stats)
+	receiveBuffer.mutex.Lock()
+	kept := 0
+	if successor := receiveBuffer.receiveSuccessors[headKey]; successor != nil && successor.sequenceId == newSequenceId {
+		kept = len(successor.packs)
+	}
+	receiveBuffer.mutex.Unlock()
+	if stats := client.ReceiveStats(); kept != 1 || stats.PackHandoffDropCount != 0 || stats.AckHandoffDropCount != 0 {
+		t.Fatalf("%d Packs kept, replacement receive stats = %+v", kept, stats)
 	}
 }
 

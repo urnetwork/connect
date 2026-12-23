@@ -324,10 +324,9 @@ func (self *sendIdleChurnFixture) receiverLaneLive() bool {
 // receiver's receive idle timeout (both 120 s), so the receiver's sequence,
 // idle since before the lane's last acknowledgement, has ended first. The
 // second case breaks that bound (a 30 s data lane): the receiver's old sequence
-// still holds the lane, its shared receive drops the new sequence's first
-// Packs (ReceiveBuffer.Pack), and the message waits for a resend, no sooner
-// than the cold floor (MinResendInterval, 2 s). Either way each contract the
-// retired sequence held gets exactly one final at the platform.
+// still holds the lane, and the new sequence's first Packs are kept until it
+// has ended (ReceiveBufferSettings.SuccessorPackMaxCount). Either way each
+// contract the retired sequence held gets exactly one final at the platform.
 func TestSendSequenceDataLaneResumesWithoutResend(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	cases := []struct {
@@ -335,10 +334,11 @@ func TestSendSequenceDataLaneResumesWithoutResend(t *testing.T) {
 		// zero keeps the default
 		dataLaneIdleTimeout time.Duration
 		idleTimeout         time.Duration
-		resent              bool
+		// the receiver's old sequence still holds the lane
+		receiverLive bool
 	}{
-		{name: "default", idleTimeout: 120 * time.Second, resent: false},
-		{name: "below the receive idle", dataLaneIdleTimeout: 30 * time.Second, idleTimeout: 30 * time.Second, resent: true},
+		{name: "default", idleTimeout: 120 * time.Second, receiverLive: false},
+		{name: "below the receive idle", dataLaneIdleTimeout: 30 * time.Second, idleTimeout: 30 * time.Second, receiverLive: true},
 	}
 	for _, c := range cases {
 		synctest.Test(t, func(t *testing.T) {
@@ -391,7 +391,7 @@ func TestSendSequenceDataLaneResumesWithoutResend(t *testing.T) {
 				}
 			}
 			requireOneFinal("at retirement")
-			if f.receiverLaneLive() != c.resent {
+			if f.receiverLaneLive() != c.receiverLive {
 				t.Fatalf("%s: the receiver's lane is live %t when the sender's retires", c.name, f.receiverLaneLive())
 			}
 
@@ -404,31 +404,15 @@ func TestSendSequenceDataLaneResumesWithoutResend(t *testing.T) {
 			}
 			writes, deliveries := f.counts("resume")
 			drops := f.receiver.receivePackHandoffDropCount.Load() - dropsBefore
-			if c.resent {
-				if writes != 1 || deliveries != 0 || drops == 0 {
-					t.Fatalf("%s: resume written %d times, delivered %d times and %d Packs dropped at once, want 1, 0 and some",
-						c.name, writes, deliveries, drops)
-				}
-				time.Sleep(minResendInterval - time.Millisecond)
-				synctest.Wait()
-				if writes, deliveries := f.counts("resume"); writes != 1 || deliveries != 0 {
-					t.Fatalf("%s: resume written %d times and delivered %d times before the resend floor, want 1 and 0", c.name, writes, deliveries)
-				}
-				f.requireAcked(acked, "resume", 30*time.Second)
-				if _, deliveries := f.counts("resume"); deliveries != 1 {
-					t.Fatalf("%s: resume delivered %d times", c.name, deliveries)
-				}
-			} else {
-				if writes != 1 || deliveries != 1 || drops != 0 {
-					t.Fatalf("%s: resume written %d times, delivered %d times and %d Packs dropped at once, want 1, 1 and 0",
-						c.name, writes, deliveries, drops)
-				}
-				f.requireAcked(acked, "resume", time.Second)
-				time.Sleep(time.Until(resumed.Add(minResendInterval + time.Second)))
-				synctest.Wait()
-				if writes, deliveries := f.counts("resume"); writes != 1 || deliveries != 1 {
-					t.Fatalf("%s: resume written %d times and delivered %d times past the resend floor, want 1 and 1", c.name, writes, deliveries)
-				}
+			if writes != 1 || deliveries != 1 || drops != 0 {
+				t.Fatalf("%s: resume written %d times, delivered %d times and %d Packs dropped at once, want 1, 1 and 0",
+					c.name, writes, deliveries, drops)
+			}
+			f.requireAcked(acked, "resume", time.Second)
+			time.Sleep(time.Until(resumed.Add(minResendInterval + time.Second)))
+			synctest.Wait()
+			if writes, deliveries := f.counts("resume"); writes != 1 || deliveries != 1 {
+				t.Fatalf("%s: resume written %d times and delivered %d times past the resend floor, want 1 and 1", c.name, writes, deliveries)
 			}
 			requireOneFinal("after the resume")
 			if grants := f.authority.grants(); len(grants) <= len(held) {
