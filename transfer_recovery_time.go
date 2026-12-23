@@ -25,7 +25,7 @@ func (self *SendSequence) sharedRawRecoveryInterval(item *sendItem, now time.Tim
 			return interval
 		}
 	}
-	timing := self.windowPacer.service.roundTripEvidence(now)
+	timing := self.windowPacer.service.roundTripEvidence(self.client.feedbackTime(now))
 	if timing.count == 0 || timing.latestRaw <= 0 {
 		return 0
 	}
