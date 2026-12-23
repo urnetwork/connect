@@ -203,11 +203,14 @@ func TestFeedbackClockStepDatesPeerWindowAndDelivery(t *testing.T) {
 	for _, step := range feedbackClockSteps {
 		fixture := newFeedbackClockStepFixture(t, step, 0)
 		sequence := fixture.sequence
-		before := fixture.stamp(time.Now()).UnixNano()
+		// the two parts of one time.Now may lie some microseconds apart, so an
+		// exact bound would also fail without a step
+		const tolerance = time.Second
+		before := fixture.stamp(time.Now().Add(-tolerance)).UnixNano()
 		sequence.observeReceiveWindowAdvertisement(receiveAckMessage{receiveWindowSet: true, receiveWindowByteCount: 1 << 20})
-		after := fixture.stamp(time.Now()).UnixNano()
+		after := fixture.stamp(time.Now().Add(tolerance)).UnixNano()
 		if got := sequence.receiveWindowSetAtNanos.Load(); got < before || after < got {
-			t.Errorf("step %s: the peer window is dated %s from the ACK clock", step, time.Duration(got-before))
+			t.Errorf("step %s: the peer window is dated %s from the ACK clock", step, time.Duration(got-before)-tolerance)
 		}
 		at := time.Now()
 		sequence.observeDeliveredBytes(1000, fixture.stamp(at.Add(-3*time.Second)))
