@@ -2437,7 +2437,7 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
-	// When a frame from each peer last arrived, in unix nanos (an
+	// When a frame from each peer last arrived, a monotonicTime (an
 	// *atomic.Int64 by peer Id), for a client that follows peer progress
 	// (transfer_peer_progress.go). Written by the receive pump.
 	peerArrivals sync.Map
@@ -7343,6 +7343,7 @@ func (self *SendBuffer) createAdmittedSendSequence(
 		service := self.windowPacingServices[base]
 		if service == nil {
 			service = newWindowPacingService(self.sendBufferSettings)
+			service.timeBase = self.client.feedbackTimeBase
 			self.windowPacingServices[base] = service
 		}
 		service.references++
@@ -8899,6 +8900,7 @@ func newSendSequenceWithLogicalLane(
 		sendBufferSettings.RttMinResendInterval,
 		sendBufferSettings.MaxResendInterval,
 	)
+	rttWindow.timeBase = client.feedbackTimeBase
 
 	var deliveredBytes []deliveredBytesSample
 	if sendBufferSettings.ReliableAdmissionBoundedByDelivery ||
@@ -10023,7 +10025,7 @@ func (self *SendSequence) coalesceReceivedAck(
 	}
 	receiverTiming := self.observeReceiverAckRtt(ack)
 	if service := self.windowPacer.service; service != nil {
-		at := time.Now()
+		at := self.client.feedbackTime(time.Now())
 		if ack.receivedAtNanos != 0 {
 			at = time.Unix(0, ack.receivedAtNanos)
 		}
@@ -14956,7 +14958,7 @@ func (self *SendSequence) observeAckedBytesForWrite(cumulative, serviced ByteCou
 // to read a rate across a short round trip; the reliable-admission bound reads
 // a sum over a horizon and keeps the pacing-floor quarter it was built with.
 func (self *SendSequence) deliveredBytesSampleInterval() time.Duration {
-	return self.deliveredBytesSampleIntervalAt(time.Now())
+	return self.deliveredBytesSampleIntervalAt(self.client.feedbackTime(time.Now()))
 }
 
 // Timestamped callers keep feedback and its paired residence on one clock.
@@ -15116,7 +15118,7 @@ func (self *SendSequence) observeReceiveWindowAdvertisement(ack receiveAckMessag
 		return
 	}
 	if !self.receiveWindowSet.Load() || self.receiveWindowByteCount.Load() < uint64(ack.receiveWindowByteCount) {
-		self.receiveWindowSetAtNanos.Store(time.Now().UnixNano())
+		self.receiveWindowSetAtNanos.Store(self.client.feedbackArrivalNanos(time.Now()))
 		// the first advertisement or an increase, the only acknowledgements
 		// that can raise the peer's largest advertised value; the recorder
 		// marks the acknowledgement itself observed in the same step
@@ -15242,7 +15244,7 @@ func (self *SendSequence) deliveredBytesOver(d time.Duration, now time.Time) Byt
 	if self.deliveredBytesCount == 0 {
 		return 0
 	}
-	horizon := now.Add(-d).UnixNano()
+	horizon := self.client.feedbackTime(now).Add(-d).UnixNano()
 	base := ByteCount(0)
 	found := false
 	for offset := range self.deliveredBytesCount {
@@ -15344,19 +15346,25 @@ type SendWindowEstimate struct {
 // minimum and exact unloaded probes avoid treating the sender's own queue as
 // propagation; the mean raw RTT also contains that queue. Without a memory
 // budget the configured constant is retained within known byte limits.
+//
+// All its evidence is stamped on the client's feedback clock, so the estimate
+// is taken on it too.
 func (self *SendSequence) sendWindowEstimate(now time.Time) SendWindowEstimate {
+	now = self.client.feedbackTime(now)
 	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now))
 }
 
 // Report current evidence without allowing a statistics consumer to change
 // which service rate a later physical drain probe will preserve.
 func (self *SendSequence) sendWindowSnapshot(now time.Time) SendWindowEstimate {
+	now = self.client.feedbackTime(now)
 	return self.reasonResendBudgetBound(self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false))
 }
 
 // A generation-bound H1-only write uses physical pacing evidence even when
 // the aggregate route set must retain mixed-carrier window and group bounds.
 func (self *SendSequence) sendWindowPacingEstimate(now time.Time) SendWindowEstimate {
+	now = self.client.feedbackTime(now)
 	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now))
 }
 
@@ -15997,7 +16005,7 @@ func (self *SendSequence) receiveAck(
 	tag sequenceTag,
 	compactContractRecoverySupported bool,
 ) {
-	self.receiveAckAt(messageId, selective, tag, compactContractRecoverySupported, time.Now().UnixNano())
+	self.receiveAckAt(messageId, selective, tag, compactContractRecoverySupported, self.client.feedbackArrivalNanos(time.Now()))
 }
 
 // Apply cumulative bytes using the ACK's local arrival timestamp. Control
@@ -16023,7 +16031,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	receiverTiming bool,
 	immediateBoundary ...sequenceAck,
 ) {
-	deliveryTime := time.Now()
+	deliveryTime := self.client.feedbackTime(time.Now())
 	if receivedAtNanos != 0 {
 		deliveryTime = time.Unix(0, receivedAtNanos)
 	}
@@ -16541,7 +16549,7 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 			if !timingStarted {
 				self.beginReceiverRttWrite(item, resend)
 				if timingWithdrawn && paced {
-					self.windowPacer.waiter.sentAt = time.Now()
+					self.windowPacer.waiter.sentAt = self.windowPacer.service.now()
 				}
 				timingStarted = true
 			}

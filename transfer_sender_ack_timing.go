@@ -110,10 +110,28 @@ func (self *SendSequence) finishPacingReadyWrite(item *sendItem, disposition tra
 // Preserve the established local-nanosecond API while deriving elapsed time
 // from the client's monotonic clock, rather than subtracting two wall clocks.
 func (self *Client) feedbackArrivalNanos(at time.Time) int64 {
-	if self == nil || self.feedbackTimeBase.IsZero() {
-		return at.UnixNano()
+	return self.feedbackTime(at).UnixNano()
+}
+
+// The reading `at` on the client's feedback clock, which stamps ACK arrivals and
+// first writes. That clock counts elapsed time from the client's start, so it
+// and the date of a plain time.Now part when the device sleeps or its clock is
+// set. Whatever is compared with a stamp has to be put on this clock first.
+func (self *Client) feedbackTime(at time.Time) time.Time {
+	if self == nil {
+		return at
 	}
-	return self.feedbackTimeBase.Add(at.Sub(self.feedbackTimeBase)).UnixNano()
+	return feedbackClockTime(self.feedbackTimeBase, at)
+}
+
+// The result keeps its monotonic reading, so it still compares exactly with
+// time.Now and drives timers. Doing this twice changes nothing. Without a base
+// the reading stays as it is.
+func feedbackClockTime(base, at time.Time) time.Time {
+	if base.IsZero() || at.IsZero() {
+		return at
+	}
+	return base.Add(at.Sub(base))
 }
 
 // Starts an exact initial-write record after local pacing and wrapping. The

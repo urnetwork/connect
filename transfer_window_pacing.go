@@ -379,7 +379,7 @@ func (self *windowBurstPacer) waitForServiceReservation(ctx context.Context, byt
 		if self.service == nil {
 			self.service = &windowPacingService{}
 		}
-		now := time.Now()
+		now := self.service.now()
 		self.service.stateLock.Lock()
 		congestion := resend
 		if !resend {
@@ -399,7 +399,7 @@ func (self *windowBurstPacer) waitForServiceReservation(ctx context.Context, byt
 		err = self.waitForTurn(ctx, start)
 	}
 	for err == nil && !reservation.metered {
-		now := time.Now()
+		now := self.service.now()
 		if _, err = start.lifetime(now); err != nil {
 			break
 		}
@@ -448,13 +448,13 @@ func (self *windowBurstPacer) releaseServiceReservation(reservation *windowPacin
 	}
 	self.service.stateLock.Lock()
 	if admitted && start != nil {
-		self.waiter.sentAt = time.Now()
+		self.waiter.sentAt = self.service.now()
 		self.service.beginWriteWithLock(start.sequenceId, start.messageId, start.number, self.waiter.sentAt, reservation.resend)
 	}
 	self.service.removeWaiterWithLock(&self.waiter)
 	self.service.pacingReservations--
 	if !admitted && self.service.drained && self.service.pacingReservations == 0 {
-		self.service.sourceIdleAt = time.Now()
+		self.service.sourceIdleAt = self.service.now()
 	}
 	if !reservation.resend {
 		self.service.reservedByteCount -= ByteCount(reservation.byteCount)
@@ -588,6 +588,10 @@ func (self *windowBurstPacer) waitUntilChangedForWrite(ctx context.Context, dead
 // but while the path shows no queue, neither its held window nor its retries
 // are evidence about the carrier its siblings are paced by.
 type windowPacingService struct {
+	// The client's feedback clock, which stamps the ACK arrivals. Local reads
+	// and writes are ordered against them, so they are taken from now(). Set
+	// before the service is shared; zero keeps the plain time.Now.
+	timeBase                 time.Time
 	stateLock                sync.Mutex
 	references               int
 	next                     time.Time
@@ -681,6 +685,10 @@ type windowPacingService struct {
 	receiverHeldLanes []*windowBurstPacer
 }
 
+func (self *windowPacingService) now() time.Time {
+	return feedbackClockTime(self.timeBase, time.Now())
+}
+
 // Admission and statistics read the same discovery state and held pace.
 func (self *windowPacingService) pacingHold() (bool, ByteCount) {
 	self.stateLock.Lock()
@@ -762,7 +770,7 @@ func (self *windowPacingService) acknowledgeWrite(sequenceId, messageId Id, numb
 			if self.drained {
 				self.drainedSent = self.sent - self.reservedByteCount
 				if self.pacingReservations == 0 {
-					self.sourceIdleAt = time.Now()
+					self.sourceIdleAt = self.now()
 				}
 			}
 		}
@@ -895,7 +903,7 @@ func (self *windowPacingService) finishWrite(sequenceId, messageId Id, h1 bool) 
 			if self.drained {
 				self.drainedSent = self.sent - self.reservedByteCount
 				if self.pacingReservations == 0 {
-					self.sourceIdleAt = time.Now()
+					self.sourceIdleAt = self.now()
 				}
 			}
 		}
@@ -2400,7 +2408,7 @@ func (self *windowPacingService) observeBurstRoundTrip(burst uint64, roundTrip, 
 func (self *windowPacingService) roundTrip() time.Duration {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return self.roundTripEvidenceWithLock(time.Now()).minimum
+	return self.roundTripEvidenceWithLock(self.now()).minimum
 }
 
 // A write following an acknowledged burst can establish a larger propagation
@@ -2526,7 +2534,7 @@ func (self *windowPacingService) observeRoundTripWithLock(roundTrip, compression
 // Before one service residence has been delivered, excess flight can still be
 // a fast opening train in propagation. Require queue-delay evidence then.
 func (self *windowPacingService) backlogged(rate ByteCount) bool {
-	return self.backloggedAt(rate, time.Now())
+	return self.backloggedAt(rate, self.now())
 }
 
 // Statistics and admission use the same caller clock without retiring RTT
@@ -2636,7 +2644,7 @@ func (self *windowPacingService) observeReceiverHoldWithLock(lane *windowBurstPa
 // allowance already includes the minimum of one indivisible message. Before
 // the first reservation, retain the original two-millisecond rate allowance.
 func (self *windowPacingService) flightBoundWithLock(rate ByteCount) float64 {
-	return self.flightBoundAtWithLock(rate, self.roundTripEvidenceWithLock(time.Now()).residence)
+	return self.flightBoundAtWithLock(rate, self.roundTripEvidenceWithLock(self.now()).residence)
 }
 
 // The residence is either one complete receiver tuple or the unchanged

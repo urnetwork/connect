@@ -2966,19 +2966,19 @@ type RemoteUserNatMultiClient struct {
 	probePassScheduleOnce sync.Once
 	probePassSchedule     *probePassSchedule
 
-	// uplinkLastIngressNanos is the unix-nano time the local uplink last
+	// uplinkLastIngressTime is when the local uplink last
 	// proved it delivers: the last provider-originated packet to arrive, or
 	// the last intercepted dial-failure icmp (not a receive-ack, but it did
 	// arrive). Stamped on the packet hot path, so an atomic, and coarsened to
 	// uplinkStampCoarseness so a download does not rewrite it per packet. See
 	// stampUplinkIngress and uplinkGate.
-	uplinkLastIngressNanos atomic.Int64
-	// The unix-nano time the current run of ingress began: the first stamp
+	uplinkLastIngressTime atomicHostTime
+	// When the current run of ingress began: the first stamp
 	// after a break longer than the uplink freshness bar. The exit timers
 	// count their short bound from it (linkEvidence), so an exit that just
 	// came through a silence of ours is not judged on traffic that resumed a
-	// moment ago. Written beside uplinkLastIngressNanos.
-	uplinkWarmSinceNanos atomic.Int64
+	// moment ago. Written beside uplinkLastIngressTime.
+	uplinkWarmSinceTime atomicHostTime
 	// The unix-nano time the device last handed the tunnel a user packet,
 	// coarsened to UserSendStampCoarseness. A window whose balance came back
 	// reads it to tell an idle device from one a user is waiting on
@@ -10301,17 +10301,20 @@ const (
 // wherever a provider-originated packet is known to have arrived; see the
 // uplinkStampCoarseness comment for why most calls store nothing. A stamp
 // after a break longer than the freshness bar starts a new run of ingress
-// (uplinkWarmSinceNanos); the same benign race applies to it.
+// (uplinkWarmSinceTime); the same benign race applies to it.
 func (self *RemoteUserNatMultiClient) stampUplinkIngress() {
-	nowNanos := time.Now().UnixNano()
-	lastNanos := self.uplinkLastIngressNanos.Load()
-	if nowNanos-lastNanos < int64(uplinkStampCoarseness) {
+	self.stampUplinkIngressAt(time.Now())
+}
+
+func (self *RemoteUserNatMultiClient) stampUplinkIngressAt(now time.Time) {
+	lastIngress := self.uplinkLastIngressTime.Load()
+	if !lastIngress.IsZero() && hostElapsed(lastIngress, now) < uplinkStampCoarseness {
 		return
 	}
-	if lastNanos == 0 || int64(uplinkFreshnessBar(self.reliabilitySettings())) <= nowNanos-lastNanos {
-		self.uplinkWarmSinceNanos.Store(nowNanos)
+	if lastIngress.IsZero() || uplinkFreshnessBar(self.reliabilitySettings()) <= hostElapsed(lastIngress, now) {
+		self.uplinkWarmSinceTime.Store(now)
 	}
-	self.uplinkLastIngressNanos.Store(nowNanos)
+	self.uplinkLastIngressTime.Store(now)
 }
 
 // Records that the device handed the tunnel a user packet, and ends the wait of
@@ -10383,11 +10386,7 @@ func (self *RemoteUserNatMultiClient) userSentSince(since time.Time) bool {
 // the truth. Zero when nothing has arrived yet. A lock-free read, safe from any
 // goroutine; the windows read it through uplinkLastIngressFunc.
 func (self *RemoteUserNatMultiClient) uplinkLastIngress() time.Time {
-	lastNanos := self.uplinkLastIngressNanos.Load()
-	if lastNanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, lastNanos)
+	return self.uplinkLastIngressTime.Load()
 }
 
 // sendingChannelCount reports how many channels across all windows currently
@@ -10496,12 +10495,12 @@ func (self *RemoteUserNatMultiClient) uplinkGate(now time.Time) (stale bool, fre
 
 	timeStale := false
 	if 0 < gate {
-		lastIngressNanos := self.uplinkLastIngressNanos.Load()
+		lastIngress := self.uplinkLastIngressTime.Load()
 		// no stamp yet means no baseline: the uplink never proved it delivers,
 		// so there is nothing for it to have stopped doing. a dead-on-arrival
 		// window is left to the ordinary verdicts rather than held for the cap
 		// first.
-		timeStale = lastIngressNanos != 0 && gate < now.Sub(time.Unix(0, lastIngressNanos))
+		timeStale = !lastIngress.IsZero() && gate < hostElapsed(lastIngress, now)
 
 		// the degenerate-case guard. checked only once the clock already says
 		// stale, so the channel sweep runs at most once per verdict pass.
@@ -10594,7 +10593,7 @@ func schedulerPauseDetected(elapsed time.Duration, expected time.Duration, toler
 // back adds nothing; one set forward past the tolerance reads as a pause, and
 // costs one recovery hold or one refreshed probe budget.
 func schedulerPauseElapsed(start time.Time, now time.Time) time.Duration {
-	return now.Sub(start) + max(0, hostSlept(now, start))
+	return hostElapsed(start, now)
 }
 
 // One pause timer serves a private client or all clients of a host. Every

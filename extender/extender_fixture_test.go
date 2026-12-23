@@ -676,7 +676,7 @@ func newRawExtenderH3Transport(fixture *extenderFixture, serverName string) *htt
 			tlsConfig *tls.Config,
 			quicConfig *quic.Config,
 		) (*quic.Conn, error) {
-			return quic.DialAddr(ctx, fixture.authority(fixture.quicPort), tlsConfig, quicConfig)
+			return dialLoopbackQuic(ctx, fixture.authority(fixture.quicPort), tlsConfig, quicConfig)
 		},
 	}
 }
