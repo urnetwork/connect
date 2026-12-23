@@ -43,6 +43,8 @@ func newFeedbackClockStepFixture(t *testing.T, step time.Duration, holdNumber ui
 	settings.SendBufferSettings.WindowSizing = WindowSizingFromDelivery
 	settings.SendBufferSettings.ApplicationPacing = true
 	settings.SendBufferSettings.ApplyWindowSizing()
+	// without a budget the window keeps its constant and reads no evidence
+	settings.SendBufferSettings.ResendQueueBudget = NewTransferMemoryBudget(mib(48))
 	settings.SendBufferSettings.afterInitialWriteQueuedForTest = func(id sendSequenceId, number uint64) {
 		if id.Destination != self.destination {
 			return
