@@ -3791,8 +3791,10 @@ paths:
         500 for a one-time purchase at one dollar per credit. Send `tier`
         alone for Mini (1), Pro (2) or Ultra (3). A change to an existing
         Stripe subscription can take effect in place with proration.
-        Change a store subscription in that store. A credit purchase cannot
-        enable metered billing or authorize future top-ups.
+        Where another store bills the network's tier, a new subscription
+        starts here and the other one's paid days are added to it, so no day
+        is paid for twice. A credit purchase cannot enable metered billing or
+        authorize future top-ups.
 
         An Owner, a Billing admin or a member granted `compute:buy` may use
         the network credential or an untagged member device's sidecar.
@@ -3837,7 +3839,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_buy` or `credential_refused`: the caller may not buy (§9.10)."
+          description: |
+            `may_not_buy` or `credential_refused`: the caller may not buy
+            (§9.10). `guest_sign_in_required`: the network has no sign-in
+            method, so what it buys could not be found again. Add one, then
+            send the same request.
           content:
             application/json:
               schema:
@@ -4216,7 +4222,14 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          $ref: "#/components/responses/ClientJwtRefused"
+          description: |
+            A client JWT, or a caller who may not change billing.
+            `guest_sign_in_required`: the network has no sign-in method. Add
+            one before turning billing on.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
         "409":
           description: The unpaid invoice must be resolved before setup (`invoice_unpaid`).
           content:
