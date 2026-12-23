@@ -1,5 +1,6 @@
 """Regression checks for the published OpenAPI document (requires PyYAML)."""
 
+import re
 import unittest
 from pathlib import Path
 
@@ -939,6 +940,89 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(len(one_of), len(set(one_of)))
         self.assertEqual(sorted(one_of), sorted(mapping.values()))
         self.assertEqual(34, len(mapping))
+
+    def experimental_operations(self):
+        return {
+            f"{method.upper()} {path}": operation
+            for path, item in self.spec["paths"].items()
+            for method, operation in item.items()
+            if "Experimental" in operation.get("tags", [])
+        }
+
+    def test_the_lag_dev_api_is_the_experimental_section(self):
+        # The ur.io API reference files an operation tagged Experimental under
+        # /docs/api/experimental, whatever its path, below the tag's text. It
+        # holds the whole lag.dev API and, for now, nothing else.
+        lag = {
+            f"{method.upper()} {path}"
+            for path, item in self.spec["paths"].items()
+            for method in item
+            if path.startswith("/lag/")
+        }
+        self.assertEqual(
+            {
+                "POST /lag/session",
+                "GET /lag/extenders",
+                "POST /lag/track",
+                "POST /lag/drift-test",
+                "GET /lag/drift-test",
+                "POST /lag/drift-test/start",
+                "POST /lag/drift-test/finish",
+                "POST /lag/drift-test/result",
+            },
+            lag,
+        )
+        operations = self.experimental_operations()
+        self.assertEqual(lag, set(operations))
+        for name, operation in operations.items():
+            with self.subTest(operation=name):
+                self.assertNotIn("x-internal", operation)
+                self.assertNotIn("x-status", operation)
+        self.assertEqual("Experimental", self.spec["tags"][-1]["name"])
+        description = self.spec["tags"][-1]["description"]
+        for path in ("/lag/drift-test", "/lag/session", "/lag/extenders", "/lag/track"):
+            self.assertIn(path, description)
+        other = next(tag for tag in self.spec["tags"] if tag["name"] == "Other")
+        self.assertNotIn("/lag", other["description"])
+        # the text names every route of the section and no other section's
+        named = set(re.findall(r"`(?:GET |POST )?(/[a-z][a-z/.-]*)`", description))
+        self.assertEqual({"/lag/drift-test", "/lag/session", "/lag/extenders", "/lag/track"}, named)
+        self.assertIn("`/oauth`", other["description"])
+
+    def test_the_experimental_section_reads_without_our_plans(self):
+        # What the section publishes, its schemas included, cites no plan
+        # document or section of one, no operator command, and no client of
+        # ours that nobody outside can install.
+        texts = [self.spec["tags"][-1]["description"]]
+        queue = list(self.experimental_operations().values())
+        schemas = self.spec["components"]["schemas"]
+        seen = set()
+        while queue:
+            node = queue.pop()
+            if isinstance(node, list):
+                queue.extend(node)
+            elif isinstance(node, dict):
+                queue.extend(node.values())
+                name = node.get("$ref", "").removeprefix("#/components/schemas/")
+                if name in schemas and name not in seen:
+                    seen.add(name)
+                    queue.append(schemas[name])
+            elif isinstance(node, str):
+                texts.append(node)
+        self.assertIn("LagDriftCalibration", seen)
+        self.assertIn("LagExtenderLocation", seen)
+        for text in texts:
+            for private in (r"\bPLAN\.md", r"DRIFTTEST", r"\([A-Z]\d+[,)]", r"\bV11\b", r"bringyourctl", r"X-Lag-Client", r"lagdev"):
+                self.assertNotRegex(text, private)
+
+    def test_a_track_has_no_limit_per_signing_agent(self):
+        # server controller/lag_track_controller.go: Signature-Agent is an
+        # unverified claim, so it marks a track automated and counts against
+        # no limit of its own
+        track = " ".join(self.spec["paths"]["/lag/track"]["post"]["description"].split())
+        self.assertNotRegex(track, r"signing agent|per agent")
+        self.assertIn("`Signature-Agent` header, is marked automated", track)
+        self.assertIn("A client can start 12 tracks an hour, and one /24 IPv4 or /48 IPv6 network 60", track)
 
 
 if __name__ == "__main__":
