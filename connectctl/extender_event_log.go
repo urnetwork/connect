@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -113,7 +115,8 @@ func (self *extenderEventLog) close() {
 //
 // Of the failures, a dial of the operator's host or of a hop, and a query the
 // dns forwarder's limits refused, are logged. Most of the others are the
-// clients' own, such as a scanner's handshake, and would bury these.
+// clients' own, such as a scanner's handshake, and would bury these. So would
+// a dial that ended because its client left.
 func (self *extenderEventLog) configureServer(
 	settings *extender.ExtenderSettings,
 	allowedHosts []string,
@@ -130,6 +133,11 @@ func (self *extenderEventLog) configureServer(
 		})
 	}
 	settings.ErrorHandler = func(stage string, err error) {
+		if errors.Is(err, context.Canceled) {
+			// the client left, or the extender is stopping. A dial that ran out
+			// of time is a context.DeadlineExceeded
+			return
+		}
 		kind := stage
 		text := err.Error()
 		switch stage {

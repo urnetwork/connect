@@ -264,8 +264,8 @@ same rate: a failed dial of a forward (A7) or of a hop (A11), one line for each
 stage, and a query the dns forwarder refused (A6), one line for each of its limits.
 A forward to a host under a `*.` entry of the whitelist is logged with the entry,
 since the client chose the rest of the name. Most of the other failures are the
-clients' own, such as a handshake that ends early, and none of them is logged. No
-line or count says who was refused.
+clients' own, such as a handshake that ends early, and none of them is logged, nor
+is a dial that ended because its client left. No line or count says who was refused.
 
 A10. Spoof list and dial. `SpoofDomains()` in connect root returns the
 bundled list, loaded from an embedded xor-masked gzip resource decoded on
@@ -1570,7 +1570,7 @@ stage or a new kind of error is scrubbed with nothing further done. Only `forwar
 `datagram forward dial`, `nlayer hop dial` and `nlayer probe dial` keep the whole error,
 since each dials what the operator named (A5, A7, A11) and the client's address only
 chooses the family. Those are what an operator reads: the role logs the first two, and
-connectctl all four (A9).
+connectctl all four (A9), each without the dials that ended because the client left.
 
 The extender's http servers keep no log of their own, since every line of theirs an
 operator might read names the client or repeats what the client sent: a broken h2
