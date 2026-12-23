@@ -13,9 +13,11 @@ package connect
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -546,7 +548,13 @@ func TestMemoryBoundIosDnsFlightsFitTheUnledgeredAllowance(t *testing.T) {
 					mux.inflightLock.Lock()
 					defer mux.inflightLock.Unlock()
 					round.ownerCount = len(mux.inflight)
-					for _, flight := range mux.inflight {
+					flights := slices.Collect(maps.Values(mux.inflight))
+					for _, waiting := range mux.waitingQuestions {
+						// its queries past the flight cap: no flight, but retained
+						flights = append(flights, waiting.flight)
+						round.retainedByteCount += int64(unsafe.Sizeof(waiting))
+					}
+					for _, flight := range flights {
 						maxResponderCount = max(maxResponderCount, len(flight.responders))
 						round.retainedByteCount += int64(unsafe.Sizeof(dnsFlight{})) +
 							int64(cap(flight.responders))*int64(unsafe.Sizeof(dnsResponder{}))
@@ -571,16 +579,13 @@ func TestMemoryBoundIosDnsFlightsFitTheUnledgeredAllowance(t *testing.T) {
 }
 
 // The low-memory tier's flight cap delays a burst's tail and loses nothing: a
-// question past MaxInflightQueries is dropped unanswered, as a lost UDP query,
-// and its client's retransmit lands in a freed slot. A page's burst of 96
-// questions, A, AAAA and HTTPS for 32 names, all asked at once through the mux
-// of the iOS packet tunnel's defaults, and each asked again a second later
-// while unanswered, as a stub resolver retransmits. Each round holds the
-// servers' exit until every question has reached the mux, so the cap alone
-// decides which are admitted: each round admits exactly min(unanswered,
-// MaxInflightQueries) flights, answers every one of them, and three rounds
-// answer the whole burst.
-func TestMemoryBoundIosDnsFlightsAnswerEveryQuestionOnRetry(t *testing.T) {
+// question past MaxInflightQueries waits, without a pipeline, for a flight to end
+// (MaxWaitingQueries). A page's burst of 96 questions, A, AAAA and HTTPS for 32 names,
+// all asked at once, each once, through the mux of the iOS packet tunnel's defaults.
+// The servers' exit is held until every question has reached the mux: exactly
+// MaxInflightQueries flights are admitted and the others wait, and once the exit is
+// back every question of the burst is answered.
+func TestMemoryBoundIosDnsFlightsAnswerEveryQuestionOfABurst(t *testing.T) {
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		dnsFailoverSynctest(t, func(t *testing.T) {
 			servers := newDnsFailoverServers(t)
@@ -593,64 +598,27 @@ func TestMemoryBoundIosDnsFlightsAnswerEveryQuestionOnRetry(t *testing.T) {
 			if maxInflight != 32 {
 				t.Fatalf("MaxInflightQueries %d under the packet tunnel's budget, want 32", maxInflight)
 			}
-			type question struct {
-				name  string
-				qType dnsmessage.Type
-				id    uint16
+			questions := dnsPageQuestions(servers, 32)
+			servers.stall(dnsFailoverHealthyExit)
+			for _, question := range questions {
+				harness.send(question.name, question.qType, question.id)
 			}
-			questions := []question{}
-			for nameIndex := range 32 {
-				name := fmt.Sprintf("burst-%02d.example", nameIndex)
-				servers.answer(name, dnsFailoverAnswer{
-					addrs: []netip.Addr{
-						netip.AddrFrom4([4]byte{203, 0, 113, byte(nameIndex)}),
-						netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: byte(nameIndex)}),
-					},
-					httpsHint: netip.AddrFrom4([4]byte{203, 0, 113, byte(nameIndex)}),
-					ttl:       300,
-				})
-				for _, qType := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsTypeHttps} {
-					questions = append(questions, question{name: name, qType: qType, id: uint16(1 + len(questions))})
-				}
+			synctest.Wait()
+			inflightCount, waitingCount, _ := dnsQuestionCounts(mux)
+			if inflightCount != maxInflight || waitingCount != len(questions)-maxInflight {
+				t.Fatalf("%d flights and %d waiting questions for %d under a cap of %d", inflightCount, waitingCount, len(questions), maxInflight)
 			}
-			unanswered := questions
-			for round := 0; 0 < len(unanswered); round += 1 {
-				if 3 <= round {
-					t.Fatalf("%d of %d questions unanswered after %d rounds", len(unanswered), len(questions), round)
+			servers.restore(dnsFailoverHealthyExit)
+			synctest.Wait()
+			for _, question := range questions {
+				reply, ok := harness.reply(question.id)
+				if !ok {
+					t.Errorf("%s %v was not answered", question.name, question.qType)
+					continue
 				}
-				servers.stall(dnsFailoverHealthyExit)
-				for _, q := range unanswered {
-					harness.send(q.name, q.qType, q.id)
+				if parsed := dnsFailoverParse(t, reply.payload); parsed.rcode != dnsmessage.RCodeSuccess || parsed.count != 1 {
+					t.Errorf("%s %v answered %v with %d records", question.name, question.qType, parsed.rcode, parsed.count)
 				}
-				synctest.Wait()
-				inflightCount := func() int {
-					mux.inflightLock.Lock()
-					defer mux.inflightLock.Unlock()
-					return len(mux.inflight)
-				}()
-				if inflightCount != min(len(unanswered), maxInflight) {
-					t.Fatalf("round %d: %d flights for %d unanswered questions under a cap of %d",
-						round, inflightCount, len(unanswered), maxInflight)
-				}
-				servers.restore(dnsFailoverHealthyExit)
-				synctest.Wait()
-				next := []question{}
-				for _, q := range unanswered {
-					reply, ok := harness.reply(q.id)
-					if !ok {
-						next = append(next, q)
-						continue
-					}
-					if parsed := dnsFailoverParse(t, reply.payload); parsed.rcode != dnsmessage.RCodeSuccess || parsed.count != 1 {
-						t.Fatalf("round %d: %s %v answered %v with %d records", round, q.name, q.qType, parsed.rcode, parsed.count)
-					}
-				}
-				if answeredCount := len(unanswered) - len(next); answeredCount != inflightCount {
-					t.Fatalf("round %d: %d answered of %d admitted", round, answeredCount, inflightCount)
-				}
-				unanswered = next
-				// the stub resolvers' retransmit
-				time.Sleep(1 * time.Second)
 			}
 		})
 	})

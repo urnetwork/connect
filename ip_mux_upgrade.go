@@ -196,8 +196,8 @@ type DnsUpgradeSettings struct {
 	// MaxInflightQueries caps the distinct DNS questions the mux resolves concurrently.
 	// Identical concurrent queries (client retransmits, duplicate lookups) coalesce onto one
 	// resolution pipeline, so this bounds the pipelines — and with them the mux's burst
-	// memory — regardless of client behavior. A claimed query beyond the cap is dropped
-	// unanswered; the client retries and lands in a freed slot. Each flight also counts its
+	// memory — regardless of client behavior. A question beyond the cap waits for a
+	// pipeline to end (MaxWaitingQueries). Each flight also counts its
 	// charge in MemoryTarget before it starts (dnsFlightReserveByteCount, and a responder
 	// past the first and a fallback or stale worker theirs), as do its DoH requests and
 	// their connections (dohQueryReserveByteCount, dohConnReserveByteCount): small work,
@@ -206,6 +206,15 @@ type DnsUpgradeSettings struct {
 	// them. A low-tier count (MemoryLowTierCount): 96, 32 in the iOS packet tunnel.
 	// Non-positive uses defaultMaxInflightDnsQueries.
 	MaxInflightQueries int
+	// MaxWaitingQueries caps the distinct questions that wait, oldest first, while
+	// MaxInflightQueries pipelines run. A page asks A, AAAA and HTTPS for each of its
+	// names at once, so a page of eleven names passes the low tier's 32 pipelines, and a
+	// question dropped there cost its client's retry, a second and more. A waiting
+	// question has no pipeline: it holds its queries alone, a responder's charge each
+	// (dnsResponderReserveByteCount), and ends unanswered once it has waited
+	// ResolveTimeout. A question past this cap is dropped unanswered; its client retries.
+	// Zero uses defaultMaxWaitingDnsQueries, negative lets none wait.
+	MaxWaitingQueries int
 	// MaxRespondersPerQuestion caps the client queries attached to one in-flight question
 	// (distinct transaction ids or ports; a retransmit of an attached query attaches
 	// nothing), so a flood of one question stays bounded. A query past the cap is dropped
@@ -477,6 +486,9 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// goroutines, where 96 of 32 held 3.5 MB
 			MaxInflightQueries:       MemoryLowTierCount(defaultMaxInflightDnsQueries, 32),
 			MaxRespondersPerQuestion: MemoryLowTierCount(defaultMaxDnsRespondersPerQuestion, 8),
+			// with the low tier's 32 pipelines, a page of 53 names asked three
+			// ways at once; 128 waiting questions hold about 0.1 MB
+			MaxWaitingQueries: defaultMaxWaitingDnsQueries,
 			// handicapped local fallback, when the owner enables it: if the tunnel-DoH hasn't
 			// answered within 1s, also resolve over the local host egress. A real multi-origin Android page exposed the
 			// former 5s value directly as a 5.29s DNS tail when a stale first-choice DoH server
@@ -541,6 +553,8 @@ const (
 	dnsTypeHttps = dnsmessage.Type(65)
 	// defaultMaxInflightDnsQueries is the DnsUpgradeSettings.MaxInflightQueries default.
 	defaultMaxInflightDnsQueries = 96
+	// defaultMaxWaitingDnsQueries is the DnsUpgradeSettings.MaxWaitingQueries default.
+	defaultMaxWaitingDnsQueries = 128
 	// defaultMaxDnsRespondersPerQuestion is the DnsUpgradeSettings.MaxRespondersPerQuestion
 	// default.
 	defaultMaxDnsRespondersPerQuestion = 32
@@ -728,6 +742,10 @@ type UpgradeMux struct {
 	// claimed packets (client stub resolvers retransmit unanswered queries every ~1s).
 	inflightLock sync.Mutex
 	inflight     map[DohKey]*dnsFlight
+	// the questions that wait for one of the pipelines to end, oldest first
+	// (MaxWaitingQueries, startWaitingDnsFlights). None waits while fewer than
+	// MaxInflightQueries run. Guarded by inflightLock.
+	waitingQuestions []dnsWaitingQuestion
 	// what the questions in flight count in their dns memory targets: the
 	// flights' charges (dnsFlight.reservedByteCount) and the TCP/53
 	// connections'. Guarded by inflightLock.
@@ -2394,6 +2412,15 @@ type dnsFlight struct {
 	reservedByteCount ByteCount
 }
 
+// dnsWaitingQuestion is a question that waits for a pipeline to end
+// (UpgradeMux.waitingQuestions): its flight has its responders and no worker yet,
+// and counts a responder's charge for each of them.
+type dnsWaitingQuestion struct {
+	key       DohKey
+	flight    *dnsFlight
+	startTime time.Time
+}
+
 // Counts the charge of one more worker of fl (dnsFlightWorkerReserveByteCount)
 // in its dns memory target (countDnsFlightState): a fallback or stale worker
 // starts with its charge counted, never skipped for it.
@@ -2697,9 +2724,11 @@ func isResolverArpaDomain(domain string) bool {
 // attachDnsResponder attaches a claimed query to the resolution pipeline for its
 // question: it joins the in-flight pipeline when one exists (client retransmits and
 // a burst's duplicate lookups attach as responders, ~100 bytes, instead of spawning
-// their own pipelines), starts a new flight otherwise, or drops the query at the
-// caps — the client retries into a freed slot, which bounds burst memory regardless
-// of client behavior. It returns the new flight when the caller must start the
+// their own pipelines), starts a new flight otherwise, has the question wait while
+// MaxInflightQueries pipelines run (startWaitingDnsFlights starts it), or drops the
+// query at the caps (MaxWaitingQueries, MaxRespondersPerQuestion) — the client
+// retries, which bounds burst memory regardless of client behavior. It returns the
+// new flight when the caller must start the
 // pipeline, else nil, and answerStale when the question's flight already answered
 // stale and goes on refreshing, so the caller answers the query stale at once. The
 // caller checks the cache first (answerFromCache): the caps bound resolution, and
@@ -2727,37 +2756,36 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 		if fl.replied {
 			return nil, fl.staleReplied, nil
 		}
-		for _, r := range fl.responders {
-			if r.id == responder.id && r.reverse.DestinationPort == responder.reverse.DestinationPort && r.reverse.DestinationIp.Equal(responder.reverse.DestinationIp) {
-				// a retransmit of an attached query; it is answered when the pipeline replies
-				return nil, false, nil
-			}
-		}
-		maxResponders := defaultMaxDnsRespondersPerQuestion
-		if dns := self.settings.Load().Dns; dns != nil && 0 < dns.MaxRespondersPerQuestion {
-			maxResponders = dns.MaxRespondersPerQuestion
-		}
-		if maxResponders <= len(fl.responders) {
-			// over the responder cap: drop (the client retries into the answer cache)
-			return nil, false, nil
-		}
-		fl.memoryTarget.Count(dnsResponderReserveByteCount)
-		self.inflightChargeByteCount += dnsResponderReserveByteCount
-		fl.responders = append(fl.responders, responder)
-		fl.reservedByteCount += dnsResponderReserveByteCount
-		return nil, false, fl.memoryTarget
+		return nil, false, self.joinDnsFlightWithLock(fl, responder)
 	}
-	maxInflight := defaultMaxInflightDnsQueries
+	for _, waiting := range self.waitingQuestions {
+		if waiting.key == key {
+			return nil, false, self.joinDnsFlightWithLock(waiting.flight, responder)
+		}
+	}
+	maxInflight, maxWaiting := self.dnsQuestionLimits()
 	var memoryTarget *MemoryTarget
 	if dns := self.settings.Load().Dns; dns != nil {
-		if 0 < dns.MaxInflightQueries {
-			maxInflight = dns.MaxInflightQueries
-		}
 		memoryTarget = dns.MemoryTarget
 	}
-	if maxInflight <= len(self.inflight) {
-		// at the question cap: drop (the client retries; slots free as pipelines finish)
-		return nil, false, nil
+	if maxInflight <= len(self.inflight) || 0 < len(self.waitingQuestions) {
+		// every pipeline runs, or older questions still wait for one that ended
+		if maxWaiting <= len(self.waitingQuestions) {
+			// at the question caps: drop (the client retries; the oldest go first)
+			return nil, false, nil
+		}
+		memoryTarget.Count(dnsResponderReserveByteCount)
+		self.inflightChargeByteCount += dnsResponderReserveByteCount
+		self.waitingQuestions = append(self.waitingQuestions, dnsWaitingQuestion{
+			key: key,
+			flight: &dnsFlight{
+				responders:        []dnsResponder{responder},
+				memoryTarget:      memoryTarget,
+				reservedByteCount: dnsResponderReserveByteCount,
+			},
+			startTime: time.Now(),
+		})
+		return nil, false, memoryTarget
 	}
 	memoryTarget.Count(dnsFlightReserveByteCount)
 	self.inflightChargeByteCount += dnsFlightReserveByteCount
@@ -2768,6 +2796,115 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 	}
 	self.inflight[key] = fl
 	return fl, false, memoryTarget
+}
+
+// The questions that may resolve at once and those that may wait for them
+// (DnsUpgradeSettings.MaxInflightQueries, MaxWaitingQueries).
+func (self *UpgradeMux) dnsQuestionLimits() (maxInflight int, maxWaiting int) {
+	maxInflight = defaultMaxInflightDnsQueries
+	maxWaiting = defaultMaxWaitingDnsQueries
+	if dns := self.settings.Load().Dns; dns != nil {
+		if 0 < dns.MaxInflightQueries {
+			maxInflight = dns.MaxInflightQueries
+		}
+		if dns.MaxWaitingQueries != 0 {
+			maxWaiting = max(0, dns.MaxWaitingQueries)
+		}
+	}
+	return
+}
+
+// Attaches a responder to a flight of its question that has not answered, one that
+// resolves or one that waits. Returns the target it counted its charge in, nil for a
+// query that attached nothing: a retransmit, or one past MaxRespondersPerQuestion.
+// Called with the flights' lock held.
+func (self *UpgradeMux) joinDnsFlightWithLock(fl *dnsFlight, responder dnsResponder) *MemoryTarget {
+	for _, r := range fl.responders {
+		if r.id == responder.id && r.reverse.DestinationPort == responder.reverse.DestinationPort && r.reverse.DestinationIp.Equal(responder.reverse.DestinationIp) {
+			// a retransmit of an attached query; it is answered when the pipeline replies
+			return nil
+		}
+	}
+	maxResponders := defaultMaxDnsRespondersPerQuestion
+	if dns := self.settings.Load().Dns; dns != nil && 0 < dns.MaxRespondersPerQuestion {
+		maxResponders = dns.MaxRespondersPerQuestion
+	}
+	if maxResponders <= len(fl.responders) {
+		// over the responder cap: drop (the client retries into the answer cache)
+		return nil
+	}
+	fl.memoryTarget.Count(dnsResponderReserveByteCount)
+	self.inflightChargeByteCount += dnsResponderReserveByteCount
+	fl.responders = append(fl.responders, responder)
+	fl.reservedByteCount += dnsResponderReserveByteCount
+	return fl.memoryTarget
+}
+
+// Starts the pipelines of the questions that wait, oldest first, while fewer than
+// MaxInflightQueries run. A question that has waited ResolveTimeout, what its
+// pipeline would have had, ends unanswered instead: its clients have given up, and
+// the ones behind it have not. Called with no lock held, by the owner of a flight
+// that retired.
+func (self *UpgradeMux) startWaitingDnsFlights() {
+	for {
+		key, fl, expired := self.takeWaitingDnsQuestion()
+		if fl == nil {
+			return
+		}
+		if expired {
+			for i := range fl.responders {
+				self.recordDnsLookup(dnsUnansweredLookup(&fl.responders[i], key.Domain))
+			}
+			self.releaseDnsFlightState(fl.memoryTarget, fl.reservedByteCount)
+			continue
+		}
+		// with the flights' lock let go, the retained state gives way to the
+		// pipeline's charge (MemoryTarget.GiveWay)
+		fl.memoryTarget.GiveWay()
+		// handleDns's own choice, from the question every responder asked
+		switch qType := fl.responders[0].question.Type; qType {
+		case dnsmessage.TypeA, dnsmessage.TypeAAAA:
+			self.startDnsPipeline(key, fl, key.RecordType, key.Domain)
+		default:
+			self.startRawForwardPipeline(key, fl, qType, key.Domain)
+		}
+	}
+}
+
+// Takes the oldest question that waits, nil for none or while MaxInflightQueries
+// pipelines run. It is one of the flights then, with a pipeline's charge, unless it
+// expired: a closed mux expires every one.
+func (self *UpgradeMux) takeWaitingDnsQuestion() (key DohKey, fl *dnsFlight, expired bool) {
+	maxInflight, _ := self.dnsQuestionLimits()
+	var resolveTimeout time.Duration
+	if dns := self.settings.Load().Dns; dns != nil {
+		resolveTimeout = dns.ResolveTimeout
+	}
+	self.inflightLock.Lock()
+	defer self.inflightLock.Unlock()
+	if len(self.waitingQuestions) == 0 {
+		return DohKey{}, nil, false
+	}
+	oldest := self.waitingQuestions[0]
+	expired = self.ctx.Err() != nil || 0 < resolveTimeout && resolveTimeout <= time.Since(oldest.startTime)
+	if !expired && maxInflight <= len(self.inflight) {
+		return DohKey{}, nil, false
+	}
+	self.waitingQuestions = slices.Delete(self.waitingQuestions, 0, 1)
+	if len(self.waitingQuestions) == 0 {
+		// a burst's slots go with it
+		self.waitingQuestions = nil
+	}
+	if expired {
+		return oldest.key, oldest.flight, true
+	}
+	// the first responder's charge is part of the flight's
+	pipelineByteCount := dnsFlightReserveByteCount - dnsResponderReserveByteCount
+	oldest.flight.memoryTarget.Count(pipelineByteCount)
+	self.inflightChargeByteCount += pipelineByteCount
+	oldest.flight.reservedByteCount += pipelineByteCount
+	self.inflight[oldest.key] = oldest.flight
+	return oldest.key, oldest.flight, false
 }
 
 // startDnsPipeline resolves one question and fans the first successful answer out to
@@ -3278,8 +3415,8 @@ func (self *UpgradeMux) takeRawForwardResponders(_ DohKey, fl *dnsFlight, stale 
 	return responders
 }
 
-// Removes fl from the flights, if it is still key's, and gives its charges
-// back to its dns memory target, once.
+// Removes fl from the flights, if it is still key's, gives its charges back to
+// its dns memory target, once, and starts the questions that waited for its place.
 func (self *UpgradeMux) retireDnsFlight(key DohKey, fl *dnsFlight) {
 	var memoryTarget *MemoryTarget
 	var reservedByteCount ByteCount
@@ -3296,6 +3433,7 @@ func (self *UpgradeMux) retireDnsFlight(key DohKey, fl *dnsFlight) {
 	if 0 < reservedByteCount {
 		self.releaseDnsFlightState(memoryTarget, reservedByteCount)
 	}
+	self.startWaitingDnsFlights()
 }
 
 func (self *UpgradeMux) completeRawDnsFlight(key DohKey, fl *dnsFlight, succeeded bool) {
