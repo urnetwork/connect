@@ -491,12 +491,21 @@ func eachSequenceAdmissionLimit(
 // idle sequence it asked to retire did, it is admitted the same way: E takes
 // the place of the idle D. Once the budget can pay, a further sequence is
 // charged as usual.
+//
+// The sequence does not wait; a message that is to be acknowledged needs
+// memory of its own and does. A's is queued before A reads that there is none,
+// or it would be refused at its timeout with A open.
 func TestSendSequenceAdmissionFirstSequenceNeverWaitsForTheBudget(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
+		queued := make(chan struct{})
+		run := sync.OnceFunc(func() { close(queued) })
+		// before the fixture's cleanup, which joins the sequences
+		defer run()
 		fixture := newSequenceAdmissionFixture(t, kib(256), func(send *SendBufferSettings) {
 			send.SequenceMemoryMaxFraction = 1
 			send.AckTimeout = time.Hour
+			send.beforeRunSendSequenceForTest = func(sendSequenceId) { <-queued }
 		})
 		envelope := fixture.client.settings.SendBufferSettings.SequenceMemoryByteCount
 		backlog := NewTransferMemoryBudgetWithParent(kib(256), fixture.node)
@@ -516,6 +525,8 @@ func TestSendSequenceAdmissionFirstSequenceNeverWaitsForTheBudget(t *testing.T) 
 		if waited := time.Since(start); waited != 0 {
 			t.Fatalf("the first sequence waited %s for the budget", waited)
 		}
+		run()
+		synctest.Wait()
 		requireAdmission("first", 1, 0)
 		if success, err, boundary := fixture.send(fixture.newDestination(), time.Second, NoAck()); success || err != nil ||
 			boundary != sendAdmissionSequence {
