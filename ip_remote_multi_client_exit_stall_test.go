@@ -259,6 +259,106 @@ func (self *exitStallGapRelay) relay(ctx context.Context, provider <-chan []byte
 	}
 }
 
+// One return Pack a relay holds back, and where it goes.
+type exitStallHeldPack struct {
+	key    exitStallPackKey
+	frame  []byte
+	ctx    context.Context
+	source chan<- []byte
+}
+
+// A provider whose return stream loses items and repairs them. While armed,
+// every other new return Pack is held back, the first one included, and so is
+// every retransmission of a held one, while every other frame passes in order.
+// repair delivers the oldest held Pack. Safe for concurrent use.
+type exitStallRepairRelay struct {
+	stateLock sync.Mutex
+	armed     bool
+	// whether each return Pack seen armed is held back
+	holds map[exitStallPackKey]bool
+	held  []exitStallHeldPack
+}
+
+// Holds back every other return Pack first sent from now on, or none.
+func (self *exitStallRepairRelay) setArmed(armed bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.armed = armed
+}
+
+// How many Packs are held back.
+func (self *exitStallRepairRelay) heldCount() int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return len(self.held)
+}
+
+// Delivers the oldest held Pack; false with none held.
+func (self *exitStallRepairRelay) repair() bool {
+	self.stateLock.Lock()
+	if len(self.held) == 0 {
+		self.stateLock.Unlock()
+		return false
+	}
+	pack := self.held[0]
+	self.held = self.held[1:]
+	self.holds[pack.key] = false
+	self.stateLock.Unlock()
+	select {
+	case pack.source <- pack.frame:
+		return true
+	case <-pack.ctx.Done():
+		MessagePoolReturn(pack.frame)
+		return false
+	}
+}
+
+// Takes over one frame when it is held back; false leaves it to the caller.
+func (self *exitStallRepairRelay) hold(ctx context.Context, frame []byte, source chan<- []byte) bool {
+	key, ok := exitStallDataPackKey(frame)
+	if !ok {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	holds, seen := self.holds[key]
+	if !seen && self.armed {
+		if self.holds == nil {
+			self.holds = map[exitStallPackKey]bool{}
+		}
+		holds = len(self.holds)%2 == 0
+		self.holds[key] = holds
+		if holds {
+			self.held = append(self.held, exitStallHeldPack{key: key, frame: frame, ctx: ctx, source: source})
+			return true
+		}
+	}
+	if holds {
+		MessagePoolReturn(frame)
+	}
+	return holds
+}
+
+// Implements reraceProviderRelay: passes each frame in order, or holds it.
+func (self *exitStallRepairRelay) relay(ctx context.Context, provider <-chan []byte, source chan<- []byte) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case frame := <-provider:
+			if self.hold(ctx, frame, source) {
+				continue
+			}
+			select {
+			case source <- frame:
+			case <-ctx.Done():
+				MessagePoolReturn(frame)
+				return
+			}
+		}
+	}
+}
+
 // A slow provider: every frame to its source client, acknowledgements
 // included, arrives delay late and in order.
 type exitStallDelayRelay struct {
@@ -526,6 +626,146 @@ func TestGapWedgedExitIsEvictedAtTheGapTimeoutAndItsFlowsRehome(t *testing.T) {
 		}
 		if !exitStallResetDelivered(harness, tcp) {
 			t.Error("the app got no reset for the tcp flow of the evicted exit")
+		}
+	})
+}
+
+// A tcp flow through the best-ranked of two exits, "repairing", and a download
+// to it of which the relay holds back every other return item, holes of them.
+// The flow that keeps the tunnel receiving is on the other exit, "warm".
+func exitStallRepairingExit(t *testing.T, holes int) (harness *reraceHarness, relay *exitStallRepairRelay, tcp *IpPath, repairing *multiClientChannel) {
+	t.Helper()
+	harness = newReraceHarness(t, []reraceExitSpec{
+		{name: "warm", tier: 3},
+	}, exitStallWindowSettings(2, nil))
+	keepalive := exitStallKeepalivePath()
+	harness.send(ipOosUdpPacket(keepalive, []byte("keepalive")))
+	if harness.boundTo(keepalive) != harness.channel("warm") {
+		t.Fatal("the keepalive flow is not on the warm exit")
+	}
+
+	relay = &exitStallRepairRelay{}
+	harness.addExit(reraceExitSpec{
+		name:          "repairing",
+		tier:          0,
+		providerRelay: relay,
+		clientSettings: func(settings *ClientSettings) {
+			settings.ReceiveBufferSettings.GapTimeout = exitStallTestAppGapTimeout
+		},
+	})
+	harness.waitForExits(2)
+	repairing = harness.channel("repairing")
+
+	tcp = exitStallFlow(1, 48001, 443)
+	if _, _, ok := harness.connect(tcp); !ok || harness.boundTo(tcp) != repairing {
+		t.Fatal("the tcp flow did not connect through the best-ranked exit")
+	}
+	payload := []byte("download")
+	relay.setArmed(true)
+	for item := range 2 * holes {
+		harness.inject("repairing", reraceTcpPacket(
+			tcp.Reverse(),
+			tcpFlagAck|tcpFlagPsh,
+			reraceServerIsn+1+uint32(item*len(payload)),
+			tcp.SequenceNumber+1,
+			payload,
+		))
+	}
+	relay.setArmed(false)
+	if held := relay.heldCount(); held != holes {
+		t.Fatalf("the relay holds %d return items, want %d", held, holes)
+	}
+	return harness, relay, tcp, repairing
+}
+
+// Beside root cause 2, an exit whose return stream loses one item after
+// another and repairs each within a second. It delivers all the time, so it
+// has not stopped, though the items behind the next hole have been waiting for
+// longer than the gap timeout: it stays in its window, and its flows are not
+// reset.
+func TestExitThatKeepsRepairingItsHolesIsKeptAndItsFlowsAreNotReset(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		holes := int(exitStallTestAppGapTimeout/time.Second) + 5
+		harness, relay, tcp, repairing := exitStallRepairingExit(t, holes)
+		start := time.Now()
+		waiting := len(harness.delivered(tcp))
+		for hole := range holes {
+			harness.send(ipOosUdpPacket(exitStallKeepalivePath(), []byte("keepalive")))
+			harness.sleep(time.Second)
+			if exitStallChannel(harness, "repairing") != repairing {
+				t.Fatalf("the exit left its window after %s, with one hole a second repaired", time.Since(start))
+			}
+			if !relay.repair() {
+				t.Fatalf("hole %d was not repaired", hole)
+			}
+			harness.settle()
+			if got, want := len(harness.delivered(tcp))-waiting, 2*(hole+1); got != want {
+				t.Fatalf("%d return items delivered after repair %d, want %d", got, hole, want)
+			}
+		}
+		if harness.boundTo(tcp) != repairing {
+			t.Error("the tcp flow left the exit that repairs its holes")
+		}
+		if exitStallResetDelivered(harness, tcp) {
+			t.Error("the app got a reset for the tcp flow of an exit that delivers")
+		}
+	})
+}
+
+// The two other readers of the same age. An exit that repairs its holes takes
+// new flows as the best rank, though the item behind the next hole has waited
+// for longer than ReceiveGapStallTimeout. Once the repairs stop it takes none
+// from ReceiveGapStallTimeout after its last delivery, and the evidence of the
+// eviction that follows begins with that delivery, which is what the cool-off
+// compares with a network change.
+func TestExitThatStopsRepairingItsHolesIsStalledFromItsLastDelivery(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		repairs := 6
+		harness, relay, _, repairing := exitStallRepairingExit(t, repairs+1)
+		keepalive := exitStallKeepalivePath()
+		for range repairs {
+			harness.send(ipOosUdpPacket(keepalive, []byte("keepalive")))
+			harness.sleep(time.Second)
+			if !relay.repair() {
+				t.Fatal("a hole was not repaired")
+			}
+			harness.settle()
+		}
+		lastDelivery := time.Now()
+		harness.send(ipOosUdpPacket(keepalive, []byte("keepalive")))
+		harness.sleep(time.Second)
+		delivering := exitStallFlow(3, 48002, 993)
+		harness.syn(delivering)
+		if got := harness.boundTo(delivering); got != repairing {
+			t.Errorf("a new flow one second after a delivery is bound to %s, want the best-ranked exit", exitStallName(harness, got))
+		}
+
+		for time.Since(lastDelivery) < 3500*time.Millisecond {
+			harness.send(ipOosUdpPacket(keepalive, []byte("keepalive")))
+			harness.sleep(500 * time.Millisecond)
+		}
+		stopped := exitStallFlow(5, 48003, 995)
+		harness.syn(stopped)
+		if got := harness.boundTo(stopped); got != harness.channel("warm") {
+			t.Errorf("a new flow %s after the last delivery is bound to %s, want the warm exit", time.Since(lastDelivery), exitStallName(harness, got))
+		}
+
+		for time.Since(lastDelivery) < exitStallTestAppGapTimeout-500*time.Millisecond {
+			harness.send(ipOosUdpPacket(keepalive, []byte("keepalive")))
+			harness.sleep(500 * time.Millisecond)
+		}
+		if exitStallChannel(harness, "repairing") != repairing {
+			t.Errorf("the exit left its window %s after its last delivery, before the %s gap timeout", time.Since(lastDelivery), exitStallTestAppGapTimeout)
+		}
+		harness.send(ipOosUdpPacket(keepalive, []byte("keepalive")))
+		harness.sleep(time.Until(lastDelivery.Add(exitStallTestAppGapTimeout + exitStallTestSettle)))
+		if exitStallChannel(harness, "repairing") != nil {
+			t.Errorf("the exit was still in its window %s after its last delivery", time.Since(lastDelivery))
+		}
+		if since, _ := repairing.verdictEvidence(); !since.Equal(lastDelivery) {
+			t.Errorf("the evidence began %s after the last delivery, want with it", since.Sub(lastDelivery))
 		}
 	})
 }

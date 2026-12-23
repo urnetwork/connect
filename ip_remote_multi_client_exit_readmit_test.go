@@ -251,7 +251,7 @@ func TestCooloffVerdictOnEvidenceFromAfterANetworkChangeKeepsItsRule(t *testing.
 }
 
 // Each verdict records when its evidence began, with the verdict: the hole of
-// a receive gap eviction (the oldest open gap, else GapTimeout ago), the
+// a receive gap eviction (the oldest open gap, else its timer ago), the
 // unacked run of a send stall, and the earliest clock of a blackhole verdict.
 func TestVerdictsRecordWhenTheirEvidenceBegan(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -262,19 +262,23 @@ func TestVerdictsRecordWhenTheirEvidenceBegan(t *testing.T) {
 		gapped.client.receiveGaps.set(&ReceiveSequence{}, TransferPath{SourceId: NewId()}, holeSince)
 		gapped.uplinkLastIngressFunc = time.Now
 		time.Sleep(15 * time.Second)
-		gapped.receiveGapTimedOut(TransferPath{SourceId: NewId()})
+		gapped.receiveGapTimedOut(TransferPath{SourceId: NewId()}, 15*time.Second)
 		evidenceSince, verdictTime := gapped.verdictEvidence()
 		if !evidenceSince.Equal(holeSince) || !verdictTime.Equal(time.Now()) {
 			t.Errorf("receive gap: evidence since %s at %s, want the hole %s at now %s", evidenceSince, verdictTime, holeSince, time.Now())
 		}
 
-		// with no gap left open, GapTimeout before the eviction
+		// with no gap left open, the timer that fired before the eviction, which
+		// the verdict names
 		expired := stickyTestPastLifetimeChannel()
-		expired.client = &Client{settings: &ClientSettings{ReceiveBufferSettings: &ReceiveBufferSettings{GapTimeout: 15 * time.Second}}}
+		expired.client = &Client{settings: &ClientSettings{ReceiveBufferSettings: &ReceiveBufferSettings{GapTimeout: time.Minute, WarmGapTimeout: 15 * time.Second}}}
 		expired.uplinkLastIngressFunc = time.Now
-		expired.receiveGapTimedOut(TransferPath{SourceId: NewId()})
+		expired.receiveGapTimedOut(TransferPath{SourceId: NewId()}, 15*time.Second)
 		if evidenceSince, _ := expired.verdictEvidence(); !evidenceSince.Equal(time.Now().Add(-15 * time.Second)) {
-			t.Errorf("receive gap with no open gap: evidence since %s, want GapTimeout ago", evidenceSince)
+			t.Errorf("receive gap with no open gap: evidence since %s, want the timer ago", evidenceSince)
+		}
+		if expired.endErr == nil || !strings.HasSuffix(expired.endErr.Error(), "stayed frozen for 15s") {
+			t.Errorf("receive gap: verdict %v, want the timer that fired named", expired.endErr)
 		}
 
 		// a send stall, from its unacked run
