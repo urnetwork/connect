@@ -85,7 +85,7 @@ func TestUnhealthyRemovalCount(t *testing.T) {
 			channel.reliabilityMetricsFunc = func() *reliabilityMetrics { return metrics }
 			channel.endErr = test.endErr
 			if !test.signaled.IsZero() {
-				channel.dialFailureSignalTime.Store(test.signaled.UnixNano())
+				channel.dialFailureSignalTime.Store(int64(monotonicTimeOf(test.signaled)))
 			}
 			test.stats.unhealthyDuration = time.Minute
 			channel.countUnhealthyRemoval(&test.stats)

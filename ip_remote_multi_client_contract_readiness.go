@@ -30,9 +30,9 @@ type providerEvaluationAttempt struct {
 	contractFailed    atomic.Bool
 	providerContact   atomic.Bool
 	// when the candidate last dropped a message of its provider because the
-	// device had no memory to open it, in unix nanos, zero for none
+	// device had no memory to open it, a monotonicTime, zero for none
 	// (Client.noteReceiveDecodeRefused)
-	receiveRefusedNanos atomic.Int64
+	receiveRefusedTime atomic.Int64
 }
 
 // Nil is the ordinary non-multi-client path and adds no ownership or observer.
@@ -68,7 +68,7 @@ func (self *providerEvaluationAttempt) noteProviderWrite(destinationId Id) {
 // Notes a message of the provider that the device had no memory to open.
 func (self *providerEvaluationAttempt) noteReceiveRefused(sourceId Id) {
 	if self != nil && self.destinationId == sourceId {
-		self.receiveRefusedNanos.Store(time.Now().UnixNano())
+		self.receiveRefusedTime.Store(int64(monotonicTimeOf(time.Now())))
 	}
 }
 
@@ -78,11 +78,7 @@ func (self *providerEvaluationAttempt) receiveRefusedAt() time.Time {
 	if self == nil {
 		return time.Time{}
 	}
-	refusedNanos := self.receiveRefusedNanos.Load()
-	if refusedNanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, refusedNanos)
+	return monotonicTime(self.receiveRefusedTime.Load()).time()
 }
 
 // Snapshot before cancellation can release an in-progress acquisition wait.

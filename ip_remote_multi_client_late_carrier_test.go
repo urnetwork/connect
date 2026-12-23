@@ -153,7 +153,7 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 			providerEvaluation: &providerEvaluationAttempt{},
 		}}
 		if 0 < c.unopened {
-			channel.args.providerEvaluation.receiveRefusedNanos.Store(deadline.Add(-c.unopened).UnixNano())
+			channel.args.providerEvaluation.receiveRefusedTime.Store(int64(monotonicTimeOf(deadline.Add(-c.unopened))))
 		}
 		if got := window.candidateLinkLate(channel, deadline.Add(-settings.PingTimeout), deadline); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
