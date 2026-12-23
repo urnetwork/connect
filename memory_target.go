@@ -29,10 +29,12 @@ import (
 //     each count their charge at once (Count, Charge), and their own count
 //     caps bound them (see DnsUpgradeSettings.MaxInflightQueries, the DoH
 //     http concurrency); cached answers, split ClientHellos and the reverse
-//     index's names are retained state, which takes what headroom the
-//     questions' share leaves without waiting (TryReserveLeaving), evicting
-//     or skipping instead, and gives way once the counted work holds more than
-//     the target (AddReclaimer; see DohSettings.MemoryTarget)
+//     index's names are retained state. The newest answers and names, a part
+//     of each, are counted and stay (dohCacheKeptByteCount,
+//     reverseKeptByteCount). The rest takes what headroom the questions'
+//     share leaves without waiting (TryReserveLeaving), evicting or skipping
+//     instead, and gives way once the counted work holds more than the target
+//     (AddReclaimer; see DohSettings.MemoryTarget)
 //   - client p2p: new webrtc peer connections decline creation and traffic
 //     stays on the platform transport (see WebRtcSettings.MemoryBudget)
 //   - provider: flow tables size their caps from the target and evict lru

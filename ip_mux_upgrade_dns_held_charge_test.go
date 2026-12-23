@@ -170,8 +170,8 @@ func TestDohConnectionHoldsItsChargeFromBeforeItsDialUntilItCloses(t *testing.T)
 }
 
 // A burst of new names on full caches keeps its concurrency: the cached
-// answers, which can be asked for again, give way to the flights and their
-// requests. At the iOS packet tunnel's settings, with the tunnel cache and
+// answers past what each cache keeps in any case, which can be asked for
+// again, give way to the flights and their requests. At the iOS packet tunnel's settings, with the tunnel cache and
 // another of the owner's caches holding three quarters of the dns target
 // between them, MaxInflightQueries questions all start and every request slot
 // is taken, and the target is not passed. Without the caches giving way the
@@ -188,6 +188,8 @@ func TestDnsBurstOnFullCachesKeepsItsConcurrency(t *testing.T) {
 			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, memoryBoundIosDnsPathConfigure(target))
 			defer harness.close()
 			otherSettings := *harness.cache.settings
+			// what the fallback's and the failover's caches hold together
+			otherSettings.CacheMaxByteCount = target.Capacity() / 4
 			other := NewDohCache(&otherSettings)
 			defer other.Close()
 

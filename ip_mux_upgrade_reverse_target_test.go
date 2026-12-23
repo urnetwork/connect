@@ -107,6 +107,8 @@ func TestReverseIndexChargeFollowsItsRecords(t *testing.T) {
 func TestReverseIndexReclaimLetsTheLeastRecentlyActiveGo(t *testing.T) {
 	target := NewMemoryTarget(mib(1))
 	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, target)
+	// every record is past what the index keeps in any case
+	ri.keptByteCount = 0
 	addrs := []netip.Addr{}
 	// within one eviction sample, so the order is exact
 	for i := range reverseEvictSampleSize {
@@ -140,6 +142,8 @@ func TestReverseIndexKeepsItsNamesWhileRequestsFillTheTarget(t *testing.T) {
 	const capacity = ByteCount(256 * 1024)
 	target := NewMemoryTarget(capacity)
 	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, target)
+	// every record is past what the index keeps in any case
+	ri.keptByteCount = 0
 	for i := range 16 {
 		ri.record([]netip.Addr{testDocAddr(6, i+1)}, fmt.Sprintf("n%02d.example", i))
 	}
@@ -163,4 +167,54 @@ func TestReverseIndexKeepsItsNamesWhileRequestsFillTheTarget(t *testing.T) {
 	ri.record([]netip.Addr{late}, "late.example")
 	AssertEqual(t, 1, learned)
 	assertReverseIndexCharge(t, "after the requests", ri, target, 17)
+}
+
+// Root cause: every name made room for the questions in flight, so a page's
+// questions left the addresses of the pages before it without their names. A
+// target that holds more than its capacity leaves the index an eighth of it: its
+// most recently active records stay, a new one takes the place of the least
+// recently active, and all are counted. Records past the eighth, taken while the
+// target had room, give way.
+func TestReverseIndexKeepsItsRecentNamesInAFullDnsTarget(t *testing.T) {
+	target := NewMemoryTarget(256 * 1024)
+	const keptByteCount = ByteCount(32 * 1024)
+	ri := newReverseIndex(func() int { return defaultReverseMaxEntries }, target)
+	// as the mux adds it
+	defer target.AddReclaimer(ri.reclaim)()
+	addr := func(index int) netip.Addr {
+		return netip.AddrFrom4([4]byte{198, 18, byte(index >> 8), byte(index)})
+	}
+	recordByteCount := reverseEntryByteCount([]string{"name-000.example"})
+	keptCount := int(keptByteCount / recordByteCount)
+	count := 2 * keptCount
+	addrs := []netip.Addr{}
+	for index := range count {
+		addrs = append(addrs, addr(index))
+		ri.record(addrs[index:], fmt.Sprintf("name-%03d.example", index))
+	}
+	assertReverseIndexCharge(t, "with room", ri, target, count)
+	setReverseIndexActivityOrder(ri, addrs)
+
+	// more than the capacity in flight
+	inFlightByteCount := 2 * target.Capacity()
+	target.Charge(inFlightByteCount)
+	defer target.Release(inFlightByteCount)
+	if n := ri.count(); n != keptCount {
+		t.Errorf("%d names are left beside a burst in flight, want %d", n, keptCount)
+	}
+	for index := count; index < count+8; index += 1 {
+		name := fmt.Sprintf("name-%03d.example", index)
+		ri.record([]netip.Addr{addr(index)}, name)
+		if names := ri.serverNames(addr(index).String()); !slices.Equal(names, []string{name}) {
+			t.Errorf("a name learned beside a burst in flight was not kept: %v", names)
+		}
+	}
+	if n := ri.count(); n != keptCount {
+		t.Errorf("%d names are kept beside a burst in flight, want %d", n, keptCount)
+	}
+	ri.lock.Lock()
+	defer ri.lock.Unlock()
+	if used := target.Used(); used != inFlightByteCount+ri.chargeByteCount || keptByteCount < ri.chargeByteCount {
+		t.Errorf("the target counts %d bytes, want %d in flight and the names' %d, at most %d", used, inFlightByteCount, ri.chargeByteCount, keptByteCount)
+	}
 }
