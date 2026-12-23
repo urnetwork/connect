@@ -4,6 +4,7 @@ package connect
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -258,6 +259,7 @@ func TestSecondConnectCandidatesOfASilentSite(t *testing.T) {
 			update := registerDonorFlow(parent, path, exit)
 			defer update.Close()
 			update.startSynWait(exit, update.client.loadSelection(), path)
+			fileSecondConnectFlow(parent, update)
 		}
 		freshPath := donorAffinityPath(40201)
 		freshPath.Syn = true
@@ -298,4 +300,70 @@ func TestSecondConnectCandidatesOfASilentSite(t *testing.T) {
 		time.Sleep(inferredDialFailureTimeout - secondConnectTestWait)
 		requireExits("after the inferred dial failure's time", exits)
 	})
+}
+
+// Files a registered flow in the flow table's activity orders, as its last
+// packet, now.
+func fileSecondConnectFlow(parent *RemoteUserNatMultiClient, update *multiClientChannelUpdate) {
+	parent.stateLock.Lock()
+	defer parent.stateLock.Unlock()
+	parent.addFlowUpdateWithLock(update)
+	parent.touchFlowUpdateWithLock(update, time.Now())
+}
+
+// What placing one new flow costs on an exit with many flows. The usual flow,
+// whose site has no unanswered connect, reads only the connects that wait: the
+// exit's other flows don't count. A silent site's flow also reads the exit's
+// flows for an open connection, here in vain.
+func BenchmarkSecondConnectPlacement(b *testing.B) {
+	for _, flowCount := range []int{1000, 10000} {
+		for _, silent := range []bool{false, true} {
+			b.Run(fmt.Sprintf("flows=%d/silent=%t", flowCount, silent), func(b *testing.B) {
+				ctx, cancel := context.WithCancel(b.Context())
+				defer cancel()
+				parent := donorAffinityClient(ctx)
+				parent.settings.SecondConnectWait = time.Nanosecond
+				exit := &multiClientChannel{ctx: ctx, healthy: true}
+				pathTo := func(site int, port int) *IpPath {
+					path := donorAffinityPath(port)
+					path.DestinationIp = net.IPv4(198, 51, byte(100+site/250), byte(1+site%250))
+					path.Syn = true
+					return path
+				}
+				// answered and closed, and not yet retired
+				for i := range flowCount {
+					update := registerDonorFlow(parent, pathTo(i%500, 1024+i), exit)
+					defer update.Close()
+					update.receivedInbound.Store(true)
+					update.egressFinSeen = true
+					fileSecondConnectFlow(parent, update)
+				}
+				// thirty connects of other sites wait, and with silent one of
+				// the new flow's
+				for i := range 31 {
+					site := 501 + i
+					if i == 30 && silent {
+						site = 1
+					}
+					path := pathTo(site, 20000+i)
+					update := registerDonorFlow(parent, path, exit)
+					defer update.Close()
+					update.startSynWait(exit, update.client.loadSelection(), path)
+					fileSecondConnectFlow(parent, update)
+				}
+				fresh := newMultiClientChannelUpdate(ctx, pathTo(1, 40000))
+				defer fresh.Close()
+				now := time.Now()
+				b.ReportAllocs()
+				for b.Loop() {
+					parent.stateLock.Lock()
+					refused := parent.connectUnansweredWithLock(fresh, exit, now)
+					parent.stateLock.Unlock()
+					if refused != silent {
+						b.Fatalf("the exit was refused %t, want %t", refused, silent)
+					}
+				}
+			})
+		}
+	}
 }

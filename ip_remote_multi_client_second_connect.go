@@ -21,6 +21,7 @@ package connect
 
 import (
 	"bytes"
+	"slices"
 	"time"
 )
 
@@ -61,61 +62,88 @@ func (self *secondConnectSite) hasWithLock(update *multiClientChannelUpdate) boo
 	return false
 }
 
+// Must be called with the parent stateLock.
+func (self *RemoteUserNatMultiClient) secondConnectSiteWithLock(path *IpPath) secondConnectSite {
+	site := secondConnectSite{path: path}
+	if self.settings.DestinationAffinity {
+		site.groups = self.appendAffinityIpPathsWithLock(nil, path)
+	}
+	return site
+}
+
+// The exits that have left a connect of update's site unanswered for
+// SecondConnectWait, nil for nearly every flow. A flow that keeps its exit
+// whatever its site does has none: a pinned flow, a flow to a destination
+// pinned to one exit, any flow but a new tcp connect.
+//
+// Every connect that can count sent its last packet within
+// inferredDialFailureTimeout and has no answer, so the scan reads the back of
+// the unanswered activity order (ip_remote_multi_client_flow_table_cap.go) that
+// far and no other flow of the device. Only a connect that waits pays for
+// naming the site.
+//
+// Must be called with stateLock. Per-flow locks are leaves.
+func (self *RemoteUserNatMultiClient) silentExitsWithLock(update *multiClientChannelUpdate, now time.Time) []*multiClientChannel {
+	if self.settings == nil || self.settings.SecondConnectWait <= 0 ||
+		update == nil || update.pinned || update.exitPinned {
+		return nil
+	}
+	path := update.ipPath
+	if path == nil || path.Protocol != IpProtocolTcp || !path.Syn || path.Ack {
+		return nil
+	}
+	var exits []*multiClientChannel
+	var site secondConnectSite
+	for flow := self.flowOrders[multiClientFlowOrderUnanswered].tail; flow != nil; flow = flow.flowOrderPrev {
+		if inferredDialFailureTimeout <= now.Sub(flow.activityTime.time()) {
+			break
+		}
+		if flow == update {
+			continue
+		}
+		exit := flow.connectUnanswered(self.settings.SecondConnectWait, now)
+		if exit == nil || slices.Contains(exits, exit) {
+			continue
+		}
+		if site.path == nil {
+			// one address for everything is what a profile of one exit asks for
+			if _, windowSize, ok := self.config.Load().performanceProfile.FixedWindow(); ok && windowSize.FixedWindowSize == 1 {
+				return nil
+			}
+			site = self.secondConnectSiteWithLock(path)
+		}
+		if site.hasWithLock(flow) {
+			exits = append(exits, exit)
+		}
+	}
+	return exits
+}
+
+// Reports whether client carries an open connection of update's site. It reads
+// every flow of the exit, and only a silent exit is asked.
+//
+// Must be called with stateLock and without client's.
+func (self *RemoteUserNatMultiClient) siteOpenWithLock(update *multiClientChannelUpdate, client *multiClientChannel) bool {
+	site := self.secondConnectSiteWithLock(update.ipPath)
+	for flow := range self.clientUpdates[client] {
+		if flow != nil && flow != update && flow.connectionOpen() && site.hasWithLock(flow) {
+			return true
+		}
+	}
+	return false
+}
+
 // Reports whether client has left a connect of update's site unanswered for
 // SecondConnectWait and carries no open connection of it, so that a new flow of
 // the site goes elsewhere.
 //
-// clientUpdates bounds the scan to the exit's own flows, and only an exit with
-// an unanswered connect pays for naming the site.
-//
-// Must be called with stateLock and without client's. Per-flow locks are
-// leaves.
+// Must be called with stateLock and without client's.
 func (self *RemoteUserNatMultiClient) connectUnansweredWithLock(
 	update *multiClientChannelUpdate,
 	client *multiClientChannel,
 	now time.Time,
 ) bool {
-	if self.settings == nil || self.settings.SecondConnectWait <= 0 ||
-		update == nil || update.pinned || update.exitPinned || client == nil {
-		return false
-	}
-	path := update.ipPath
-	if path == nil || path.Protocol != IpProtocolTcp || !path.Syn || path.Ack {
-		return false
-	}
-	wait := self.settings.SecondConnectWait
-	flows := self.clientUpdates[client]
-	unanswered := false
-	for flow := range flows {
-		if flow != update && flow.connectUnanswered(client, wait, now) {
-			unanswered = true
-			break
-		}
-	}
-	if !unanswered {
-		return false
-	}
-	// one address for everything is what a profile of one exit asks for
-	if _, windowSize, ok := self.config.Load().performanceProfile.FixedWindow(); ok && windowSize.FixedWindowSize == 1 {
-		return false
-	}
-
-	var groupArray [4]IpPath
-	site := secondConnectSite{path: path}
-	if self.settings.DestinationAffinity {
-		site.groups = self.appendAffinityIpPathsWithLock(groupArray[:0], path)
-	}
-	unanswered = false
-	for flow := range flows {
-		if flow == nil || flow == update || !site.hasWithLock(flow) {
-			continue
-		}
-		if flow.connectionOpen() {
-			return false
-		}
-		unanswered = unanswered || flow.connectUnanswered(client, wait, now)
-	}
-	return unanswered
+	return slices.Contains(self.silentExitsWithLock(update, now), client) && !self.siteOpenWithLock(update, client)
 }
 
 // The exits a flow races: its candidates, or for a second connect the first
@@ -131,15 +159,18 @@ func (self *RemoteUserNatMultiClient) secondConnectCandidates(
 	if self.settings.SecondConnectWait <= 0 || len(candidates) <= 1 {
 		return candidates
 	}
-	now := time.Now()
-	answering := make([]*multiClientChannel, 0, len(candidates))
 	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	silentExits := self.silentExitsWithLock(update, time.Now())
+	if len(silentExits) == 0 {
+		return candidates
+	}
+	answering := make([]*multiClientChannel, 0, len(candidates))
 	for _, client := range candidates {
-		if !self.connectUnansweredWithLock(update, client, now) {
+		if !slices.Contains(silentExits, client) || self.siteOpenWithLock(update, client) {
 			answering = append(answering, client)
 		}
 	}
-	self.stateLock.Unlock()
 	if len(answering) == len(candidates) {
 		return candidates
 	}
@@ -149,20 +180,23 @@ func (self *RemoteUserNatMultiClient) secondConnectCandidates(
 	return answering[:min(len(answering), secondConnectExitCount)]
 }
 
-// Reports whether client took this flow's tcp connect at least wait ago and has
-// answered nothing, within the time the inferred dial failure gives it.
-func (self *multiClientChannelUpdate) connectUnanswered(client *multiClientChannel, wait time.Duration, now time.Time) bool {
-	if self == nil || self.receivedInbound.Load() || self.IsDone() ||
+// The exit that took this flow's tcp connect at least wait ago and has answered
+// nothing, within the time the inferred dial failure gives it, or nil.
+func (self *multiClientChannelUpdate) connectUnanswered(wait time.Duration, now time.Time) *multiClientChannel {
+	if self.receivedInbound.Load() || self.IsDone() ||
 		self.ipPath == nil || self.ipPath.Protocol != IpProtocolTcp {
-		return false
+		return nil
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.synWaitClient != client || self.synWaitStart.IsZero() || self.sourceReset.Load() {
-		return false
+	if self.synWaitStart.IsZero() || self.sourceReset.Load() {
+		return nil
 	}
 	waited := now.Sub(self.synWaitStart.time())
-	return wait <= waited && waited < inferredDialFailureTimeout
+	if waited < wait || inferredDialFailureTimeout <= waited {
+		return nil
+	}
+	return self.synWaitClient
 }
 
 // Reports whether the flow has been answered and neither side has begun to
