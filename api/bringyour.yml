@@ -8993,9 +8993,9 @@ paths:
       description: |
         An agent key's caps, set by the network signed in (never by a key):
         spend caps in dollars and transfer caps in GiB, a day and a month,
-        allowed locations (two-letter country codes or location ids), an
-        expiry, and its x402 payment cap, at most $100 a payment (sidecar
-        DESIGN-MCP.md §51.5). A revoke already set stays set.
+        the locations its proxies may use (two-letter country codes or
+        location ids), an expiry, and its x402 payment cap, at most $100 a
+        payment (sidecar DESIGN-MCP.md §51.5). A revoke already set stays set.
       operationId: accountSetApiKeyPolicy
       security:
         - BearerAuth: []
