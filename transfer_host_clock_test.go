@@ -113,13 +113,15 @@ func TestCarrierIsSilentAtTheWakeUntilItReads(t *testing.T) {
 }
 
 // An exit that is gone leaves at its short bound on a carrier that reads, though
-// the wall clock was set back after the exit's last answer.
+// the carrier came up before the wall clock was set back and the exit was last
+// heard after it: the timer counts from no earlier than the carrier's start, which
+// lay an hour ahead.
 func TestExitTimerEndsADeadExitOnTimeAfterTheWallClockIsSetBack(t *testing.T) {
 	hostClock := newTestHostClock(t)
 	client := hostClockTestClient(t, hostClock)
 	hostClockTestReads(client, hostClock, time.Minute)
-	anchor := hostClock.Now()
 	hostClock.setBack(time.Hour)
+	anchor := hostClock.Now()
 	hostClockTestReads(client, hostClock, hostClockTestWarmTimeout)
 
 	now := hostClock.Now()
@@ -161,16 +163,17 @@ func TestPeerArrivalAndRefusalKeepTheirAgeAfterTheWallClockIsSetBack(t *testing.
 	}
 }
 
-// A sleep ends no exit and keeps none. At the wake an exit that was alive is held
-// until the carrier reads, and then has its short bound to answer; one that stays
-// quiet leaves at that bound, as awake time counts it.
+// A sleep ends no exit and keeps none. An exit about to reach its short bound as
+// the host falls asleep is held at the wake until the carrier reads, whose last
+// read was only awake seconds ago, and then has its short bound to answer; one
+// that stays quiet leaves at that bound, as awake time counts it.
 func TestExitTimerAcrossAHostSleep(t *testing.T) {
 	hostClock := newTestHostClock(t)
 	client := hostClockTestClient(t, hostClock)
 	anchor := hostClock.Now()
-	hostClockTestReads(client, hostClock, 5*time.Second)
+	hostClockTestReads(client, hostClock, hostClockTestWarmTimeout-time.Second)
 	hostClock.sleep(time.Hour)
-	hostClock.awake(hostClockTestWarmTimeout)
+	hostClock.awake(2 * time.Second)
 
 	now := hostClock.Now()
 	if deadline := client.exitTimerDeadline(anchor, hostClockTestTimeout, hostClockTestWarmTimeout, now); !now.Before(deadline) {
