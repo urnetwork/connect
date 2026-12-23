@@ -739,6 +739,14 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		default:
 		}
 	}
+	// what the server refuses and what fails in it, which it logs none of
+	eventLog := newExtenderEventLog(extenderEventLogInterval, func(line string) {
+		Out.Printf("%s", line)
+	})
+	run.closers = append(run.closers, eventLog.close)
+	eventLog.configureServer(serverSettings, run.allowedHosts(), func() extender.ExtenderConnectionStats {
+		return run.server.ConnectionStats()
+	})
 	serverSettings.Listen = options.listen
 	serverSettings.ListenPacket = options.listenPacket
 	serverSettings.DnsPrivilegedPort = options.dnsPrivilegedPort
