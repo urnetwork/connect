@@ -310,7 +310,7 @@ func TestQuicSendFlightWarmedUploadReverseAckBlackhole(t *testing.T) {
 			}()
 			config := &quic.Config{MaxIdleTimeout: 10 * time.Second, DisablePathMTUDiscovery: true}
 			installQuicSendFlight(config)
-			conn, err := quic.DialAddr(ctx, socket.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}}, config)
+			conn, err := dialLoopbackQuic(ctx, socket.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}}, config)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -449,7 +449,7 @@ func TestQuicSendFlightWarmedDatagramReverseAckBlackhole(t *testing.T) {
 	}()
 	config := &quic.Config{EnableDatagrams: true, DisablePathMTUDiscovery: true}
 	installQuicSendFlight(config)
-	conn, err := quic.DialAddr(ctx, socket.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"datagram-flight"}}, config)
+	conn, err := dialLoopbackQuic(ctx, socket.LocalAddr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"datagram-flight"}}, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,7 +601,7 @@ func BenchmarkQuicSendFlightUpload(b *testing.B) {
 			if mode == "bounded" {
 				installQuicSendFlight(config)
 			}
-			conn, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"flight-bench"}}, config)
+			conn, err := dialLoopbackQuic(ctx, listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"flight-bench"}}, config)
 			if err != nil {
 				b.Fatal(err)
 			}
