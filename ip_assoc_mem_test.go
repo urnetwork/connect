@@ -13,6 +13,7 @@ import (
 	"context"
 	"net/netip"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -203,6 +204,55 @@ func TestIpAssocPairPartnerCap(t *testing.T) {
 				pairs, n*settings.MaxPairPartnersPerActivity, n*(n-1)/2)
 		}
 	}()
+}
+
+// No ledger charges the matrix, so a pause in the traffic drops it without memory
+// pressure (ShedQuietMemory), while what is registered for pressure alone stays, on
+// the low-memory tier's limits and on the full ones. A closed assoc is registered for
+// neither.
+func TestIpAssocQuietShedDropsTheMatrixAlone(t *testing.T) {
+	low, full := DefaultIpAssocSettings(), DefaultIpAssocSettings()
+	low.AssociationBlockCount, low.MaxEntityCount, low.MaxAssociationCount = 4, 512, 4096
+	full.AssociationBlockCount, full.MaxEntityCount, full.MaxAssociationCount = 8, 2048, 16384
+	for _, settings := range []*IpAssocSettings{low, full} {
+		var pressureSheds atomic.Int32
+		unregister := AddMemoryShedder(func() { pressureSheds.Add(1) })
+		defer unregister()
+		settings.ActivityGranule = 1 * time.Millisecond
+		settings.PacketAssociationTime = 10 * time.Second
+		settings.ClusterEpoch = 60 * time.Second
+		ipAssoc := NewIpAssoc(t.Context(), settings)
+		defer ipAssoc.Close()
+		for i := range settings.MaxEntityCount {
+			testingIpAssocFeed(ipAssoc, i)
+		}
+		ipAssoc.updateClusters()
+		held := func() (blockCount int, activityCount int) {
+			ipAssoc.stateLock.Lock()
+			defer ipAssoc.stateLock.Unlock()
+			return len(ipAssoc.blocks), len(ipAssoc.lastActive) + len(ipAssoc.baseNames)
+		}
+		if blockCount, activityCount := held(); blockCount == 0 || activityCount == 0 {
+			t.Fatalf("the matrix holds %d blocks and %d addresses before the pause", blockCount, activityCount)
+		}
+
+		ShedQuietMemory()
+
+		if blockCount, activityCount := held(); 0 < blockCount || 0 < activityCount {
+			t.Fatalf("a pause kept %d blocks and %d addresses of the matrix", blockCount, activityCount)
+		}
+		if count := pressureSheds.Load(); count != 0 {
+			t.Fatalf("a pause ran %d shedders of memory pressure", count)
+		}
+
+		pressureCount, quietCount := len(memoryShedders.Get()), len(quietMemoryShedders.Get())
+		ipAssoc.Close()
+		for deadline := time.Now().Add(30 * time.Second); pressureCount <= len(memoryShedders.Get()) || quietCount <= len(quietMemoryShedders.Get()); time.Sleep(time.Millisecond) {
+			if deadline.Before(time.Now()) {
+				t.Fatal("a closed assoc is still registered to shed")
+			}
+		}
+	}
 }
 
 // TestIpAssocShedMemory: the host memory-pressure hook drops the matrix and publishes

@@ -158,6 +158,29 @@ func ShedMemory() {
 	}
 }
 
+// quietMemoryShedders are callbacks that drop the state no memory budget counts and
+// live traffic rebuilds (the address association table). ShedMemory's own list drops
+// them too.
+var quietMemoryShedders = NewCallbackList[func()]()
+
+// AddQuietMemoryShedder registers a callback invoked by ShedQuietMemory. It returns an
+// unregister closure; an owner must unregister its shedder when it closes.
+func AddQuietMemoryShedder(shed func()) func() {
+	callbackId := quietMemoryShedders.Add(shed)
+	return func() {
+		quietMemoryShedders.Remove(callbackId)
+	}
+}
+
+// ShedQuietMemory invokes the quiet shedders. The host calls this at a pause in the
+// traffic, without memory pressure: the resolver's answers and the pooled connections,
+// which the next page needs and a budget counts, stay (ShedMemory drops those too).
+func ShedQuietMemory() {
+	for _, shed := range quietMemoryShedders.Get() {
+		HandleError(shed)
+	}
+}
+
 // networkChangeListeners are callbacks fired when the host reports a network path change
 // (wifi<->cell, interface change). Components that hold long-lived connections over the
 // OLD path subscribe to fail over immediately — a platform transport closes its live

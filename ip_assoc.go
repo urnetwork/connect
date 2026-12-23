@@ -280,8 +280,14 @@ func newIpAssoc(ctx context.Context, settings *IpAssocSettings, afterShed func()
 		version: 0,
 		members: map[netip.Addr][]netip.Addr{},
 	})
-	// drop the matrix under host memory pressure; the signal rebuilds from live traffic
-	ipAssoc.unregisterShed = AddMemoryShedder(ipAssoc.ShedMemory)
+	// drop the matrix under host memory pressure, and at a pause in the traffic, as no
+	// ledger charges it; the signal rebuilds from live traffic
+	unregisterPressure := AddMemoryShedder(ipAssoc.ShedMemory)
+	unregisterQuiet := AddQuietMemoryShedder(ipAssoc.ShedMemory)
+	ipAssoc.unregisterShed = func() {
+		unregisterPressure()
+		unregisterQuiet()
+	}
 
 	go HandleError(ipAssoc.run, cancel)
 
