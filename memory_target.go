@@ -57,6 +57,8 @@ type MemoryTarget struct {
 	// (AddReclaimer), in the order added. Replaced whole, never changed in
 	// place.
 	reclaimers []*memoryTargetReclaimer
+	// holds one value while the retained state gives way (Reclaim)
+	reclaimTurn chan struct{}
 }
 
 // One holder of retained state (MemoryTarget.AddReclaimer), a pointer so it
@@ -67,7 +69,8 @@ type memoryTargetReclaimer struct {
 
 func NewMemoryTarget(capacity ByteCount) *MemoryTarget {
 	return &MemoryTarget{
-		capacity: capacity,
+		capacity:    capacity,
+		reclaimTurn: make(chan struct{}, 1),
 	}
 }
 
@@ -125,6 +128,11 @@ func (self *MemoryTarget) AddReclaimer(reclaim func(byteCount ByteCount) ByteCou
 // until this returns false: the holders then have nothing left to give, and
 // what they hold is finite, so the tries are too. An unlimited target has
 // nothing to make.
+//
+// One call at a time has the holders give way, and the next measures what is
+// lacked once that one is done. A burst counts its requests at once and each
+// then asks for room: measured together, every one of them saw the whole
+// lack, and the holders gave it back once for each.
 func (self *MemoryTarget) Reclaim(byteCount ByteCount, keepByteCount ByteCount) bool {
 	if self == nil {
 		return false
@@ -142,6 +150,13 @@ func (self *MemoryTarget) Reclaim(byteCount ByteCount, keepByteCount ByteCount) 
 		// the headroom is negative when used passed the capacity
 		return byteCount + keepByteCount - (self.capacity - self.used)
 	}
+	if lackedByteCount() <= 0 {
+		return true
+	}
+	self.reclaimTurn <- struct{}{}
+	defer func() {
+		<-self.reclaimTurn
+	}()
 	gaveWay := false
 	for _, reclaimer := range slices.Backward(reclaimers) {
 		n := lackedByteCount()

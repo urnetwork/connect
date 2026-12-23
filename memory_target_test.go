@@ -4,7 +4,9 @@ import (
 	"context"
 	"math"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -296,4 +298,53 @@ func TestMemoryTargetReclaimRepeatsWhenItsRoomIsTaken(t *testing.T) {
 	if !newStolenTarget().Acquire(ctx, kib(16)) {
 		t.Error("an acquisition waited beside retained state that could give way")
 	}
+}
+
+// Root cause: requests of one burst each counted their charge and then asked
+// the retained state for the room the target lacked, all of them measuring the
+// same lack, so the cached answers gave it back once for each request and a
+// page of many names emptied the cache. Pinned: a second request that asks
+// while the first one's room is being made waits for it, finds the room there,
+// and what gave way is the lack, once. The turn is given back for the next.
+func TestMemoryTargetConcurrentReclaimsGiveWayOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = ByteCount(100)
+		const lackedByteCount = ByteCount(10)
+		target := NewMemoryTarget(capacity)
+		// the retained state holds 60 of the target
+		if !target.TryReserveLeaving(60, 0) {
+			t.Fatal("the retained state found no room in an empty target")
+		}
+		var stateLock sync.Mutex
+		retainedByteCount := ByteCount(60)
+		gate := make(chan struct{})
+		target.AddReclaimer(func(byteCount ByteCount) ByteCount {
+			// both requests have measured the lack before either gets room
+			<-gate
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			releasedByteCount := min(byteCount, retainedByteCount)
+			retainedByteCount -= releasedByteCount
+			target.Release(releasedByteCount)
+			return releasedByteCount
+		})
+		// two requests of a burst, counted before either asks for room
+		target.Count(25)
+		target.Count(25)
+		var requests sync.WaitGroup
+		for range 2 {
+			requests.Go(target.GiveWay)
+		}
+		synctest.Wait()
+		close(gate)
+		requests.Wait()
+		if retainedByteCount != 60-lackedByteCount || target.Used() != capacity {
+			t.Errorf("two requests that lacked %d bytes together took %d from the retained state and left %d of %d used", lackedByteCount, 60-retainedByteCount, target.Used(), capacity)
+		}
+		// the next lack is made again
+		target.Charge(5)
+		if retainedByteCount != 60-lackedByteCount-5 || target.Used() != capacity {
+			t.Errorf("a later request left %d retained and %d used", retainedByteCount, target.Used())
+		}
+	})
 }
