@@ -383,7 +383,7 @@ rollback_tests ()
         loaded com.urnetwork.provider || fail "$2: the provider is not loaded: $(cat "$run_dir/out")"
         [ -f "$run_dir/launchd/com.urnetwork.provider.exited" ] && fail "$2: the provider does not run: $(cat "$run_dir/out")"
         tail -n 1 "$HOME/Library/Logs/urnetwork/provider.log" | grep -q "providing $1 " || fail "$2: the provider that runs is not $1"
-        [ -z "$(find "$(install_dir)/bin" -name 'urnetwork.*')" ] || fail "$2: files left in bin: $(ls "$(install_dir)/bin")"
+        [ -z "$(find "$(install_dir)/bin" -name 'urnetwork.*' -o -name '.rollback.*')" ] || fail "$2: files left in bin: $(ls -A "$(install_dir)/bin")"
         [ -d "$(install_dir)/.lock" ] && fail "$2: the lock is still there"
     }
     # $1 version that fails, $2 version that has to be back
@@ -457,8 +457,151 @@ rollback_tests ()
     $sh_cmd "$script" -y > "$run_dir/out" 2>&1 && fail "install of v18 succeeded: $(cat "$run_dir/out")"
     rt_runs v17 "install of v18"
 
+    overlapping_update_tests
+    rollback_metadata_tests
+    interrupted_sign_in_test
+
     tools uninstall -y > /dev/null 2>&1 || fail "uninstall after the rollbacks"
     [ -d "$(install_dir)" ] && fail "uninstall left $(ls -A "$(install_dir)")"
+}
+
+# Pause the first updater immediately after unlocking and the second after
+# backing up the first version. Let the first exit, then fail the second start.
+overlapping_update_tests ()
+{
+    mkfifo "$run_dir/reached" "$run_dir/resume-first" "$run_dir/resume-second" || { fail "update barriers"; return 1; }
+    cat > "$run_dir/bin/rm" <<'EOF'
+#!/bin/sh
+if [ "${UPDATE_STAGE:-}" = first ] && [ "${2:-}" -ef "$HOME/.local/share/urnetwork-provider/.lock" ]; then
+    /bin/rm "$@" || exit 1
+    touch "$MOCK_DIR/first-reached"
+    echo first > "$MOCK_DIR/reached"
+    read -r resume < "$MOCK_DIR/resume-first"
+    exit 0
+fi
+exec /bin/rm "$@"
+EOF
+    cat > "$run_dir/bin/mv" <<'EOF'
+#!/bin/sh
+if [ "${UPDATE_STAGE:-}" = second ] && [ "${2:-}" -ef "$HOME/.local/share/urnetwork-provider/bin/urnetwork.new" ]; then
+    touch "$MOCK_DIR/second-reached"
+    echo second > "$MOCK_DIR/reached"
+    read -r resume < "$MOCK_DIR/resume-second"
+fi
+exec /bin/mv "$@"
+EOF
+    chmod +x "$run_dir/bin/rm" "$run_dir/bin/mv"
+    # An early exit must also wake the harness.
+    run_update ()
+    {
+        UPDATE_STAGE="$1" tools update > "$run_dir/$1.out" 2>&1
+        update_status=$?
+        [ -f "$run_dir/$1-reached" ] || echo failed > "$run_dir/reached"
+        return "$update_status"
+    }
+    make_release v19
+    run_update first &
+    first_pid=$!
+    read -r reached < "$run_dir/reached"
+    if [ "$reached" != first ]; then
+        fail "first update did not unlock: $(cat "$run_dir/first.out")"
+        return 1
+    fi
+    make_release v20 exits
+    run_update second &
+    second_pid=$!
+    read -r reached < "$run_dir/reached"
+    echo resume > "$run_dir/resume-first"
+    wait "$first_pid" || fail "first update failed: $(cat "$run_dir/first.out")"
+    if [ "$reached" = second ]; then
+        echo resume > "$run_dir/resume-second"
+    else
+        fail "second update did not take a backup: $(cat "$run_dir/second.out")"
+    fi
+    wait "$second_pid" && fail "second update kept a failing provider"
+    /bin/rm -f "$run_dir/bin/rm" "$run_dir/bin/mv"
+    cp "$run_dir/second.out" "$run_dir/out"
+    grep -q "v19 is back and running" "$run_dir/out" || fail "overlapping rollback: $(cat "$run_dir/out")"
+    rt_runs v19 "after overlapping updates"
+}
+
+# Each metadata file is optional independently. A missing one stays absent
+# through rollback, and a real file-copy error still stops the transaction.
+rollback_metadata_tests ()
+{
+    md_home="$(install_dir)"
+    for md_version in present absent; do
+        for md_date in present absent; do
+            echo v19 > "$md_home/.version"
+            echo previous-date > "$md_home/.date"
+            [ "$md_version" = present ] || rm -f "$md_home/.version"
+            [ "$md_date" = present ] || rm -f "$md_home/.date"
+            md_tag="v21-$md_version-$md_date"
+            make_release "$md_tag" exits
+            tools update > "$run_dir/out" 2>&1 && fail "failed start succeeded for $md_tag"
+            grep -q "$md_tag does not stay running" "$run_dir/out" || fail "did not reach startup for $md_tag: $(cat "$run_dir/out")"
+            if [ "$md_version" = absent ]; then
+                [ ! -e "$md_home/.version" ] || fail "version appeared for $md_tag"
+                echo v19 > "$md_home/.version"
+            fi
+            if [ "$md_date" = absent ]; then
+                [ ! -e "$md_home/.date" ] || fail "date appeared for $md_tag"
+            else
+                [ "$(cat "$md_home/.date")" = previous-date ] || fail "date lost for $md_tag"
+            fi
+            rt_runs v19 "$md_tag rollback"
+        done
+    done
+    make_release v22
+    tools update > "$run_dir/out" 2>&1 || fail "successful update with missing date: $(cat "$run_dir/out")"
+    rt_runs v22 "update with missing date"
+
+    # Force the backup link and its fallback copy to use a missing parent.
+    cat > "$run_dir/bin/ln" <<'EOF'
+#!/bin/sh
+case "$1" in */bin/urnetwork) exec /bin/ln "$1" "$MOCK_DIR/missing/backup" ;; esac
+exec /bin/ln "$@"
+EOF
+    cat > "$run_dir/bin/cp" <<'EOF'
+#!/bin/sh
+case "${2:-}" in */bin/urnetwork) exec /bin/cp -p "$2" "$MOCK_DIR/missing/backup" ;; esac
+exec /bin/cp "$@"
+EOF
+    chmod +x "$run_dir/bin/ln" "$run_dir/bin/cp"
+    make_release v23
+    tools update > "$run_dir/out" 2>&1 && fail "proceeded without a backup"
+    rm -f "$run_dir/bin/ln" "$run_dir/bin/cp"
+    grep -q "could not keep a copy" "$run_dir/out" || fail "copy failure was not reported: $(cat "$run_dir/out")"
+    rt_runs v22 "copy failure"
+    [ ! -e "$md_home/bin/urnet-tools.new" ] || fail "failed backup left staged tools"
+}
+
+# Replace the provider with an identical file while the installer waits for
+# input. Even the same version and bytes may belong to another transaction.
+interrupted_sign_in_test ()
+{
+    tools stop > /dev/null 2>&1 || fail "stop before sign-in"
+    rm -f "$HOME/.urnetwork/jwt"
+    make_release v24
+    # Only the terminal interaction is stubbed.
+    awk '
+        /&& has_tty; then/ { sub(/has_tty/, "true") }
+        /Paste an auth code/ { sub(/\/dev\/tty/, "/dev/null") }
+        /read -r auth_code </ { print "                . \"$MOCK_DIR/prompt\""; next }
+        { print }
+    ' "$script" > "$run_dir/interactive.sh"
+    cat > "$run_dir/prompt" <<'EOF'
+[ ! -d "$install_path/.lock" ] || die "lock still held at the prompt"
+cp -p "$install_path/bin/urnetwork" "$install_path/bin/replacement" &&
+    mv -f "$install_path/bin/replacement" "$install_path/bin/urnetwork" || die "could not replace provider"
+auth_code=abc
+EOF
+    URNETWORK_AUTH_CODE="" $sh_cmd "$run_dir/interactive.sh" -y > "$run_dir/out" 2>&1 && fail "signed in to a replacement provider"
+    grep -q "provider changed during sign-in" "$run_dir/out" || fail "sign-in ownership: $(cat "$run_dir/out")"
+    [ ! -f "$HOME/.urnetwork/jwt" ] || fail "signed in after the provider changed"
+    [ "$(cat "$(install_dir)/.version")" = v24 ] || fail "rolled back a replacement provider"
+    [ ! -d "$(install_dir)/.lock" ] || fail "interrupted sign-in kept its lock"
+    [ -z "$(find "$(install_dir)/bin" -name '.rollback.*')" ] || fail "interrupted sign-in kept its backup"
 }
 
 install_dir () { echo "$HOME/.local/share/urnetwork-provider"; }

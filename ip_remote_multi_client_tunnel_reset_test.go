@@ -85,7 +85,7 @@ func testTunnelNatResetsAnExpiredIdleConnection(t *testing.T, version int, batch
 		t.Fatal("the open connection was reset")
 	}
 
-	time.Sleep(tunnelNatPortTcpIdleTimeout + time.Minute)
+	time.Sleep(DefaultTunnelNatSettings().TcpIdleTimeout + time.Minute)
 	acknowledged := uint32(reraceServerIsn + 1)
 	sendTime := time.Now()
 	payload := []byte("after a long idle")

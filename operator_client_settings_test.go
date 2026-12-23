@@ -196,6 +196,7 @@ func TestOperatorClientSettingsCopiesExactlyTheNestedSettingsItOwns(t *testing.T
 	settings := DefaultClientSettings()
 	settings.Log = NewNoopLogger()
 	settings.ClientKeySeed = bytes.Repeat([]byte{7}, ed25519.SeedSize)
+	settings.RouteRecoverySettings = RouteRecoverySettings{MaxAttempts: 3, WindowDuration: 7 * time.Second}
 	settings.DefaultTransferOpts = TransferOptions{
 		Ack:               false,
 		CompanionContract: true,

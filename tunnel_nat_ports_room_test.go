@@ -107,7 +107,7 @@ func TestTunnelNatPortsKeepRoomForUdpWhenTcpFillsTheTable(t *testing.T) {
 
 		// past the provider's reaper the idle connections go a sixteenth at
 		// a time
-		time.Sleep(tunnelNatPortTcpReapTimeout)
+		time.Sleep(DefaultTunnelNatSettings().TcpReapTimeout)
 		openLive(share + 2)
 		if gotTcp, _, _ := counts(); gotTcp != share-sixteenth+1 {
 			t.Fatalf("%d connections after one with every one idle past the reaper, want %d", gotTcp, share-sixteenth+1)

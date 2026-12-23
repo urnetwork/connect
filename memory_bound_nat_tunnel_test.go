@@ -102,7 +102,7 @@ func TestMemoryBoundTunnelNatFlowTableUnderChurn(t *testing.T) {
 			peakFlowCounts = append(peakFlowCounts, peakFlowCount)
 
 			// every flow idles past its lifetime; the next new flow sweeps them
-			time.Sleep(tunnelNatPortTcpIdleTimeout + tunnelNatPortSweepInterval)
+			time.Sleep(DefaultTunnelNatSettings().TcpIdleTimeout + DefaultTunnelNatSettings().SweepInterval)
 			if !tunnelNat.Egress(memoryBoundTunnelNatUdp(local, 65000, remoteOf(0))) {
 				t.Fatalf("x%d: a new flow was refused by an expired table", scale)
 			}
