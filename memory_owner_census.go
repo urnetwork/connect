@@ -73,6 +73,9 @@ func (self *Client) addMemoryOwners(out *TransferOwnerCensus) {
 			out.ReceivePackSlots += int64(cap(sequence.packs))
 			out.QueuedPacks += int64(len(sequence.packs))
 		}
+		for _, successor := range buffer.receiveSuccessors {
+			out.QueuedPacks += int64(len(successor.packs))
+		}
 		buffer.mutex.Unlock()
 	}
 	if manager := self.encryptionSessionManager; manager != nil {

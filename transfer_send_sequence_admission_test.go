@@ -13,6 +13,7 @@ package connect
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -120,6 +121,7 @@ func (self *sequenceAdmissionFixture) drainCount() int {
 // One send started on its own goroutine; result is read only after it closes.
 type sequenceAdmissionSend struct {
 	done     chan struct{}
+	cancel   context.CancelFunc
 	success  bool
 	err      error
 	boundary sendAdmissionBoundary
@@ -313,6 +315,171 @@ func TestSendSequenceAdmissionHoldsNewDestinationWhileExistingDestinationSends(t
 		if workers := fixture.client.MemoryOwnerCensus().SendWorkers; workers != 2 {
 			t.Fatalf("%d send workers for A and B", workers)
 		}
+	})
+}
+
+// Three senders need the same new sequence, and one gets the place for it. The
+// others send on the sequence it opens, at once, although no second place is
+// free and that sequence stays busy.
+func TestSendSequenceAdmissionOneSequenceForTheSendersThatWaitForIt(t *testing.T) {
+	eachSequenceAdmissionLimit(t, func(t *testing.T, _ *sequenceAdmissionFixture, sends []*sequenceAdmissionSend, open func()) {
+		open()
+		requireSentAtOnce(t, sends)
+	})
+}
+
+// The sequence the others wait for does not open, because its sender gave up,
+// or ends as it opens. They get the place themselves.
+func TestSendSequenceAdmissionPassesOnThePlaceOfASequenceThatEndsAtOnce(t *testing.T) {
+	eachSequenceAdmissionLimit(t, func(t *testing.T, _ *sequenceAdmissionFixture, sends []*sequenceAdmissionSend, open func()) {
+		sends[0].cancel()
+		synctest.Wait()
+		open()
+		requireSentAtOnce(t, sends[1:])
+		if !sends[0].returned() || sends[0].success || sends[0].err == nil {
+			t.Fatalf("the sender that gave up: returned %t, %t %v", sends[0].returned(), sends[0].success, sends[0].err)
+		}
+	})
+	eachSequenceAdmissionLimit(t, func(t *testing.T, fixture *sequenceAdmissionFixture, sends []*sequenceAdmissionSend, open func()) {
+		var once sync.Once
+		fixture.client.sendBuffer.beforeRunSendSequenceForTest = func(id sendSequenceId) {
+			once.Do(func() { fixture.sequence(id.Destination).Cancel() })
+		}
+		open()
+		requireSentAtOnce(t, sends)
+	})
+}
+
+// What is kept for a waiting sender goes when it stops waiting, and a send that
+// does not wait leaves nothing: a client at its limit that sees many
+// destinations holds an entry only for those it waits for.
+func TestSendSequenceAdmissionForgetsSendersThatLeave(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newSequenceAdmissionFixture(t, mib(1), func(send *SendBufferSettings) {
+			send.MaxSequenceCount = 1
+			send.AckTimeout = time.Hour
+		})
+		requireWaitedFor := func(phase string, want int) {
+			t.Helper()
+			synctest.Wait()
+			buffer := fixture.client.sendBuffer
+			buffer.mutex.Lock()
+			defer buffer.mutex.Unlock()
+			if count := len(buffer.sequenceOpenedNotify); count != want {
+				t.Fatalf("%s: %d sequences are waited for, want %d", phase, count, want)
+			}
+		}
+		busy := fixture.newDestination()
+		fixture.requireSend(busy)
+
+		for range 100 {
+			if success, err, boundary := fixture.send(fixture.newDestination(), 0, NoAck()); success || err != nil ||
+				boundary != sendAdmissionSequence {
+				t.Fatalf("a send that does not wait: %t %v %s", success, err, boundary)
+			}
+		}
+		requireWaitedFor("sends that do not wait", 0)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		shared := fixture.newDestination()
+		stays := fixture.startSend(shared, -1, NoAck())
+		leaves := []*sequenceAdmissionSend{fixture.startSend(shared, -1, NoAck(), Ctx(ctx))}
+		for range 10 {
+			leaves = append(leaves,
+				fixture.startSend(fixture.newDestination(), -1, NoAck(), Ctx(ctx)),
+				fixture.startSend(fixture.newDestination(), time.Second, NoAck()),
+			)
+		}
+		requireWaitedFor("all waiting", 21)
+		cancel()
+		requireWaitedFor("contexts ended", 11)
+		time.Sleep(time.Second)
+		requireWaitedFor("timeouts passed", 1)
+		for i, send := range leaves {
+			if !send.returned() || send.success {
+				t.Fatalf("send %d that gave up: returned %t, %t %v", i, send.returned(), send.success, send.err)
+			}
+		}
+
+		// the place is free: the one that stayed is still told
+		fixture.client.sendBuffer.cancelDestinationAndWait(busy)
+		requireSentAtOnce(t, []*sequenceAdmissionSend{stays})
+		requireWaitedFor("sent", 0)
+		fixture.drain()
+	})
+}
+
+// Sent with no test time passing.
+func requireSentAtOnce(t *testing.T, sends []*sequenceAdmissionSend) {
+	t.Helper()
+	synctest.Wait()
+	for i, send := range sends {
+		if !send.returned() || !send.success || send.err != nil {
+			t.Fatalf("send %d of %d: returned %t, %t %v %s", i, len(sends), send.returned(), send.success, send.err, send.boundary)
+		}
+	}
+}
+
+// Runs run with three sends to one new destination, all held: the first has
+// the place, or the first turn for its memory, and its sequence opens with
+// open. The others have looked and found neither a sequence nor a place.
+func eachSequenceAdmissionLimit(
+	t *testing.T,
+	run func(t *testing.T, fixture *sequenceAdmissionFixture, sends []*sequenceAdmissionSend, open func()),
+) {
+	assertMessagePoolOwnership(t)
+	start := func(t *testing.T, fixture *sequenceAdmissionFixture, destination Id, open func()) {
+		fixture.client.ContractManager().AddNoContractPeer(destination)
+		sends := []*sequenceAdmissionSend{}
+		for range 3 {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			send := fixture.startSend(destination, -1, Ctx(ctx))
+			send.cancel = cancel
+			sends = append(sends, send)
+			synctest.Wait()
+		}
+		for i, send := range sends {
+			if send.returned() {
+				t.Fatalf("send %d was not held: %t %v %s", i, send.success, send.err, send.boundary)
+			}
+		}
+		run(t, fixture, sends, open)
+		fixture.drain()
+	}
+	t.Run("a place", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			destination, claimed := NewId(), make(chan struct{})
+			fixture := newSequenceAdmissionFixture(t, mib(1), func(send *SendBufferSettings) {
+				send.MaxSequenceCount = 1
+				// after the place is taken, before its sequence can be found
+				send.beforeCreateSendSequenceForTest = func(id sendSequenceId) {
+					if id.Destination == destination {
+						<-claimed
+					}
+				}
+			})
+			fixture.requireSend(fixture.newDestination(), NoAck())
+			synctest.Wait()
+			start(t, fixture, destination, sync.OnceFunc(func() { close(claimed) }))
+		})
+	})
+	t.Run("memory", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fixture := newSequenceAdmissionFixture(t, kib(256), func(send *SendBufferSettings) {
+				// the budget's bytes bind, not the client's share
+				send.SequenceMemoryMaxFraction = 1
+			})
+			backlog := NewTransferMemoryBudgetWithParent(kib(256), fixture.node)
+			if !backlog.TryReserve(kib(64)) {
+				t.Fatal("the synthetic receive backlog did not fit the node")
+			}
+			fixture.requireSend(fixture.newDestination())
+			synctest.Wait()
+			start(t, fixture, NewId(), func() { backlog.Release(kib(64)) })
+		})
 	})
 }
 
