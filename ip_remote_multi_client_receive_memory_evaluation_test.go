@@ -382,7 +382,7 @@ func TestEvaluationSessionErrorIsJudgedAsTheDeadline(t *testing.T) {
 		now := time.Now()
 		startedAt := now.Add(-window.settings.PingTimeout)
 		routeManager := NewRouteManager(t.Context(), "receive-memory-test")
-		routeManager.carrierUpSinceNanos.Store(now.Add(-c.carrierUp).UnixNano())
+		routeManager.carrierUpSinceTime.Store(now.Add(-c.carrierUp))
 		args := &multiClientChannelArgs{
 			MultiClientGeneratorClientArgs: MultiClientGeneratorClientArgs{ClientId: NewId()},
 			Destination:                    RequireMultiHopId(NewId()),
