@@ -180,13 +180,17 @@ func (self *SendBuffer) sequenceBudget() *TransferMemoryBudget {
 // device's key pins and nat flows. That part stays whatever the sequences do,
 // so a share of the limit itself would leave the messages little or nothing
 // under a low limit. Not positive when the envelopes fit, or without a budget.
-// Lock-free: a concurrent reservation may be missed by one message or envelope.
+// The root's admissionLock makes the readings one moment's: read one by one, a
+// message released between two of them would count as a standing owner, and
+// close one lane too many.
 func (self *SendBuffer) sequenceExcessByteCount(additional ByteCount) ByteCount {
 	budget := self.sequenceBudget()
 	if budget == nil {
 		return 0
 	}
 	root := budget.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
 	envelopes := root.sendSequences.byteCount.Load()
 	standing := root.UsedByteCount() - envelopes
 	receive := self.client.settings.ReceiveBufferSettings
