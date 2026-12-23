@@ -54,6 +54,10 @@ type cellularFront struct {
 	stateLock sync.Mutex
 	// when each tcp dial began
 	dialStarts []time.Time
+	// per tcp dial, by its order: when it connected, and when it ended, as it
+	// failed or the device closed it; zero for not yet
+	dialConnects []time.Time
+	dialEnds     []time.Time
 	// per tcp dial, by its order: the bytes the front wrote on it, how many
 	// of them the device read, and how many the front had written once its
 	// refusal was written, zero for none
@@ -165,6 +169,8 @@ func (self *cellularFront) dialTcp(ctx context.Context, _ string, _ string) (net
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.dialStarts = append(self.dialStarts, time.Now())
+		self.dialConnects = append(self.dialConnects, time.Time{})
+		self.dialEnds = append(self.dialEnds, time.Time{})
 		self.writtenByteCounts = append(self.writtenByteCounts, 0)
 		self.readByteCounts = append(self.readByteCounts, 0)
 		self.refusalByteCounts = append(self.refusalByteCounts, 0)
@@ -179,14 +185,36 @@ func (self *cellularFront) dialTcp(ctx context.Context, _ string, _ string) (net
 		})
 	})
 	if err != nil {
+		self.noteDialEnd(index)
 		return nil, err
 	}
+	self.noteDialConnect(index)
 	return &cellularCountedConn{
 		Conn: conn,
 		read: func(byteCount int) {
 			self.noteRead(index, byteCount)
 		},
+		closed: func() {
+			self.noteDialEnd(index)
+		},
 	}, nil
+}
+
+// Notes that the tcp dial of the index connected.
+func (self *cellularFront) noteDialConnect(index int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.dialConnects[index] = time.Now()
+}
+
+// Notes the first end of the tcp dial of the index: it failed, or the device
+// closed its connection.
+func (self *cellularFront) noteDialEnd(index int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.dialEnds[index].IsZero() {
+		self.dialEnds[index] = time.Now()
+	}
 }
 
 // When each tcp dial so far began.
@@ -194,6 +222,43 @@ func (self *cellularFront) dials() []time.Time {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return append([]time.Time{}, self.dialStarts...)
+}
+
+// The tcp dials that began before the instant against the pacing of an h1
+// dial's attempts (net_http_dial_spare.go), one line for each that broke it.
+// Each attempt is one tcp dial here: the front has one address, and the
+// transport's h1+, whose fallback dials again, is off. An attempt starts only
+// when each other that dials on has stalled, for at least the least wait since
+// its tcp began, or since it connected, and when at most one of them has a
+// connection. What happens at one instant counts in the order that keeps the
+// rule: a dial that ended has ended, and one that connected has not yet.
+func (self *cellularFront) h1DialPacingErrors(until time.Time, spareMinTimeout time.Duration) []string {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	pacingErrors := []string{}
+	for index, startTime := range self.dialStarts {
+		if !startTime.Before(until) {
+			break
+		}
+		connectedCount := 0
+		for other := range index {
+			if endTime := self.dialEnds[other]; !endTime.IsZero() && !startTime.Before(endTime) {
+				continue
+			}
+			progressTime := self.dialStarts[other]
+			if connectTime := self.dialConnects[other]; !connectTime.IsZero() && connectTime.Before(startTime) {
+				progressTime = connectTime
+				connectedCount += 1
+			}
+			if stall := startTime.Sub(progressTime); stall < spareMinTimeout {
+				pacingErrors = append(pacingErrors, fmt.Sprintf("tcp dial %d began beside dial %d, %s after that one's last progress, want at least %s", index+1, other+1, stall, spareMinTimeout))
+			}
+		}
+		if 1 < connectedCount {
+			pacingErrors = append(pacingErrors, fmt.Sprintf("tcp dial %d began beside %d connections, want at most 1", index+1, connectedCount))
+		}
+	}
+	return pacingErrors
 }
 
 // Notes bytes the front wrote on the tcp dial of the index.
@@ -276,11 +341,21 @@ func (self *cellularFront) serve(index int, rawConn net.Conn) {
 }
 
 // One end of a device's tcp connection to the front, which reports the bytes
-// written on it and read from it, each to its function, nil for none.
+// written on it and read from it, and each close, each to its function, nil
+// for none.
 type cellularCountedConn struct {
 	net.Conn
 	written func(byteCount int)
 	read    func(byteCount int)
+	closed  func()
+}
+
+func (self *cellularCountedConn) Close() error {
+	err := self.Conn.Close()
+	if self.closed != nil {
+		self.closed()
+	}
+	return err
 }
 
 func (self *cellularCountedConn) Write(b []byte) (int, error) {
@@ -820,9 +895,12 @@ func TestCellularH1ConnectsOverATwoSecondRoundTrip(t *testing.T) {
 // once for each dial: on each link four tcp dials and up to four upgrades,
 // against the platform's admission limit of a carrier NAT's shared address,
 // and four times the dial's bytes on the uplink. With udp blocked, so h1
-// carries the device, the median seed now connects on one tcp dial, and no
-// seed's dial reads more than two upgrades, the attempt's and its spare's,
-// before it connects, within the link's limit.
+// carries the device, the median seed now connects on one tcp dial, within the
+// link's limit, and no attempt of any seed's dial starts beside one that has
+// not stalled, nor beside two with a connection. How many attempts a dial
+// makes in all has no such bound: each that ends is replaced, and one whose
+// tcp stalls gives its place to the next and may still connect, so a seed that
+// loses several handshakes sends the front more than two upgrades.
 func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	resetBackendDegraded()
@@ -847,14 +925,8 @@ func TestCellularH1DialMakesOneAttemptAndAtMostASpare(t *testing.T) {
 							tcpDialCount += 1
 						}
 					}
-					upgradeCount := 0
-					for _, upgrade := range front.upgradeRequests() {
-						if upgrade.arrivedAt.Before(connectTime) {
-							upgradeCount += 1
-						}
-					}
-					if 2 < upgradeCount {
-						t.Errorf("%s, seed %d: the dial that connected at %s read %d upgrades, want at most 2", profile.name, seed, connectedAt, upgradeCount)
+					for _, pacingError := range front.h1DialPacingErrors(connectTime, transport.transport.settings.H1DialSpareMinTimeout) {
+						t.Errorf("%s, seed %d: the dial that connected at %s: %s", profile.name, seed, connectedAt, pacingError)
 					}
 					// a count, as the median's measure
 					tcpDialCounts = append(tcpDialCounts, time.Duration(tcpDialCount))
