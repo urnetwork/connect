@@ -1334,7 +1334,8 @@ func testUpgradeMuxDnsCoalesce(t *testing.T, ipVersion int) {
 	}
 }
 
-// TestUpgradeMuxDnsInflightCap: at MaxInflightQueries, a claimed query for a NEW question is
+// TestUpgradeMuxDnsInflightCap: at MaxInflightQueries with no question let wait
+// (MaxWaitingQueries), a claimed query for a NEW question is
 // dropped unanswered (bounding burst memory); the slot frees once the in-flight pipeline
 // finishes, and the client's retry then resolves normally.
 func TestUpgradeMuxDnsInflightCap(t *testing.T) {
@@ -1356,6 +1357,7 @@ func testUpgradeMuxDnsInflightCap(t *testing.T, ipVersion int) {
 	settings.Dns.Fallback = nil
 	settings.Dns.ResolveTimeout = 10 * time.Second
 	settings.Dns.MaxInflightQueries = 1
+	settings.Dns.MaxWaitingQueries = -1
 	mux, err := NewUpgradeMux(ctx, TransferPath{}, protocol.ProvideMode_Network, 0, rec.receive, settings, nil)
 	if err != nil {
 		t.Fatal(err)

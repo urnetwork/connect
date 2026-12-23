@@ -1,0 +1,255 @@
+package connect
+
+import (
+	"fmt"
+	"net/http"
+	"net/netip"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// A page's questions: A, AAAA and HTTPS for each of its names, asked at once as a
+// browser does, and never again.
+type dnsPageQuestion struct {
+	name  string
+	qType dnsmessage.Type
+	id    uint16
+}
+
+func dnsPageQuestions(servers *dnsFailoverServers, nameCount int) []dnsPageQuestion {
+	questions := []dnsPageQuestion{}
+	for nameIndex := range nameCount {
+		name := fmt.Sprintf("page-%03d.example", nameIndex)
+		servers.answer(name, dnsFailoverAnswer{
+			addrs: []netip.Addr{
+				netip.AddrFrom4([4]byte{203, 0, 113, byte(nameIndex)}),
+				netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: byte(nameIndex)}),
+			},
+			httpsHint: netip.AddrFrom4([4]byte{203, 0, 113, byte(nameIndex)}),
+			ttl:       300,
+		})
+		for _, qType := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsTypeHttps} {
+			questions = append(questions, dnsPageQuestion{name: name, qType: qType, id: uint16(1 + len(questions))})
+		}
+	}
+	return questions
+}
+
+func dnsQuestionCounts(mux *UpgradeMux) (inflightCount int, waitingCount int, chargeByteCount ByteCount) {
+	mux.inflightLock.Lock()
+	defer mux.inflightLock.Unlock()
+	return len(mux.inflight), len(mux.waitingQuestions), mux.inflightChargeByteCount
+}
+
+// Root cause: a question past MaxInflightQueries was dropped unanswered, and its name
+// waited for the client's retry, a second and more, on a tunnel that answered every
+// request in 200 ms. The low tier has 32 pipelines and a page of 40 names asks 120
+// questions at once, so a phone's page waited for its names through several retries.
+// Pinned, on the packet tunnel's budget and on connect's defaults: every question is
+// answered from its first query, within the time the request slots need for them, and
+// no more pipelines than MaxInflightQueries ever run.
+func TestDnsPageQuestionsPastThePipelinesAreAnsweredWithoutARetry(t *testing.T) {
+	const nameCount = 40
+	const roundTripTime = 200 * time.Millisecond
+	page := func(t *testing.T) {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, nil)
+			defer harness.close()
+			harness.warm(9000)
+			harness.cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				select {
+				case <-time.After(roundTripTime):
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+				return servers.roundTrip(request)
+			})
+			mux := harness.mux
+			dns := mux.settings.Load().Dns
+			questions := dnsPageQuestions(servers, nameCount)
+			if len(questions) <= dns.MaxInflightQueries {
+				t.Fatalf("%d questions fit in %d pipelines", len(questions), dns.MaxInflightQueries)
+			}
+
+			startTime := time.Now()
+			for _, question := range questions {
+				harness.send(question.name, question.qType, question.id)
+			}
+			// one request a slot and round trip, the hedges' slots left out
+			slotCount := cap(harness.cache.remoteClient.primarySem)
+			bound := roundTripTime * time.Duration((len(questions)+slotCount-1)/slotCount)
+			for time.Since(startTime) < bound {
+				time.Sleep(roundTripTime / 2)
+				synctest.Wait()
+				if inflightCount, _, _ := dnsQuestionCounts(mux); dns.MaxInflightQueries < inflightCount {
+					t.Fatalf("%d pipelines, want at most %d", inflightCount, dns.MaxInflightQueries)
+				}
+			}
+			unansweredCount := 0
+			for _, question := range questions {
+				reply, ok := harness.reply(question.id)
+				if !ok {
+					unansweredCount += 1
+					continue
+				}
+				if parsed := dnsFailoverParse(t, reply.payload); parsed.rcode != dnsmessage.RCodeSuccess || parsed.count != 1 {
+					t.Errorf("%s %v answered %v with %d records", question.name, question.qType, parsed.rcode, parsed.count)
+				}
+			}
+			if 0 < unansweredCount {
+				t.Errorf("%d of a page's %d questions had no answer after %v without a retry (%d pipelines)",
+					unansweredCount, len(questions), bound, dns.MaxInflightQueries)
+			}
+			if inflightCount, waitingCount, chargeByteCount := dnsQuestionCounts(mux); inflightCount != 0 || waitingCount != 0 || chargeByteCount != 0 {
+				t.Errorf("%d pipelines, %d waiting questions and %d bytes counted after the page", inflightCount, waitingCount, chargeByteCount)
+			}
+		})
+	}
+	t.Run("packet_tunnel", func(t *testing.T) {
+		withMemoryBoundIosProcessMemoryBudget(t, func() { page(t) })
+	})
+	t.Run("default", page)
+}
+
+// The questions that wait are bounded and counted: each holds a responder's charge for
+// every query that asked it and no pipeline, a retransmit attaches nothing, a question
+// past MaxWaitingQueries is dropped, and once the path answers every question that
+// waited is answered, the oldest first, and nothing stays counted.
+func TestDnsWaitingQuestionsAreBoundedAndCounted(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		const maxInflight = 2
+		const maxWaiting = 4
+		target := NewMemoryTarget(1024 * 1024)
+		servers := newDnsFailoverServers(t)
+		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+		servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
+			settings.Dns.MemoryTarget = target
+			settings.Dns.MaxInflightQueries = maxInflight
+			settings.Dns.MaxWaitingQueries = maxWaiting
+		})
+		defer harness.close()
+		mux := harness.mux
+		servers.stall(dnsFailoverHealthyExit)
+		questions := dnsPageQuestions(servers, 3)
+		if len(questions) != maxInflight+maxWaiting+3 {
+			t.Fatalf("%d questions", len(questions))
+		}
+		for range 2 {
+			// the second round is every client's retransmit
+			for _, question := range questions {
+				harness.send(question.name, question.qType, question.id)
+			}
+		}
+		// a second client asks the newest question that waits
+		joined := questions[maxInflight+maxWaiting-1]
+		joinedId := uint16(500)
+		harness.send(joined.name, joined.qType, joinedId)
+		synctest.Wait()
+		inflightCount, waitingCount, chargeByteCount := dnsQuestionCounts(mux)
+		if inflightCount != maxInflight || waitingCount != maxWaiting {
+			t.Fatalf("%d pipelines and %d waiting questions, want %d and %d", inflightCount, waitingCount, maxInflight, maxWaiting)
+		}
+		if want := maxInflight*dnsFlightReserveByteCount + (maxWaiting+1)*dnsResponderReserveByteCount; chargeByteCount != want {
+			t.Errorf("%d bytes counted, want %d", chargeByteCount, want)
+		}
+
+		servers.restore(dnsFailoverHealthyExit)
+		synctest.Wait()
+		for i, question := range questions {
+			if _, ok := harness.reply(question.id); ok != (i < maxInflight+maxWaiting) {
+				t.Errorf("question %d of %d answered %t", i, maxInflight+maxWaiting, ok)
+			}
+		}
+		if _, ok := harness.reply(joinedId); !ok {
+			t.Error("a second query of a question that waited was not answered")
+		}
+		inflightCount, waitingCount, chargeByteCount = dnsQuestionCounts(mux)
+		if inflightCount != 0 || waitingCount != 0 || chargeByteCount != 0 {
+			t.Errorf("%d pipelines, %d waiting questions and %d bytes counted after every answer", inflightCount, waitingCount, chargeByteCount)
+		}
+	})
+}
+
+// A question that has waited ResolveTimeout ends unanswered, as its pipeline would
+// have, and takes no pipeline from the ones asked since: on a path that stays dead,
+// the questions a client asks now start as soon as the first pipelines end.
+func TestDnsWaitingQuestionEndsWithItsClientsPatience(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		const maxInflight = 2
+		servers := newDnsFailoverServers(t)
+		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+		servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
+			settings.Dns.MaxInflightQueries = maxInflight
+		})
+		defer harness.close()
+		mux := harness.mux
+		resolveTimeout := mux.settings.Load().Dns.ResolveTimeout
+		servers.stall(dnsFailoverHealthyExit)
+		questions := dnsPageQuestions(servers, 4)
+		old := questions[:9]
+		recent := questions[9:]
+		for _, question := range old {
+			harness.send(question.name, question.qType, question.id)
+		}
+		time.Sleep(resolveTimeout / 2)
+		for _, question := range recent {
+			harness.send(question.name, question.qType, question.id)
+		}
+		time.Sleep(resolveTimeout/2 + time.Millisecond)
+		synctest.Wait()
+		inflightCount, waitingCount, _ := dnsQuestionCounts(mux)
+		if inflightCount != maxInflight || waitingCount != len(recent)-maxInflight {
+			t.Fatalf("%d pipelines and %d waiting questions, want %d and %d: only the recent ones", inflightCount, waitingCount, maxInflight, len(recent)-maxInflight)
+		}
+		servers.restore(dnsFailoverHealthyExit)
+		synctest.Wait()
+		for _, question := range recent {
+			if _, ok := harness.reply(question.id); !ok {
+				t.Errorf("recent question %d was not answered", question.id)
+			}
+		}
+		for _, question := range old {
+			if _, ok := harness.reply(question.id); ok {
+				t.Errorf("question %d was answered after its clients' patience", question.id)
+			}
+		}
+	})
+}
+
+// A mux that closes ends the questions that wait with it: none starts a pipeline, and
+// nothing stays counted in the dns memory target.
+func TestDnsWaitingQuestionsEndWithTheMux(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		target := NewMemoryTarget(1024 * 1024)
+		servers := newDnsFailoverServers(t)
+		servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+		servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
+			settings.Dns.MemoryTarget = target
+			settings.Dns.MaxInflightQueries = 2
+		})
+		servers.stall(dnsFailoverHealthyExit)
+		questions := dnsPageQuestions(servers, 4)
+		for _, question := range questions {
+			harness.send(question.name, question.qType, question.id)
+		}
+		synctest.Wait()
+		requestCount := len(servers.recorded())
+		harness.close()
+		inflightCount, waitingCount, chargeByteCount := dnsQuestionCounts(harness.mux)
+		if inflightCount != 0 || waitingCount != 0 || chargeByteCount != 0 {
+			t.Errorf("%d pipelines, %d waiting questions and %d bytes counted after close", inflightCount, waitingCount, chargeByteCount)
+		}
+		if startedCount := len(servers.recorded()) - requestCount; startedCount != 0 {
+			t.Errorf("%d requests started by a closed mux", startedCount)
+		}
+	})
+}
