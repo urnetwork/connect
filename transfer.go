@@ -5240,6 +5240,7 @@ func (self *Client) run() {
 			// copied decode. Unknown carriers acquire only observed capacity.
 			if !self.prepareReceiveDecodeMemory(transferFrameBytes, receiveWireLimit) {
 				self.receiveDecodePressureDropCount.Add(1)
+				self.noteReceiveDecodeRefused(path.SourceId, transferFrameBytes)
 				MessagePoolReturn(transferFrameBytes)
 				continue
 			}

@@ -1655,9 +1655,10 @@ type MultiClientSettings struct {
 	// device's link neither silent nor rebased, before an unanswered
 	// evaluation ping counts against the provider (candidateLinkLate). A carrier that came up late, on a phone whose
 	// carrier budget was full or a slow link, sent the provider too little to
-	// be answered in time; the failure is local and cools nothing off.
-	// Non-positive judges every candidate whose carrier registered at all;
-	// above 1 is 1.
+	// be answered in time; the failure is local and cools nothing off. The
+	// same share must have passed since the device last dropped an answer of
+	// the provider for want of memory. Non-positive judges every candidate
+	// whose carrier registered at all; above 1 is 1.
 	EvaluationMinCarrierShare float64
 	// EvaluationFailureLogInterval is the per-line-shape emission floor for a
 	// window's unconditional evaluation-failure lines: client create, ping,
@@ -18982,7 +18983,7 @@ requestCandidates:
 								}
 								pingCancel()
 							} else {
-								providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, err)
+								providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, pingStartedAt, err)
 								fail(providerFailure, initialPingError)
 							}
 						},
@@ -19000,7 +19001,7 @@ requestCandidates:
 						return
 					}
 					if err != nil {
-						providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, err)
+						providerFailure := self.recordEvaluationPingFailure(evaluationCtx, args, client, pingStartedAt, err)
 						fail(providerFailure, initialPingError)
 					} else if !success {
 						fail(!args.providerEvaluation.localContractUnavailable() &&
@@ -19137,13 +19138,18 @@ func isEvaluationContextCancellation(evaluationCtx context.Context, err error) b
 
 // recordEvaluationPingFailure keeps the provider-failure reason free of
 // cancellations caused by rebuildWindow replacing the evaluation epoch, and of
-// local waits: a contract still being acquired, or a carrier that never
-// registered (candidateCarrierNeverRegistered). The caller still performs
-// ordinary candidate cleanup on both branches.
+// local waits: a contract still being acquired, a carrier that never
+// registered (candidateCarrierNeverRegistered), or a required session that did
+// not come up while the device itself was the reason
+// (candidateDeadlineLocalReason): that wait ends with the ping's time, so its
+// error is the deadline, not an answer. startedAt is when the evaluation
+// began. The caller still performs ordinary candidate cleanup on both
+// branches.
 func (self *multiClientWindow) recordEvaluationPingFailure(
 	evaluationCtx context.Context,
 	args *multiClientChannelArgs,
 	client *multiClientChannel,
+	startedAt time.Time,
 	err error,
 ) bool {
 	if isEvaluationContextCancellation(evaluationCtx, err) {
@@ -19156,6 +19162,12 @@ func (self *multiClientWindow) recordEvaluationPingFailure(
 	if evaluationCtx.Err() == nil && self.candidateCarrierNeverRegistered(client) {
 		self.recordLocalCarrierFailure(args, "carrier never registered")
 		return false
+	}
+	if evaluationCtx.Err() == nil && errors.Is(err, ErrEncryptionRequiredNotEstablished) {
+		if reason := self.candidateDeadlineLocalReason(client, startedAt, time.Now()); reason != "" {
+			self.recordLocalCarrierFailure(args, reason)
+			return false
+		}
 	}
 	// unconditional (V0), was V(1): a ping-ack error is an
 	// evaluation-failure transition, and those were invisible in the field.

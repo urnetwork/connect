@@ -32,9 +32,10 @@ package connect
 //     change.
 //
 // Never noted: a candidate the pass or the window canceled, a local contract
-// failure, a platform setup failure, a transport loss, a close or a user
-// action, the user's Fixed IP exit, and fixed destination sets, which their
-// own retry backoff governs (FixedDestinationRetryMin).
+// failure, an evaluation that the device's own link or memory cut short
+// (candidateLinkLate), a platform setup failure, a transport loss, a close or
+// a user action, the user's Fixed IP exit, and fixed destination sets, which
+// their own retry backoff governs (FixedDestinationRetryMin).
 //
 // Every note leaves the provider out of every discovery request. The
 // evaluation is a control-plane ping to the provider and its construction a

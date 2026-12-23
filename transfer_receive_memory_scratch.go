@@ -53,6 +53,19 @@ func (self *Client) prepareReceiveDecodeMemory(carrier []byte, wireMaximum int) 
 	return true
 }
 
+// Notes a frame of sourceId that was dropped for want of this client's decode
+// slot, for the evaluation of a window candidate (candidateLinkLate). A client
+// without its slot has opened nothing, so nothing its provider sent is in the
+// memory that is full. Two refusals say nothing of the kind and are not noted:
+// a frame the paid slot is too small for, and one larger than the slot a
+// client starts with. Their size is the sender's.
+func (self *Client) noteReceiveDecodeRefused(sourceId Id, carrier []byte) {
+	if self.receiveDecodeReservedByteCount.Load() == 0 &&
+		MessagePoolRootByteCount(carrier) <= receiveMemoryScanCopyRoot(int(self.settings.MinimumMessageLenLimit())) {
+		self.settings.SendBufferSettings.providerEvaluation.noteReceiveRefused(sourceId)
+	}
+}
+
 // Runs only after the synchronous pump has returned every local decrypt root.
 // Queued/held owners keep their separate exact physical claims until return.
 func (self *Client) releaseReceiveDecodeMemory() {
