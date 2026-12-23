@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -267,6 +269,60 @@ func TestExtenderAllowedHostTextNamesTheWhitelistEntry(t *testing.T) {
 	} {
 		if text := extenderAllowedHostText(c.err.Error(), allowedHosts); text != c.expect {
 			t.Errorf("%s: %q, expected %q", c.name, text, c.expect)
+		}
+	}
+}
+
+// A dial that ran out of time is logged, and one that ended because its client
+// left is not, by any stage. Root cause of the second: it is a failed dial like
+// any other to the server, and a line shows one error of its minute, so a client
+// that left could hide why the dials of the others failed.
+func TestExtenderEventLogLeavesOutADialItsClientLeft(t *testing.T) {
+	timedOutCtx, timedOutCancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer timedOutCancel()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// the errors net gives, for an address and for a name, from a dial that
+	// reaches nothing
+	dialer := &net.Dialer{Resolver: &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}}
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		// how the line of each stage ends, empty for no line
+		expectSuffix string
+	}{
+		{"timed out", timedOutCtx, ": i/o timeout, 1 since the last line"},
+		{"client left", canceledCtx, ""},
+	} {
+		for _, address := range []string{"127.0.0.1:9", "api.space.example:443"} {
+			for _, stage := range []string{
+				extender.ExtenderErrorStageForwardDial, extender.ExtenderErrorStageDatagramForwardDial,
+				extender.ExtenderErrorStageNLayerHopDial, extender.ExtenderErrorStageNLayerProbeDial,
+			} {
+				t.Run(c.name+"/"+address+"/"+stage, func(t *testing.T) {
+					lines := []string{}
+					eventLog := newExtenderEventLog(time.Minute, func(line string) { lines = append(lines, line) })
+					defer eventLog.close()
+					settings := extender.DefaultExtenderSettings()
+					eventLog.configureServer(settings, nil, nil)
+					_, err := dialer.DialContext(c.ctx, "tcp4", address)
+					settings.ErrorHandler(stage, fmt.Errorf("the dial: %w", err))
+					if c.expectSuffix == "" {
+						if len(lines) != 0 {
+							t.Fatalf("logged %q, expected nothing", lines)
+						}
+					} else if len(lines) != 1 || !strings.HasPrefix(lines[0], "extender "+stage+": the dial: dial tcp4") ||
+						!strings.HasSuffix(lines[0], c.expectSuffix) {
+						t.Fatalf("logged %q, expected one line that ends %q", lines, c.expectSuffix)
+					}
+				})
+			}
 		}
 	}
 }
