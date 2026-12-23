@@ -4169,6 +4169,10 @@ paths:
         threshold must respect the limits returned by the network read.
         Send only `on: false` to turn billing off immediately. Unpaid
         usage remains due. Duplicate keys and query parameters are refused.
+
+        A caller who may not change billing is refused 403 with a
+        `ComputeApiRefusal`. So is a network without a sign-in method, with
+        `guest_sign_in_required`: add one before turning billing on.
       operationId: computeSetPaygo
       security:
         - BearerAuth: []
@@ -4222,14 +4226,7 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: |
-            A client JWT, or a caller who may not change billing.
-            `guest_sign_in_required`: the network has no sign-in method. Add
-            one before turning billing on.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ComputeApiRefusal"
+          $ref: "#/components/responses/ClientJwtRefused"
         "409":
           description: The unpaid invoice must be resolved before setup (`invoice_unpaid`).
           content:
