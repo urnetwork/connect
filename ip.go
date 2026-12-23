@@ -559,6 +559,8 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		// wedged flow, so patience is cheap.
 		WriteTimeout:       60 * time.Second,
 		AckCompressTimeout: 50 * time.Millisecond,
+		// half the second that systems leave between keepalives at least
+		KeepAliveAnswerInterval: 500 * time.Millisecond,
 		// THROUGHPUTFIX §45.2. The candidate, not a measured optimum.
 		SteadyAckEverySegments: 16,
 		IdleTimeout:            300 * time.Second,
@@ -4827,6 +4829,12 @@ type TcpBufferSettings struct {
 	// an ack is sent sooner when the unacked byte count reaches half the window.
 	// zero sends a pure ack on every send seq advance.
 	AckCompressTimeout time.Duration
+	// How long an answered keepalive, and a source's segment of a single
+	// sequence number (one byte or a bare FIN), keep the next keepalive from
+	// an answer. The acknowledgements that such a segment overtook look like
+	// keepalives and arrive within this time; a keepalive follows a longer
+	// quiet. Non-positive answers every one.
+	KeepAliveAnswerInterval time.Duration
 	// The steady-state acknowledgement cadence (THROUGHPUTFIX §45.2): one
 	// acknowledgement every this many in-order segments that carry payload,
 	// whatever the window is doing. Zero disables it.
@@ -6036,6 +6044,10 @@ type TcpSequence struct {
 	receiveAckCondOnce sync.Once
 	receiveAckCond     *sync.Cond
 	established        bool // guarded by ConnectionState.mutex
+	// When the quiet that a keepalive must follow began (monotonicNanos):
+	// the last answered keepalive, or the source's last segment of a single
+	// sequence number. Zero before either. Guarded by ConnectionState.mutex.
+	keepAliveQuietNanos int64
 
 	idleCondition *IdleCondition
 	transferState transferState
@@ -6289,7 +6301,8 @@ func (self *TcpSequence) receiveAckCondition() *sync.Cond {
 //
 // A keepalive is answered: RFC 9293 3.10.7.4 acknowledges a segment outside
 // the window, and the source gives up a connection whose keepalives go
-// unanswered.
+// unanswered. An acknowledgement that the source's last segment overtook is
+// not one (KeepAliveAnswerInterval).
 //
 // A true result transfers and returns ipPacket ownership. False leaves it with
 // the caller, which must use the ordinary sequence queue or reject it.
@@ -6347,11 +6360,18 @@ func (self *TcpSequence) applyEstablishedPureAckForAnswer(
 		// A keepalive repeats the last sequence number the source had
 		// acknowledged. No other empty segment is answered: a source that
 		// uploads sends acknowledgements a little behind its data all the
-		// time, and duplicates of ours would read to it as loss.
-		var err error
-		keepAliveAck, err = self.PureAck()
-		if err != nil {
-			self.log.Infof("[r]keepalive ack err = %s\n", err)
+		// time, and duplicates of ours would read to it as loss. Behind a
+		// segment of one sequence number they end here too, but at once and
+		// not after a quiet.
+		nowNanos := monotonicNanos()
+		if self.keepAliveQuietNanos == 0 ||
+			self.tcpBufferSettings.KeepAliveAnswerInterval <= time.Duration(nowNanos-self.keepAliveQuietNanos) {
+			self.keepAliveQuietNanos = nowNanos
+			var err error
+			keepAliveAck, err = self.PureAck()
+			if err != nil {
+				self.log.Infof("[r]keepalive ack err = %s\n", err)
+			}
 		}
 	}
 	self.mutex.Unlock()
@@ -7763,6 +7783,9 @@ func (self *TcpSequence) Run() {
 
 				outstandingBeforeByteCount := self.sendSeq - ackedSendSeq
 				self.sendSeq += advanceByteCount
+				if advanceByteCount == 1 {
+					self.keepAliveQuietNanos = monotonicNanos()
+				}
 				nextSeq = self.sendSeq
 				ackCond.Broadcast()
 				halfWindowReached := 0 < len(payload) &&
