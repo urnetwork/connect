@@ -36,7 +36,7 @@ import (
 // installs ErrorHandler, and reportError is the one way to it.
 
 // The stages that keep their whole error. An embedder that logs dial failures matches
-// on these; the other stage names are diagnostics that may change.
+// on these; the stage names with no constant are diagnostics that may change.
 //
 // The two forward stages dial the destination a client asked for, which the whitelist
 // confines to the operator's hosts (A5, A7), so the error names an operator host, under
@@ -55,6 +55,11 @@ const (
 	ExtenderErrorStageNLayerHopDial       = "nlayer hop dial"
 	ExtenderErrorStageNLayerProbeDial     = "nlayer probe dial"
 )
+
+// The stage of a query a limit of the dns forwarder refused (A6). Its error is one
+// constant for each limit. Such a query gets no answer and is counted nowhere, so this
+// is all that tells of it.
+const ExtenderErrorStageDnsLimit = "dns limit"
 
 // Every stage reportError leaves whole, which is a list to read before adding to.
 var extenderWholeErrorStages = []string{

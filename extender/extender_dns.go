@@ -121,7 +121,7 @@ func (self *extenderDnsForwarder) run() {
 func (self *extenderDnsForwarder) handleQuery(queryBytes []byte, addr net.Addr) {
 	source := connectionSourceAddress(remoteAddressString(addr))
 	if err := self.admit(source, time.Now()); err != nil {
-		self.server.reportError("dns query", err)
+		self.server.reportError(ExtenderErrorStageDnsLimit, err)
 		return
 	}
 	query := &extenderDnsQuery{
@@ -134,7 +134,7 @@ func (self *extenderDnsForwarder) handleQuery(queryBytes []byte, addr net.Addr) 
 	default:
 		// every worker is busy; a dropped query is what a loaded resolver does
 		self.release(source)
-		self.server.reportError("dns query", extenderFixedError("the dns forward workers are busy"))
+		self.server.reportError(ExtenderErrorStageDnsLimit, extenderFixedError("the dns forward workers are busy"))
 	}
 }
 
