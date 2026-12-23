@@ -96,7 +96,7 @@ func TestApiMemoryFollowsTheStrategysLedger(t *testing.T) {
 		start func(t *testing.T, strategy *ClientStrategy) (heldByteCount ByteCount, end func())
 	}{
 		{name: "request with a copy", start: func(t *testing.T, strategy *ClientStrategy) (ByteCount, func()) {
-			ctx, endRequest, err := strategy.beginApiRequest(t.Context())
+			ctx, endRequest, err := strategy.beginApiRequest(t.Context(), smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,7 +121,7 @@ func TestApiMemoryFollowsTheStrategysLedger(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, endRequest, err := strategy.beginApiRequest(ctx)
+			_, endRequest, err := strategy.beginApiRequest(ctx, smallAnswerTestTarget, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -274,10 +274,10 @@ func TestApiAnswerGrantedAsItsOwnerLeavesReservesInTheNextLedger(t *testing.T) {
 	}
 }
 
-// What large work gives back comes off what the next ledger had no room for
-// first, whoever's it was, so what is held past the share's admission goes as
-// soon as anything ends. As that ledger's owner leaves too, the share after it
-// has no more room than it had.
+// The next share reserves what it has room for of what large work holds, and
+// counts the rest, so the next owner's work has no fresh room beside it. What
+// large work gives back comes off the counted rest first, so what is held past
+// the share's admission goes as soon as anything ends.
 func TestApiMemoryCarriedPastTheNextShareGoesFirst(t *testing.T) {
 	const kib = 1024
 	strategy, _ := newApiMemoryTestStrategy(t, func(request *http.Request) {})
@@ -295,27 +295,29 @@ func TestApiMemoryCarriedPastTheNextShareGoesFirst(t *testing.T) {
 			t.Errorf("%s: the share admits %d and counts %d, want %d and %d", what, used, counted, wantUsed, wantCounted)
 		}
 	}
-	check("carried over", 0, 300*kib)
-	if !ledger.tryReserve(100 * kib) {
-		t.Error("what was carried over takes the room of the next owner's work")
+	check("carried over", 256*kib, 44*kib)
+	if ledger.tryReserve(1) {
+		t.Error("the next owner's work has fresh room beside what was carried over")
 	}
-	check("beside the next owner's read", 100*kib, 300*kib)
 	strategy.ReleaseResponseBodyBudget(second)
-	check("after the next owner left", 100*kib, 300*kib)
-	if ledger.tryReserve(200 * kib) {
-		t.Error("the share after an owner that left has more room than its share had")
-	}
+	check("after the next owner left", 256*kib, 44*kib)
 	third := NewTransferMemoryBudget(512 * kib)
 	strategy.SetResponseBodyBudget(third)
-	check("with an owner of the same size", 100*kib, 300*kib)
+	check("with an owner of the same size", 256*kib, 44*kib)
 	if held := second.HeldByteCount(); held != 0 {
 		t.Errorf("the ledger whose owner left holds %d", held)
 	}
-	ledger.release(200 * kib)
-	check("after one of the reads carried over", 100*kib, 100*kib)
 	ledger.release(100 * kib)
-	check("after the next owner's read", 100*kib, 0)
-	ledger.release(100 * kib)
+	check("after one of the reads", 200*kib, 0)
+	if !ledger.tryReserve(56 * kib) {
+		t.Error("the next owner's work has no room once none is carried")
+	}
+	check("beside the next owner's read", 256*kib, 0)
+	// a share of 512 KiB
+	fourth := NewTransferMemoryBudget(1024 * kib)
+	strategy.SetResponseBodyBudget(fourth)
+	check("with an owner of twice the size", 256*kib, 0)
+	ledger.release(256 * kib)
 	check("after them all", 0, 0)
 }
 
@@ -335,7 +337,12 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 	stop := make(chan struct{})
 	var workCount atomic.Int64
 	var workers sync.WaitGroup
-	for range 40 {
+	for i := range 40 {
+		// half of them take places too, as many as the current share has
+		target := smallAnswerTestTarget
+		if i%2 == 0 {
+			target = nil
+		}
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -345,7 +352,7 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 					return
 				default:
 				}
-				requestCtx, end, err := strategy.beginApiRequest(ctx)
+				requestCtx, end, err := strategy.beginApiRequest(ctx, target, 0)
 				if err != nil {
 					t.Error(err)
 					return
@@ -404,6 +411,12 @@ func TestApiMemoryWhileTheOwnersComeAndGo(t *testing.T) {
 		if used := share.requestSlots.UsedByteCount(); used != 0 {
 			t.Errorf("after the work %d slots of owner %d are taken", used, i)
 		}
+	}
+	if used := ledger.answerPlaces.UsedByteCount(); used != 0 {
+		t.Errorf("after the work %d places are taken", used)
+	}
+	if used := len(ledger.overflowTurn); used != 0 {
+		t.Error("after the work the overflow turn is taken")
 	}
 	if ledger.countedByteCount != 0 || ledger.reservedByteCount != 0 || ledger.carriedByteCount != 0 {
 		t.Errorf("after the work the totals are %d counted, %d reserved and %d carried", ledger.countedByteCount, ledger.reservedByteCount, ledger.carriedByteCount)
