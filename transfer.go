@@ -8630,6 +8630,9 @@ type SendSequence struct {
 	// budget's line came, until its next item reservation takes them. Owned by
 	// Run (see its retained-memory wait).
 	resendMemoryGrant ByteCount
+	// This sequence's place among the large next messages that pass a root cut.
+	// Owned by Run.
+	nextMessageTurn nextMessageTurn
 	// The scratch and growth of a rewrite of one retained Pack, which each
 	// Pack's admission pays and moves here once its wire is built
 	// (sendRewriteReserve); made with the first, nil until then.
@@ -11595,6 +11598,9 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
+		if self.resendQueue.budget != nil {
+			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
+		}
 		if reserve := self.rewriteReserve.Load(); reserve != nil {
 			reserve.drain()
 		}
@@ -12502,14 +12508,20 @@ sendSequenceLoop:
 				need = minimumRetainedByteCount
 			}
 			memoryShort := 0 < need && budget.Available()+self.resendMemoryGrant < need
+			if self.nextMessageTurn.waiting && (!memoryShort || self.resendQueue.Len() != 0) ||
+				0 < self.nextMessageTurn.passedByteCount && self.resendQueue.Len() == 0 && self.resendMemoryGrant == 0 {
+				// it needs no turn, or its large message is acknowledged
+				budget.endNextMessage(&self.nextMessageTurn)
+			}
 			if memoryShort && self.resendQueue.Len() == 0 {
 				// Nothing of this sequence is in flight, so no acknowledgement
-				// will free its room. Its next message may pass a root cut.
+				// will free its room. Its next message may pass a root cut
+				// (transfer_send_next_message.go).
 				if 0 < self.resendMemoryGrant {
 					budget.Release(self.resendMemoryGrant)
 					self.resendMemoryGrant = 0
 				}
-				if budget.tryReserveNextMessage(need) {
+				if budget.tryReserveNextMessage(need, &self.nextMessageTurn) {
 					if memoryWaiter != nil {
 						// a grant that raced the abandon is released by it
 						memoryWaiter.abandon()

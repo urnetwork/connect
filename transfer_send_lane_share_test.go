@@ -26,6 +26,8 @@ const (
 type laneShareFixture struct {
 	t    *testing.T
 	root *TransferMemoryBudget
+	// what the phone's messages in flight retain
+	resend *TransferMemoryBudget
 	// the phone's side of an exit is its receiver
 	exits []*windowRoundFixture
 	// a source port of a flow that each data lane carries
@@ -34,6 +36,8 @@ type laneShareFixture struct {
 	// acknowledgement; every lane counts on a loop of its own
 	deliveredCount    atomic.Int64
 	acknowledgedCount atomic.Int64
+	// the full packets each exit received on each lane
+	uploadedCount [][laneShareLaneCount + 1]atomic.Int64
 }
 
 // Each exit answers a request with one full packet on the request's lane.
@@ -42,12 +46,14 @@ type laneShareFixture struct {
 func newLaneShareFixture(t *testing.T, exitCount int, rootByteCount ByteCount, standingByteCount ByteCount,
 	configure ...func(phone bool, settings *ClientSettings)) *laneShareFixture {
 	t.Helper()
-	self := &laneShareFixture{t: t, root: NewTransferMemoryBudget(rootByteCount), ports: map[uint32]int{}}
+	self := &laneShareFixture{t: t, root: NewTransferMemoryBudget(rootByteCount), ports: map[uint32]int{},
+		uploadedCount: make([][laneShareLaneCount + 1]atomic.Int64, exitCount)}
 	client := NewTransferMemoryBudgetWithParent(rootByteCount, self.root)
 	child := func(byteCount ByteCount) *TransferMemoryBudget {
 		return NewTransferMemoryBudgetWithParent(byteCount, client)
 	}
 	resend, rx, head, pack, standing := child(rootByteCount*3/7), child(rootByteCount), child(rootByteCount*2/7), child(rootByteCount*2/7), child(rootByteCount)
+	self.resend = resend
 	if !standing.TryReserve(standingByteCount) {
 		t.Fatal("the root refused the standing owners")
 	}
@@ -56,7 +62,7 @@ func newLaneShareFixture(t *testing.T, exitCount int, rootByteCount ByteCount, s
 	}
 	layout := consumerPaidPackByteLayout{label: "lane-share", leafBytes: rootByteCount, rootBytes: rootByteCount,
 		countLimit: 256, byteLimit: mib(1)}
-	for range exitCount {
+	for index := range exitCount {
 		exit, _, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil, func(phone bool, settings *ClientSettings) {
 			send := settings.SendBufferSettings
 			send.LogicalLaneOpenByteCount = 0
@@ -83,7 +89,12 @@ func newLaneShareFixture(t *testing.T, exitCount int, rootByteCount ByteCount, s
 		exit.sender.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
 			lane := peer.TransferKey.LogicalLane
 			for _, frame := range frames {
-				if frame.MessageType == protocol.MessageType_IpIpPacketToProvider {
+				if frame.MessageType != protocol.MessageType_IpIpPacketToProvider {
+					continue
+				}
+				if 1000 < len(frame.MessageBytes) {
+					self.uploadedCount[index][lane].Add(1)
+				} else {
 					go self.answer(exit, lane)
 				}
 			}
@@ -132,29 +143,55 @@ func (self *laneShareFixture) sendRequest(exit int, lane uint32, timeout time.Du
 		opts = append(opts, scheduleIpFlow(path))
 	}
 	packet := ipOosTcpPacketSequence(path, tcpFlagAck, 1, bytes.Repeat([]byte{0x59}, 120))
-	frame := &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketToProvider, Raw: true, MessageBytes: MessagePoolCopy(packet)}
-	phone := self.exits[exit].receiver
-	if !phone.SendMultiWithTimeout([]*protocol.Frame{frame}, self.exits[exit].sender.ClientId(), func(error) {}, timeout, opts...) {
-		MessagePoolReturn(frame.MessageBytes)
-		return false
+	return self.send(exit, [][]byte{packet}, func(error) {}, timeout, opts...)
+}
+
+// Sends count full packets of a lane's flow at once, and blocks until the
+// phone's client takes them.
+func (self *laneShareFixture) upload(exit int, lane uint32, count int, acknowledged func(error)) bool {
+	path := self.path(self.ports[lane])
+	packets := make([][]byte, count)
+	for i := range packets {
+		packets[i] = ipOosTcpPacketSequence(path, tcpFlagAck, uint32(1+1240*i), bytes.Repeat([]byte{0x5a}, 1240))
 	}
-	return true
+	return self.send(exit, packets, acknowledged, time.Minute, scheduleIpFlow(path))
+}
+
+func (self *laneShareFixture) send(exit int, packets [][]byte, acknowledged func(error), timeout time.Duration, opts ...any) bool {
+	frames := make([]*protocol.Frame, len(packets))
+	for i, packet := range packets {
+		frames[i] = &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketToProvider, Raw: true, MessageBytes: MessagePoolCopy(packet)}
+	}
+	phone := self.exits[exit].receiver
+	if phone.SendMultiWithTimeout(frames, self.exits[exit].sender.ClientId(), acknowledged, timeout, opts...) {
+		return true
+	}
+	for _, frame := range frames {
+		MessagePoolReturn(frame.MessageBytes)
+	}
+	return false
 }
 
 // Carries every frame both ways until neither side writes more. No time passes.
 func (self *laneShareFixture) carry() {
-	for moved := true; moved; {
-		moved = false
-		synctest.Wait()
-		for _, exit := range self.exits {
-			for _, way := range [][2]Route{{exit.receiverOut, exit.senderIn}, {exit.senderOut, exit.receiverIn}} {
-				for len(way[0]) != 0 {
-					way[1] <- <-way[0]
-					moved = true
-				}
+	for self.carryOnce() {
+	}
+}
+
+// Carries what each side has written by now, and reports whether that was
+// anything.
+func (self *laneShareFixture) carryOnce() (moved bool) {
+	synctest.Wait()
+	for _, exit := range self.exits {
+		for _, way := range [][2]Route{{exit.receiverOut, exit.senderIn}, {exit.senderOut, exit.receiverIn}} {
+			for len(way[0]) != 0 {
+				way[1] <- <-way[0]
+				moved = true
 			}
 		}
 	}
+	synctest.Wait()
+	return moved
 }
 
 // The open data lanes of one exit's phone client, and whether its lane zero is
@@ -200,10 +237,11 @@ func (self *laneShareFixture) requireDelivered(want int) {
 }
 
 // Three exits ask for nine sequences each on a root that has room for
-// twenty-four beside its standing owners. Bounded for each client alone, at
-// half the root, they filled it: the next request found no room for its bytes,
-// and its answer none on arrival. Together they now hold at most half of what
-// the standing owners leave, twelve, and the flows of the other lanes ride lane
+// twenty-four beside its standing owners, and nothing is acknowledged
+// meanwhile, so no lane goes idle. Bounded for each client alone, at half the
+// root, they filled it: the next request found no room for its bytes, and its
+// answer none on arrival. Together they now hold at most half of what the
+// standing owners leave, twelve, and the flows of the other lanes ride lane
 // zero at once.
 func TestDataLanesOfAllClientsLeaveRoomForMessages(t *testing.T) {
 	GetMessagePoolAggregateStats()
@@ -215,7 +253,10 @@ func TestDataLanesOfAllClientsLeaveRoomForMessages(t *testing.T) {
 			for exit := range self.exits {
 				self.request(exit, lane)
 				sent++
-				self.carry()
+				if lane == 0 {
+					// the contract of the exit
+					self.carry()
+				}
 				if count := self.openCount(); 12 < count {
 					t.Fatalf("%d sequences are open after %d requests, and half of the room is twelve", count, sent)
 				}
@@ -224,6 +265,7 @@ func TestDataLanesOfAllClientsLeaveRoomForMessages(t *testing.T) {
 		if count := self.openCount(); count != 12 {
 			t.Fatalf("%d sequences are open, want the twelve that fit", count)
 		}
+		self.carry()
 		self.requireDelivered(sent)
 	})
 }
@@ -385,6 +427,82 @@ func TestDataLanesSendTheirNextMessageAfterARootCut(t *testing.T) {
 		}
 		if used, want := self.root.UsedByteCount(), kib(400)+6*laneShareEnvelopeByteCount; used != want {
 			t.Fatalf("the root holds %d, want %d", used, want)
+		}
+	})
+}
+
+// Eighteen lanes have an upload to send, three messages of eight full packets
+// each, when the root is cut to what its standing owners keep for good. One
+// message of each lane at a time would hold as much as the cut took away. They
+// take turns: what they hold in flight stays within the allowance, no lane
+// sends its next message while another one waits for its first, and every lane
+// finishes without a timer.
+func TestLargeMessagesTakeTurnsUnderARootCut(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const laneCount, messageCount, packetCount = 6, 3, 8
+		self := newLaneShareFixture(t, 3, mib(8), mib(1), func(phone bool, settings *ClientSettings) {
+			settings.SendBufferSettings.ChunkSettings.SharedMaxFrames = packetCount
+			settings.SendBufferSettings.ChunkSettings.SharedMaxMessageByteCount = packetCount * DefaultMtu
+		})
+		self.openLanes(laneCount)
+		requestCount := int64(self.openCount())
+		// a request in flight keeps each lane open over the cut
+		for lane := uint32(1); lane <= laneCount; lane++ {
+			for exit := range self.exits {
+				self.request(exit, lane)
+				requestCount++
+			}
+		}
+		self.root.SetTotalByteCount(mib(1))
+		var uploads sync.WaitGroup
+		defer uploads.Wait()
+		var acknowledgedCount atomic.Int64
+		for lane := uint32(1); lane <= laneCount; lane++ {
+			for exit := range self.exits {
+				uploads.Add(1)
+				go func() {
+					defer uploads.Done()
+					for range messageCount {
+						if !self.upload(exit, lane, packetCount, func(err error) {
+							if err == nil {
+								acknowledgedCount.Add(1)
+							}
+						}) {
+							t.Errorf("exit %d refused an upload on lane %d", exit, lane)
+						}
+					}
+				}()
+			}
+		}
+		start, peak := time.Now(), ByteCount(0)
+		for self.carryOnce() {
+			if self.acknowledgedCount.Load() == requestCount {
+				peak = max(peak, self.resend.UsedByteCount())
+			}
+			least, most := int64(messageCount*packetCount), int64(0)
+			for exit := range self.exits {
+				for lane := 1; lane <= laneCount; lane++ {
+					count := self.uploadedCount[exit][lane].Load()
+					least, most = min(least, count), max(most, count)
+				}
+			}
+			if packetCount < most-least {
+				t.Fatalf("a lane has sent %d packets while another one has sent %d", most, least)
+			}
+		}
+		if waited := time.Since(start); waited != 0 {
+			t.Fatalf("the uploads took %v", waited)
+		}
+		if count, want := acknowledgedCount.Load(), int64(3*laneCount*messageCount); count != want {
+			t.Fatalf("%d of %d messages were acknowledged", count, want)
+		}
+		if peak <= nextMessageAllowanceByteCount/2 || nextMessageAllowanceByteCount < peak {
+			t.Fatalf("the uploads held up to %d in flight, want at most %d, and more than half of it", peak, nextMessageAllowanceByteCount)
+		}
+		if held := self.resend.UsedByteCount(); held != 0 {
+			t.Fatalf("%d are held after everything was acknowledged", held)
 		}
 	})
 }

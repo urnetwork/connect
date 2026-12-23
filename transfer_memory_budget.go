@@ -100,6 +100,11 @@ type TransferMemoryBudget struct {
 	// keeps it.
 	sendSequences sendSequenceEnvelopes
 
+	// The large next messages of send sequences that passed a cut, or wait for
+	// their turn (transfer_send_next_message.go). Only the admission root keeps
+	// it, under its admissionLock.
+	nextMessages nextMessageTurns
+
 	notify atomic.Pointer[transferMemoryBudgetNotify]
 	// Closed by a change of any total in the tree, and only by that. Only the
 	// admission root keeps it. Releases never close it, so an owner that
@@ -470,20 +475,6 @@ func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount,
 // root's lock.
 func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteCount) bool {
 	return self.tryReserveUnderWithLock(byteCount, 0, true)
-}
-
-// Reserves byteCount for the next message of a send sequence that has none in
-// flight, up to the root's nominal total, as for the exact next message of a
-// receive sequence (tryReserveHeadRecoveryWithLock). A root cut below what the
-// tree holds would otherwise keep it unsent until other owners give their bytes
-// back, and they may not: a data lane with a message to send is not idle, so its
-// envelope stays while the message waits. A sequence holds at most one message
-// this way, and its acknowledgement frees it.
-func (self *TransferMemoryBudget) tryReserveNextMessage(byteCount ByteCount) bool {
-	root := self.admissionRoot()
-	root.admissionLock.Lock()
-	defer root.admissionLock.Unlock()
-	return self.tryReserveHeadRecoveryWithLock(byteCount)
 }
 
 // The total a head recovery reservation may fill: for the admission root, the
