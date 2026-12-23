@@ -38,6 +38,13 @@ package connect
 // without a connection: h1 would connect that one, and once tcp works no other.
 // The leases leave it free from the second one on, before any has connected.
 //
+// h3 goes on carrying a transport while its lease has the turn that follows the
+// end of its connection (reconnecting). A network change ends every connection
+// at once, and h3 is back a moment later. Without this the budget had no
+// transport that h3 carries in between, and the h1 claims of other transports
+// took the room to take over: h3 connected its transports again, no lease could
+// be revoked, and none of them came to h1 on a network on which tcp works.
+//
 // An h1 claim that was never given back keeps its precedence over every lease.
 //
 // All of it is guarded by the root's mutex, and kept on the claim of the
@@ -53,10 +60,11 @@ func (self *platformTransportBudgetReservation) setTransportLease(lease *platfor
 	self.transportLease = lease
 }
 
-// Whether h3 connects the transport of this h1 claim.
+// Whether h3 connects the transport of this h1 claim, or did until its lease's
+// present turn.
 func (self *platformTransportBudgetReservation) isCarriedByH3Locked() bool {
 	lease := self.owner.transportLease
-	return lease != nil && lease.acquired && 0 < lease.connectedModeCount
+	return lease != nil && lease.acquired && (0 < lease.connectedModeCount || lease.reconnecting)
 }
 
 // Marks one of the lease's h3 modes connected, or no longer. Its next turn
@@ -73,6 +81,7 @@ func (self *platformTransportBudgetReservation) setModeConnected(connected bool)
 		self.connectedModeCount -= 1
 	}
 	self.startLeaseTurnLocked()
+	self.reconnecting = self.connectedModeCount == 0
 	// it changes which h1 claims have the room to take over
 	self.budget.notifyChangedLocked()
 }
@@ -80,6 +89,7 @@ func (self *platformTransportBudgetReservation) setModeConnected(connected bool)
 func (self *platformTransportBudgetReservation) startLeaseTurnLocked() {
 	self.leaseTurn += 1
 	self.turnOver = false
+	self.reconnecting = false
 }
 
 // The lease's turn, and whether it is running: the lease is acquired and no mode
@@ -99,6 +109,7 @@ func (self *platformTransportBudgetReservation) endLeaseTurn(turn uint64) {
 		return
 	}
 	self.turnOver = true
+	self.reconnecting = false
 	// an h1 claim that waits may revoke the lease now
 	budget.notifyChangedLocked()
 }

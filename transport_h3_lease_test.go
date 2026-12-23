@@ -314,6 +314,8 @@ func TestAnH3ThatLostItsPathLeavesItsLeaseToAWaitingH1(t *testing.T) {
 	})
 }
 
+var errLeaseTestRefused = errors.New("connection refused")
+
 var (
 	leaseTestExtenderIp       = net.ParseIP("198.51.100.30").To4()
 	leaseTestSilentExtenderIp = net.ParseIP("198.51.100.31").To4()
@@ -326,12 +328,15 @@ var (
 type leaseTestDevice struct {
 	network    *carrierTestNetwork
 	h1Front    *carrierTestH1Front
+	h3Front    *carrierTestFront
 	budget     *PlatformTransportBudget
 	transports []*PlatformTransport
 
 	tcpWorks      atomic.Bool
 	extenderWorks atomic.Bool
-	tcpDialCount  atomic.Int64
+	// tcp and the way to the extender fail at once, and not by silence
+	refused      atomic.Bool
+	tcpDialCount atomic.Int64
 	// the sockets opened for the QUIC carriers of extenders that h1 dials
 	extenderDialCount atomic.Int64
 
@@ -375,6 +380,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			return []time.Duration{network.latency}
 		})
 		h3Front := newCarrierTestFront(t, network, 443, certificate, carrierTestFrontOptions{})
+		device.h3Front = h3Front
 		dialPlatform := func() net.Conn {
 			client, peer := net.Pipe()
 			device.h1Front.workers.Add(1)
@@ -411,6 +417,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 					settings.ConnectSettings.DialContextSettings = &DialContextSettings{
 						DialContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
 							device.tcpDialCount.Add(1)
+							if !device.tcpWorks.Load() && device.refused.Load() {
+								return nil, errLeaseTestRefused
+							}
 							if !device.tcpWorks.Load() {
 								<-ctx.Done()
 								return nil, ctx.Err()
@@ -420,6 +429,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 						PacketConnFactory: func(ctx context.Context) (net.PacketConn, error) {
 							if h1ExtenderDialFrom(ctx) != nil {
 								device.extenderDialCount.Add(1)
+								if device.refused.Load() {
+									return nil, errLeaseTestRefused
+								}
 							}
 							return network.dial(), nil
 						},
@@ -649,6 +661,62 @@ func TestAutoTransportsGoOverToH1WithoutAGapOnceTcpWorks(t *testing.T) {
 		if device.overlapCount < connectedCount {
 			t.Errorf("%d transports had h1 beside h3, want the %d that h3 carried", device.overlapCount, connectedCount)
 		}
+	})
+}
+
+// h3 carries as many of 12 transports as have room, and the phone moves to a
+// network on which tcp works. The change ends every h3 connection, and h3 is back
+// a moment later. Every transport waits for its h1 claim then, those without a
+// connection before those that h3 carried: the budget admitted none for a while,
+// and has its free memory again in that moment. All 12 come to be connected over
+// h1, one after another. In the moment in which h3 connected none, the first h1
+// claims used to take the room to change over too, and some of the 12 had no
+// connection from then on.
+func TestAutoTransportsGoOverToH1AfterANetworkChange(t *testing.T) {
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 12}, func(t *testing.T, device *leaseTestDevice) {
+		device.refused.Store(true)
+		time.Sleep(5 * time.Minute)
+		carriedCount, _ := device.connections()
+		if carriedCount < 6 || carriedCount == 12 {
+			t.Fatalf("h3 carries %d of 12 transports, want at least 6 and not all: %+v", carriedCount, device.budget.Stats())
+		}
+		// all but what the leases have
+		stats := device.budget.Stats()
+		device.budget.SetWithheld(stats.TotalByteCount-ByteCount(carriedCount)*device.transports[0].h3BudgetReservation.byteCount, 0)
+		device.wait(t, "every h1 claim is given back", 5*time.Minute, func() bool {
+			return !slices.ContainsFunc(device.transports, func(transport *PlatformTransport) bool {
+				return transport.h1BudgetReservation.IsAcquired()
+			})
+		})
+
+		device.h3Front.disconnect()
+		device.wait(t, "every h3 connection ends", time.Second, func() bool {
+			connectedCount, _ := device.connections()
+			return connectedCount == 0
+		})
+		device.tcpWorks.Store(true)
+		for _, transport := range device.transports {
+			transport.Kick()
+		}
+		// each waits for h1 alone by then, and h3 is not back
+		time.Sleep(10 * time.Millisecond)
+		if connectedCount, _ := device.connections(); 0 < connectedCount {
+			t.Fatalf("h3 is back for %d transports before the h1 claims are admitted", connectedCount)
+		}
+		func() {
+			device.budget.root.mutex.Lock()
+			defer device.budget.root.mutex.Unlock()
+			for _, transport := range device.transports {
+				if transport.h3BudgetReservation.acquired {
+					device.budget.nextSequence += 1
+					transport.h1BudgetReservation.sequence = device.budget.nextSequence
+				}
+			}
+		}()
+		device.budget.SetWithheld(0, 0)
+		device.wait(t, "every transport connects over h1", 10*time.Minute, func() bool {
+			return device.h1Count() == 12
+		})
 	})
 }
 

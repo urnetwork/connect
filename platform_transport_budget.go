@@ -189,12 +189,13 @@ type platformTransportBudgetReservation struct {
 	// (platform_transport_budget_h3_lease.go), on the claim of owner: this h1
 	// claim was given back, for a carrier of that size; its last dial failed, or
 	// this h3 lease had its turn and is not connected; the lease's connected
-	// modes; the count of its turns; and the Auto h3 lease of this h1 claim's
-	// transport.
+	// modes; its turn follows the end of a connection; the count of its turns;
+	// and the Auto h3 lease of this h1 claim's transport.
 	givenBack            bool
 	turnCarrierByteCount ByteCount
 	turnOver             bool
 	connectedModeCount   int
+	reconnecting         bool
 	leaseTurn            uint64
 	transportLease       *platformTransportBudgetReservation
 }

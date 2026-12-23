@@ -387,6 +387,109 @@ func TestH1ConnectsWhileH3HoldsEveryOtherPlace(t *testing.T) {
 	checkLeasesKept(t, transports, "an h1 claim")
 }
 
+// Moves a phone of 12 transports, 6 of them on h3, to another network. The
+// change ends every h3 connection at once and the wait of every h1 claim for a
+// carrier's room, and each h1 claim asks for h1 alone while h3 connects again,
+// those of the transports without h3 first.
+func newLeaseTestTurnsAfterNetworkChange(t *testing.T, budget *PlatformTransportBudget) *leaseTestTurns {
+	t.Helper()
+	const count = 12
+	transports := newLeaseTestTransports(t, budget, count)
+	for _, transport := range transports {
+		transport.refuseWithoutMemory(t)
+	}
+	turns := newLeaseTestTurns(transports)
+	for range 2 * count {
+		turns.failNext(t)
+		turns.askLeases()
+	}
+	turns.ask()
+	if h3Count := turns.connectedCount(); h3Count != 6 {
+		t.Fatalf("h3 carries %d transports, want 6: %+v", h3Count, budget.Stats())
+	}
+	for _, transport := range transports {
+		if transport.isH3Connected() {
+			transport.setH3Connected(false)
+		}
+		transport.claim.dropCarrierRoom()
+	}
+	withoutH3 := []*leaseTestTransport{}
+	withH3 := []*leaseTestTransport{}
+	for _, transport := range transports {
+		if transport.lease.IsAcquired() {
+			withH3 = append(withH3, transport)
+		} else {
+			withoutH3 = append(withoutH3, transport)
+		}
+	}
+	turns.transports = append(withoutH3, withH3...)
+	return turns
+}
+
+// tcp works on the network the phone moved to, and so does h3. The h1 claims ask
+// before h3 has connected anything again. The room to take over stays free, so
+// all 12 transports come to h1, in as many turns as there are transports. The
+// claims of transports without h3 used to take that room in the moment in which
+// h3 connected none, and then no transport came off h3.
+func TestTheRoomToTakeOverStaysFreeWhileH3ConnectsAgain(t *testing.T) {
+	budget := NewPlatformTransportBudget(leaseTestBudgetByteCount, 0)
+	turns := newLeaseTestTurnsAfterNetworkChange(t, budget)
+	turns.ask()
+	for _, transport := range turns.transports {
+		if transport.lease.IsAcquired() {
+			transport.setH3Connected(true)
+		}
+	}
+	for range turns.transports {
+		if len(turns.dialing) == 0 {
+			break
+		}
+		turns.next().claim.setConnected(false)
+		turns.check(t)
+		turns.standDown()
+		turns.ask()
+		turns.askLeases()
+	}
+	for _, transport := range turns.transports {
+		if !transport.claim.connected {
+			t.Errorf("%s did not connect over h1: %+v", transport.name, budget.Stats())
+		}
+	}
+	checkLeasesKept(t, turns.transports, "an h1 claim")
+}
+
+// h3 does not come back on the network the phone moved to. Each lease keeps the
+// room to take over for its turn, and no longer: once the turns are over, every
+// h1 claim that fits is admitted, whichever transport it is of.
+func TestTheRoomToTakeOverEndsWithTheTurnOfAnH3ThatIsLost(t *testing.T) {
+	budget := NewPlatformTransportBudget(leaseTestBudgetByteCount, 0)
+	turns := newLeaseTestTurnsAfterNetworkChange(t, budget)
+	for _, transport := range turns.transports {
+		if transport.lease.IsAcquired() {
+			turn, running := transport.lease.currentLeaseTurn()
+			if !running {
+				t.Fatalf("%s has no turn to connect h3 again", transport.name)
+			}
+			transport.lease.endLeaseTurn(turn)
+		}
+	}
+	for range turns.transports {
+		turns.ask()
+		// a revoked h3 gives its lease back
+		for _, transport := range turns.transports {
+			select {
+			case <-transport.lease.PreemptNotify():
+				transport.lease.Yield()
+			default:
+			}
+		}
+	}
+	if len(turns.dialing) != len(turns.transports) {
+		t.Errorf("%d of %d transports dial h1: %+v", len(turns.dialing), len(turns.transports), budget.Stats())
+	}
+	turns.check(t)
+}
+
 // Every h3 of 12 transports asks for a lease before any has connected. The
 // leases leave the room of the h1 dial that is next, and of one that a transport
 // makes beside its h3, whichever of them connects.
