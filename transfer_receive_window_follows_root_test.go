@@ -8,6 +8,7 @@ package connect
 
 import (
 	"bytes"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -28,6 +29,8 @@ type receiveWindowRootFixture struct {
 	root, rx, head, pack, tx *TransferMemoryBudget
 	sequence                 *SendSequence
 	acked                    atomic.Int64
+	ackedLock                sync.Mutex
+	ackedSlots               []int // in the order of their acknowledgements; guarded by ackedLock
 	resends                  atomic.Int64
 	producerDone             chan struct{}
 }
@@ -106,6 +109,9 @@ func (self *receiveWindowRootFixture) send(slot int, timeout time.Duration) bool
 	frames := self.frames(slot)
 	if !self.windowRoundFixture.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 		if err == nil {
+			self.ackedLock.Lock()
+			self.ackedSlots = append(self.ackedSlots, slot)
+			self.ackedLock.Unlock()
 			self.acked.Add(1)
 		}
 	}, timeout, TransferKey{LogicalLane: 1}) {
