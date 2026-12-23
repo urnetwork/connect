@@ -1,0 +1,267 @@
+package connect
+
+// transport_h1_carrier_claim.go -- an h1 transport's wait for the memory of the
+// extender carrier under it.
+//
+// The runner holds its h1 claim from its start to its end, and the claim of an
+// extender carrier is made in the dial, once an extender is dialed. When the
+// owner's budget refuses that claim, the dial's strategy used to try again for
+// all of the dial's time, the runner backed off and dialed again, and neither
+// could succeed: the memory was held by the h1 claims of transports in the same
+// state, the runner's own among them. Each such dial also held one of the few
+// places in the device's dial ledger for 15 s.
+//
+// Now the runner of a transport that only an extender connects keeps the room
+// of its carrier before it dials (keepH1CarrierRoom). Without that room it gives
+// its h1 claim back and waits for h1 and the carrier as one claim
+// (platform_transport_budget_carrier_room.go), and then dials with the room kept
+// for it. A dial that meets the refusal itself ends with its round, in which
+// every other dialer had its attempt, and its runner waits the same way.
+//
+// A transport that has connected keeps its place: its carrier's room stays its
+// own when the connection breaks, so its redial finds the memory. It gives the
+// place up, behind every waiter, when its dials go on failing for
+// h1CarrierPlaceTimeout while another transport waits, and one that has not
+// connected yet does at its first failure. A transport that is held, or that a
+// better mode carries, keeps no room.
+//
+// A strategy that can also connect without an extender needs no carrier for
+// that. Its transport stops waiting for the carrier's room after a retry delay,
+// which doubles from wait to wait, or at once when the network changes, and
+// dials with its h1 claim alone. If the carrier is refused again, it waits
+// behind the others.
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// How long a transport that was connected keeps the room of its extender
+// carrier while its redials fail and another transport waits for memory. A
+// minute rides out a break of the network that ends every connection at once.
+const h1CarrierPlaceTimeout = 60 * time.Second
+
+// The longest retry delay of a transport that waits for its carrier's room
+// while its strategy can also dial without one.
+const h1CarrierRetryMaxDelay = 60 * time.Second
+
+// One runner's waits for its h1 claim with its extender carrier's memory. Used
+// by the runner's goroutine alone.
+type h1CarrierWait struct {
+	claim *platformTransportBudgetReservation
+	// the waits since the runner last connected
+	waitCount int
+	// the claim was admitted for a dial without an extender, whose carrier's
+	// room was not waited out
+	direct bool
+	// until when a lost connection keeps its carrier's room, zero for a runner
+	// that has not connected
+	placeEndTime time.Time
+}
+
+type h1ExtenderDialContextKey struct{}
+
+// What one h1 dial learns of the memory of its extender carriers. The
+// extender's dial finds it in its context.
+type h1ExtenderDial struct {
+	claim *platformTransportBudgetReservation
+
+	stateLock        sync.Mutex
+	refusedByteCount ByteCount
+}
+
+func withH1ExtenderDial(ctx context.Context, dial *h1ExtenderDial) context.Context {
+	return context.WithValue(ctx, h1ExtenderDialContextKey{}, dial)
+}
+
+// Nil for a dial that is no h1 transport's.
+func h1ExtenderDialFrom(ctx context.Context) *h1ExtenderDial {
+	dial, _ := ctx.Value(h1ExtenderDialContextKey{}).(*h1ExtenderDial)
+	return dial
+}
+
+func (self *h1ExtenderDial) h1Claim() *platformTransportBudgetReservation {
+	if self == nil {
+		return nil
+	}
+	return self.claim
+}
+
+// Records that the budget refused a carrier of this dial. While another of its
+// carriers has its memory, the dial goes on with that one.
+func (self *h1ExtenderDial) noteRefused(byteCount ByteCount) {
+	if self == nil || self.claim.hasCarrier() {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.refusedByteCount = max(self.refusedByteCount, byteCount)
+}
+
+// The largest carrier the budget refused, zero for none.
+func (self *h1ExtenderDial) refused() ByteCount {
+	if self == nil {
+		return 0
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.refusedByteCount
+}
+
+// Whether the runner does not dial h1 now: a better mode carries the transport,
+// or its admission is closed.
+func (self *PlatformTransport) h1DialParked() bool {
+	if standDown, _ := self.standDown(TransportModeH1); standDown {
+		return true
+	}
+	clientLimitStatus, _ := self.clientLimitHold()
+	credentialRefused, _ := self.credentialRefused()
+	return self.heldNow() || clientLimitStatus.Exceeded || credentialRefused
+}
+
+// Gives the runner's h1 claim back to wait for it with a carrier of
+// carrierByteCount (giveBackForCarrier), unless the claim still covers messages
+// of an earlier connection that the client holds. The first wait since the
+// runner connected keeps the transport's age in the order, unless last. The h3
+// carriers do not wait for h1 meanwhile.
+func (self *PlatformTransport) giveBackH1Claim(wait *h1CarrierWait, carrierByteCount ByteCount, last bool) bool {
+	if retained := self.h1RetainedBudget; retained != nil && !retained.receive.isReleased() {
+		return false
+	}
+	if !wait.claim.giveBackForCarrier(carrierByteCount, last || 0 < wait.waitCount) {
+		return false
+	}
+	wait.waitCount += 1
+	self.setH1DialFailed(true)
+	return true
+}
+
+// After a failed dial, gives the claim and the carrier's room it has to the
+// next in the order, behind every other, unless the transport was connected
+// within h1CarrierPlaceTimeout or nobody waits.
+func (self *PlatformTransport) yieldH1CarrierRoom(wait *h1CarrierWait) {
+	if wait.placeEndTime.After(time.Now()) || !wait.claim.othersWait() {
+		return
+	}
+	self.giveBackH1Claim(wait, 0, true)
+}
+
+// Keeps the room of the extender carrier that the next dial needs, for a
+// transport that only an extender connects. False when the budget has no room
+// and the runner gave its claim back to wait for it.
+func (self *PlatformTransport) keepH1CarrierRoom(wait *h1CarrierWait) bool {
+	if wait.claim == nil || wait.direct || self.clientStrategy == nil {
+		return true
+	}
+	carrierByteCount := ByteCount(0)
+	for _, extender := range self.clientStrategy.requiredExtenders() {
+		// the smallest carrier connects too, and a larger one that the dial
+		// needs instead is refused and waited for
+		byteCount := self.extenderCarrierByteCount(extender)
+		if carrierByteCount == 0 || byteCount < carrierByteCount {
+			carrierByteCount = byteCount
+		}
+	}
+	return carrierByteCount == 0 || wait.claim.keepCarrierRoom(carrierByteCount) ||
+		!self.giveBackH1Claim(wait, carrierByteCount, false)
+}
+
+// Waits for the h1 claim the runner gave back, at once when it did not. On
+// dialWaitElapsed the claim is acquired, with the room of its carrier unless
+// the dial is to go without. dialWaitHeld sends the runner back to admission.
+func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierWait) dialWait {
+	claim := wait.claim
+	wait.direct = false
+	if claim == nil || claim.IsAcquired() {
+		return dialWaitElapsed
+	}
+	defer claim.stopWaiting()
+	var retry <-chan time.Time
+	direct := self.clientStrategy != nil && self.clientStrategy.dialsWithoutExtender()
+	if direct {
+		delay := self.dialRetryDelay(NewReconnect(self.settings.ReconnectTimeout), nil)
+		for range wait.waitCount - 1 {
+			delay = min(2*delay, h1CarrierRetryMaxDelay)
+		}
+		retry = self.pacingAfter(delay)
+	}
+	dialDirect := func() {
+		if direct {
+			wait.direct = true
+			claim.dropCarrierRoom()
+		}
+	}
+	kickGeneration := self.kickGeneration.Load()
+	for {
+		held, heldNotify := self.heldNotify()
+		standDown, modeNotify := self.standDown(TransportModeH1)
+		if held || standDown {
+			claim.dropCarrierRoom()
+			return dialWaitHeld
+		}
+		kick := self.kickedSince(kickGeneration)
+		acquired, _, capacityNotify := claim.TryAcquireOrPreempt(false)
+		if acquired {
+			if self.h1DialParked() {
+				// a hold that began meanwhile parks the runner
+				return dialWaitHeld
+			}
+			return dialWaitElapsed
+		}
+		select {
+		case <-ctx.Done():
+			return dialWaitClosed
+		case <-capacityNotify:
+		case <-heldNotify:
+		case <-modeNotify:
+		case <-kick:
+			kickGeneration = self.kickGeneration.Load()
+			dialDirect()
+		case <-retry:
+			retry = nil
+			dialDirect()
+		}
+	}
+}
+
+// Whether a websocket dial of this strategy can use a dialer that needs no
+// extender.
+func (self *ClientStrategy) dialsWithoutExtender() bool {
+	for dialer := range self.dialerWeights(true) {
+		if !dialer.IsExtender() {
+			return true
+		}
+	}
+	return false
+}
+
+// The extenders one of which a websocket dial of this strategy needs to
+// connect, as far as is known: every one it can use when it has no other
+// dialer, and those that delivered on this network when no other dialer did.
+// None when a dialer without an extender may connect, or no extender is known
+// yet.
+func (self *ClientStrategy) requiredExtenders() []*ExtenderConfig {
+	extenders := []*ExtenderConfig{}
+	warmExtenders := []*ExtenderConfig{}
+	other, otherWarm := false, false
+	for dialer := range self.dialerWeights(true) {
+		warm := self.dialerWarm(dialer, false)
+		if !dialer.IsExtender() {
+			other = true
+			otherWarm = otherWarm || warm
+			continue
+		}
+		extenders = append(extenders, dialer.extenderConfig)
+		if warm {
+			warmExtenders = append(warmExtenders, dialer.extenderConfig)
+		}
+	}
+	if 0 < len(warmExtenders) && !otherWarm {
+		return warmExtenders
+	}
+	if other {
+		return nil
+	}
+	return extenders
+}
