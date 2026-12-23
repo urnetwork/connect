@@ -6909,6 +6909,10 @@ type SendBuffer struct {
 	// reclaim is declined or admission closes; senders waiting for admission
 	// subscribe in the same locked scope as their check. Nil with no waiter.
 	sequenceAdmissionNotify chan struct{}
+	// The new sequences that senders wait for right now. A sender subscribes in
+	// the same locked scope as its look for the sequence, and the last one to
+	// leave drops the entry.
+	sequenceOpenedNotify map[sendSequenceId]*sendSequenceOpened
 
 	// Nil test barriers expose exact sequence lifecycle boundaries without
 	// changing production behavior or relying on scheduler timing in regressions.
@@ -7306,6 +7310,10 @@ func (self *SendBuffer) createAdmittedSendSequence(
 	self.wireSendSequences[wireId] = sendSequence
 	self.sendSequencesBySequenceId[sendSequence.sequenceId] = sendSequence
 	self.activeSendSequences[sendSequence] = true
+	if opened := self.sequenceOpenedNotify[id]; opened != nil {
+		close(opened.notify)
+		delete(self.sequenceOpenedNotify, id)
+	}
 	if ledger := self.client.memoryOwnerLedger; ledger != nil {
 		ledger.admit(transferMemoryOwnerSend, sendSequence.memoryOwnerChannelBytes())
 	}
@@ -7349,6 +7357,33 @@ func (self *SendBuffer) notifySequenceAdmissionWithLock() {
 	if self.sequenceAdmissionNotify != nil {
 		close(self.sequenceAdmissionNotify)
 		self.sequenceAdmissionNotify = nil
+	}
+}
+
+// A new sequence that senders wait for. notify closes when it opens: they need
+// no place of their own then.
+type sendSequenceOpened struct {
+	notify      chan struct{}
+	waiterCount int
+}
+
+func (self *SendBuffer) awaitSequenceOpenedWithLock(id sendSequenceId) *sendSequenceOpened {
+	opened := self.sequenceOpenedNotify[id]
+	if opened == nil {
+		opened = &sendSequenceOpened{notify: make(chan struct{})}
+		if self.sequenceOpenedNotify == nil {
+			self.sequenceOpenedNotify = map[sendSequenceId]*sendSequenceOpened{}
+		}
+		self.sequenceOpenedNotify[id] = opened
+	}
+	opened.waiterCount += 1
+	return opened
+}
+
+func (self *SendBuffer) leaveSequenceOpenedWithLock(id sendSequenceId, opened *sendSequenceOpened) {
+	opened.waiterCount -= 1
+	if opened.waiterCount == 0 && self.sequenceOpenedNotify[id] == opened {
+		delete(self.sequenceOpenedNotify, id)
 	}
 }
 
@@ -7470,6 +7505,15 @@ func (self *SendBuffer) openSendSequence(
 		}()
 		admission = sendSequenceAdmission{}
 	}
+	// set while this sender waits
+	var opened *sendSequenceOpened
+	defer func() {
+		if opened != nil {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			self.leaveSequenceOpenedWithLock(id, opened)
+		}
+	}()
 	for {
 		var existing *SendSequence
 		var notify <-chan struct{}
@@ -7478,6 +7522,15 @@ func (self *SendBuffer) openSendSequence(
 		func() {
 			self.mutex.Lock()
 			defer self.mutex.Unlock()
+			if opened != nil {
+				self.leaveSequenceOpenedWithLock(id, opened)
+				opened = nil
+			}
+			defer func() {
+				if wait && !done && !admitted && existing == nil {
+					opened = self.awaitSequenceOpenedWithLock(id)
+				}
+			}()
 			if self.closed || sendPack.Ctx.Err() != nil || self.ctx.Err() != nil {
 				done = true
 				return
@@ -7569,6 +7622,7 @@ func (self *SendBuffer) openSendSequence(
 		select {
 		case <-ready:
 		case <-notify:
+		case <-opened.notify:
 		case <-deadline:
 			wait = false
 		case <-sendPack.Ctx.Done():
