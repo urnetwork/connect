@@ -66,34 +66,55 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 	proceed := make(chan struct{})
 	releaseProof := sync.OnceFunc(func() { close(proceed) })
 	defer releaseProof()
+	// The newer handshake begins once "second" is on the wire. On the main
+	// session both open the same new sequence, in either order, and a
+	// ClientHello in front of "second" establishes the newer epoch at once:
+	// both messages are then sealed again with it and need no late proof.
+	begin := make(chan struct{})
+	releaseNewer := sync.OnceFunc(func() { close(begin) })
+	defer releaseNewer()
 	session.beforeEncryptedControlForTest = func(e *tlsHandshakeEpoch, ec *protocol.EncryptedControl) {
-		wait := func() bool {
+		wait := func() <-chan struct{} {
 			stateLock.Lock()
 			defer stateLock.Unlock()
 			epochs[e.epochId] = e
+			if late != nil && e != late {
+				return begin
+			}
 			if !hold || ec.ControlType != protocol.EncryptedControlType_EncryptedControlIdentityProof {
-				return false
+				return nil
 			}
 			hold = false
 			late = e
-			return true
+			return proceed
 		}()
-		if wait {
-			<-proceed
+		if wait != nil {
+			<-wait
 		}
 	}
 	lateProofCount := 0
+	// the records side 0 has sealed, and where the newer ClientHello stands in
+	// its sequence
+	sealedCount := 0
+	newerHellos := []uint64{}
 	p.setWirePolicy(func(side int, wire []byte) bool {
-		pack, _ := tlsWireContents(wire)
+		pack, record := tlsWireContents(wire)
+		if side == 0 && 0 < len(record) {
+			sealedCount += 1
+		}
 		if labels := tlsWireApplicationLabels(t, pack.GetFrames()); 0 < len(labels) {
 			t.Errorf("Required mode sent %q in the clear", labels)
+		}
+		stateLock.Lock()
+		defer stateLock.Unlock()
+		if hello := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake); side == 0 && hello != nil &&
+			late != nil && isClientHelloRecord(hello.Payload) && epochs[RequireIdFromBytes(hello.EpochId)] != late {
+			newerHellos = append(newerHellos, pack.GetSequenceNumber())
 		}
 		proof := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof)
 		if side != 0 || proof == nil {
 			return true
 		}
-		stateLock.Lock()
-		defer stateLock.Unlock()
 		e := epochs[RequireIdFromBytes(proof.EpochId)]
 		if e == nil || !ed25519.Verify(sender.ClientKeyManager().PublicKey(), e.tlsExporter, proof.Payload) {
 			t.Error("a proof does not sign the exporter of the epoch it names")
@@ -127,11 +148,25 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 			t.Fatal("the sender does not seal with the epoch whose proof is late")
 		}
 	}()
+	wireCounts := func() (int, []uint64) {
+		p.wireLock.Lock()
+		defer p.wireLock.Unlock()
+		return sealedCount, slices.Clone(newerHellos)
+	}
+	before, _ := wireCounts()
 	// a second send sequence to the peer starts the newer epoch
 	second := p.send("second", append(slices.Clone(opts), ForceStream())...)
 	synctest.Wait()
 	if session.epochIdOf(session.currentEpoch()) == late.epochId {
 		t.Fatal("no newer epoch started")
+	}
+	if after, hellos := wireCounts(); after == before || len(hellos) != 0 {
+		t.Fatalf("%d records sealed with the late epoch and %d newer ClientHellos before the newer handshake begins", after-before, len(hellos))
+	}
+	releaseNewer()
+	synctest.Wait()
+	if _, hellos := wireCounts(); len(hellos) == 0 || slices.Contains(hellos, 0) {
+		t.Fatalf("the newer ClientHello stands at %v in its sequence, want behind what the late epoch sealed", hellos)
 	}
 	if !resend {
 		releaseProof()
