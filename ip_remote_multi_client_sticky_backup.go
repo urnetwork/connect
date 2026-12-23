@@ -10,7 +10,13 @@ package connect
 //     fixed exit by name first (enumerateStickyRedial). When the platform does
 //     not answer it, the exit is offline, and when the profile names a backup
 //     (PerformanceProfile.FixedIpBackup) the same round asks for the backup
-//     before plain discovery.
+//     before plain discovery. When the platform still answers it but the exit
+//     does not answer its evaluation, the next round asks for it by name once
+//     more, and so it does after an evaluation that failed for a reason of the
+//     device's own. An exit silent then too carries no traffic, whatever the
+//     platform knows of it: from then on it is an exit lost to a verdict, the
+//     next case (noteStickyExitFailed). So is, after one evaluation, the
+//     primary that is back but silent.
 //   - To a verdict against the provider (blackhole, send stall, a send the
 //     provider never acknowledged within the send-ack lifetime, sustained
 //     unhealthy): the provider stopped carrying the window's traffic, which is
@@ -507,6 +513,7 @@ func (self *multiClientWindow) enumerateStickyPrimary(
 	}
 	primary, ok, err = self.lookupStickyDestination(destination, stats, excludeDestinations, rankMode)
 	if ok {
+		primary.stickyBackExit = true
 		self.stickyPrimary.Forget()
 		self.forgetStickyBackupHeld()
 	}
@@ -589,6 +596,77 @@ func (self *multiClientWindow) rememberStickyBackupLoss(client *multiClientChann
 		"action", "remember",
 	))
 	return true
+}
+
+// After a candidate failed its evaluation, as its provider's own failure
+// (providerFailure, counted by now, noteFailedDestination) or for a reason of the
+// device's own: when it was the fixed exit, asked for by name, the platform still
+// answers it.
+//
+// An exit lost to an outage of ours that is silent may be back in a moment, so the
+// next round asks for it by name again for as long as it keeps its place
+// (userExitKeptFailureCount). The window went on to discovery after one
+// evaluation, which finds the exit again by chance at most, so the user lost it to
+// 30 seconds of silence. An evaluation that failed because the carrier came up
+// late, the link was silent or changed, or the device had no room or memory is no
+// failure of the exit, and the next round asks again too: the user lost the exit
+// to the end of the outage that way. All requests are userExitRequestCount at
+// most.
+//
+// After that the next round asks for the backup in its place, as after a
+// verdict, when the profile names one (enumerateStickyBackupLoss). Discovery
+// could take any provider and lists no backup in another place, so the backup
+// was not used while the fixed exit was offline.
+//
+// A fixed exit that is back was left for a backup that worked, and the window
+// retired the backup to ask for it (checkStickyPrimary). So it has one evaluation,
+// and the window is on the backup again after it.
+//
+// With no backup it discovers. Each time the next pass runs at once: the wait
+// after a pass that found no exit paces repeated searches, and the window has not
+// searched yet (stickyRequestsEndedCount). A search that finds none is followed
+// by the wait as ever.
+//
+// Known limits: the backup is asked for once, so where its own evaluation fails
+// for a reason of the device's own the window goes on to discovery. And a window
+// that went back to the backup stays there, also where the fixed exit's one
+// evaluation failed for a reason of the device's own.
+//
+// A shuffle or a new profile since the exit was lost asks for new exits, and
+// neither for the lost one nor for its backup. Called with no window lock held.
+func (self *multiClientWindow) noteStickyExitFailed(args *multiClientChannelArgs, providerFailure bool) {
+	if !args.stickyLostExit && !args.stickyBackExit || !self.failedProviders.kept(args.Destination.Tail()) {
+		return
+	}
+	reason := "silent"
+	if !providerFailure {
+		reason = "local"
+	}
+	again := args.stickyLostExit && self.failedProviders.noteFailedRequest(args.Destination.Tail(), self.failedProviderMaxCount())
+	if again {
+		self.rememberStickyNamed(&self.stickyRedial, args.Destination, args.DestinationStats)
+		loggerOrDefault(self.log).Infof("%s\n", relEvent(
+			"sticky_redial",
+			"exit", args.ClientId,
+			"provider", args.Destination.Tail(),
+			"action", "remember",
+			"reason", reason,
+		))
+	} else if self.stickyBackup() != nil {
+		self.rememberStickyNamed(&self.stickyBackupLoss, args.Destination, args.DestinationStats)
+		loggerOrDefault(self.log).Infof("%s\n", relEvent(
+			"sticky_backup",
+			"exit", args.ClientId,
+			"lost", args.Destination.Tail(),
+			"action", "remember",
+			"reason", reason,
+		))
+	} else {
+		self.stickyRequestsEndedCount.Add(1)
+	}
+	if self.resizeMonitor != nil {
+		self.resizeMonitor.NotifyAll()
+	}
 }
 
 // Runs ahead of a discovery round with no lost exit to re-dial: when the

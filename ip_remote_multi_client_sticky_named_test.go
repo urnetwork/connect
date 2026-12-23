@@ -46,6 +46,8 @@ type stickyNamedTestNetwork struct {
 	removedCount int
 	// how long each provider's messages take to a window client, none when unset
 	answerDelays map[Id]time.Duration
+	// how long the carriers of a window client made now take to come up
+	carrierDelay time.Duration
 }
 
 func newStickyNamedTestNetwork(ctx context.Context) *stickyNamedTestNetwork {
@@ -210,8 +212,21 @@ func (self *stickyNamedTestNetwork) NewClient(ctx context.Context, args *MultiCl
 		}
 		clientSend := NewSendClientTransport(DestinationId(providerId))
 		clientReceive := NewReceiveGatewayTransport()
-		client.RouteManager().UpdateTransport(clientSend, []Route{toProvider})
-		client.RouteManager().UpdateTransport(clientReceive, []Route{fromProvider})
+		connectClient := func() {
+			client.RouteManager().UpdateTransport(clientSend, []Route{toProvider})
+			client.RouteManager().UpdateTransport(clientReceive, []Route{fromProvider})
+		}
+		if 0 < self.carrierDelay {
+			time.AfterFunc(self.carrierDelay, func() {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				if self.cuts[args.ClientId] != nil {
+					connectClient()
+				}
+			})
+		} else {
+			connectClient()
+		}
 		client.ContractManager().AddNoContractPeer(providerId)
 		providerSend := NewSendClientTransport(DestinationId(args.ClientId))
 		providerReceive := NewReceiveGatewayTransport()
@@ -255,6 +270,13 @@ func (self *stickyNamedTestNetwork) cutWindowClient(windowClientId Id) {
 	for _, cut := range cuts {
 		cut()
 	}
+}
+
+// The carriers of the window clients made from here on come up after delay.
+func (self *stickyNamedTestNetwork) setCarrierDelay(delay time.Duration) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.carrierDelay = delay
 }
 
 // The provider dies: the platform no longer answers it, and it acknowledges
