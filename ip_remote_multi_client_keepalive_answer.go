@@ -17,11 +17,15 @@ package connect
 import (
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // The keepalives a channel remembers at once. They stay until answered, or
 // until newer ones need the place.
 const keepAliveSendMaxCount = 16
+
+// What the list of them retains, in bytes: 640.
+const keepAliveSendsByteCount = ByteCount(unsafe.Sizeof([keepAliveSendMaxCount]keepAliveSend{}))
 
 // One keepalive sent: its flow, and the acknowledgement that answers it. The
 // zero value is none.
@@ -77,6 +81,11 @@ func (self *multiClientChannel) noteKeepAliveSend(path *IpPath) {
 	defer self.stateLock.Unlock()
 	keepAlives := &self.keepAlives
 	if keepAlives.sends == nil {
+		// counted beside the exit's stats window, until the exit ends
+		if !self.reserveWindowStatsMemoryWithLock(keepAliveSendsByteCount) {
+			// it has ended
+			return
+		}
 		keepAlives.sends = &[keepAliveSendMaxCount]keepAliveSend{}
 	}
 	for i := range keepAlives.sends {

@@ -2,6 +2,7 @@ package connect
 
 import (
 	"net/netip"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -140,4 +141,76 @@ func TestDatagramRoomLimitOutlivesALoneRefusal(t *testing.T) {
 			t.Fatalf("the carrier ended: %v", <-socket.ends)
 		}
 	})
+}
+
+// The refused datagram a limit keeps is counted in its owner's ledger, whatever
+// the ledger holds, once for the run, until one gets through or the carrier
+// closes: by itself, or at the limit.
+func TestDatagramRoomLimitCountsTheDatagramItKeeps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := NewTransferMemoryBudget(1)
+		socket := newDatagramRoomTestSocket(t)
+		socket.room.memoryBudget = budget
+		requireCounted := func(when string, want ByteCount) {
+			t.Helper()
+			if counted := budget.CountedByteCount(); counted != want {
+				t.Fatalf("REFUSED_DATAGRAM_NOT_COUNTED: %s the ledger counts %d bytes, want %d", when, counted, want)
+			}
+		}
+		// a size class of its own, so its capacity is its length
+		datagram := string(make([]byte, 1024))
+		kept := datagramRefusalByteCount + 1024
+		socket.send(t, datagram)
+		requireCounted("after the first refusal", kept)
+		socket.send(t, "second")
+		requireCounted("after the second", kept)
+		socket.setFull(false)
+		socket.send(t, "through")
+		requireCounted("after a datagram got through", 0)
+
+		socket.setFull(true)
+		socket.send(t, datagram)
+		requireCounted("after a refusal again", kept)
+		<-socket.ends
+		requireCounted("at the limit", kept)
+		socket.room.Close()
+		requireCounted("after the carrier closed", 0)
+		if socket.send(t, datagram); budget.CountedByteCount() != 0 {
+			t.Fatalf("a closed limit counts %d bytes", budget.CountedByteCount())
+		}
+	})
+}
+
+// The count is no less than what the refusal allocates.
+func TestDatagramRoomLimitCountCoversWhatItKeeps(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	const roomCount = 512
+	datagram := make([]byte, 1200)
+	err := natWriteRoomTestNoRoom()
+	budget := NewTransferMemoryBudget(1)
+	rooms := make([]*DatagramRoomLimit, roomCount)
+	for i := range rooms {
+		rooms[i] = NewDatagramRoomLimit(func([]byte, netip.AddrPort) error { return nil }, func(error) {})
+		rooms[i].memoryBudget = budget
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for _, room := range rooms {
+		room.Refused(err, datagram, netip.AddrPort{})
+	}
+	runtime.ReadMemStats(&after)
+	allocatedByteCount := ByteCount(after.TotalAlloc-before.TotalAlloc) / roomCount
+	countedByteCount := budget.CountedByteCount() / roomCount
+	t.Logf("a refused datagram of %d bytes allocates %d and counts %d", len(datagram), allocatedByteCount, countedByteCount)
+	if allocatedByteCount < ByteCount(len(datagram)) || countedByteCount < allocatedByteCount {
+		t.Errorf("REFUSED_DATAGRAM_PAST_ITS_COUNT: it allocates %d bytes and counts %d", allocatedByteCount, countedByteCount)
+	}
+	for _, room := range rooms {
+		room.Close()
+	}
+	if counted := budget.CountedByteCount(); counted != 0 {
+		t.Errorf("closed limits count %d bytes", counted)
+	}
 }

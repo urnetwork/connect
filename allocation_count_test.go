@@ -52,6 +52,11 @@ func runAllocationCountChild(t *testing.T, root string, foreign string) ([]byte,
 		return nil, err
 	}
 	bodyTimeout := time.Minute
+	if raceEnabled {
+		// the longest child takes about 30 s of processor time under race, which
+		// on a busy host has been more than a minute
+		bodyTimeout = 5 * time.Minute
+	}
 	if deadline, ok := t.Deadline(); ok {
 		bodyTimeout = min(bodyTimeout, time.Until(deadline)-10*time.Second)
 	}

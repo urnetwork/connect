@@ -36,7 +36,9 @@ import (
 //   - a window channel's stats path (FlowWindowPathByteCount) and receive-ack
 //     destination (FlowReceiveAckDestinationByteCount, whatever number of
 //     buckets it sends in), counted when the stats window first holds it and
-//     given back when it leaves the window or the channel ends.
+//     given back when it leaves the window or the channel ends;
+//   - a window channel's list of unanswered keepalives (keepAliveSendsByteCount),
+//     counted at its first keepalive and given back when the channel ends.
 //
 // All of it is small work, counted and never refused (owner 2026-12-19: count
 // all, limit the big; TransferMemoryBudget.Count): a new flow, its race, its
