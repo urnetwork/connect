@@ -283,6 +283,13 @@ func TestSecondConnectCandidatesOfASilentSite(t *testing.T) {
 			}
 		}
 
+		// filed last and never stamped: it ends no search
+		unstamped := newMultiClientChannelUpdate(ctx, donorAffinityPath(40202))
+		defer unstamped.Close()
+		parent.stateLock.Lock()
+		parent.addFlowUpdateWithLock(unstamped)
+		parent.stateLock.Unlock()
+
 		requireExits("before the wait", exits)
 		time.Sleep(secondConnectTestWait)
 		requireExits("every exit silent", exits[:secondConnectExitCount])
