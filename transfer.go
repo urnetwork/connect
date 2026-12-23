@@ -5770,6 +5770,42 @@ func (self *Client) ReceiveQueueSizeAndMessageTypes(source TransferPath, sequenc
 	}
 }
 
+// The queue of one live sequence: what a sender holds until it is
+// acknowledged, or what a receiver holds behind a gap.
+type SequenceQueueStats struct {
+	SequenceId        Id
+	CompanionContract bool
+	ForceStream       bool
+	LogicalLane       uint32
+	ItemCount         int
+	ByteCount         ByteCount
+	MessageTypes      []protocol.MessageType
+}
+
+// The resend queue of every live send sequence to the destination: each
+// companion and stream class, lane, encryption role and encryption session.
+// `ResendQueueSize` reads one class, and there only the sequences of our
+// client role outside a companion session, so an encrypted companion class
+// reads empty there while it holds data.
+// For tests and diagnosis, not for a hot path: every call copies the queues'
+// headers and decodes each queued frame.
+func (self *Client) ResendQueues(destinationId Id) []SequenceQueueStats {
+	if self.sendBuffer == nil {
+		return nil
+	}
+	return self.sendBuffer.ResendQueues(destinationId)
+}
+
+// The receive queue of every live sequence from the source, on any path.
+// For tests and diagnosis, not for a hot path: it copies and decodes as
+// `ResendQueues` does.
+func (self *Client) ReceiveQueues(sourceId Id) []SequenceQueueStats {
+	if self.receiveBuffer == nil {
+		return nil
+	}
+	return self.receiveBuffer.ReceiveQueues(sourceId)
+}
+
 func (self *Client) IsDone() bool {
 	select {
 	case <-self.ctx.Done():
@@ -8074,6 +8110,37 @@ func (self *SendBuffer) ResendQueueSizeAndMessageTypes(destinationId Id, _ Multi
 		messageTypes = append(messageTypes, sequenceMessageTypes...)
 	}
 	return count, byteSize, sequenceId, messageTypes
+}
+
+func (self *SendBuffer) ResendQueues(destinationId Id) []SequenceQueueStats {
+	sequences := map[*SendSequence]bool{}
+	func() {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		for id, sequence := range self.sendSequences {
+			if id.Destination == destinationId {
+				sequences[sequence] = true
+			}
+		}
+		for sequence := range self.sendSequencesByDestination[destinationId] {
+			sequences[sequence] = true
+		}
+	}()
+
+	queues := make([]SequenceQueueStats, 0, len(sequences))
+	for sequence := range sequences {
+		itemCount, byteCount, sequenceId, messageTypes := sequence.ResendQueueSizeAndMessageTypes()
+		queues = append(queues, SequenceQueueStats{
+			SequenceId:        sequenceId,
+			CompanionContract: sequence.companionContract,
+			ForceStream:       sequence.forceStream,
+			LogicalLane:       sequence.logicalLane,
+			ItemCount:         itemCount,
+			ByteCount:         byteCount,
+			MessageTypes:      messageTypes,
+		})
+	}
+	return queues
 }
 
 // called before a send sequence writes a transfer frame with a stream id,
@@ -18069,6 +18136,34 @@ func (self *ReceiveBuffer) ReceiveQueueSizeAndMessageTypes(source TransferPath, 
 		messageTypes = append(messageTypes, sequenceMessageTypes...)
 	}
 	return count, byteSize, messageTypes
+}
+
+func (self *ReceiveBuffer) ReceiveQueues(sourceId Id) []SequenceQueueStats {
+	sequences := []*ReceiveSequence{}
+	func() {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		for id, sequence := range self.receiveSequences {
+			if id.Source.SourceId == sourceId {
+				sequences = append(sequences, sequence)
+			}
+		}
+	}()
+
+	queues := make([]SequenceQueueStats, 0, len(sequences))
+	for _, sequence := range sequences {
+		itemCount, byteCount, messageTypes := sequence.ReceiveQueueSizeAndMessageTypes()
+		queues = append(queues, SequenceQueueStats{
+			SequenceId:        sequence.sequenceId,
+			CompanionContract: sequence.transferKey.CompanionContract,
+			ForceStream:       sequence.transferKey.ForceStream,
+			LogicalLane:       sequence.transferKey.LogicalLane,
+			ItemCount:         itemCount,
+			ByteCount:         byteCount,
+			MessageTypes:      messageTypes,
+		})
+	}
+	return queues
 }
 
 // Cancels and joins every inbound Transfer sequence authenticated as one
