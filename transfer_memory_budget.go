@@ -45,11 +45,15 @@ import (
 // constructed with, its nominal total. Children keep their own totals, which
 // overlap under the root; what they may promise a peer they scale by the root's
 // live share of its nominal total (rootShareByteCount), and TotalNotify wakes
-// the owners that publish such a promise. A live limit bounds new data, not
-// the recovery of data a receive hold already holds: the exact head of a
-// sequence that holds later messages, and the run just above it within
-// ReceiveBufferSettings.ReceiveHeadRunMaxByteCount, reserve up to the nominal
-// total (tryReserveHeadRecoveryWithLock), so a cut below the hold cannot pin it.
+// the owners that publish such a promise. A live limit bounds the data that is
+// held, not the one message that keeps a sequence going: the exact next message
+// of a receive sequence, and where the sequence holds later messages the run
+// just above it within ReceiveBufferSettings.ReceiveHeadRunMaxByteCount, reserve
+// up to the nominal total (tryReserveHeadRecoveryWithLock), and so does the next
+// message of a send sequence with none in flight (tryReserveNextMessage). So a
+// cut below what the tree holds cannot stop its sequences or pin their holds.
+// The envelopes of open send sequences keep to a share of the live limit, and
+// idle data lanes close when it falls (sendSequenceEnvelopes).
 //
 // All methods are safe for concurrent use. Parent relationships are immutable.
 type TransferMemoryBudget struct {
@@ -90,6 +94,16 @@ type TransferMemoryBudget struct {
 	// State retained against this budget that gives way to its small work
 	// (countGivingWay).
 	retainers memoryRetainers
+
+	// The open send sequences whose envelopes the tree holds, and the data
+	// lanes that close when they are past their share. Only the admission root
+	// keeps it.
+	sendSequences sendSequenceEnvelopes
+
+	// The large next messages of send sequences that passed a cut, or wait for
+	// their turn (transfer_send_next_message.go). Only the admission root keeps
+	// it, under its admissionLock.
+	nextMessages nextMessageTurns
 
 	notify atomic.Pointer[transferMemoryBudgetNotify]
 	// Closed by a change of any total in the tree, and only by that. Only the
@@ -287,7 +301,9 @@ func (self *TransferMemoryBudget) TotalByteCount() ByteCount {
 // not evict reserved bytes; the pool admits nothing new above the new total
 // until enough releases drain it. On a root it sets the live limit that the
 // children's promises follow (rootShareByteCount); a change of any total
-// closes the tree's TotalNotify.
+// closes the tree's TotalNotify. A lower limit of the root asks idle data lanes
+// to close when the open send sequences hold more than their share of it
+// (sendSequenceEnvelopes).
 func (self *TransferMemoryBudget) SetTotalByteCount(totalByteCount ByteCount) {
 	root := self.admissionRoot()
 	root.admissionLock.Lock()
@@ -299,6 +315,9 @@ func (self *TransferMemoryBudget) SetTotalByteCount(totalByteCount ByteCount) {
 		if notify := root.totalNotify.Swap(nil); notify != nil {
 			close(notify.channel)
 		}
+	}
+	if self == root && totalByteCount < previousByteCount {
+		root.sendSequences.retireIdleLanes()
 	}
 }
 
@@ -443,12 +462,13 @@ func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount,
 }
 
 // Reserves as tryReserveWithLock does, except that the admission root admits
-// up to the larger of its live limit and its nominal total. Only the exact head
-// of a receive sequence that holds later messages, and the run just above it,
-// reserve this way: the hold drains only through that head, so a root cut below
-// what the hold holds (the sdk's memory brake, a measured reserve) would refuse
-// it on every retransmission while the hold kept the root full, and would
-// refuse each Pack of an in-order gap behind it. Admission takes at most one
+// up to the larger of its live limit and its nominal total. Only the exact next
+// message of a receive sequence, and where the sequence holds later messages
+// the run just above it, reserve this way. A root cut below what the tree holds
+// (the sdk's memory brake, a measured reserve) would refuse that message on
+// every retransmission while its owners kept the root full: the hold of the
+// sequence itself, which drains only through it, or others, such as the
+// envelopes of open send sequences. Admission takes at most one
 // such head at a sequence's delivery point, and a sequence's run at most
 // ReceiveBufferSettings.ReceiveHeadRunMaxByteCount; the nominal total and every
 // other budget's own total still bound them all. Caller holds the admission
