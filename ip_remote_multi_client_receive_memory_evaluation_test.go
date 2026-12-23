@@ -144,6 +144,7 @@ func receiveMemoryTestConnect(t *testing.T, network *receiveMemoryTestNetwork, f
 	settings.StrictWindowSizeHardMax = true
 	settings.StrictWindowHandover = true
 	settings.EvaluationPoolMultiple = 1
+	connectTime := time.Now()
 	multi := NewRemoteUserNatMultiClient(network.ctx, network, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {}, protocol.ProvideMode_Network, settings)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -168,7 +169,12 @@ func receiveMemoryTestConnect(t *testing.T, network *receiveMemoryTestNetwork, f
 			case ProviderStateInEvaluation:
 				startTimes[windowClientId] = providerEvent.EventTime
 			case ProviderStateNotAdded, ProviderStateEvaluationFailed, ProviderStateAdded:
-				ends = append(ends, receiveMemoryTestEnd{providerEvent.State, providerEvent.EventTime.Sub(startTimes[windowClientId])})
+				startTime, ok := startTimes[windowClientId]
+				if !ok {
+					// it started before the callback was added
+					startTime = connectTime
+				}
+				ends = append(ends, receiveMemoryTestEnd{providerEvent.State, providerEvent.EventTime.Sub(startTime)})
 				if providerEvent.State != ProviderStateNotAdded {
 					end()
 				}
