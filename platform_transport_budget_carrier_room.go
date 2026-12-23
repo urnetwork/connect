@@ -5,11 +5,9 @@ package connect
 //
 // An h1 transport claims its own graph when it is made, and learns only in its
 // dial whether an extender carries it. The carrier has a claim of its own, and
-// over QUIC it is the larger of the two. A phone's windows open as many
-// transports as their h1 claims fit, so those claims filled the budget and no
-// carrier fit beside them: every dial was refused, every transport went on
-// holding its h1 claim, and a device behind an extender connected one exit or
-// none.
+// over QUIC it is the larger of the two. The h1 claims of a phone's transports
+// left no room for one beside them: every dial was refused, every transport went on
+// holding its h1 claim, and a device behind an extender connected one exit or none.
 //
 // So a transport whose carrier is refused gives its h1 claim back and waits for
 // both as one (giveBackForCarrier): the pending claim asks for its own bytes
@@ -137,6 +135,9 @@ func (self *platformTransportBudgetReservation) giveBackForCarrier(carrierByteCo
 			return false
 		}
 	}
+	self.givenBack = true
+	self.turnCarrierByteCount = carrierByteCount
+	self.turnOver = last
 	for claim := self; claim != nil; claim = claim.parent {
 		if last {
 			claim.budget.nextSequence += 1
@@ -206,6 +207,7 @@ func (self *platformTransportBudgetReservation) setConnected(extender bool) {
 	}
 	self.setCarrierRoom(func(claim *platformTransportBudgetReservation) {
 		claim.connected = true
+		claim.turnOver = false
 		claim.carrierByteCount = 0
 		if extender {
 			claim.carrierByteCount = claim.carrierUsedByteCount
@@ -255,9 +257,10 @@ func (self *platformTransportBudgetReservation) setCarrierRoom(set func(claim *p
 	}
 }
 
-// Marks this h1 claim as one its owner waits for, or no longer does.
+// Marks this h1 claim or Auto h3 lease as one its owner waits for, or no longer
+// does.
 func (self *platformTransportBudgetReservation) setWaitingLocked(waiting bool) {
-	if self.class != platformTransportBudgetH1 {
+	if self.class != platformTransportBudgetH1 && self.class != platformTransportBudgetH3Auto {
 		return
 	}
 	for claim := self; claim != nil; claim = claim.parent {
@@ -281,7 +284,7 @@ func (self *platformTransportBudgetReservation) stopWaiting() {
 	budget.notifyChangedLocked()
 }
 
-// Whether another h1 claim waits for this one's budget.
+// Whether another h1 claim or an h3 lease waits for this one's budget.
 func (self *platformTransportBudgetReservation) othersWait() bool {
 	if self == nil {
 		return false
@@ -325,11 +328,12 @@ func (self *platformTransportBudgetReservation) hasCarrierRoomLocked() bool {
 //
 // A device's carriers are of two priorities, its own and its windows', and each
 // needs one before the other needs a second: a claim whose priority holds no
-// place goes first. Then the more important priority goes first, and then the
-// older transport.
+// place goes first. Then the more important priority goes first, then a
+// transport that h3 does not carry, and then the older transport.
 func (self *PlatformTransportBudget) firstH1WaiterLocked() *platformTransportBudgetReservation {
 	waits := func(candidate *platformTransportBudgetReservation) bool {
-		return candidate.waiting && candidate.fitsWithCarrierLocked(candidate.carrierByteCount)
+		return candidate.class == platformTransportBudgetH1 && candidate.waiting &&
+			candidate.fitsWithCarrierLocked(candidate.carrierByteCount)
 	}
 	ordered := false
 	for candidate := range self.reservations {
@@ -355,6 +359,9 @@ func (self *PlatformTransportBudget) firstH1WaiterLocked() *platformTransportBud
 			}
 			return a.priority < b.priority
 		}
+		if carried := a.isCarriedByH3Locked(); carried != b.isCarriedByH3Locked() {
+			return !carried
+		}
 		return a.sequence < b.sequence
 	}
 	var first *platformTransportBudgetReservation
@@ -366,11 +373,12 @@ func (self *PlatformTransportBudget) firstH1WaiterLocked() *platformTransportBud
 	return first
 }
 
-// Whether this is an h1 claim that another one is admitted before.
+// Whether this is an h1 claim that another one, or an h3 lease, is admitted
+// before.
 func (self *platformTransportBudgetReservation) isBehindLocked() bool {
-	if self.class != platformTransportBudgetH1 {
+	if self.class != platformTransportBudgetH1 || self.takesOverLocked() {
 		return false
 	}
 	first := self.budget.firstH1WaiterLocked()
-	return first != nil && first != self
+	return first != nil && first != self || self.isBehindLeaseLocked()
 }

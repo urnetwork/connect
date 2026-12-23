@@ -865,6 +865,18 @@ type PlatformTransportSettings struct {
 	// 1-MiB lease nothing dialed on. True holds it from the group's start, its
 	// runners parked while they stand down, as before.
 	HoldAutoH3LeaseWhileStoodDown bool
+	// How long the optional h3 lease of an Auto transport is kept from the h1
+	// claims that were given back for their extender carrier's memory, while the
+	// transport has no h3 connection: from the lease's admission, and again from
+	// the end of each connection (platform_transport_budget_h3_lease.go). While
+	// h3 is connected the lease is kept from them at any rate. Default 15 s, the
+	// time a dial of h1 has (ConnectSettings.RequestTimeout), so h1 and h3 have
+	// the memory for turns of one length. It covers the wait for h1 to stall,
+	// which an h3 ranked below h1 starts with, and a handshake on a slow link; a
+	// connection ends only once its path has been silent for its timeouts, so a
+	// lost one has had that long already. Non-positive ends the turn at once:
+	// only a connected h3 keeps its lease.
+	AutoH3LeaseTurnTimeout time.Duration
 
 	h1Preparation *replacementH1Preparation
 	// PinnedReconnectMaxTimeout caps a pinned transport's own exponential
@@ -1267,6 +1279,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		// 2026-12-17)
 		AcquireH1ClaimWhileDisabled:   false,
 		HoldAutoH3LeaseWhileStoodDown: false,
+		AutoH3LeaseTurnTimeout:        15 * time.Second,
 	}
 	applyPlatformH3MemoryPolicy(settings, MemoryBudget())
 	return settings
@@ -2463,6 +2476,9 @@ func NewPlatformTransportWithTargetMode(
 				settings.PlatformTransportBudgetPriority,
 				transport.h3BudgetFallback != nil,
 			)
+			if targetMode == TransportModeAuto {
+				transport.h1BudgetReservation.setTransportLease(transport.h3BudgetReservation)
+			}
 		}
 	}
 	// a host network path change kicks the live connection so the re-dial
@@ -2547,6 +2563,11 @@ func (self *PlatformTransport) setModeAvailable(mode TransportMode, available bo
 		return
 	}
 	self.availableModes[mode] = available
+	if isH3TransportMode(mode) {
+		// before the change shows, so that no h1 claim takes the lease of an h3
+		// that is known to be connected
+		self.h3BudgetReservation.setModeConnected(available)
+	}
 	self.availableModeMonitor.NotifyAll()
 }
 
@@ -2805,8 +2826,23 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 			preempted := false
 			heldNow := false
 			stoodDown := false
+			// an Auto group's lease is any h1 claim's once it had its turn and
+			// did not connect (platform_transport_budget_h3_lease.go)
+			var leaseTurn uint64
+			var leaseTurnEnd <-chan time.Time
 		watch:
 			for {
+				var connectedNotify chan struct{}
+				if auto && reservation != nil {
+					// before the lease's turn, which changes first
+					_, connectedNotify = self.modesAvailable()
+					if turn, running := reservation.currentLeaseTurn(); !running {
+						leaseTurnEnd = nil
+					} else if leaseTurnEnd == nil || turn != leaseTurn {
+						leaseTurn = turn
+						leaseTurnEnd = time.After(self.settings.AutoH3LeaseTurnTimeout)
+					}
+				}
 				// every mode standing down for a better active mode, with no
 				// connection left to drain, stops the runners and yields the
 				// lease as a hold does; a mode that would dial again acquires
@@ -2837,6 +2873,9 @@ func (self *PlatformTransport) startH3ModeGroup(modes []TransportMode, auto bool
 					break watch
 				case <-modeNotify:
 				case <-availableNotify:
+				case <-connectedNotify:
+				case <-leaseTurnEnd:
+					reservation.endLeaseTurn(leaseTurn)
 				}
 			}
 			cancelGroup()

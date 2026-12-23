@@ -179,12 +179,24 @@ type platformTransportBudgetReservation struct {
 	carrierUsedByteCount ByteCount
 	// the transport of this h1 claim is connected
 	connected bool
-	// the owner of this h1 claim is waiting for it, or asking for it now. One
-	// that has not asked yet, as a held transport's, is behind nobody and
-	// ahead of nobody.
+	// the owner of this h1 claim or Auto h3 lease is waiting for it, or asking
+	// for it now. One that has not asked yet, as a held transport's, is behind
+	// nobody and ahead of nobody.
 	waiting bool
 	// the h1 claim whose room this extender carrier's claim uses
 	carrierOf *platformTransportBudgetReservation
+	// The turns that h1 claims and h3 leases take
+	// (platform_transport_budget_h3_lease.go), on the claim of owner: this h1
+	// claim was given back, for a carrier of that size; its last dial failed, or
+	// this h3 lease had its turn and is not connected; the lease's connected
+	// modes; the count of its turns; and the Auto h3 lease of this h1 claim's
+	// transport.
+	givenBack            bool
+	turnCarrierByteCount ByteCount
+	turnOver             bool
+	connectedModeCount   int
+	leaseTurn            uint64
+	transportLease       *platformTransportBudgetReservation
 }
 
 // PlatformTransportBudgetStats projects byte sums into the public signed
@@ -626,6 +638,7 @@ func (self *platformTransportBudgetReservation) pendingH1CapacityLocked(
 	// Of the claims that wait for a carrier's room only the first can be
 	// admitted next, so only its capacity is preserved.
 	first := budget.firstH1WaiterLocked()
+	turnRoomCounted := false
 	slotByteCounts := []ByteCount{}
 	for candidate := range budget.reservations {
 		if candidate.closed || candidate.acquired || !candidate.pending ||
@@ -634,6 +647,15 @@ func (self *platformTransportBudgetReservation) pendingH1CapacityLocked(
 		}
 		if 0 < candidate.carrierByteCount && candidate != first {
 			continue
+		}
+		if self.class == platformTransportBudgetH3Auto && candidate.isTurnOverLocked() {
+			// one h1 dial at a time (platform_transport_budget_h3_lease.go)
+			if turnRoomCounted || first != nil && candidate != first || candidate.isTurnTakenLocked() {
+				continue
+			}
+			turnRoomCounted = true
+			// the turn after this one may need the carrier's room again
+			byteCount = byteCount.addByteCount(max(0, candidate.owner.turnCarrierByteCount-candidate.carrierByteCount))
 		}
 		if !candidate.usesSlot {
 			byteCount = byteCount.addByteCount(candidate.byteCount).addByteCount(candidate.carrierByteCount)
@@ -684,6 +706,12 @@ func (self *platformTransportBudgetReservation) requiredCapacityLocked() (
 	if self.hasCarrierRoomLocked() {
 		// admitted with its transport's h1 claim
 		return
+	}
+	if takeover := self.takeoverClaimLocked(); takeover != nil {
+		byteCount = byteCount.addByteCount(takeover.byteCount)
+		if takeover.usesSlot {
+			transportCount += 1
+		}
 	}
 	// Preserve one higher-priority H3 claimant. Reserving one, rather than the
 	// sum of every window's identical claim, guarantees progress without
@@ -850,7 +878,9 @@ func (self *platformTransportBudgetReservation) canPreemptLocked(
 		return false
 	}
 	switch self.class {
-	case platformTransportBudgetH1, platformTransportBudgetH3Explicit:
+	case platformTransportBudgetH1:
+		return self.canRevokeLeaseLocked(victim)
+	case platformTransportBudgetH3Explicit:
 		return true
 	case platformTransportBudgetH3Auto:
 		return self.priority < victim.priority
@@ -1316,6 +1346,9 @@ func (self *platformTransportBudgetReservation) acquireLocked(usesHandoff bool) 
 	}
 	if self.carrierOf != nil {
 		self.carrierOf.carrierUsedByteCount += self.byteCount
+	}
+	if self.class == platformTransportBudgetH3Auto {
+		self.startLeaseTurnLocked()
 	}
 	budget.usedByteCount = budget.usedByteCount.addByteCount(self.byteCount)
 	budget.reservedByteCount += min(self.byteCount, math.MaxInt64-budget.reservedByteCount)
