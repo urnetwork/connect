@@ -564,7 +564,7 @@ func TestBlackholeUplinkGateStaleEpochAndCap(t *testing.T) {
 	now := time.Now()
 
 	// ingress within the gate: fresh, nothing to rebase
-	mc.uplinkLastIngressNanos.Store(now.Add(-1 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-1 * time.Second))
 	stale, freshSince := mc.uplinkGate(now)
 	if stale {
 		t.Fatal("a fresh uplink read as stale")
@@ -574,7 +574,7 @@ func TestBlackholeUplinkGateStaleEpochAndCap(t *testing.T) {
 	}
 
 	// silence past the gate opens a stale epoch
-	mc.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 	stale, freshSince = mc.uplinkGate(now)
 	if !stale {
 		t.Fatal("tunnel-wide silence past the gate did not read as stale")
@@ -598,7 +598,7 @@ func TestBlackholeUplinkGateStaleEpochAndCap(t *testing.T) {
 
 	// receiving resumes: the epoch closes and the rebase point records when
 	resumed := capped.Add(2 * time.Second)
-	mc.uplinkLastIngressNanos.Store(resumed.Add(-100 * time.Millisecond).UnixNano())
+	mc.uplinkLastIngressTime.Store(resumed.Add(-100 * time.Millisecond))
 	stale, freshSince = mc.uplinkGate(resumed)
 	if stale {
 		t.Error("a resumed uplink read as stale")
@@ -619,7 +619,7 @@ func TestNetworkChangeStampsUplinkEpoch(t *testing.T) {
 	now := time.Now()
 
 	// open a stale epoch
-	mc.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 	if stale, _ := mc.uplinkGate(now); !stale {
 		t.Fatal("tunnel-wide silence past the gate did not read as stale")
 	}
@@ -679,7 +679,7 @@ func TestNetworkChangeStampsUplinkEpoch(t *testing.T) {
 func TestBlackholeUplinkGateRequiresTwoSendingChannels(t *testing.T) {
 	mc := uplinkGateTestParent(1)
 	now := time.Now()
-	mc.uplinkLastIngressNanos.Store(now.Add(-10 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-10 * time.Second))
 
 	if stale, _ := mc.uplinkGate(now); stale {
 		t.Error("the gate engaged with a single talking channel")
@@ -712,7 +712,7 @@ func TestBlackholeUplinkGateOffAndNoBaseline(t *testing.T) {
 	mc := uplinkGateTestParent(2)
 	mc.settings.UplinkStalenessGate = 0
 	now := time.Now()
-	mc.uplinkLastIngressNanos.Store(now.Add(-10 * time.Minute).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-10 * time.Minute))
 
 	stale, freshSince := mc.uplinkGate(now)
 	if stale {
@@ -735,23 +735,23 @@ func TestBlackholeUplinkStampCoarsens(t *testing.T) {
 	mc := &RemoteUserNatMultiClient{}
 
 	mc.stampUplinkIngress()
-	first := mc.uplinkLastIngressNanos.Load()
-	if first == 0 {
+	first := mc.uplinkLastIngressTime.Load()
+	if first.IsZero() {
 		t.Fatal("the first stamp did not store")
 	}
 
 	// immediately again: within the coarseness window, skipped
 	mc.stampUplinkIngress()
-	if got := mc.uplinkLastIngressNanos.Load(); got != first {
-		t.Errorf("a fresh stamp was rewritten: %d -> %d", first, got)
+	if got := mc.uplinkLastIngressTime.Load(); !got.Equal(first) {
+		t.Errorf("a fresh stamp was rewritten: %s -> %s", first, got)
 	}
 
 	// an aged stamp is refreshed
-	aged := time.Now().Add(-1 * time.Second).UnixNano()
-	mc.uplinkLastIngressNanos.Store(aged)
+	aged := time.Now().Add(-1 * time.Second)
+	mc.uplinkLastIngressTime.Store(aged)
 	mc.stampUplinkIngress()
-	if got := mc.uplinkLastIngressNanos.Load(); got <= aged {
-		t.Errorf("a stale stamp was not refreshed: %d", got)
+	if got := mc.uplinkLastIngressTime.Load(); !aged.Before(got) {
+		t.Errorf("a stale stamp was not refreshed: %s", got)
 	}
 }
 
@@ -1053,7 +1053,7 @@ func TestComparativeConnectCountsFromTheLastRefusal(t *testing.T) {
 		channel := stallTestChannel()
 		channel.client = &Client{routeManager: NewRouteManager(t.Context(), "refusal-test")}
 		if 0 < c.refused {
-			channel.client.routeManager.carriersRefusedNanos.Store(now.Add(-c.refused).UnixNano())
+			channel.client.routeManager.carriersRefusedTime.Store(int64(monotonicTimeOf(now.Add(-c.refused))))
 		}
 		stats := comparativeSynStats(c.synAge)
 		connectTimeout := comparativeConnectTimeout(

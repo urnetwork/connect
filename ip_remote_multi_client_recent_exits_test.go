@@ -492,7 +492,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "evidence after the last delivery, gate holding",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-40 * time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-40 * time.Second))
 				return mc
 			},
 			err:   noSendAck,
@@ -503,7 +503,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "evidence from before the silence",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-40 * time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-40 * time.Second))
 				return mc
 			},
 			err:   noSendAck,
@@ -513,7 +513,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "fresh uplink",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-time.Second))
 				return mc
 			},
 			err:   noSendAck,
@@ -523,7 +523,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "stale epoch past its hold cap",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-100 * time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-100 * time.Second))
 				mc.uplinkStaleSince = now.Add(-mc.settings.UplinkStalenessMaxHold - time.Second)
 				return mc
 			},
@@ -534,7 +534,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "one sending exit: the gate cannot tell us from the provider",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(1)
-				mc.uplinkLastIngressNanos.Store(now.Add(-40 * time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-40 * time.Second))
 				return mc
 			},
 			err:   noSendAck,
@@ -544,7 +544,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "scheduler-pause hold",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-time.Second))
 				mc.notifySchedulerPause(30 * time.Second)
 				return mc
 			},
@@ -566,7 +566,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "send stall in the dark",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-40 * time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-40 * time.Second))
 				return mc
 			},
 			err:   errors.New("send stalled: no ack progress for 3s"),
@@ -576,7 +576,7 @@ func TestRecentExitRemembersVerdictsOnlyInTheDark(t *testing.T) {
 			name: "no running evidence",
 			parent: func(now time.Time) *RemoteUserNatMultiClient {
 				mc := uplinkGateTestParent(2)
-				mc.uplinkLastIngressNanos.Store(now.Add(-40 * time.Second).UnixNano())
+				mc.uplinkLastIngressTime.Store(now.Add(-40 * time.Second))
 				return mc
 			},
 			err:   noSendAck,

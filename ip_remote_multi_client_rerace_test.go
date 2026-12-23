@@ -1865,8 +1865,8 @@ func TestProbeDialFailureThroughChannelFeedsNothing(t *testing.T) {
 			if metrics := parent.ReliabilityMetrics(); metrics.DialFailuresIntercepted != 0 || metrics.FlowsReraced != 0 {
 				t.Errorf("DialFailuresIntercepted=%d FlowsReraced=%d, want 0 and 0", metrics.DialFailuresIntercepted, metrics.FlowsReraced)
 			}
-			if got := parent.uplinkLastIngressNanos.Load(); got != 0 {
-				t.Errorf("the uplink was stamped at %d by a probe's failure", got)
+			if got := parent.uplinkLastIngressTime.Load(); !got.IsZero() {
+				t.Errorf("the uplink was stamped at %s by a probe's failure", got)
 			}
 			if got := len(*forwarded); got != 0 {
 				t.Errorf("%d packets reached the app", got)
@@ -3459,7 +3459,7 @@ func TestDialFailureUnhealthySynRenewsBeforeSilenceInference(t *testing.T) {
 		}
 		metrics := harness.metrics()
 		if metrics.FlowsReraced != 0 || metrics.DialFailuresIntercepted != 0 ||
-			harness.multiClient.uplinkLastIngressNanos.Load() != 0 || len(harness.delivered(path)) != 0 {
+			!harness.multiClient.uplinkLastIngressTime.Load().IsZero() || len(harness.delivered(path)) != 0 {
 			t.Fatal("fresh unhealthy SYN ownership fabricated a silence inference or uplink ingress")
 		}
 	})
@@ -3487,8 +3487,8 @@ func TestDialFailureInferenceIsNotUplinkIngress(t *testing.T) {
 		}, nil)
 		// A single SYN-ACK does not prove the positive WindowStats premise.
 		reraceHealthySibling(t, harness, 4)
-		lastIngress := harness.multiClient.uplinkLastIngressNanos.Load()
-		if lastIngress == 0 {
+		lastIngress := harness.multiClient.uplinkLastIngressTime.Load()
+		if lastIngress.IsZero() {
 			t.Fatal("setup: no ingress was stamped")
 		}
 
@@ -3508,8 +3508,8 @@ func TestDialFailureInferenceIsNotUplinkIngress(t *testing.T) {
 			t.Fatalf("setup: FlowsReraced = %d, want the inferred re-race", got)
 		}
 
-		if got := harness.multiClient.uplinkLastIngressNanos.Load(); got != lastIngress {
-			t.Errorf("the silence inference stamped uplink ingress %s after the last packet arrived", time.Duration(got-lastIngress))
+		if got := harness.multiClient.uplinkLastIngressTime.Load(); !got.Equal(lastIngress) {
+			t.Errorf("the silence inference stamped uplink ingress %s after the last packet arrived", got.Sub(lastIngress))
 		}
 		if got := harness.metrics().DialFailuresIntercepted; got != 0 {
 			t.Errorf("DialFailuresIntercepted = %d, but no signal was intercepted", got)

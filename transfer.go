@@ -2433,7 +2433,7 @@ type Client struct {
 	// (transfer_window_latency.go).
 	pathLatencyLock sync.Mutex
 	pathLatencies   map[Id]*pathLatencyState
-	// When a frame from each peer last arrived, in unix nanos (an
+	// When a frame from each peer last arrived, a monotonicTime (an
 	// *atomic.Int64 by peer Id), for a client that follows peer progress
 	// (transfer_peer_progress.go). Written by the receive pump.
 	peerArrivals sync.Map

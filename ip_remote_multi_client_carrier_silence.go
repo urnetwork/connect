@@ -93,7 +93,7 @@ func (self *multiClientChannel) watchCarrierSilence(now time.Time, freshSince ti
 		silenceStart = freshSince
 	}
 	watchTimeout := timeout - self.settings.CarrierReceiveRunBreak
-	if now.Sub(silenceStart) < timeout || now.Sub(watch.observedAt) < watchTimeout {
+	if hostElapsed(silenceStart, now) < timeout || now.Sub(watch.observedAt) < watchTimeout {
 		return true
 	}
 	watch.redialed = true
@@ -102,7 +102,7 @@ func (self *multiClientChannel) watchCarrierSilence(now time.Time, freshSince ti
 		"carrier",
 		"exit", self.ClientId(),
 		"state", "silent",
-		"silence", now.Sub(silentSince),
+		"silence", hostElapsed(silentSince, now),
 		"redial", redialed,
 	))
 	return true
