@@ -5839,12 +5839,12 @@ paths:
             schema:
               $ref: "#/components/schemas/StripeTrialAnswerArgs"
             examples:
-              yes:
+              subscribe:
                 value:
                   subscription_id: sub_synthetic
                   subscribe: true
                   amount_due: {amount_micros: 40000000, currency: USD}
-              no:
+              not_now:
                 value:
                   subscription_id: sub_synthetic
                   subscribe: false
