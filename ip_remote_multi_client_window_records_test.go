@@ -207,6 +207,36 @@ func TestMemoryBoundWindowCooloffIsCountedUntilTheWindowCloses(t *testing.T) {
 			// every entry past its cool-off, as discovery reads the exclusions
 			timeout := window.cooloffTimeout()
 			window.cooloff.addExclusions(map[MultiHopId]bool{}, time.Now().Add(timeout), timeout)
+			// each is also tried last, which outlasts the cool-off
+			for clientId := range maps.Clone(window.failedProviders.clientIdFailures) {
+				window.failedProviders.forget(clientId)
+			}
+		},
+	)
+}
+
+// The providers a window tries last (ip_remote_multi_client_failed_last.go):
+// each that failed is kept until it answers or the network changes, up to 64 a
+// window. What they hold is counted in the window's ledger at every count on
+// both sides of the map's doublings and past the bound, given back when they
+// answer, and given back when the window closes.
+func TestMemoryBoundWindowFailedProvidersAreCountedUntilTheWindowCloses(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	testWindowRecordCounted(
+		t,
+		"failed providers",
+		[]int{1, 8, 9, 15, 29, 57, 64, 80},
+		func(window *multiClientWindow, count int) {
+			for range count {
+				window.failedProviders.note(NewId(), window.cooloffMaxCount())
+			}
+		},
+		func(window *multiClientWindow) {
+			for clientId := range maps.Clone(window.failedProviders.clientIdFailures) {
+				window.failedProviders.forget(clientId)
+			}
 		},
 	)
 }

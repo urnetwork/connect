@@ -540,6 +540,7 @@ func (self *multiClientWindow) lookupStickyDestination(
 	}
 	for candidate, candidateStats := range answer.destinations {
 		if candidate.Tail() == destination.Tail() {
+			self.failedProviders.keepNamed(destination.Tail())
 			return enumeratedDestination{
 				destination:  destination,
 				stats:        relabelledStats(stats, candidateStats, answer.selectorMode),

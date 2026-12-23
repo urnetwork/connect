@@ -15149,6 +15149,9 @@ type multiClientWindow struct {
 	// The providers this window found failing, left out of its discovery
 	// until their cool-off ends. Its own lock inside.
 	cooloff destinationCooloff
+	// The providers that failed since they last answered, which a round tries
+	// last (ip_remote_multi_client_failed_last.go). Its own lock inside.
+	failedProviders failedProviderOrder
 
 	// --- removed providers (see ip_remote_multi_client_removed_providers.go) ---
 
@@ -15881,6 +15884,7 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 			self.stickyBackupLoss.Forget()
 			self.stickyBackupHeld.Forget()
 			self.stickyBackupSwitch.Forget()
+			self.failedProviders.releaseKept()
 		}
 		forgottenCount := self.recentExits.Forget()
 		if self.resizeMonitor != nil {
@@ -16268,6 +16272,9 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		// no second candidate of a provider the window has while the answer
 		// lists another (ip_remote_multi_client_window_destinations.go)
 		destinations = self.withoutWindowRepeats(destinations)
+		// a provider that failed comes after all that have not since
+		// (ip_remote_multi_client_failed_last.go)
+		destinations = self.failedProviders.order(destinations)
 
 		// the probe found the candidate it asked for: the resize pass may now
 		// give an exit up for it. The candidate stays "ready" for as long as
@@ -16570,6 +16577,7 @@ func (self *windowErrorRemoval) begin() {
 	if !window.rememberStickyRedial(self.client, self.err, self.stickyExit) {
 		window.rememberStickyBackupLoss(self.client, self.err, self.stickyExit)
 	}
+	window.keepLostExit(self.client, self.cause(), self.stickyExit)
 	// a restart must not restore an exit removed with a verdict, even when
 	// it outruns the identity's asynchronous retirement
 	window.forgetIdentityRestore(self.client, self.err)
@@ -17021,6 +17029,7 @@ func (self *multiClientWindow) resize() {
 					} else {
 						previousCause, causeChanged := client.setWarning(true, warnUnhealthy)
 						self.logWarnTransition(client, previousCause, causeChanged, stats)
+						self.keepLostExit(client, windowRemovalUnhealthy, stickyExit)
 						if removeClient(client, windowRemovalUnhealthy) {
 							client.countUnhealthyRemoval(stats)
 						}
@@ -18949,6 +18958,7 @@ requestCandidates:
 
 							if err == nil {
 								observePing(initialPingAcknowledged)
+								self.failedProviders.forget(args.Destination.Tail())
 								// evaluated: the candidate answered its ping.
 								// Admission (with the same-clientId
 								// replacement gate) now runs through the
@@ -19478,6 +19488,7 @@ func (self *multiClientWindow) shuffle() {
 	self.stickyBackupHeld.Forget()
 	self.stickyBackupSwitch.Forget()
 	self.stickyPlaceTries.Forget()
+	self.failedProviders.releaseKept()
 	self.logRecentExitsForgotten(self.recentExits.Forget(), "shuffle")
 	for _, client := range self.unorderedClients() {
 		client.Cancel()
