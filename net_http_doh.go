@@ -311,8 +311,13 @@ type DohSettings struct {
 	LocalExpiration    time.Duration
 	// MinCacheTtl floors the cache lifetime of a resolved record so very-low / zero-TTL records
 	// don't re-resolve (a full fan-out) on nearly every query. 0 disables the floor.
-	MinCacheTtl     time.Duration
-	CacheMaxEntries int
+	MinCacheTtl time.Duration
+	// The last part of a cached address answer's lifetime, as a fraction of
+	// it, in which a lookup the answer serves also has the name resolved again
+	// in the background (see net_http_doh_refresh.go). 0 never does, and the
+	// first lookup after the lifetime waits for the resolution.
+	RefreshAheadFraction float64
+	CacheMaxEntries      int
 	// CacheMaxByteCount bounds the bytes the cached answers hold, as
 	// dohCacheEntryByteCount estimates them: an answer's addresses, or a raw
 	// response's wire, can make one entry many times another, so the entry
@@ -904,6 +909,9 @@ type DohCache struct {
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
 	inflight map[DohKey]*dohFlight
+	// a resolution ahead of a cached answer's end is running (refresh), one at
+	// a time. guarded by stateLock.
+	refreshing bool
 
 	// bounds concurrent resolutions so a flood of distinct names can't fan out unbounded
 	resolveSem chan struct{}
@@ -2574,6 +2582,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	var leader bool
 	var hit bool
 	var hitResult dohLookupResult
+	var refresh *dohFlight
 	var staleAddrs []netip.Addr
 	func() {
 		self.stateLock.Lock()
@@ -2585,6 +2594,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				// a cached entry (records or an authoritative miss) is itself
 				// authoritative, and no network resolution produced it now
 				hitResult = dohLookupResult{addrs: r.Addrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				refresh = self.takeRefreshLocked(q, r, now)
 				return
 			}
 			if r.staleUsable(now) {
@@ -2605,6 +2615,9 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 		}
 	}()
 	if hit {
+		if refresh != nil {
+			self.refresh(q, refresh)
+		}
 		return hitResult, false
 	}
 
@@ -5695,6 +5708,9 @@ type DohResult struct {
 	// The miss was a filtering block (dohQueryResult.Blocked), so a cache hit
 	// still counts as a block answer delivered.
 	Blocked bool
+	// This answer had its one resolution ahead of its end
+	// (DohCache.takeRefreshLocked). Guarded by the cache's stateLock.
+	refreshTaken bool
 	// A raw response entry (DohCache.storeForward): the response wire as it
 	// arrived at Time. nil for an address entry. A raw miss (NXDOMAIN, or
 	// NODATA with no answer record) keeps its response and is Valid as an
