@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -50,10 +51,11 @@ func (self *testEventLogConn) RemoteAddr() net.Addr {
 	return self.remoteAddr
 }
 
-// An extender server's refused connections and failures are logged the first at
-// once and then once a minute with their number, no line names a client, and
-// the open counts are zero again once the connections end. All on the synctest
-// clock, so each line's instant is exact.
+// An extender server's refused connections, failed dials and refused dns queries
+// are logged the first at once and then once a minute with their number, no line
+// names a client, the clients' own failures are not logged, and the open counts
+// are zero again once the connections end. All on the synctest clock, so each
+// line's instant is exact.
 func TestExtenderEventLogBoundsWhatTheServerRefusesAndFails(t *testing.T) {
 	// the process-wide message pool worker must not start inside the bubble
 	connect.GetMessagePoolAggregateStats()
@@ -85,7 +87,7 @@ func TestExtenderEventLogBoundsWhatTheServerRefusesAndFails(t *testing.T) {
 			return nil, errors.New("this test serves tcp only")
 		}
 		var server *extender.ExtenderServer
-		eventLog.configureServer(settings, func() extender.ExtenderConnectionStats {
+		eventLog.configureServer(settings, []string{"*.space.example"}, func() extender.ExtenderConnectionStats {
 			return server.ConnectionStats()
 		})
 		server = extender.NewExtenderServer(
@@ -165,16 +167,57 @@ func TestExtenderEventLogBoundsWhatTheServerRefusesAndFails(t *testing.T) {
 		time.Sleep(time.Minute)
 
 		// three connections end before they say anything, which is a failure of
-		// the outer handshake each
+		// the outer handshake each, and the client's own like these
 		for _, conn := range openConns {
 			conn.Close()
 		}
-		expectLines("the first failure", loggedLine{
-			210 * time.Second, "extender outer TLS handshake: EOF, 1 since the last line",
+		for _, stage := range []string{
+			"header length", "destination authorization", "relay", "dns query", "admission source", "proxy limit",
+		} {
+			settings.ErrorHandler(stage, io.EOF)
+		}
+		time.Sleep(time.Minute)
+		expectLines("the clients' own failures")
+
+		// failed dials: one line for each stage, with the last error of the
+		// minute and the number of all
+		dialErr := func(host string) error {
+			return &net.OpError{Op: "dial", Net: "tcp4", Err: &net.DNSError{Err: "no such host", Name: host}}
+		}
+		hopErr := errors.New("dial tcp4 198.51.100.9:443: connect: connection refused")
+		settings.ErrorHandler(extender.ExtenderErrorStageForwardDial, dialErr("first.space.example"))
+		settings.ErrorHandler(extender.ExtenderErrorStageNLayerHopDial, hopErr)
+		expectLines("the first failed dials", loggedLine{
+			270 * time.Second, "extender forward dial: dial tcp4: lookup *.space.example: no such host, 1 since the last line",
+		}, loggedLine{
+			270 * time.Second, "extender nlayer hop dial: dial tcp4 198.51.100.9:443: connect: connection refused, 1 since the last line",
+		})
+		time.Sleep(30 * time.Second)
+		for range 7 {
+			settings.ErrorHandler(extender.ExtenderErrorStageForwardDial, dialErr("next.space.example"))
+		}
+		time.Sleep(30 * time.Second)
+		expectLines("the failed dials of a minute", loggedLine{
+			330 * time.Second, "extender forward dial: dial tcp4: lookup *.space.example: no such host, 7 since the last line",
 		})
 		time.Sleep(time.Minute)
-		expectLines("the other failures", loggedLine{
-			270 * time.Second, "extender outer TLS handshake: EOF, 2 since the last line",
+
+		// refused dns queries: one line for each limit, with its own number
+		sourceErr := errors.New("the source is over its query rate")
+		totalErr := errors.New("the extender is over its query rate")
+		settings.ErrorHandler(extender.ExtenderErrorStageDnsLimit, sourceErr)
+		time.Sleep(time.Second)
+		settings.ErrorHandler(extender.ExtenderErrorStageDnsLimit, totalErr)
+		for range 9 {
+			settings.ErrorHandler(extender.ExtenderErrorStageDnsLimit, sourceErr)
+		}
+		time.Sleep(2 * time.Minute)
+		expectLines("the refused dns queries", loggedLine{
+			390 * time.Second, "extender dns limit: the source is over its query rate, 1 since the last line",
+		}, loggedLine{
+			391 * time.Second, "extender dns limit: the extender is over its query rate, 1 since the last line",
+		}, loggedLine{
+			450 * time.Second, "extender dns limit: the source is over its query rate, 9 since the last line",
 		})
 		if stats, expectedStats := server.ConnectionStats(), (extender.ExtenderConnectionStats{
 			RefusedBySourceCount: 41,
@@ -193,6 +236,39 @@ func TestExtenderEventLogBoundsWhatTheServerRefusesAndFails(t *testing.T) {
 		server.CloseAndWait()
 		<-serveDone
 	})
+}
+
+// A failed forward dial names the whitelist entry in place of a host the client
+// chose under it, and keeps every other name and address.
+func TestExtenderAllowedHostTextNamesTheWhitelistEntry(t *testing.T) {
+	allowedHosts := []string{"api.space.example", "*.api.space.example", "listed.other.example", "*.other.example"}
+	lookupErr := func(host string) error {
+		return &net.OpError{Op: "dial", Net: "tcp6", Err: &net.DNSError{
+			Err: "i/o timeout", Name: host, Server: "198.51.100.53:53", IsTimeout: true,
+		}}
+	}
+	lookupText := func(host string) string {
+		return "dial tcp6: lookup " + host + " on 198.51.100.53:53: i/o timeout"
+	}
+	for _, c := range []struct {
+		name   string
+		err    error
+		expect string
+	}{
+		{"under an entry", lookupErr("chosen.api.space.example"), lookupText("*.api.space.example")},
+		{"labels, digits and hyphens", lookupErr("CHOSEN.1-2.api.space.example"), lookupText("*.api.space.example")},
+		{"under another entry", lookupErr("chosen.other.example"), lookupText("*.other.example")},
+		{"written out", lookupErr("api.space.example"), lookupText("api.space.example")},
+		{"written out under an entry", lookupErr("listed.other.example"), lookupText("listed.other.example")},
+		{"with its port", errors.New("dial chosen.other.example:443 failed"), "dial *.other.example:443 failed"},
+		{"an address", errors.New("dial tcp6 [2001:db8::9]:443: connect: connection refused"),
+			"dial tcp6 [2001:db8::9]:443: connect: connection refused"},
+		{"no name", errors.New("forward dial returned nil connection"), "forward dial returned nil connection"},
+	} {
+		if text := extenderAllowedHostText(c.err.Error(), allowedHosts); text != c.expect {
+			t.Errorf("%s: %q, expected %q", c.name, text, c.expect)
+		}
+	}
 }
 
 func isTestTimeout(err error) bool {

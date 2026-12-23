@@ -98,9 +98,9 @@ const (
 func extenderAdmissionStage(limit extenderAdmissionLimit) string {
 	switch limit {
 	case extenderLimitedBySubnets:
-		return ExtenderErrorStageAdmissionSubnets
+		return "admission subnets"
 	default:
-		return ExtenderErrorStageAdmissionSource
+		return "admission source"
 	}
 }
 

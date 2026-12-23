@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/urnetwork/connect"
 	"github.com/urnetwork/connect/extender"
 )
 
@@ -68,4 +72,91 @@ func TestExtenderCommandLogsARefusedConnection(t *testing.T) {
 
 	held.Close()
 	await("no connection is open", func() bool { return command.run.server.ConnectionCount() == 0 })
+}
+
+// The command logs a forward it could not dial by the whitelist entry that let
+// it through, and not a connection that ended in its handshake or a refused
+// destination. Root cause: every failure had a line, so the ones an operator can
+// act on were among those any scanner makes, and this one had the name the client
+// chose.
+func TestExtenderCommandLogsAFailedDialByItsWhitelistEntry(t *testing.T) {
+	logBuffer := captureTestExtenderLog(t)
+	operator := newTestExtenderOperator(t)
+	command := startTestCamouflageCommand(t, operator, func(options *extenderOptions) {
+		options.configureServer = func(settings *extender.ExtenderSettings) {
+			// the system's dialer with a resolver that reaches no server, so the
+			// error is one the command would see
+			settings.DialContext = (&net.Dialer{Resolver: &net.Resolver{
+				PreferGo: true,
+				Dial: func(context.Context, string, string) (net.Conn, error) {
+					return nil, errors.New("this test has no resolver")
+				},
+			}}).DialContext
+		}
+	})
+	await := func(what string, done func() bool) {
+		t.Helper()
+		for endTime := time.Now().Add(10 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {
+			if endTime.Before(time.Now()) {
+				t.Fatalf("%s: no after 10 s", what)
+			}
+		}
+	}
+	// a connection the extender answered stays open for the test, since a client
+	// that leaves ends the dial for it
+	forward := func(host string) error {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		t.Cleanup(cancel)
+		conn, _, err := connect.DialExtender(ctx, connect.DefaultConnectSettings(), &connect.ExtenderConfig{
+			Profile: connect.ExtenderProfile{ConnectMode: connect.ExtenderConnectModeTcpTls, Port: command.tcpPort},
+			Ip:      netip.MustParseAddr("127.0.0.1"),
+		}, &connect.ExtenderDial{DestinationHost: host, DestinationPort: 443})
+		if conn != nil {
+			t.Cleanup(func() { conn.Close() })
+		}
+		return err
+	}
+
+	scanner, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(command.tcpPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	await("the scanner's connection is open", func() bool { return command.run.server.ConnectionCount() == 1 })
+	scanner.Close()
+	await("the scanner's connection has ended", func() bool { return command.run.server.ConnectionCount() == 0 })
+	var refusedErr *connect.ExtenderRefusedError
+	if err := forward("blocked.example"); !errors.As(err, &refusedErr) {
+		t.Fatalf("the destination no entry allows got %v, expected a refusal", err)
+	}
+	// answered before the dial (A7), so it is only the log that tells of the failure
+	if err := forward("chosen-by-the-client." + testExtenderApiHost); err != nil {
+		t.Fatal(err)
+	}
+
+	failureLines := func() []string {
+		lines := []string{}
+		for _, line := range strings.Split(logBuffer.String(), "\n") {
+			if strings.HasSuffix(line, " since the last line") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	const expectedPrefix = "extender forward dial: dial tcp4: lookup *." + testExtenderApiHost
+	const expectedSuffix = ": this test has no resolver, 1 since the last line"
+	await("the failed dial is logged", func() bool {
+		for _, line := range failureLines() {
+			if strings.HasPrefix(line, "extender forward dial: ") {
+				return true
+			}
+		}
+		return false
+	})
+	if lines := failureLines(); len(lines) != 1 || !strings.HasPrefix(lines[0], expectedPrefix) ||
+		!strings.HasSuffix(lines[0], expectedSuffix) {
+		t.Fatalf("logged %q, expected one line %q", lines, expectedPrefix+" ..."+expectedSuffix)
+	}
+	if logs := logBuffer.String(); strings.Contains(logs, "chosen-by-the-client") {
+		t.Fatalf("the log has the name the client chose:\n%s", logs)
+	}
 }

@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,8 +110,13 @@ func (self *extenderEventLog) close() {
 // Sets what the extender's server tells of refused connections and of failures,
 // neither of which it logs itself. It tells no client's address in either
 // (extender.ExtenderSettings), so no line has one.
+//
+// Of the failures, a dial of the operator's host or of a hop, and a query the
+// dns forwarder's limits refused, are logged. Most of the others are the
+// clients' own, such as a scanner's handshake, and would bury these.
 func (self *extenderEventLog) configureServer(
 	settings *extender.ExtenderSettings,
+	allowedHosts []string,
 	connectionStats func() extender.ExtenderConnectionStats,
 ) {
 	// read and written under the log's lock
@@ -122,17 +130,44 @@ func (self *extenderEventLog) configureServer(
 		})
 	}
 	settings.ErrorHandler = func(stage string, err error) {
+		kind := stage
+		text := err.Error()
 		switch stage {
-		case extender.ExtenderErrorStageAdmissionSubnets,
-			extender.ExtenderErrorStageAdmissionSource,
-			extender.ExtenderErrorStageProxyLimit:
-			// a refusal by a limit, which has a line with its counts
+		case extender.ExtenderErrorStageForwardDial, extender.ExtenderErrorStageDatagramForwardDial:
+			text = extenderAllowedHostText(text, allowedHosts)
+		case extender.ExtenderErrorStageNLayerHopDial, extender.ExtenderErrorStageNLayerProbeDial:
+			// names a hop, which the operator configured
+		case extender.ExtenderErrorStageDnsLimit:
+			// one line for each limit, so that each has its own count
+			kind += ": " + text
+		default:
 			return
 		}
-		self.event(stage, func(count int64) string {
-			return fmt.Sprintf("extender %s: %s, %d since the last line", stage, err, count)
+		self.event(kind, func(count int64) string {
+			return fmt.Sprintf("extender %s: %s, %d since the last line", stage, text, count)
 		})
 	}
+}
+
+// All that can be a host name in a text.
+var extenderHostNamePattern = regexp.MustCompile(`[0-9A-Za-z.-]+`)
+
+// The text of a failed forward dial with each host the client chose under a
+// `*.` entry of the whitelist (A5) replaced by the entry, matched as
+// extender.ExtenderServer.IsAllowedHost matches. A host the operator wrote out
+// stays.
+func extenderAllowedHostText(text string, allowedHosts []string) string {
+	return extenderHostNamePattern.ReplaceAllStringFunc(text, func(host string) string {
+		if slices.Contains(allowedHosts, host) {
+			return host
+		}
+		for _, allowedHost := range allowedHosts {
+			if strings.HasPrefix(allowedHost, "*.") && strings.HasSuffix(host, allowedHost[1:]) {
+				return allowedHost
+			}
+		}
+		return host
+	})
 }
 
 // What the connection limits refused between two readings as a log line (A9),

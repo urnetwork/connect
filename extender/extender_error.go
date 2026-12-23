@@ -56,14 +56,10 @@ const (
 	ExtenderErrorStageNLayerProbeDial     = "nlayer probe dial"
 )
 
-// The stages of a refusal by a limit, each of which is also counted: the first two
-// in AdmissionStats, the last in ConnectionStats. An embedder that logs the counts
-// leaves these out of what it logs of the errors.
-const (
-	ExtenderErrorStageAdmissionSubnets = "admission subnets"
-	ExtenderErrorStageAdmissionSource  = "admission source"
-	ExtenderErrorStageProxyLimit       = "proxy limit"
-)
+// The stage of a query a limit of the dns forwarder refused (A6). Its error is one
+// constant for each limit. Such a query gets no answer and is counted nowhere, so this
+// is all that tells of it.
+const ExtenderErrorStageDnsLimit = "dns limit"
 
 // Every stage reportError leaves whole, which is a list to read before adding to.
 var extenderWholeErrorStages = []string{

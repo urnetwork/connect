@@ -259,8 +259,13 @@ closed without a response, and counted by the limit that refused it, beside the
 number open (`ConnectionStats`); so are one closed at accept (A12), a request
 over the proxy's limits (A5), and a measurement connection over its subnet's
 share. `connectctl extender` logs the counts at the first refusal and then once
-a minute while there are more, and the server's other failures by their stage
-at the same rate. No line or count says who was refused.
+a minute while there are more. Of the server's failures it logs two kinds, at the
+same rate: a failed dial of a forward (A7) or of a hop (A11), one line for each
+stage, and a query the dns forwarder refused (A6), one line for each of its limits.
+A forward to a host under a `*.` entry of the whitelist is logged with the entry,
+since the client chose the rest of the name. Most of the other failures are the
+clients' own, such as a handshake that ends early, and none of them is logged. No
+line or count says who was refused.
 
 A10. Spoof list and dial. `SpoofDomains()` in connect root returns the
 bundled list, loaded from an embedded xor-masked gzip resource decoded on
@@ -1564,7 +1569,8 @@ the site names, and nothing of the text or the chain of the error it came from, 
 stage or a new kind of error is scrubbed with nothing further done. Only `forward dial`,
 `datagram forward dial`, `nlayer hop dial` and `nlayer probe dial` keep the whole error,
 since each dials what the operator named (A5, A7, A11) and the client's address only
-chooses the family. Those are what an operator reads, and the role logs the first two.
+chooses the family. Those are what an operator reads: the role logs the first two, and
+connectctl all four (A9).
 
 The extender's http servers keep no log of their own, since every line of theirs an
 operator might read names the client or repeats what the client sent: a broken h2
@@ -4933,7 +4939,7 @@ with the database.
 | `extender.ExtenderSettings` | `AdmissionSubnetsPerMinute`, `AdmissionActionsPerSubnetPerMinute`, `AdmissionRefusalsPerSubnetPerMinute`, `AdmissionRetryAfterMin`, `AdmissionRetryAfterMax`, `AdmissionIpv4PrefixBitCount`, `AdmissionIpv6PrefixBitCount`, `AdmissionMinSubnetCount`, `AdmissionUnlimitedSources`, `NLayerLimitedBackoff`, and the test seam `AdmissionNow` added (A12) |
 | `extender.ExtenderServer` | `AdmissionStats()` and `ExtenderAdmissionStats` (A12) |
 | `extender.ExtenderServer` | `ConnectionStats()` and `ExtenderConnectionStats` (A9) |
-| `extender.ExtenderSettings` | `ConnectionRefusedHandler` added (A9) |
+| `extender.ExtenderSettings` | `ConnectionRefusedHandler` added; `ErrorHandler` hears a query the dns forwarder's limits refused as `ExtenderErrorStageDnsLimit`, before as `dns query` (A9) |
 | `extender.ExtenderNLayerHopStats` | `LimitedCount`, `LimitedUntil` added (A12) |
 | `connect.ExtenderLimitedError` | new, for a 429, with the `RetryAfter` it carried; `connect.JitterExtenderLimitedBackoff` (A12) |
 | `connect.ExtenderDirectorySettings` | `ExtenderLimitedBackoff` added (A12) |

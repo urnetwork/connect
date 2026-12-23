@@ -275,7 +275,7 @@ func (self *extenderProxy) serve(w http.ResponseWriter, req *http.Request) {
 			w,
 			req,
 			http.StatusServiceUnavailable,
-			ExtenderErrorStageProxyLimit,
+			"proxy limit",
 			extenderFixedError("the source is over the proxied connection bound"),
 		)
 		return

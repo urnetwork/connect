@@ -744,7 +744,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		Out.Printf("%s", line)
 	})
 	run.closers = append(run.closers, eventLog.close)
-	eventLog.configureServer(serverSettings, func() extender.ExtenderConnectionStats {
+	eventLog.configureServer(serverSettings, run.allowedHosts(), func() extender.ExtenderConnectionStats {
 		return run.server.ConnectionStats()
 	})
 	serverSettings.Listen = options.listen
