@@ -224,6 +224,15 @@ func (self *failedLastTestWindow) awaitLoss(t *testing.T) {
 	}
 }
 
+// Waits out a listing that was under way as the window's exit came in, before
+// the test offers more providers. The enumerator of a phone's window lists again
+// where the pass that admitted the exit ended before it got to look, and would
+// hold one of those providers for the next pass, ahead of the exit lost next.
+func (self *failedLastTestWindow) settle() {
+	time.Sleep(time.Second)
+	synctest.Wait()
+}
+
 func failedLastTestDistinct(providerIds []Id) map[Id]bool {
 	distinct := map[Id]bool{}
 	for _, providerId := range providerIds {
@@ -361,6 +370,7 @@ func TestFixedIpExitThatMissedAnEvaluationIsKept(t *testing.T) {
 				// the search for a second exit is over
 				time.Sleep(time.Minute)
 			}
+			window.settle()
 			for range 5 {
 				network.add(false, false)
 			}
@@ -382,6 +392,7 @@ func TestFixedIpBackupThatMissedAnEvaluationIsKept(t *testing.T) {
 		backup := network.add(true, true)
 		network.setListed(backup, false)
 		_, window := test.connectWithBackup(t, network, backup)
+		window.settle()
 		for range 5 {
 			network.add(false, false)
 		}
@@ -409,6 +420,7 @@ func TestFixedIpExitThatIsBackAndMissedAnEvaluationIsKept(t *testing.T) {
 		if _, exit := window.awaitExit(t, time.Minute, nil); exit != backup {
 			t.Fatal("the window did not move to the backup")
 		}
+		window.settle()
 		for range 5 {
 			network.add(false, false)
 		}
