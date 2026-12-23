@@ -1374,6 +1374,10 @@ type SendPack struct {
 	// the peer may not have completed its half of the handshake even after our
 	// local cipher is established.
 	ForceUnwrapped bool
+	// joinsHandshake opens the pack's sequence, when it needs a new one,
+	// without a new handshake (acquireForLogicalLaneSend): an identity proof
+	// belongs to a handshake that is already made.
+	joinsHandshake bool
 	// Written only by synchronous admission before an unsuccessful return.
 	// Successful ownership transfer forbids the caller from inspecting it.
 	admissionFailure sendAdmissionBoundary
@@ -7265,6 +7269,7 @@ func (self *SendBuffer) createAdmittedSendSequence(
 		sendPack.EncryptionRole,
 		sendPack.EncryptionCompanion,
 		id.LogicalLane,
+		sendPack.joinsHandshake,
 		self.sendBufferSettings,
 		logicalLaneResendBudget,
 	)
@@ -7875,6 +7880,7 @@ func (self *SendBuffer) sendEncryptedControl(
 		// session to route each frame to.
 		EncryptionRole:      role,
 		EncryptionCompanion: encryptionCompanion,
+		joinsHandshake:      ec.ControlType == protocol.EncryptedControlType_EncryptedControlIdentityProof,
 	}
 	if self.beforeEncryptedControlPackForTest != nil {
 		self.beforeEncryptedControlPackForTest(ecBytes)
@@ -8664,6 +8670,7 @@ func NewSendSequence(
 		encryptionRole,
 		encryptionCompanion,
 		0,
+		false,
 		sendBufferSettings,
 		nil,
 	)
@@ -8681,6 +8688,7 @@ func newSendSequenceWithLogicalLane(
 	encryptionRole sequenceTlsRole,
 	encryptionCompanion bool,
 	logicalLane uint32,
+	joinsHandshake bool,
 	sendBufferSettings *SendBufferSettings,
 	logicalLaneResendBudget *TransferMemoryBudget,
 ) *SendSequence {
@@ -8802,7 +8810,7 @@ func newSendSequenceWithLogicalLane(
 		// sequence restarts the handshake (recovery: every new client send
 		// re-initiates, rebuilding a peer's lost responder session); a
 		// server-role send sequence (EncryptedControl carrier / server
-		// reply) never restarts.
+		// reply) never restarts, nor does one an identity proof opens.
 		seq.session = client.encryptionSessionManager.acquireForLogicalLaneSend(
 			destinationId,
 			encryptionRole,
@@ -8810,6 +8818,7 @@ func newSendSequenceWithLogicalLane(
 			forceStream,
 			networkPeer,
 			logicalLane,
+			joinsHandshake,
 		)
 		if seq.session == nil && client.encryptionSessionManager.settings.Mode != EncryptionModeOff {
 			seq.cancel()
