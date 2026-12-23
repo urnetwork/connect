@@ -31,14 +31,20 @@ func TestUnknownWrapReportsDoNotRenewTheSendLifetime(t *testing.T) {
 				}
 				s.SendBufferSettings.AckTimeout = ackTimeout
 				s.SendBufferSettings.WarmAckTimeout = warmAckTimeout
+			} else {
+				// a report for each frame, however the resends fall
+				s.EncryptionSettings.UnknownWrapNackMinInterval = time.Millisecond
 			}
 		})
 		defer p.close()
 		// the provider never gets the proof, so it opens nothing; its own
 		// handshake is over at once, and its reports are all that follows
-		reports := 0
+		sealed, reports := 0, 0
 		p.setWirePolicy(func(side int, wire []byte) bool {
 			if side == 0 {
+				if _, record := tlsWireContents(wire); 0 < len(record) {
+					sealed += 1
+				}
 				return tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof) == nil
 			}
 			if tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlUnknownWrapNack) != nil {
@@ -55,13 +61,14 @@ func TestUnknownWrapReportsDoNotRenewTheSendLifetime(t *testing.T) {
 			t.Fatal("the send did not end")
 		}
 		took := time.Since(start)
+		synctest.Wait()
 		if err == nil {
 			t.Fatal("the provider acknowledged what it cannot open")
 		}
 		p.wireLock.Lock()
 		defer p.wireLock.Unlock()
-		if reports < 5 {
-			t.Fatalf("%d reports, want one a second", reports)
+		if reports < 5 || reports != sealed {
+			t.Fatalf("%d reports, want one for each of %d frames and at least 5", reports, sealed)
 		}
 		if warmAckTimeout+3*time.Second < took {
 			t.Fatalf("the send ended after %s and %d reports, want %s", took, reports, warmAckTimeout)
