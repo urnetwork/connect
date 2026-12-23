@@ -585,13 +585,14 @@ func TestReplacedReceiveSequenceDeliversAKeptIdentityProof(t *testing.T) {
 			}
 			t.Logf("a proof of %d bytes: %d messages of %d bytes kept", proofByteCount, count, byteCount)
 
-			start = time.Now()
 			release()
+			// with no test time passing; its acknowledgement may take 10 ms more
+			synctest.Wait()
+			if labels := p.deliveries(1); !slices.Equal(labels, []string{"first", "held", "again"}) {
+				t.Fatalf("delivered %q", labels)
+			}
 			if err := p.waitResult("the message behind the proof", again); err != nil {
 				t.Fatal(err)
-			}
-			if waited := time.Since(start); waited != 0 {
-				t.Errorf("arrived after %s, want at once", waited)
 			}
 			if labels := p.deliveries(1); !slices.Equal(labels, []string{"first", "held", "again"}) {
 				t.Fatalf("delivered %q", labels)
