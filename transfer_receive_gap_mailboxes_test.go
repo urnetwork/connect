@@ -38,8 +38,9 @@ func receiveGapMailboxAckRouteTest(t *testing.T, sequence *ReceiveSequence) Rout
 	return route
 }
 
-// Two prefixes must alternate while closing a real hole. The original gap
-// clock and ordinary callback batching survive each advanced delivery point.
+// Two prefixes must alternate while closing a real hole. Each advanced delivery
+// point stands behind a new hole whose age starts over; the alternation and the
+// ordinary callback batching survive it.
 func TestReceiveSequenceGapMailboxesCloseMixedPrefix(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {

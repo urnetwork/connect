@@ -40,8 +40,9 @@ func startReceiveGapHandoffTest(t *testing.T, sequence *ReceiveSequence) {
 	})
 }
 
-// One or several already-admitted predecessors close the old hole. A newly
-// advanced delivery point may reconcile the remaining prefix for its own hole.
+// One or several already-admitted predecessors close the old hole.
+// The delivery point then stands behind a new hole whose age starts over, so
+// the rest of the prefix arrives through the ordinary receive.
 func TestReceiveSequenceGapHandoffClosesAdmittedHole(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	for _, missing := range []uint64{1, 2} {
