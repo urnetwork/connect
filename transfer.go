@@ -5451,8 +5451,11 @@ func (self *Client) run() {
 			}
 
 			// the peer is there and its path delivers, an acknowledgement or a
-			// resend included (transfer_peer_progress.go)
-			self.notePeerArrival(source.SourceId)
+			// resend included, but not a report that it cannot open what it
+			// received (transfer_peer_progress.go)
+			if !unknownWrapReport(pack) {
+				self.notePeerArrival(source.SourceId)
+			}
 
 			if ack != nil {
 				c := func() bool {

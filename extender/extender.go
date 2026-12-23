@@ -470,6 +470,12 @@ type ExtenderSettings struct {
 	// serving has started: a carrier was lost or came back (G2). It runs
 	// synchronously and must not block.
 	CarriersChangeHandler func()
+	// ConnectionRefusedHandler, when set, is called after a connection limit
+	// refused a connection, which is then in ConnectionStats (A9). Nothing else
+	// tells of one: the connection is closed without a response. It is told
+	// nothing of the connection, runs synchronously on its goroutine, and must
+	// not block.
+	ConnectionRefusedHandler func()
 	// The wait after an accept error that is worth retrying, doubling from the
 	// min to the max, as net/http waits (extender_carrier.go). A listener that
 	// keeps failing this way for AcceptDownTimeout is reported lost until its
@@ -518,6 +524,7 @@ type ExtenderServer struct {
 
 	connectionCount        int
 	sourceConnectionCounts map[string]int
+	connectionRefusals     extenderConnectionRefusals
 
 	// the relayed traffic of O1, summed over every carrier and cumulative for
 	// the life of the server. They are taken at the relay copy of each
@@ -851,24 +858,30 @@ func (self *ExtenderServer) removeCloser(ownedCloser *extenderOwnedCloser) {
 
 // Reserves one connection slot for a source address (A9). A refused
 // connection is closed by the caller without a response, so a flood costs the
-// extender only an accept.
+// extender only an accept, and is counted (ConnectionStats).
 func (self *ExtenderServer) beginConnection(remoteAddr net.Addr) bool {
 	source := connectionSource(remoteAddr)
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	if self.closing {
-		return false
+	begun, refusedCount := func() (bool, *atomic.Int64) {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.closing {
+			return false, nil
+		}
+		if 0 < self.settings.MaxConnectionCount && self.settings.MaxConnectionCount <= self.connectionCount {
+			return false, &self.connectionRefusals.byTotalCount
+		}
+		if 0 < self.settings.MaxConnectionCountPerSource &&
+			self.settings.MaxConnectionCountPerSource <= self.sourceConnectionCounts[source] {
+			return false, &self.connectionRefusals.bySourceCount
+		}
+		self.connectionCount += 1
+		self.sourceConnectionCounts[source] += 1
+		return true, nil
+	}()
+	if refusedCount != nil {
+		self.connectionRefused(refusedCount)
 	}
-	if 0 < self.settings.MaxConnectionCount && self.settings.MaxConnectionCount <= self.connectionCount {
-		return false
-	}
-	if 0 < self.settings.MaxConnectionCountPerSource &&
-		self.settings.MaxConnectionCountPerSource <= self.sourceConnectionCounts[source] {
-		return false
-	}
-	self.connectionCount += 1
-	self.sourceConnectionCounts[source] += 1
-	return true
+	return begun
 }
 
 // Releases one connection slot.

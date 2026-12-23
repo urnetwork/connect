@@ -207,6 +207,9 @@ func TestLagApiSubnetConnectionCap(t *testing.T) {
 		conn.Close()
 		t.Error("a connection past the subnet's share")
 	}
+	if count := fixture.server.ConnectionStats().MeasurementRefusedBySubnetCount; count != 1 {
+		t.Errorf("%d refused measurement connections are counted, want 1", count)
+	}
 	conns[0].Close()
 	waitFor(t, func() bool {
 		conn, err := dial()

@@ -528,21 +528,27 @@ func (self *extenderLagApi) dispatch(ctx context.Context, conn net.Conn, readByt
 }
 
 // Takes one of a source subnet's measurement connections (M2), false when it
-// holds its share already. The subnet is the extender's admission subnet
-// (EXTENDER.md A12), and an unlimited source or one with no address is not
-// counted.
+// holds its share already, which is counted (ConnectionStats). The subnet is the
+// extender's admission subnet (EXTENDER.md A12), and an unlimited source or one
+// with no address is not counted.
 func (self *extenderLagApi) beginSubnetConnection(remoteAddr net.Addr) bool {
 	subnetHash, ok := self.subnetOf(remoteAddressString(remoteAddr))
 	if !ok {
 		return true
 	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	if 0 < self.maxConnectionsPerSubnet && self.maxConnectionsPerSubnet <= self.subnetConnectionCounts[subnetHash] {
-		return false
+	begun := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if 0 < self.maxConnectionsPerSubnet && self.maxConnectionsPerSubnet <= self.subnetConnectionCounts[subnetHash] {
+			return false
+		}
+		self.subnetConnectionCounts[subnetHash] += 1
+		return true
+	}()
+	if !begun {
+		self.server.connectionRefused(&self.server.connectionRefusals.measurementBySubnetCount)
 	}
-	self.subnetConnectionCounts[subnetHash] += 1
-	return true
+	return begun
 }
 
 func (self *extenderLagApi) endSubnetConnection(remoteAddr net.Addr) {
