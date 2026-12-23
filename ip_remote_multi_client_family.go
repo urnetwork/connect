@@ -31,8 +31,11 @@ type enumeratedDestination struct {
 	// (see enumerateStickyRedial)
 	stickyRedial bool
 	// Marks, of those, the exit the window lost itself, not one asked for in
-	// its place nor a fixed exit that is back (see noteStickyExitSilent)
+	// its place nor a fixed exit that is back (see noteStickyExitFailed)
 	stickyLostExit bool
+	// Marks, of those, a fixed exit that is back, which the window waited for on
+	// its backup (see noteStickyExitFailed)
+	stickyBackExit bool
 	// Marks an exit the window lost to an outage of ours, asked for by name
 	// alongside discovery (see enumerateRecentExits)
 	recentExit bool

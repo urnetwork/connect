@@ -15120,7 +15120,7 @@ type multiClientWindow struct {
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyPrimary stickyPrimary
 	// The exit a sticky window lost to a verdict, or that it asked for again
-	// and that stayed silent (noteStickyExitSilent), for the next discovery
+	// and that stayed silent (noteStickyExitFailed), for the next discovery
 	// round to replace with Fixed IP's backup and never ask for
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyBackupLoss stickyRedial
@@ -15139,6 +15139,9 @@ type multiClientWindow struct {
 	// stateLock and before the slots' own locks.
 	stickyNamedLock  sync.Mutex
 	stickyNamedCount uint64
+	// how many times the window gave up asking for a lost exit by name, with no
+	// backup to ask for, so that a search comes next (noteStickyExitFailed)
+	stickyRequestsEndedCount atomic.Uint64
 
 	// --- recent exits (see ip_remote_multi_client_recent_exits.go) ---
 
@@ -16471,6 +16474,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						FixedDestination:               fixedDestination,
 						stickyRedial:                   enumerated.stickyRedial,
 						stickyLostExit:                 enumerated.stickyLostExit,
+						stickyBackExit:                 enumerated.stickyBackExit,
 						recentExit:                     enumerated.recentExit,
 						cooloffListing:                 cooloffListing,
 						profileGeneration:              listingGeneration,
@@ -17550,6 +17554,7 @@ func (self *multiClientWindow) resize() {
 			}
 			passProfileGeneration := self.currentProfileGeneration()
 			passNamedGeneration, _ := self.stickyNamedGeneration()
+			passRequestsEndedCount := self.stickyRequestsEndedCount.Load()
 			passCandidateCount := self.expandCandidateCount.Load()
 			passCarrierRefusedCount := self.expandCarrierRefusedCount.Load()
 			addedCount = self.expand(
@@ -17574,11 +17579,13 @@ func (self *multiClientWindow) resize() {
 			// does a pass whose mints were all refused, nor one that built no
 			// candidate because no carrier was free for it
 			// (ip_remote_multi_client_carrier.go), nor one during which an exit
-			// the user named became due (stickyNamedGeneration)
+			// the user named became due (stickyNamedGeneration), nor the last one
+			// that asked for the lost exit by name, which searched for no other
 			carrierStarved := self.expandCandidateCount.Load() == passCandidateCount &&
 				self.expandCarrierRefusedCount.Load() != passCarrierRefusedCount
 			namedGeneration, _ := self.stickyNamedGeneration()
-			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration && namedGeneration == passNamedGeneration {
+			if !fixedDestination && self.currentProfileGeneration() == passProfileGeneration && namedGeneration == passNamedGeneration &&
+				self.stickyRequestsEndedCount.Load() == passRequestsEndedCount {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
 				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) {
@@ -18654,7 +18661,6 @@ requestCandidates:
 				if providerFailure {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateEvaluationFailed, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
-					self.noteStickyExitSilent(args)
 					func() {
 						mutex.Lock()
 						defer mutex.Unlock()
@@ -18663,6 +18669,7 @@ requestCandidates:
 				} else if setupFailed && evaluationCtx.Err() == nil {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateNotAdded, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 				}
+				self.noteStickyExitFailed(args, providerFailure)
 				self.noteRecentExitDropped(args, recentExitEvaluationReason(providerFailure))
 				setupOutcome := windowCandidateFailedSetup
 				if evaluationCtx.Err() != nil {
@@ -18739,9 +18746,9 @@ requestCandidates:
 					if providerFailure {
 						state = ProviderStateEvaluationFailed
 						self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
-						self.noteStickyExitSilent(args)
 						providerFailed += 1
 					}
+					self.noteStickyExitFailed(args, providerFailure)
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, state, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					if providerFailure && 0 < ipv6Shortfall && args.IpFamily.SupportsIpv6() {
 						self.noteIpv6CandidateFailed()
@@ -19017,9 +19024,9 @@ requestCandidates:
 				// a sticky window's lost exit is evaluated alone: a second
 				// candidate in the pool would be admitted whenever it answers
 				// first, and the re-dial exists to keep the egress ip. A failed
-				// evaluation ends this pass empty. The next pass asks for Fixed
-				// IP's backup when the profile names one (noteStickyExitSilent),
-				// else it discovers as usual (the enumerator took the re-dial).
+				// evaluation ends this pass empty. The next pass asks for the
+				// same exit again, a few times at most, then for Fixed IP's backup
+				// (noteStickyExitFailed), or, with none, it discovers as usual.
 				break requestCandidates
 			}
 		case <-requestExpired:
@@ -20024,8 +20031,12 @@ type multiClientChannelArgs struct {
 	stickyRedial bool
 
 	// Marks, of those, the exit the window lost itself, not one asked for in
-	// its place nor a fixed exit that is back (noteStickyExitSilent).
+	// its place nor a fixed exit that is back (noteStickyExitFailed).
 	stickyLostExit bool
+
+	// Marks, of those, a fixed exit that is back, which the window waited for on
+	// its backup (noteStickyExitFailed).
+	stickyBackExit bool
 
 	// Marks an exit the window lost to an outage of ours, asked for again by
 	// name (enumerateRecentExits). It is evaluated and admitted like any other

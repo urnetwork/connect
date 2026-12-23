@@ -29,6 +29,8 @@ type failedLastTestNetwork struct {
 	down     bool
 	// the window clients made while the network was down
 	unreached map[*Client]bool
+	// how many of the next window clients the platform does not set up
+	setupFailureCount int
 }
 
 func newFailedLastTestNetwork(network *stickyNamedTestNetwork) *failedLastTestNetwork {
@@ -58,7 +60,10 @@ func (self *failedLastTestNetwork) silence(providerId Id) {
 	defer self.stateLock.Unlock()
 	self.dead[providerId] = true
 	for _, kills := range self.kills {
-		kills[providerId]()
+		// none for a window client older than the provider
+		if kill := kills[providerId]; kill != nil {
+			kill()
+		}
 	}
 }
 
@@ -69,12 +74,38 @@ func (self *failedLastTestNetwork) revive(providerId Id) {
 	self.dead[providerId] = false
 }
 
+// From here on the provider is answered by name and in no listing.
+func (self *failedLastTestNetwork) listByNameOnly(providerId Id) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.discoveredIds = slices.DeleteFunc(self.discoveredIds, func(discoveredId Id) bool {
+		return discoveredId == providerId
+	})
+}
+
 // The device's own network ends, or is back, for the window clients made from
 // here on.
 func (self *failedLastTestNetwork) setDown(down bool) {
 	self.familyLock.Lock()
 	defer self.familyLock.Unlock()
 	self.down = down
+}
+
+// The platform does not set up the next count window clients.
+func (self *failedLastTestNetwork) failSetups(count int) {
+	self.familyLock.Lock()
+	defer self.familyLock.Unlock()
+	self.setupFailureCount = count
+}
+
+func (self *failedLastTestNetwork) takeSetupFailure() bool {
+	self.familyLock.Lock()
+	defer self.familyLock.Unlock()
+	if self.setupFailureCount == 0 {
+		return false
+	}
+	self.setupFailureCount -= 1
+	return true
 }
 
 // Implements MultiClientGeneratorCarrierWitness.
@@ -135,6 +166,9 @@ func (self *failedLastTestNetwork) SelectorMode() (selectorMode bool, known bool
 }
 
 func (self *failedLastTestNetwork) NewClient(ctx context.Context, args *MultiClientGeneratorClientArgs, clientSettings *ClientSettings) (*Client, error) {
+	if self.takeSetupFailure() {
+		return nil, &multiClientSetupError{err: context.DeadlineExceeded}
+	}
 	client, err := self.stickyNamedTestNetwork.NewClient(ctx, args, clientSettings)
 	self.familyLock.Lock()
 	defer self.familyLock.Unlock()
@@ -445,7 +479,9 @@ func TestFixedIpBackupThatMissedAnEvaluationIsKept(t *testing.T) {
 }
 
 // The same for the fixed exit a window on its backup waited for: offline, then
-// back, and silent as the window first asks for it again.
+// back, and silent as the window first asks for it again. The backup is offline by
+// then; a window whose backup is there is on it again
+// (TestFixedIpBackupFollowsAnExitThatIsBackButSilent).
 func TestFixedIpExitThatIsBackAndMissedAnEvaluationIsKept(t *testing.T) {
 	failedLastTestRun(t, failedLastTestCases, func(t *testing.T, test failedLastTestCase, network *failedLastTestNetwork) {
 		fixedExit := network.add(true, false)
@@ -464,6 +500,7 @@ func TestFixedIpExitThatIsBackAndMissedAnEvaluationIsKept(t *testing.T) {
 		for range 5 {
 			network.add(false, false)
 		}
+		network.setListed(backup, false)
 		network.setListed(fixedExit, true)
 		window.awaitLoss(t)
 		failedLastTestRequireKept(t, network, window, fixedExit)
@@ -526,10 +563,12 @@ func TestFixedIpExitSilentForGoodIsReplaced(t *testing.T) {
 }
 
 // The evaluations that fail while the device's own network is down are not the
-// exit's: after three of them it still keeps its place after one of its own.
+// exit's: after three of them that discovery's search made it still keeps its
+// place after one of its own. An exit asked for by name has a limit
+// (userExitRequestCount), and this one, lost to its own silence, is not.
 func TestFixedIpExitKeepsItsPlaceThroughAnOutageOfOurs(t *testing.T) {
 	failedLastTestRun(t, failedLastTestCases[:2], func(t *testing.T, test failedLastTestCase, network *failedLastTestNetwork) {
-		userExit, window := test.loseSilentExit(t, network, true)
+		userExit, window := test.loseSilentExit(t, network, false)
 		network.setDown(true)
 		providerIds, exit := window.awaitExit(t, 10*time.Minute, func(providerIds []Id) {
 			switch len(providerIds) {
