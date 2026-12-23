@@ -21,7 +21,8 @@
 #   rule/operation-one-tag, operation-singular-tag, operation-tag-defined --
 #     every operation has exactly one tag, one of the groups under `tags`.
 #     The groups are the ur.io API reference's, which files an operation
-#     under its first path segment (a known group, else Other).
+#     under its first path segment (a known group, else Other), except that
+#     it files one tagged Experimental under Experimental.
 #
 #   rule/internal-scheme-is-x-internal -- an operation secured by an internal
 #     scheme (AdminBearerAuth, OperatorSecret, BrevoWebhookAuth) is marked
