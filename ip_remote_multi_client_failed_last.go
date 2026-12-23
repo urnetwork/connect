@@ -19,13 +19,18 @@ package connect
 // tries it again as before.
 //
 // Fixed IP is the user's wish to keep one exit, so the user's own exits keep
-// the place discovery gives them, failed or not: the exit the window lost last
+// the place discovery gives them after a failure: the exit the window lost last
 // (keepLostExit), and the one it last asked for by name, the backup or a fixed
 // exit it waited for (keepNamed). Such an exit is asked for by name once at
 // most, and one that did not answer just then is found again by discovery
 // alone. Behind all others the user would have lost it to a short outage of its
 // own. A new profile and a shuffle ask for new exits, and end this
 // (releaseKept).
+//
+// Such an exit keeps its place for userExitKeptFailureCount failures in a row.
+// From the next on it is tried in its turn, as any that failed: a phone's
+// window that found it first in every list had no exit for as long as it did not
+// answer, with others offered.
 //
 // A failure is what the cool-off notes (noteFailedJudgment), and it counts
 // until the provider answers an evaluation or the network changes, which says
@@ -44,6 +49,30 @@ import (
 	"sync"
 )
 
+// How many evaluations in a row an exit of the user's own may fail and keep its
+// place. Each takes 30 seconds, and the window waits up to 10 and 20 seconds
+// after the first two that found no exit, so with one a phone is at another exit
+// after a minute and a half at most. Each more leaves the user longer without a
+// connection when the exit does not come back.
+const userExitKeptFailureCount = 1
+
+// An exit of the user's own: its provider, zero for none, and how many
+// evaluations it failed since it last answered.
+type userExit struct {
+	clientId     Id
+	failureCount int
+}
+
+// The provider is the exit from now on. One that was already goes on with its
+// count. Reports whether it is another than before.
+func (self *userExit) set(clientId Id) bool {
+	if self.clientId == clientId {
+		return false
+	}
+	*self = userExit{clientId: clientId}
+	return true
+}
+
 // The providers of a window that failed since they last answered.
 type failedProviderOrder struct {
 	stateLock sync.Mutex
@@ -51,9 +80,9 @@ type failedProviderOrder struct {
 	clientIdFailures map[Id]uint64
 	// the failures so far, never reset
 	count uint64
-	// the exits of the user's own, whose failures are not noted; zero for none
-	lostClientId  Id
-	namedClientId Id
+	// the exits of the user's own, whose first failures are not noted
+	lostExit  userExit
+	namedExit userExit
 	// the most providers the map held since it was made, and what they hold,
 	// counted in the window's ledger
 	peakCount int
@@ -61,11 +90,14 @@ type failedProviderOrder struct {
 }
 
 // Notes that the provider failed now, keeping at most maxCount providers, the
-// newest failures. The user's own exits are not noted.
+// newest failures. The first failures of the user's own exits are not noted.
 func (self *failedProviderOrder) note(clientId Id, maxCount int) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if clientId == self.lostClientId || clientId == self.namedClientId {
+	for _, exit := range self.exitsWithLock(clientId) {
+		exit.failureCount += 1
+	}
+	if self.keepsPlaceWithLock(clientId) {
 		return
 	}
 	if self.clientIdFailures == nil {
@@ -91,6 +123,9 @@ func (self *failedProviderOrder) note(clientId Id, maxCount int) {
 func (self *failedProviderOrder) forget(clientId Id) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	for _, exit := range self.exitsWithLock(clientId) {
+		exit.failureCount = 0
+	}
 	delete(self.clientIdFailures, clientId)
 	self.settleMemoryWithLock()
 }
@@ -99,18 +134,20 @@ func (self *failedProviderOrder) forget(clientId Id) {
 func (self *failedProviderOrder) keepLost(clientId Id) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.lostClientId = clientId
-	delete(self.clientIdFailures, clientId)
-	self.settleMemoryWithLock()
+	if self.lostExit.set(clientId) {
+		delete(self.clientIdFailures, clientId)
+		self.settleMemoryWithLock()
+	}
 }
 
 // The provider is the exit a Fixed IP window asks for by name now.
 func (self *failedProviderOrder) keepNamed(clientId Id) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.namedClientId = clientId
-	delete(self.clientIdFailures, clientId)
-	self.settleMemoryWithLock()
+	if self.namedExit.set(clientId) {
+		delete(self.clientIdFailures, clientId)
+		self.settleMemoryWithLock()
+	}
 }
 
 // Whether the provider is an exit of the user's own, as long as the user asked
@@ -118,20 +155,46 @@ func (self *failedProviderOrder) keepNamed(clientId Id) {
 func (self *failedProviderOrder) kept(clientId Id) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return clientId == self.lostClientId || clientId == self.namedClientId
+	return 0 < len(self.exitsWithLock(clientId))
+}
+
+// The exits of the user's own that are the provider.
+//
+// called with stateLock
+func (self *failedProviderOrder) exitsWithLock(clientId Id) []*userExit {
+	exits := []*userExit{}
+	for _, exit := range []*userExit{&self.lostExit, &self.namedExit} {
+		if exit.clientId == clientId {
+			exits = append(exits, exit)
+		}
+	}
+	return exits
+}
+
+// Whether the provider is an exit of the user's own that did not fail often
+// enough in a row to lose its place.
+//
+// called with stateLock
+func (self *failedProviderOrder) keepsPlaceWithLock(clientId Id) bool {
+	exits := self.exitsWithLock(clientId)
+	return 0 < len(exits) && !slices.ContainsFunc(exits, func(exit *userExit) bool {
+		return userExitKeptFailureCount < exit.failureCount
+	})
 }
 
 // The user asks for new exits.
 func (self *failedProviderOrder) releaseKept() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	self.lostClientId = Id{}
-	self.namedClientId = Id{}
+	self.lostExit = userExit{}
+	self.namedExit = userExit{}
 }
 
 func (self *failedProviderOrder) clear() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	self.lostExit.failureCount = 0
+	self.namedExit.failureCount = 0
 	self.clientIdFailures = nil
 	self.settleMemoryWithLock()
 }
