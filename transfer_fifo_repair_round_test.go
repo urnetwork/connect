@@ -1,0 +1,332 @@
+// A receiver without room refuses the rest of a flight and says nothing about
+// it. The sender learns of it from the first message it writes again on the same
+// connection, and brings the rest back in rounds of 1, 2, 4 ... messages. A real
+// sender and receiver over a link of a fixed round trip in simulated time; the
+// test carries every frame.
+package connect
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
+)
+
+const fifoRepairRoundTrip = 200 * time.Millisecond
+
+type fifoRepairRoundFixture struct {
+	*windowRoundFixture
+	rx *TransferMemoryBudget
+	// what another owner holds of the receiver's memory, so that it refuses
+	filled ByteCount
+	// the number of the flight's first message, and an acknowledgement under way
+	first uint64
+	late  *windowRoundFrame
+}
+
+// The warm rounds leave a round trip sample and an acknowledged contract.
+func newFifoRepairRoundFixture(t *testing.T, configure ...func(receiver bool, settings *ClientSettings)) *fifoRepairRoundFixture {
+	t.Helper()
+	root := NewTransferMemoryBudget(mib(8))
+	self := &fifoRepairRoundFixture{rx: NewTransferMemoryBudgetWithParent(mib(4), root)}
+	layout := consumerPaidPackByteLayout{label: "fifo-repair-round", leafBytes: mib(4), rootBytes: mib(8), countLimit: 256, byteLimit: mib(4)}
+	self.windowRoundFixture, _, _, _ = newConsumerPaidPackByteFixture(t, layout, self.rx,
+		NewTransferMemoryBudgetWithParent(mib(1), root), NewTransferMemoryBudgetWithParent(mib(4), root), nil,
+		func(receiver bool, settings *ClientSettings) {
+			send := settings.SendBufferSettings
+			send.WindowSizing = WindowSizingFromDelivery
+			send.ApplyWindowSizing()
+			send.ResendQueueBudget = NewTransferMemoryBudget(mib(8))
+			for _, change := range configure {
+				change(receiver, settings)
+			}
+		})
+	for range 3 {
+		self.send(1, 1)
+		if numbers := self.carry(nil); len(numbers) == 0 {
+			t.Fatal("a warm message was not written")
+		}
+	}
+	if self.deliveredCount != 3 || self.ackedCount != 3 {
+		t.Fatalf("the warm rounds delivered %d and acknowledged %d of 3 messages", self.deliveredCount, self.ackedCount)
+	}
+	return self
+}
+
+// Each message is one Pack of packetCount full packets.
+func (self *fifoRepairRoundFixture) send(count int, packetCount int) {
+	self.t.Helper()
+	for range count {
+		frames := make([]*protocol.Frame, packetCount)
+		for index := range frames {
+			packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, uint32(1000+index), bytes.Repeat([]byte{0x58}, 1240))
+			frames[index] = &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider, Raw: true, MessageBytes: MessagePoolCopy(packet)}
+		}
+		if !self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
+			if err == nil {
+				self.ackedCount++
+			}
+		}, time.Second) {
+			for _, frame := range frames {
+				MessagePoolReturn(frame.MessageBytes)
+			}
+			self.t.Fatal("the sender refused a message inside its window")
+		}
+	}
+}
+
+// Carries one round trip. All that the sender writes in its first half reaches
+// the receiver at once, except the messages that lost names, and the answers
+// reach the sender at the end. Returns the numbers of the messages written.
+func (self *fifoRepairRoundFixture) carry(lost func(number uint64) bool) []uint64 {
+	self.t.Helper()
+	numbers := self.carryToReceiver(lost)
+	time.Sleep(fifoRepairRoundTrip / 2)
+	self.carryAnswers(nil)
+	return numbers
+}
+
+func (self *fifoRepairRoundFixture) carryToReceiver(lost func(number uint64) bool) []uint64 {
+	self.t.Helper()
+	var written []*windowRoundFrame
+	collect := func() {
+		synctest.Wait()
+		for len(self.senderOut) != 0 {
+			written = append(written, self.take(self.senderOut))
+			synctest.Wait()
+		}
+	}
+	collect()
+	// the sender paces what it writes
+	for range 10 {
+		time.Sleep(fifoRepairRoundTrip / 20)
+		collect()
+	}
+	numbers := []uint64{}
+	for _, frame := range written {
+		if frame.pack == nil {
+			self.t.Fatal("the sender wrote something other than a Pack")
+		}
+		if len(frame.pack.Frames) != 0 {
+			numbers = append(numbers, frame.pack.SequenceNumber)
+			if lost != nil && lost(frame.pack.SequenceNumber) {
+				self.drop(frame)
+				continue
+			}
+		}
+		self.forward(frame, self.receiverIn)
+	}
+	return numbers
+}
+
+func (self *fifoRepairRoundFixture) carryAnswers(lost func(ack *protocol.Ack) bool) {
+	self.t.Helper()
+	synctest.Wait()
+	for len(self.receiverOut) != 0 {
+		answer := self.take(self.receiverOut)
+		if lost != nil && answer.ack != nil && lost(answer.ack) {
+			if self.late == nil {
+				self.late = answer
+			} else {
+				self.drop(answer)
+			}
+			continue
+		}
+		self.forward(answer, self.senderIn)
+	}
+	synctest.Wait()
+}
+
+// Another owner takes all the memory of the receiver, or gives it back.
+func (self *fifoRepairRoundFixture) fill() {
+	self.t.Helper()
+	root := self.rx.Parent()
+	self.filled = root.Available()
+	if !root.TryReserve(self.filled) {
+		self.t.Fatal("the receiver's memory was not filled")
+	}
+}
+
+func (self *fifoRepairRoundFixture) release() {
+	self.rx.Parent().Release(self.filled)
+	self.filled = 0
+}
+
+// The sender writes two messages, which are delivered, and count more, which
+// lost names. The second acknowledgement is two round trips late, between the
+// first and the second time that the timers of the rest are due. So the sender
+// sees progress each time and trusts that the rest is on its way, as it does
+// while a hold drains, and writes only the first of it again.
+func (self *fifoRepairRoundFixture) flightBehindProgress(count int, lost func(index int) bool) {
+	self.t.Helper()
+	self.flight(2+count, func(index int) bool { return 2 <= index && lost(index-2) })
+	acknowledged := 0
+	self.carryAnswers(func(ack *protocol.Ack) bool {
+		acknowledged += 1
+		return acknowledged == 2 || ack.Selective
+	})
+	self.first += 2
+	if self.late == nil || self.late.ack.Selective || self.ackedCount != 3+1 {
+		self.t.Fatalf("premise: %d messages of the flight are acknowledged, not the first alone", self.ackedCount-3)
+	}
+	for range 2 {
+		if written := self.carryToReceiver(nil); len(written) != 0 {
+			self.t.Fatalf("premise: the sender wrote %v before the second acknowledgement", written)
+		}
+		time.Sleep(fifoRepairRoundTrip / 2)
+	}
+	self.forward(self.late, self.senderIn)
+	if first := self.nextRound(); !slices.Equal(first, self.numbers(0, 1)) {
+		self.t.Fatalf("premise: the timer wrote %v, not the first missing message %d", first, self.first)
+	}
+}
+
+// The sender writes count messages. Those that lost names, counted from 0, do
+// not reach the receiver.
+func (self *fifoRepairRoundFixture) flight(count int, lost func(index int) bool) {
+	self.t.Helper()
+	self.send(count, 8)
+	self.first = self.sequence().sendItems[0].sequenceNumber
+	numbers := self.carryToReceiver(func(number uint64) bool { return lost != nil && lost(int(number-self.first)) })
+	if !slices.Equal(numbers, self.numbers(0, count)) {
+		self.t.Fatalf("premise: the sender wrote the messages %v", numbers)
+	}
+	if self.filled != 0 {
+		self.release()
+	}
+	time.Sleep(fifoRepairRoundTrip / 2)
+}
+
+// Carries round trips until the sender has written something again.
+func (self *fifoRepairRoundFixture) nextRound() []uint64 {
+	self.t.Helper()
+	for range 100 {
+		if numbers := self.carry(nil); len(numbers) != 0 {
+			return numbers
+		}
+	}
+	self.t.Fatal("the sender wrote nothing in 100 round trips")
+	return nil
+}
+
+func (self *fifoRepairRoundFixture) numbers(from int, count int) []uint64 {
+	numbers := make([]uint64, count)
+	for index := range numbers {
+		numbers[index] = self.first + uint64(from+index)
+	}
+	return numbers
+}
+
+// The flight behind the progress is refused by the receiver for want of memory,
+// which it has again when the first of it comes back.
+func (self *fifoRepairRoundFixture) refusedFlightBehindProgress(count int) {
+	self.t.Helper()
+	before := self.receiver.receivePackDecodeOwnerRefusalCount.Load()
+	self.flightBehindProgress(count, func(index int) bool {
+		if index == 0 {
+			self.fill()
+		}
+		return false
+	})
+	if refused := self.receiver.receivePackDecodeOwnerRefusalCount.Load() - before; refused != uint64(count) {
+		self.t.Fatalf("premise: the receiver refused %d of %d messages", refused, count)
+	}
+}
+
+// Checks what each of the next round trips brings.
+func (self *fifoRepairRoundFixture) requireRounds(rounds ...[]uint64) {
+	self.t.Helper()
+	for index, want := range rounds {
+		if written := self.carry(nil); !slices.Equal(written, want) {
+			self.t.Fatalf("round trip %d brought the messages %v again; want %v (the flight starts at %d)", index+1, written, want, self.first)
+		}
+	}
+}
+
+func (self *fifoRepairRoundFixture) requireComplete(count int) {
+	self.t.Helper()
+	if self.ackedCount != 3+count || self.deliveredCount != 3+8*count {
+		self.t.Fatalf("%d of %d messages acknowledged, %d of %d packets delivered", self.ackedCount-3, count, self.deliveredCount-3, 8*count)
+	}
+}
+
+// A receiver short of memory refuses the last sixteen messages of a flight and
+// has room again when the first of them comes back. Its acknowledgement proves
+// that the other fifteen had passed on the same connection. Before the fix the
+// sender still wrote one of them a round trip, each at the acknowledgement of
+// the one before it, so the last arrived fifteen round trips later with the
+// receiver's memory empty all the while: a page whose link had one short loss
+// took seconds to complete. Each round that is acknowledged whole now lets the
+// next be twice as large, so four round trips bring all of them.
+func TestFifoRepairBringsARefusedFlightBackInGrowingRounds(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.refusedFlightBehindProgress(16)
+		f.requireRounds(f.numbers(1, 1), f.numbers(2, 2), f.numbers(4, 4), f.numbers(8, 8))
+		f.requireComplete(2 + 16)
+	})
+}
+
+// The receiver takes three messages of a round of four and refuses the last
+// again: it is still short of memory. The repair starts over with one message.
+func TestFifoRepairStartsOverAtOneMessageWhenARoundIsRefused(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.refusedFlightBehindProgress(16)
+		f.requireRounds(f.numbers(1, 1), f.numbers(2, 2))
+		before := f.receiver.receivePackDecodeOwnerRefusalCount.Load()
+		written := f.carry(func(number uint64) bool {
+			if number == f.first+7 {
+				f.fill()
+			}
+			return false
+		})
+		f.release()
+		if refused := f.receiver.receivePackDecodeOwnerRefusalCount.Load() - before; !slices.Equal(written, f.numbers(4, 4)) || refused != 1 {
+			t.Fatalf("premise: the round of the messages %v had %d refused", written, refused)
+		}
+		if again := f.nextRound(); !slices.Equal(again, f.numbers(7, 1)) {
+			t.Fatalf("the sender wrote %v after a round whose last message was refused; want %d alone", again, f.first+7)
+		}
+		f.requireRounds(f.numbers(8, 1), f.numbers(9, 2), f.numbers(11, 4), f.numbers(15, 1))
+		f.requireComplete(2 + 16)
+	})
+}
+
+// The receiver holds two messages of the flight, and their acknowledgements
+// were lost. The one that covers them shows that it held more than the sender
+// knew, so the next round is one message: what a receiver holds is not to be
+// written twice.
+func TestFifoRepairStartsOverAtOneMessageWhenTheReceiverHeldMore(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.flightBehindProgress(16, func(index int) bool { return index != 4 && index != 5 })
+		f.requireRounds(f.numbers(1, 1), f.numbers(2, 2), f.numbers(6, 1), f.numbers(7, 2), f.numbers(9, 4), f.numbers(13, 3))
+		f.requireComplete(2 + 16)
+	})
+}
+
+// The receiver's last offer has room for three messages past its delivered
+// point, so no round is larger.
+func TestFifoRepairKeepsARoundWithinTheAdvertisedWindow(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.refusedFlightBehindProgress(16)
+		sequence := f.sequence()
+		sequence.observeReceiveWindowAdvertisement(receiveAckMessage{receiveWindowSet: true,
+			receiveWindowByteCount: uint32(3 * sequence.sendItems[0].MessageByteCount())})
+		f.requireRounds(f.numbers(1, 1), f.numbers(2, 2), f.numbers(4, 3), f.numbers(7, 3), f.numbers(10, 3), f.numbers(13, 3))
+		f.requireComplete(2 + 16)
+	})
+}
