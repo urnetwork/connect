@@ -78,7 +78,7 @@ func lifetimeDrainDue(stats *clientWindowStats, now time.Time, stickyExit bool) 
 // stall, sustained unhealthy) is never remembered for a re-dial: those exits
 // are replaced by Fixed IP's backup when the profile names one
 // (stickyBackupLoss, ip_remote_multi_client_sticky_backup.go), else by
-// discovery as before.
+// discovery as before. So is one asked for again here that stays silent.
 //
 // One pending exit at most. What its stats keep is counted in the window's
 // ledger while it is held (ip_remote_multi_client_window_records.go). The
@@ -216,12 +216,14 @@ func (self *multiClientWindow) rememberStickyRedial(client *multiClientChannel, 
 // pending for the enumerator's retry, which repeats the round. The destination
 // the window held is dialed with the stats it was discovered with: a named
 // answer carries no location or address family, and the egress is the provider
-// either way. With no lost exit held, an exit lost to a verdict is replaced
-// by Fixed IP's backup (enumerateStickyBackupLoss), so is a backup a new one
-// retired (enumerateStickyBackupSwitch), and a backup place whose last try
-// failed tries its next provider (enumerateStickyPlaceTries). generation is the
-// count of named exits due that the round lists under, read as the exit is
-// taken (takeStickyNamed), in every outcome.
+// either way. A lost exit dialed here that does not answer its evaluation leaves
+// the next round to Fixed IP's backup (noteStickyExitSilent). With no lost exit
+// held, an exit lost to a verdict is replaced by Fixed IP's backup
+// (enumerateStickyBackupLoss), so is a backup a new one retired
+// (enumerateStickyBackupSwitch), and a backup place whose last try failed tries
+// its next provider (enumerateStickyPlaceTries). generation is the count of
+// named exits due that the round lists under, read as the exit is taken
+// (takeStickyNamed), in every outcome.
 func (self *multiClientWindow) enumerateStickyRedial(
 	excludeDestinations []MultiHopId,
 	rankMode string,
@@ -288,11 +290,13 @@ func (self *multiClientWindow) enumerateStickyRedial(
 				"action", "dial",
 			))
 			// a primary the window moved off is back
+			primary, _, _, waitedFor := self.stickyPrimary.Get()
 			self.stickyPrimary.ForgetDestination(destination)
 			return enumeratedDestination{
-				destination:  destination,
-				stats:        relabelledStats(stats, candidateStats, answer.selectorMode),
-				stickyRedial: true,
+				destination:    destination,
+				stats:          relabelledStats(stats, candidateStats, answer.selectorMode),
+				stickyRedial:   true,
+				stickyLostExit: !waitedFor || primary != destination,
 			}, true, generation, nil
 		}
 	}

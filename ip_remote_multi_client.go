@@ -15119,7 +15119,8 @@ type multiClientWindow struct {
 	// on to discovery, while it was offline: asked for until it is back
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyPrimary stickyPrimary
-	// The exit a sticky window lost to a verdict, for the next discovery
+	// The exit a sticky window lost to a verdict, or that it asked for again
+	// and that stayed silent (noteStickyExitSilent), for the next discovery
 	// round to replace with Fixed IP's backup and never ask for
 	// (ip_remote_multi_client_sticky_backup.go). Its own lock inside.
 	stickyBackupLoss stickyRedial
@@ -16469,6 +16470,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 						MultiClientGeneratorClientArgs: *clientArgs,
 						FixedDestination:               fixedDestination,
 						stickyRedial:                   enumerated.stickyRedial,
+						stickyLostExit:                 enumerated.stickyLostExit,
 						recentExit:                     enumerated.recentExit,
 						cooloffListing:                 cooloffListing,
 						profileGeneration:              listingGeneration,
@@ -18652,6 +18654,7 @@ requestCandidates:
 				if providerFailure {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateEvaluationFailed, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
+					self.noteStickyExitSilent(args)
 					func() {
 						mutex.Lock()
 						defer mutex.Unlock()
@@ -18736,6 +18739,7 @@ requestCandidates:
 					if providerFailure {
 						state = ProviderStateEvaluationFailed
 						self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
+						self.noteStickyExitSilent(args)
 						providerFailed += 1
 					}
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, state, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
@@ -19013,8 +19017,9 @@ requestCandidates:
 				// a sticky window's lost exit is evaluated alone: a second
 				// candidate in the pool would be admitted whenever it answers
 				// first, and the re-dial exists to keep the egress ip. A failed
-				// evaluation ends this pass empty, and the next pass discovers
-				// as usual (the enumerator took the re-dial).
+				// evaluation ends this pass empty. The next pass asks for Fixed
+				// IP's backup when the profile names one (noteStickyExitSilent),
+				// else it discovers as usual (the enumerator took the re-dial).
 				break requestCandidates
 			}
 		case <-requestExpired:
@@ -20017,6 +20022,10 @@ type multiClientChannelArgs struct {
 	// candidate cannot take the slot and change the egress ip the re-dial
 	// exists to keep.
 	stickyRedial bool
+
+	// Marks, of those, the exit the window lost itself, not one asked for in
+	// its place nor a fixed exit that is back (noteStickyExitSilent).
+	stickyLostExit bool
 
 	// Marks an exit the window lost to an outage of ours, asked for again by
 	// name (enumerateRecentExits). It is evaluated and admitted like any other

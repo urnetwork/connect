@@ -24,6 +24,8 @@ type failedLastTestNetwork struct {
 	familyLock sync.Mutex
 	dualstack  map[Id]bool
 	dead       map[Id]bool
+	// the providers of the place a request for a place asks for
+	placeIds []Id
 }
 
 func newFailedLastTestNetwork(network *stickyNamedTestNetwork) *failedLastTestNetwork {
@@ -93,6 +95,20 @@ func (self *failedLastTestNetwork) NextDestinationsWithCapabilitiesContext(ctx c
 func (self *failedLastTestNetwork) NextDestinationsForClientIdWithCapabilities(clientId Id, excludeDestinations []MultiHopId, rankMode string, providerSelect FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
 	destinations, err := self.NextDestinationsForClientId(clientId, excludeDestinations, rankMode)
 	return self.label(destinations, IpFamilyFilterV4Capable), true, err
+}
+
+// Implements MultiClientGeneratorWithSpecs, with one place.
+func (self *failedLastTestNetwork) NextDestinationsForSpecs(specs []*ProviderSpec, count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
+	time.Sleep(stickyNamedTestDiscoverDelay)
+	self.familyLock.Lock()
+	defer self.familyLock.Unlock()
+	destinations := map[MultiHopId]DestinationStats{}
+	for _, providerId := range self.placeIds {
+		if destination := RequireMultiHopId(providerId); !slices.Contains(excludeDestinations, destination) {
+			destinations[destination] = DestinationStats{IpFamily: IpFamilyV4Only}
+		}
+	}
+	return destinations, nil
 }
 
 func (self *failedLastTestNetwork) SelectorMode() (selectorMode bool, known bool) {

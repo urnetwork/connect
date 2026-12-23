@@ -10,7 +10,10 @@ package connect
 //     fixed exit by name first (enumerateStickyRedial). When the platform does
 //     not answer it, the exit is offline, and when the profile names a backup
 //     (PerformanceProfile.FixedIpBackup) the same round asks for the backup
-//     before plain discovery.
+//     before plain discovery. When the platform still answers it but the exit
+//     does not answer its evaluation, it carries no traffic, whatever the
+//     platform knows of it: from then on it is an exit lost to a verdict, the
+//     next case (noteStickyExitSilent).
 //   - To a verdict against the provider (blackhole, send stall, a send the
 //     provider never acknowledged within the send-ack lifetime, sustained
 //     unhealthy): the provider stopped carrying the window's traffic, which is
@@ -589,6 +592,33 @@ func (self *multiClientWindow) rememberStickyBackupLoss(client *multiClientChann
 		"action", "remember",
 	))
 	return true
+}
+
+// After a candidate failed its evaluation as its provider's own failure: when
+// it was the exit the window lost to an outage of ours, asked for by name, the
+// platform still answers an exit that carries nothing. The next round then asks
+// for the backup in its place, as after a verdict, when the profile names one
+// (enumerateStickyBackupLoss). The window went on to discovery, which could take
+// any provider and lists no backup in another place, so the backup was not used
+// while the fixed exit was offline. The next pass runs at once: the backup is no
+// second try of what just failed. A shuffle or a new profile since the exit was
+// lost asks for new exits, and neither for the lost one nor for its backup.
+// Called with no window lock held.
+func (self *multiClientWindow) noteStickyExitSilent(args *multiClientChannelArgs) {
+	if !args.stickyLostExit || !self.failedProviders.kept(args.Destination.Tail()) || self.stickyBackup() == nil {
+		return
+	}
+	self.rememberStickyNamed(&self.stickyBackupLoss, args.Destination, args.DestinationStats)
+	loggerOrDefault(self.log).Infof("%s\n", relEvent(
+		"sticky_backup",
+		"exit", args.ClientId,
+		"lost", args.Destination.Tail(),
+		"action", "remember",
+		"reason", "silent",
+	))
+	if self.resizeMonitor != nil {
+		self.resizeMonitor.NotifyAll()
+	}
 }
 
 // Runs ahead of a discovery round with no lost exit to re-dial: when the

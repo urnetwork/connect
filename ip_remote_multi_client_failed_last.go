@@ -113,6 +113,14 @@ func (self *failedProviderOrder) keepNamed(clientId Id) {
 	self.settleMemoryWithLock()
 }
 
+// Whether the provider is an exit of the user's own, as long as the user asked
+// for no new exits since.
+func (self *failedProviderOrder) kept(clientId Id) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return clientId == self.lostClientId || clientId == self.namedClientId
+}
+
 // The user asks for new exits.
 func (self *failedProviderOrder) releaseKept() {
 	self.stateLock.Lock()
