@@ -67,7 +67,7 @@ func windowRecordTestWindows(
 			settings,
 			func() *ReliabilitySettings { return ReliabilitySettingsFrom(settings) },
 			func(now time.Time) (bool, time.Time) { return false, time.Time{} },
-			time.Now,
+			func() hostTime { return hostTimeOf(time.Now()) },
 			nil,
 			nil,
 			nil,

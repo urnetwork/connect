@@ -1865,7 +1865,7 @@ func TestProbeDialFailureThroughChannelFeedsNothing(t *testing.T) {
 			if metrics := parent.ReliabilityMetrics(); metrics.DialFailuresIntercepted != 0 || metrics.FlowsReraced != 0 {
 				t.Errorf("DialFailuresIntercepted=%d FlowsReraced=%d, want 0 and 0", metrics.DialFailuresIntercepted, metrics.FlowsReraced)
 			}
-			if got := parent.uplinkLastIngressTime.Load(); !got.IsZero() {
+			if got := parent.uplinkLastIngressTime.Load().time(); !got.IsZero() {
 				t.Errorf("the uplink was stamped at %s by a probe's failure", got)
 			}
 			if got := len(*forwarded); got != 0 {
@@ -3487,7 +3487,7 @@ func TestDialFailureInferenceIsNotUplinkIngress(t *testing.T) {
 		}, nil)
 		// A single SYN-ACK does not prove the positive WindowStats premise.
 		reraceHealthySibling(t, harness, 4)
-		lastIngress := harness.multiClient.uplinkLastIngressTime.Load()
+		lastIngress := harness.multiClient.uplinkLastIngressTime.Load().time()
 		if lastIngress.IsZero() {
 			t.Fatal("setup: no ingress was stamped")
 		}
@@ -3508,7 +3508,7 @@ func TestDialFailureInferenceIsNotUplinkIngress(t *testing.T) {
 			t.Fatalf("setup: FlowsReraced = %d, want the inferred re-race", got)
 		}
 
-		if got := harness.multiClient.uplinkLastIngressTime.Load(); !got.Equal(lastIngress) {
+		if got := harness.multiClient.uplinkLastIngressTime.Load().time(); !got.Equal(lastIngress) {
 			t.Errorf("the silence inference stamped uplink ingress %s after the last packet arrived", got.Sub(lastIngress))
 		}
 		if got := harness.metrics().DialFailuresIntercepted; got != 0 {

@@ -56,8 +56,8 @@ func TestCarrierGoesSilentOnTimeAfterTheWallClockIsSetBack(t *testing.T) {
 	if !silent {
 		t.Fatal("a dead carrier is not silent past the run break: its last read lies in the future")
 	}
-	if !silentSince.Equal(lastRead) {
-		t.Errorf("silent since %s after the last read, want the read", silentSince.Sub(lastRead))
+	if !silentSince.time().Equal(lastRead) {
+		t.Errorf("silent since %s after the last read, want the read", silentSince.time().Sub(lastRead))
 	}
 	if receiving, _ := client.routeManager.carrierReceiving(hostClock.Now()); receiving {
 		t.Error("a dead carrier reads as receiving")
@@ -74,7 +74,7 @@ func TestCarrierReadsOnAcrossAWallClockSetBack(t *testing.T) {
 	hostClockTestReads(client, hostClock, time.Minute)
 
 	now := hostClock.Now()
-	if received := client.routeManager.carrierReceivedTime.Load(); !received.Equal(now) {
+	if received := client.routeManager.carrierReceivedTime.Load().time(); !received.Equal(now) {
 		t.Errorf("the last read is stamped %s ago, want now", now.Sub(received))
 	}
 	if silent, _ := client.routeManager.carrierSilent(now); silent {

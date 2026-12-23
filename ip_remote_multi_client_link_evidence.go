@@ -52,7 +52,7 @@ func (self *RemoteUserNatMultiClient) linkEvidence(now time.Time) linkEvidence {
 		warm: windowWarmAt(self.uplinkLastIngress(), now, reliabilitySettings),
 	}
 	if evidence.warm {
-		evidence.warmSince = self.uplinkWarmSinceTime.Load()
+		evidence.warmSince = self.uplinkWarmSinceTime.Load().time()
 	}
 	maxHold := reliabilitySettings.UplinkStalenessMaxHold
 	self.uplinkStateLock.Lock()
