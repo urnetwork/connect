@@ -523,6 +523,7 @@ func TestTunDialRaceReturnsImmediatelyWhenEveryAttemptFails(t *testing.T) {
 		"192.0.2.1:443",
 		8,
 		time.Second,
+		0,
 		2*time.Second,
 		func(ctx context.Context, network string, address string) (net.Conn, error) {
 			attempts.Add(1)
@@ -565,6 +566,7 @@ func TestTunDialRaceStopsOnNoSuchHost(t *testing.T) {
 			"nothing.invalid:443",
 			2,
 			2*time.Second,
+			0,
 			30*time.Second,
 			func(ctx context.Context, network string, address string) (net.Conn, error) {
 				attempts.Add(1)
@@ -599,6 +601,7 @@ func TestTunDialRaceClosesSimultaneousSuccessfulLoser(t *testing.T) {
 			"tcp4",
 			"192.0.2.1:443",
 			2,
+			0,
 			0,
 			2*time.Second,
 			func(ctx context.Context, network string, address string) (net.Conn, error) {

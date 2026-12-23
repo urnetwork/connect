@@ -189,6 +189,7 @@ func memoryBoundDialTunRounds(t *testing.T, roundCount int) {
 					net.JoinHostPort(host, "443"),
 					tunSettings.DialRace,
 					tunSettings.DialRaceTimeout,
+					tunSettings.SecondConnectWait,
 					tunSettings.DialTimeout,
 					attemptDial,
 				)
@@ -327,6 +328,7 @@ func memoryBoundDialManyAddrs(t *testing.T, tunSettings *TunSettings, addrCount 
 		net.JoinHostPort(host, "443"),
 		tunSettings.DialRace,
 		tunSettings.DialRaceTimeout,
+		tunSettings.SecondConnectWait,
 		tunSettings.DialTimeout,
 		attemptDial,
 	)

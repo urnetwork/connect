@@ -167,6 +167,12 @@ func (self *RemoteUserNatMultiClient) adoptAffinityClientWithLock(
 	if client.placementStalled(time.Now()) {
 		return false
 	}
+	// an exit that leaves the site's connect unanswered does not take the
+	// second one (ip_remote_multi_client_second_connect.go)
+	if self.connectUnansweredWithLock(update, client, time.Now()) {
+		self.secondConnectRefusalCount += 1
+		return false
+	}
 	client.stateLock.Lock()
 	defer client.stateLock.Unlock()
 	if client.IsDone() || client.serviceRefreshReservation.Load() != nil || !client.healthy || client.endErr != nil || client.warning || client.quarantined ||

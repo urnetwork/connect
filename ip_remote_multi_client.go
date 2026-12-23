@@ -1074,6 +1074,18 @@ type MultiClientSettings struct {
 	// balance refuses. A host opts in: the proxy service turns it on for its
 	// hosted devices (server CPUOPT4.md, Part B #1).
 	OutOfBalanceRefillProbe bool
+	// How long an exit may leave a connect of a site unanswered and still take
+	// the site's next tcp flow (see ip_remote_multi_client_second_connect.go).
+	// After it the next flow goes through another exit, unless this one carries
+	// an open connection of the site or the flow is pinned. The first connect is
+	// not moved, and no detection bound changes. A caller that times its own
+	// second connect (TunSettings.SecondConnectWait) sets this a little shorter,
+	// since the exit's clock starts once its queue has the packet.
+	//
+	// Off by default: on a slow link every exit is silent this long, and the
+	// second connect would only add packets. The proxy service turns it on for
+	// its hosted devices, whose link is a data center's.
+	SecondConnectWait time.Duration
 	// Spreads the refill of windows the balance held once their probe finds
 	// the balance restored (see ip_remote_multi_client_balance_hold.go). A
 	// restored window whose device sent no user packet in the last
@@ -2747,6 +2759,10 @@ type RemoteUserNatMultiClient struct {
 	staleAffinityIp4Paths map[Ip4Path]map[Ip4Path]bool
 	staleAffinityIp6Paths map[Ip6Path]map[Ip6Path]bool
 	clientUpdates         map[*multiClientChannel]map[*multiClientChannelUpdate]bool
+	// The exits the flow being placed did not take because of an unanswered
+	// connect of its site (ip_remote_multi_client_second_connect.go), until the
+	// placement books it. Guarded by stateLock.
+	secondConnectRefusalCount int
 	// At most one live source-offer reservation per exact incumbent tuple.
 	// The synchronous sender owns its finite deadline and always joins it.
 	affinityTransitions map[*multiClientChannelUpdate]*multiClientAffinityTransition
@@ -6073,6 +6089,10 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 // flow ended up with a donor that was a followed quarantine, a scatter only if
 // quarantine refusals contributed and the flow found no donor at all.
 func (self *RemoteUserNatMultiClient) bookGroupLedger(placed bool, followWinner bool, sawScatter bool) {
+	if 0 < self.secondConnectRefusalCount {
+		self.secondConnectRefusalCount = 0
+		self.settings.WindowClientStats.addSecondConnect()
+	}
 	if followWinner && placed {
 		self.reliabilityMetrics.groupFollowed()
 	} else if sawScatter && !placed {
@@ -10121,6 +10141,9 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						// narrows it. See scoredPlacementReorder.
 						orderedClients = self.scoredPlacementReorder(orderedClients, ipPath, sendPacketGroup.pinAppId)
 					}
+					// last, so the exits a second connect keeps are the first
+					// of the final order
+					orderedClients = self.secondConnectCandidates(orderedClients, update)
 					if sendPacketGroup.isSynRetry() && sendPacketGroup.synRetry.raceOrder != 0 {
 						hadOffer := len(orderedClients) != 0
 						update.stateLock.Lock()

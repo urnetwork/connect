@@ -488,6 +488,9 @@ type WindowClientStats struct {
 	// flows answered with an unreachable because no window held an exit
 	// labelled to carry them
 	noCompatible [windowStatsIpVersionCount][windowStatsFlowProtocolCount]atomic.Uint64
+	// tcp flows that did not take their site's exit because it left a connect
+	// of the site unanswered (ip_remote_multi_client_second_connect.go)
+	secondConnects atomic.Uint64
 }
 
 // A process-wide instance to share by every window of the process.
@@ -508,6 +511,23 @@ func (self *WindowClientStats) addCandidate(
 		return
 	}
 	self.candidates[windowStatsWindowOf(windowType)][state][outcome].Add(1)
+}
+
+// One new flow left its site's exit for an unanswered connect. Nil-safe.
+func (self *WindowClientStats) addSecondConnect() {
+	if self == nil {
+		return
+	}
+	self.secondConnects.Add(1)
+}
+
+// The flows that left their site's exit because it left a connect of the site
+// unanswered, each counted once. Nil-safe.
+func (self *WindowClientStats) SecondConnectCount() uint64 {
+	if self == nil {
+		return 0
+	}
+	return self.secondConnects.Load()
 }
 
 // One balance probe a held window sent learned the outcome. Nil-safe.

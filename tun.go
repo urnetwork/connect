@@ -197,6 +197,14 @@ type TunSettings struct {
 	DialRace        int
 	DialRaceTimeout time.Duration
 	DialTimeout     time.Duration
+	// SecondConnectWait is how long the first tcp packet of a stream dial may go
+	// unanswered before the race's next attempt starts, when DialRaceTimeout,
+	// which counts from the dial's start, would start it later. It counts from
+	// that packet, so a slow name lookup starts no second connect of its own.
+	// 0 leaves the race to DialRaceTimeout. The second attempt helps against a
+	// slow exit only where the multi client sends it through another
+	// (MultiClientSettings.SecondConnectWait).
+	SecondConnectWait time.Duration
 	// DialFirstIpFamily, 4 or 6, is the family a stream dial of a name this
 	// tun resolves tries first. The other family starts DefaultDialFallbackDelay
 	// later, or at once when the first fails or has no address; a ready answer
@@ -1483,6 +1491,7 @@ func (self *Tun) DialContext(ctx context.Context, network string, address string
 		address,
 		self.settings.DialRace,
 		stagger,
+		self.settings.SecondConnectWait,
 		self.settings.DialTimeout,
 		self.dialContext,
 	)
@@ -1498,7 +1507,7 @@ func (self *Tun) DialContext(ctx context.Context, network string, address string
 // are identical to ordinary tun streams. Safe for concurrent use.
 func (self *Tun) DialResolvedContext(ctx context.Context, network string, address string, addrs []netip.Addr) (net.Conn, error) {
 	return raceTunDialContext(ctx, self.ctx, network, address,
-		self.settings.DialRace, self.settings.DialRaceTimeout, self.settings.DialTimeout,
+		self.settings.DialRace, self.settings.DialRaceTimeout, self.settings.SecondConnectWait, self.settings.DialTimeout,
 		func(ctx context.Context, network string, address string) (net.Conn, error) {
 			dialCtx, cancel := self.dialCtx(ctx)
 			defer cancel()
@@ -1548,6 +1557,7 @@ func raceTunDialContext(
 	address string,
 	dialRace int,
 	dialRaceTimeout time.Duration,
+	secondConnectWait time.Duration,
 	dialTimeout time.Duration,
 	dialContext DialContextFunction,
 ) (net.Conn, error) {
@@ -1567,10 +1577,30 @@ func raceTunDialContext(
 	launched := 0
 	completed := 0
 	var lastErr error
+	// The first tcp packet of any attempt, which starts the second connect's
+	// clock. The caller's own observer sees every event as before.
+	attemptCtx := raceCtx
+	var connectStarted chan struct{}
+	if 0 < secondConnectWait && 0 < dialRaceTimeout && 1 < attemptCount {
+		started := make(chan struct{}, 1)
+		connectStarted = started
+		observer := tunDialObserver(ctx)
+		attemptCtx = WithTunDialObserver(raceCtx, func(event TunDialEvent) {
+			if event == TunDialTcpStarted {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+			if observer != nil {
+				observer(event)
+			}
+		})
+	}
 	launch := func() {
 		launched++
 		go HandleError(func() {
-			conn, err := dialContext(raceCtx, network, address)
+			conn, err := dialContext(attemptCtx, network, address)
 			select {
 			case results <- tunDialResult{conn: conn, err: err}:
 			case <-raceCtx.Done():
@@ -1590,17 +1620,22 @@ func raceTunDialContext(
 
 	var staggerTimer *time.Timer
 	var staggerC <-chan time.Time
-	scheduleStagger := func() {
+	var staggerEnd time.Time
+	scheduleNext := func(timeout time.Duration) {
 		if launched >= attemptCount || dialRaceTimeout <= 0 {
 			staggerC = nil
 			return
 		}
 		if staggerTimer == nil {
-			staggerTimer = time.NewTimer(dialRaceTimeout)
+			staggerTimer = time.NewTimer(timeout)
 		} else {
-			staggerTimer.Reset(dialRaceTimeout)
+			staggerTimer.Reset(timeout)
 		}
 		staggerC = staggerTimer.C
+		staggerEnd = time.Now().Add(timeout)
+	}
+	scheduleStagger := func() {
+		scheduleNext(dialRaceTimeout)
 	}
 	stopStagger := func() {
 		if staggerTimer != nil {
@@ -1624,6 +1659,12 @@ func raceTunDialContext(
 		case <-staggerC:
 			launch()
 			scheduleStagger()
+		case <-connectStarted:
+			connectStarted = nil
+			// a second attempt already on its way keeps its own time
+			if launched == 1 && secondConnectWait < time.Until(staggerEnd) {
+				scheduleNext(secondConnectWait)
+			}
 		case result := <-results:
 			if result.err == nil && result.conn != nil {
 				// The result channel is deliberately unbuffered. Exactly one
