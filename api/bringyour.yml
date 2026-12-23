@@ -188,6 +188,14 @@ tags:
       - the new-user onboarding program and product events (`/onboarding`,
         `/client/events`), and the crash reports users agree to send
         (`/client/crash-reports`)
+      - the OAuth 2.1 / OpenID Connect authorization server (`/.well-known`,
+        `/oauth`). Its issuer is a separate hostname that the load balancer
+        routes to this same service, so these paths answer on either host;
+        the issuer published in the discovery documents is the one clients
+        use. Authentication there is the OAuth mechanism of each endpoint --
+        a PKCE code, a refresh token, an access token -- except
+        `/oauth/authorize` and `/oauth/consent`, which the ur.io consent page
+        calls with the signed-in user's URnetwork JWT.
   - name: Experimental
     description: |
       These routes work today, but they're new and can still change: their
@@ -207,14 +215,6 @@ tags:
         the calls lag.dev makes to measure a browser's latency to URnetwork's
         extenders around the world. The TypeScript SDK's lag module,
         `@urnetwork/sdk/lag`, makes them and runs the measurement sessions.
-      - the OAuth 2.1 / OpenID Connect authorization server (`/.well-known`,
-        `/oauth`). Its issuer is a separate hostname that the load balancer
-        routes to this same service, so these paths answer on either host;
-        the issuer published in the discovery documents is the one clients
-        use. Authentication there is the OAuth mechanism of each endpoint --
-        a PKCE code, a refresh token, an access token -- except
-        `/oauth/authorize` and `/oauth/consent`, which the ur.io consent page
-        calls with the signed-in user's URnetwork JWT.
 
 paths:
   /privacy.txt:

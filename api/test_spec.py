@@ -1,5 +1,6 @@
 """Regression checks for the published OpenAPI document (requires PyYAML)."""
 
+import re
 import unittest
 from pathlib import Path
 
@@ -983,6 +984,10 @@ class SpecTest(unittest.TestCase):
             self.assertIn(path, description)
         other = next(tag for tag in self.spec["tags"] if tag["name"] == "Other")
         self.assertNotIn("/lag", other["description"])
+        # the text names every route of the section and no other section's
+        named = set(re.findall(r"`(?:GET |POST )?(/[a-z][a-z/.-]*)`", description))
+        self.assertEqual({"/lag/drift-test", "/lag/session", "/lag/extenders", "/lag/track"}, named)
+        self.assertIn("`/oauth`", other["description"])
 
     def test_the_experimental_section_reads_without_our_plans(self):
         # What the section publishes, its schemas included, cites no plan
