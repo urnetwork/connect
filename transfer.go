@@ -5784,7 +5784,9 @@ type SequenceQueueStats struct {
 	LogicalLane       uint32
 	ItemCount         int
 	ByteCount         ByteCount
-	MessageTypes      []protocol.MessageType
+	// of each queued frame; a Pack with a contract and no messages counts as
+	// one TransferContract
+	MessageTypes []protocol.MessageType
 }
 
 // The resend queue of every live send sequence to the destination: each
@@ -9087,6 +9089,9 @@ func (self *SendSequence) ResendQueueSizeAndMessageTypes() (int, ByteCount, Id, 
 		if err == nil && transferFrame.Pack != nil {
 			for _, frame := range transferFrame.Pack.Frames {
 				messageTypes = append(messageTypes, frame.MessageType)
+			}
+			if len(messageTypes) == 0 && transferFrame.Pack.ContractFrame != nil {
+				messageTypes = append(messageTypes, transferFrame.Pack.ContractFrame.MessageType)
 			}
 		}
 		return messageTypes
@@ -18974,6 +18979,9 @@ func (self *ReceiveSequence) ReceiveQueueSizeAndMessageTypes() (int, ByteCount, 
 		if err == nil && transferFrame.Pack != nil {
 			for _, frame := range transferFrame.Pack.Frames {
 				messageTypes = append(messageTypes, frame.MessageType)
+			}
+			if len(messageTypes) == 0 && transferFrame.Pack.ContractFrame != nil {
+				messageTypes = append(messageTypes, transferFrame.Pack.ContractFrame.MessageType)
 			}
 		}
 		return messageTypes
