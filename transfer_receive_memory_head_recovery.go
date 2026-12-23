@@ -4,9 +4,8 @@
 // downstream owners; a promised UDP head must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
-// does not refuse the exact next message of a sequence, its first one included,
-// nor, where the sequence holds later data and within
-// ReceiveHeadRunMaxByteCount, the consumer run just above it.
+// does not refuse the exact head of a sequence that holds later data, nor,
+// within ReceiveHeadRunMaxByteCount, the consumer run just above that head.
 package connect
 
 import (
@@ -93,27 +92,24 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		budget.totalByteCount.Load() > rx.totalByteCount.Load() {
 		return nil
 	}
-	// The exact next message of a sequence is delivered as it arrives, and
-	// gives its bytes back at once. Where the sequence holds later data it is
-	// also what drains that. A root cut (the memory brake) below what the tree
-	// holds must not refuse it: other owners may keep the root full for
-	// minutes, such as the envelopes of open send sequences, and every sequence
-	// would stand still that long. The run just above the head
-	// (consumerPrefix) delivers with it, so where later data is held it passes
-	// as well: a gap retransmitted in order arrives before the worker delivers
-	// its head, so a cut that admitted the head alone closed the gap one Pack a
-	// round trip. Both may fill the root up to its nominal total, the run
-	// within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
+	// The exact head of a sequence holding later data is what drains it, and
+	// the run just above it (consumerPrefix) is what delivers with it. A root
+	// cut below what is held (the memory brake) must not refuse them while the
+	// hold keeps the root full: a gap retransmitted in order arrives before
+	// the worker delivers its head, so a cut that admitted the head alone
+	// closed the gap one Pack a round trip. Both may fill the root up to its
+	// nominal total, the run within ReceiveHeadRunMaxByteCount. Nothing else
+	// may pass the cut.
 	run := ByteCount(0)
 	if !budget.tryReserveWithLock(scan.retainedByteCount) {
 		if scan.sequenceNumber != promise.ingressFloor {
-			if !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) ||
-				!sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) {
+			if !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) {
 				return nil
 			}
 			run = scan.retainedByteCount
 		}
-		if !budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
+		if !sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
+			!budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
 			return nil
 		}
 	}
@@ -505,9 +501,7 @@ func (self *ReceiveBuffer) takeReceiveFreshOpeningOwnerInSession(scan receiveMem
 	root := budget.admissionRoot()
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
-	// The first message of a sequence is its next one, and passes a root cut as
-	// any other sequence's does.
-	if budget.totalByteCount.Load() > rx.totalByteCount.Load() || !budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
+	if budget.totalByteCount.Load() > rx.totalByteCount.Load() || !budget.tryReserveWithLock(scan.retainedByteCount) {
 		return nil
 	}
 	owner := inboundDecodedPackOwners.take()
