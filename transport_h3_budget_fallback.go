@@ -131,11 +131,10 @@ func (self *platformH3BudgetFallback) acquire(
 func (self *platformH3BudgetFallback) engage(reservation *platformTransportBudgetReservation) {
 	transport := self.transport
 	reservation.SetDeferred(true)
-	h1Claim := transport.settings.PlatformTransportBudget.registerWithPriority(
+	h1Claim := transport.settings.PlatformTransportBudget.register(
 		platformTransportBudgetH1,
 		transport.h1BudgetByteCount(),
 		true,
-		transport.settings.PlatformTransportBudgetPriority,
 	)
 	ctx, cancel := context.WithCancel(transport.ctx)
 	func() {
@@ -156,7 +155,7 @@ func (self *platformH3BudgetFallback) engage(reservation *platformTransportBudge
 		if !h1Claim.Acquire(ctx) {
 			return
 		}
-		transport.runH1(ctx, 0, h1Claim)
+		transport.runH1(ctx, 0)
 		// as run does for the main h1: keep the claim until every receive
 		// credit of the h1 graph has come back
 		if retained := transport.h1RetainedBudget; retained != nil {
