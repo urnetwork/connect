@@ -6,10 +6,12 @@ package connect
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -22,14 +24,16 @@ import (
 const dohRefreshTestDelay = 200 * time.Millisecond
 
 // A synthetic resolver behind a cache. Its request number n, from 1, is
-// answered with the address 198.51.100.n for ttl seconds, or fails while failing
-// is set.
+// answered with the address 198.51.100.n for ttl seconds, or with answers[n-1]
+// where set, or fails while failing is set.
 type dohRefreshTestResolver struct {
 	cache        *DohCache
 	requestCount atomic.Int32
 	ttl          atomic.Uint32
 	failing      atomic.Bool
 	hosts        chan string
+	// set before the first lookup
+	answers [][]netip.Addr
 }
 
 // The resolver and a cache that asks only it, at the user's own server url.
@@ -61,10 +65,14 @@ func newDohRefreshTestResolver(t *testing.T, fraction float64) *dohRefreshTestRe
 		if err != nil {
 			return nil, err
 		}
+		addrs := dohRefreshTestAddrs(byte(index))
+		if int(index) <= len(resolver.answers) {
+			addrs = resolver.answers[index-1]
+		}
 		recorder := httptest.NewRecorder()
 		recorder.Header().Set("Content-Type", "application/dns-message")
 		recorder.Write(dnsFailoverResponse(t, header.ID, question, dnsFailoverAnswer{
-			addrs: []netip.Addr{netip.AddrFrom4([4]byte{198, 51, 100, byte(index)})},
+			addrs: addrs,
 			ttl:   resolver.ttl.Load(),
 		}))
 		response := recorder.Result()
@@ -72,6 +80,39 @@ func newDohRefreshTestResolver(t *testing.T, fraction float64) *dohRefreshTestRe
 		return response, nil
 	})
 	return resolver
+}
+
+// The addresses 198.51.100.n of each last byte n.
+func dohRefreshTestAddrs(lasts ...byte) []netip.Addr {
+	addrs := make([]netip.Addr, 0, len(lasts))
+	for _, last := range lasts {
+		addrs = append(addrs, netip.AddrFrom4([4]byte{198, 51, 100, last}))
+	}
+	return addrs
+}
+
+// The addresses one dial of the name tries when none of them connects, in the
+// order of their launch.
+func (self *dohRefreshTestResolver) dialOrder(t *testing.T, lead int) []netip.Addr {
+	t.Helper()
+	var stateLock sync.Mutex
+	var attempts []netip.Addr
+	ctx := withDialAddrRandom(t.Context(), leadDialAddrRandom{lead: lead})
+	conn, err := dialDohAddrsRace(ctx, self.cache, "tcp4", "shop.example", 0, DefaultDialFallbackDelay, func(_ context.Context, addr netip.Addr) (net.Conn, error) {
+		stateLock.Lock()
+		defer stateLock.Unlock()
+		attempts = append(attempts, addr)
+		return nil, errors.New("refused by the test")
+	})
+	if err == nil {
+		conn.Close()
+		t.Fatal("a dial connected with every address refused")
+	}
+	datagram, err := resolveFirstDohDialAddrs(ctx, self.cache, "udp4", "shop.example")
+	if err != nil || !slices.Equal(datagram, attempts) {
+		t.Errorf("a datagram dial takes %v (%v), a stream dial %v", datagram, err, attempts)
+	}
+	return attempts
 }
 
 // Looks the name up and requires the answer of request number index, or no
@@ -297,6 +338,59 @@ func TestDohCacheCloseEndsARefresh(t *testing.T) {
 		defer resolver.cache.stateLock.Unlock()
 		if resolver.cache.refreshing || len(resolver.cache.inflight) != 0 || len(resolver.cache.resolveSem) != 0 {
 			t.Errorf("after Close: refreshing %t, %d flights, %d slots", resolver.cache.refreshing, len(resolver.cache.inflight), len(resolver.cache.resolveSem))
+		}
+	})
+}
+
+// After a resolution ahead of the end, dials go on using the addresses they
+// used before, while the site still answers with one of them: whatever the
+// order drawn, the new addresses come after those. Dials still spread over all
+// the addresses in use, and reach every address of the answer when none before
+// it connects. Only an answer without any address in use moves them all.
+func TestDohCacheRefreshKeepsTheAddressesInUse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resolver := newDohRefreshTestResolver(t, 0.25)
+		defer resolver.cache.Close()
+		steps := []struct {
+			label  string
+			answer []netip.Addr
+			first  []netip.Addr
+		}{
+			{"the first answer", dohRefreshTestAddrs(1, 2, 3, 4), dohRefreshTestAddrs(1, 2, 3, 4)},
+			{"the same addresses", dohRefreshTestAddrs(1, 2, 3, 4), dohRefreshTestAddrs(1, 2, 3, 4)},
+			{"two addresses replaced", dohRefreshTestAddrs(3, 4, 5, 6), dohRefreshTestAddrs(3, 4)},
+			{"one of the two replaced", dohRefreshTestAddrs(4, 5, 6, 7), dohRefreshTestAddrs(4)},
+			{"none left of those in use", dohRefreshTestAddrs(5, 6, 8), dohRefreshTestAddrs(5, 6, 8)},
+			{"one address", dohRefreshTestAddrs(8), dohRefreshTestAddrs(8)},
+			{"another one address", dohRefreshTestAddrs(9), dohRefreshTestAddrs(9)},
+		}
+		for _, step := range steps {
+			resolver.answers = append(resolver.answers, step.answer)
+		}
+		for i, step := range steps {
+			firsts := []netip.Addr{}
+			for lead := range len(step.answer) {
+				attempts := resolver.dialOrder(t, lead)
+				if !answerOrderSameAddrs(attempts, step.answer) {
+					t.Fatalf("%s: a dial tried %v, want each of %v once", step.label, attempts, step.answer)
+				}
+				if inUse := attempts[:len(step.first)]; !answerOrderSameAddrs(inUse, step.first) {
+					t.Errorf("%s: a dial tried %v first, want %v before the others", step.label, inUse, step.first)
+				}
+				if !slices.Contains(firsts, attempts[0]) {
+					firsts = append(firsts, attempts[0])
+				}
+			}
+			if !answerOrderSameAddrs(firsts, step.first) {
+				t.Errorf("%s: the dials began at %v, want them spread over %v", step.label, firsts, step.first)
+			}
+			resolver.checkRequestCount(t, step.label, int32(i+1))
+			// the last quarter: one more dial, still on this answer, has the
+			// next one fetched
+			time.Sleep(240 * time.Second)
+			resolver.dialOrder(t, 0)
+			time.Sleep(time.Second)
+			synctest.Wait()
 		}
 	})
 }

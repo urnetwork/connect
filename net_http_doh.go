@@ -1373,6 +1373,7 @@ func dohPathConnOf(conn net.Conn) *dohPathConn {
 type dohFlight struct {
 	done          chan struct{}
 	addrs         []netip.Addr
+	kept          []netip.Addr
 	authoritative bool
 	fresh         bool
 	stale         bool
@@ -1389,6 +1390,7 @@ type dohFlight struct {
 func (self *dohFlight) result() dohLookupResult {
 	return dohLookupResult{
 		addrs:         self.addrs,
+		kept:          self.kept,
 		authoritative: self.authoritative,
 		fresh:         self.fresh,
 		stale:         self.stale,
@@ -1403,6 +1405,7 @@ func (self *dohFlight) result() dohLookupResult {
 // Publishes a leader's outcome on the flight, and returns it.
 func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.addrs = result.addrs
+	self.kept = result.kept
 	self.authoritative = result.authoritative
 	self.fresh = result.fresh
 	self.stale = result.stale
@@ -1418,6 +1421,9 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 // evidence the mux needs for its resolver health and block count.
 type dohLookupResult struct {
 	addrs []netip.Addr
+	// the ones of addrs a dial tries first (DohResult.kept), nil for no such
+	// order
+	kept []netip.Addr
 	// records, or an authoritative no-record answer (NXDOMAIN, NODATA)
 	authoritative bool
 	// a network resolution produced the answer, records or an authoritative
@@ -2149,15 +2155,18 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 	return dohCacheEntryBaseByteCount +
 		ByteCount(len(key.RecordType)+len(key.Domain)) +
 		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
+		dohCacheKeptByteCount*ByteCount(len(result.kept)) +
 		ByteCount(cap(result.Response))
 }
 
 // Estimates of Go object sizes, for dohCacheEntryByteCount: a DohResult with
-// its address map header and the cache map's slot for it, and one address
-// map entry (a netip.Addr, a time.Time and the map's per-entry slack).
+// its address map header and the cache map's slot for it, one address map
+// entry (a netip.Addr, a time.Time and the map's per-entry slack), and one
+// address of DohResult.kept.
 const (
 	dohCacheEntryBaseByteCount ByteCount = 256
 	dohCacheAddressByteCount   ByteCount = 64
+	dohCacheKeptByteCount      ByteCount = 24
 )
 
 func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
@@ -2593,7 +2602,7 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				hit = true
 				// a cached entry (records or an authoritative miss) is itself
 				// authoritative, and no network resolution produced it now
-				hitResult = dohLookupResult{addrs: r.Addrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.kept, authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
 				refresh = self.takeRefreshLocked(q, r, now)
 				return
 			}
@@ -3009,6 +3018,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	authoritative := 0 < len(addrExpirations) || cacheMiss
 	blocked := blockedMiss && cacheMiss && len(addrExpirations) == 0
+	var kept []netip.Addr
 	if ctx.Err() == nil && authoritative {
 		r := &DohResult{
 			Time:            now,
@@ -3023,6 +3033,10 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 
+			if previous := self.queryResultExpiration[q]; previous != nil && previous.refreshTaken {
+				kept = previous.keptBy(r)
+				r.kept = kept
+			}
 			// the answer is the newest, so the caps evict older ones first
 			self.storeLocked(q, r, now)
 		}()
@@ -3037,6 +3051,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 	return dohLookupResult{
 		addrs:         answer.Addrs(),
+		kept:          kept,
 		authoritative: authoritative,
 		fresh:         authoritative,
 		blocked:       blocked,
@@ -5711,6 +5726,9 @@ type DohResult struct {
 	// This answer had its one resolution ahead of its end
 	// (DohCache.takeRefreshLocked). Guarded by the cache's stateLock.
 	refreshTaken bool
+	// The addresses a dial tries before the answer's others (keptBy). Set
+	// before the answer is cached and not changed after.
+	kept []netip.Addr
 	// A raw response entry (DohCache.storeForward): the response wire as it
 	// arrived at Time. nil for an address entry. A raw miss (NXDOMAIN, or
 	// NODATA with no answer record) keeps its response and is Valid as an

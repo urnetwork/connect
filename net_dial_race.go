@@ -29,7 +29,9 @@ package connect
 // their interleave and first-family rules, and a failed address still
 // launches the next. Addresses that were chosen rather than resolved -- a DoH
 // server's pins, a move's or a placement's targets, a caller's resolved list
-// -- keep the stable order of orderDialAddrs.
+// -- keep the stable order of orderDialAddrs. After a resolution ahead of an
+// answer's end, the addresses already in use come before the new ones
+// (dohDialQueryResult.dialAddrs).
 //
 // Every function here is pure or safe for concurrent use.
 
@@ -40,6 +42,7 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -223,10 +226,30 @@ func resolveDialAddrs(ctx context.Context, resolver *net.Resolver, network strin
 
 // One record type's answer, shared by the bulk and progressive consumers.
 type dohDialQueryResult struct {
-	addrs         []netip.Addr
+	addrs []netip.Addr
+	// the ones of addrs to try first (dohLookupResult.kept)
+	kept          []netip.Addr
 	authoritative bool
 	// An AAAA answer, so a race with a first family knows when it is in.
 	ipv6 bool
+}
+
+// The launch order of the answer: orderResolvedDialAddrs's, the addresses that
+// are already in use before the ones that are new.
+func (self *dohDialQueryResult) dialAddrs(random dialAddrRandom) []netip.Addr {
+	ordered := orderResolvedDialAddrs(self.addrs, random)
+	if len(self.kept) == 0 {
+		return ordered
+	}
+	inUse := func(addr netip.Addr) bool {
+		return slices.ContainsFunc(self.kept, func(kept netip.Addr) bool {
+			return kept.Unmap() == addr
+		})
+	}
+	return slices.Concat(
+		slices.DeleteFunc(slices.Clone(ordered), func(addr netip.Addr) bool { return !inUse(addr) }),
+		slices.DeleteFunc(ordered, inUse),
+	)
 }
 
 // resolveDohDialAddrs resolves a hostname through a DohCache for the families
@@ -289,8 +312,8 @@ func resolveFirstDohDialAddrs(ctx context.Context, cache *DohCache, network stri
 		queryWorkers.Add(1)
 		go func() {
 			defer queryWorkers.Done()
-			addrs, authoritative := cache.QueryResult(queryCtx, recordType, host)
-			results <- dohDialQueryResult{addrs: addrs, authoritative: authoritative}
+			answer := cache.lookup(queryCtx, recordType, host)
+			results <- dohDialQueryResult{addrs: dialAddrsMatchNetwork(network, answer.addrs), kept: answer.kept, authoritative: answer.authoritative}
 		}()
 	}
 	authoritativeCount := 0
@@ -302,7 +325,7 @@ func resolveFirstDohDialAddrs(ctx context.Context, cache *DohCache, network stri
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			addrs := orderResolvedDialAddrs(dialAddrsMatchNetwork(network, result.addrs), dialAddrRandomFromContext(ctx))
+			addrs := result.dialAddrs(dialAddrRandomFromContext(ctx))
 			if 0 < len(addrs) {
 				return addrs, nil
 			}
@@ -364,14 +387,15 @@ func dialDohAddrsRace(
 		queryWorkers.Add(1)
 		go func() {
 			defer queryWorkers.Done()
-			addrs, authoritative := cache.QueryResult(raceCtx, recordType, host)
-			addrs = dialAddrsMatchNetwork(network, addrs)
+			answer := cache.lookup(raceCtx, recordType, host)
+			addrs := dialAddrsMatchNetwork(network, answer.addrs)
 			if observer != nil && 0 < len(addrs) && raceCtx.Err() == nil {
 				observer(TunDialDnsAnswered)
 			}
 			results <- dohDialQueryResult{
 				addrs:         addrs,
-				authoritative: authoritative,
+				kept:          answer.kept,
+				authoritative: answer.authoritative,
 				ipv6:          recordType == "AAAA",
 			}
 		}()
@@ -560,7 +584,7 @@ func dialAddrsRaceWithResolution(
 			if result.authoritative {
 				authoritativeCount++
 			}
-			for _, addr := range orderResolvedDialAddrs(result.addrs, dialAddrRandomFromContext(ctx)) {
+			for _, addr := range result.dialAddrs(dialAddrRandomFromContext(ctx)) {
 				if !seenAddrs[addr] {
 					seenAddrs[addr] = true
 					pendingAddrs = append(pendingAddrs, addr)

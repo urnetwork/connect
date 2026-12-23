@@ -14,9 +14,15 @@ package connect
 //   - a name no lookup asks for is never resolved again
 //   - each answer gets one such resolution, whether it succeeds or not, and a
 //     cache runs one at a time, so a lookup that waits keeps the request slots
+//   - an address in use stays in use while the site still answers with it: a
+//     dial tries it before the addresses that are new (DohResult.kept). A
+//     device without the site's name ties the site to its exit by address, so
+//     a new address could mean another exit
 
 import (
 	"context"
+	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -35,6 +41,24 @@ func (self *DohResult) refreshDue(now time.Time, fraction float64) bool {
 	}
 	ahead := time.Duration(min(fraction, 1) * float64(end.Sub(self.Time)))
 	return !now.Before(end.Add(-ahead))
+}
+
+// The addresses of next, the answer that replaces this one, that dials of the
+// name already use: those this answer had, or of those the ones it kept itself.
+// nil when next has none of them or no other, since no order is needed then.
+func (self *DohResult) keptBy(next *DohResult) []netip.Addr {
+	used := self.kept
+	if len(used) == 0 {
+		used = self.Addrs()
+	}
+	kept := slices.DeleteFunc(slices.Clone(used), func(addr netip.Addr) bool {
+		_, ok := next.AddrExpirations[addr]
+		return !ok
+	})
+	if len(kept) == 0 || len(kept) == len(next.AddrExpirations) {
+		return nil
+	}
+	return kept
 }
 
 // takeRefreshLocked claims the one resolution ahead of the end of r, the
