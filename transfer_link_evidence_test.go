@@ -103,7 +103,7 @@ func TestExitTimerCountsFromTheOwnersRebase(t *testing.T) {
 	freshSince := anchor.Add(8 * time.Second)
 	client := linkEvidenceTestClient(t, &linkEvidence{freshSince: freshSince}, true)
 	// a carrier up since long before keeps the owner's later rebase
-	client.routeManager.carrierUpSinceNanos.Store(anchor.Add(-time.Hour).UnixNano())
+	client.routeManager.carrierUpSinceTime.Store(anchor.Add(-time.Hour))
 	if got, want := client.exitTimerDeadline(anchor, 30*time.Second, 12*time.Second, anchor.Add(31*time.Second)), freshSince.Add(30*time.Second); !got.Equal(want) {
 		t.Errorf("deadline %s, want %s", got.Sub(anchor), want.Sub(anchor))
 	}
@@ -133,7 +133,7 @@ func TestExitTimerTakesItsShortBoundOnlyWhileWarm(t *testing.T) {
 		{warm: false, want: 30 * time.Second},
 	} {
 		client := linkEvidenceTestClient(t, &linkEvidence{warm: c.warm, warmSince: anchor.Add(-time.Hour)}, true)
-		client.routeManager.carrierUpSinceNanos.Store(anchor.Add(-time.Hour).UnixNano())
+		client.routeManager.carrierUpSinceTime.Store(anchor.Add(-time.Hour))
 		if got := client.exitTimerDeadline(anchor, 30*time.Second, 12*time.Second, now); !got.Equal(anchor.Add(c.want)) {
 			t.Errorf("warm %t: deadline %s, want %s", c.warm, got.Sub(anchor), c.want)
 		}
@@ -155,7 +155,7 @@ func TestExitTimerCountsItsShortBoundFromTheWarmRun(t *testing.T) {
 		{warmSince: 25 * time.Second, want: 30 * time.Second},
 	} {
 		client := linkEvidenceTestClient(t, &linkEvidence{warm: true, warmSince: anchor.Add(c.warmSince)}, true)
-		client.routeManager.carrierUpSinceNanos.Store(anchor.Add(-time.Hour).UnixNano())
+		client.routeManager.carrierUpSinceTime.Store(anchor.Add(-time.Hour))
 		if got := client.exitTimerDeadline(anchor, 30*time.Second, 12*time.Second, anchor.Add(13*time.Second)); !got.Equal(anchor.Add(c.want)) {
 			t.Errorf("warm since %s: deadline %s, want %s", c.warmSince, got.Sub(anchor), c.want)
 		}
@@ -179,9 +179,9 @@ func TestExitTimerCountsItsShortBoundFromTheLastRefusal(t *testing.T) {
 		{refusedAt: 25 * time.Second, want: 30 * time.Second},
 	} {
 		client := linkEvidenceTestClient(t, &linkEvidence{warm: true, warmSince: anchor.Add(-time.Hour)}, true)
-		client.routeManager.carrierUpSinceNanos.Store(anchor.Add(-time.Hour).UnixNano())
+		client.routeManager.carrierUpSinceTime.Store(anchor.Add(-time.Hour))
 		if c.refusedAt != 0 {
-			client.routeManager.carriersRefusedNanos.Store(anchor.Add(c.refusedAt).UnixNano())
+			client.routeManager.carriersRefusedTime.Store(int64(monotonicTimeOf(anchor.Add(c.refusedAt))))
 		}
 		if got := client.exitTimerDeadline(anchor, 30*time.Second, 12*time.Second, anchor.Add(13*time.Second)); !got.Equal(anchor.Add(c.want)) {
 			t.Errorf("refused at %s: deadline %s, want %s", c.refusedAt, got.Sub(anchor), c.want)
@@ -195,7 +195,7 @@ func TestExitTimerWithoutAShortBoundKeepsTheFullBound(t *testing.T) {
 	anchor := time.Unix(1700000000, 0)
 	for _, warmTimeout := range []time.Duration{0, -time.Second, 30 * time.Second, time.Minute} {
 		client := linkEvidenceTestClient(t, &linkEvidence{warm: true, warmSince: anchor.Add(-time.Hour)}, true)
-		client.routeManager.carrierUpSinceNanos.Store(anchor.Add(-time.Hour).UnixNano())
+		client.routeManager.carrierUpSinceTime.Store(anchor.Add(-time.Hour))
 		if got := client.exitTimerDeadline(anchor, 30*time.Second, warmTimeout, anchor.Add(31*time.Second)); !got.Equal(anchor.Add(30 * time.Second)) {
 			t.Errorf("short bound %s: deadline %s, want 30s", warmTimeout, got.Sub(anchor))
 		}

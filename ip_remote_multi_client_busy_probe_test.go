@@ -753,7 +753,7 @@ func TestSchedulerPauseClosesTheUplinkStaleEpoch(t *testing.T) {
 	mc := uplinkGateTestParent(2)
 	now := time.Now()
 
-	mc.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 	if stale, _ := mc.uplinkGate(now); !stale {
 		t.Fatal("tunnel-wide silence past the gate did not read as stale")
 	}

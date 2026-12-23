@@ -172,13 +172,13 @@ func TestReleasedCarrierSendRoomHookReportsNothing(t *testing.T) {
 	sendRoom := newCarrierSendRoom(&RouteManager{})
 	hook, release := releasableCarrierSendRoomHook(withCarrierSendRoom(t.Context(), sendRoom))
 	hook()
-	if sendRoom.refusedNanos.Load() == 0 {
+	if sendRoom.refusedTime.Load() == 0 {
 		t.Error("the hook of an open carrier does not report a refused packet")
 	}
-	sendRoom.refusedNanos.Store(0)
+	sendRoom.refusedTime.Store(0)
 	release()
 	hook()
-	if sendRoom.refusedNanos.Load() != 0 {
+	if sendRoom.refusedTime.Load() != 0 {
 		t.Error("the hook of a closed carrier reports a refused packet")
 	}
 	hook, release = releasableCarrierSendRoomHook(t.Context())

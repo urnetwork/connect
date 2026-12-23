@@ -38,6 +38,15 @@ func hostSlept(now time.Time, t time.Time) time.Duration {
 	return now.Round(0).Sub(t.Round(0)) - now.Sub(t)
 }
 
+// How long ago `t` was at `now`, with the host's sleep counted: the monotonic
+// time between them plus the wall clock's lead over it (hostSlept). For asking
+// whether something is still fresh. A wall clock set back adds nothing, so what
+// was stamped before it ages on; one set forward ages it by as much. To count a
+// time against a remote end, use now.Sub(t), which leaves the sleep out.
+func hostElapsed(t time.Time, now time.Time) time.Duration {
+	return now.Sub(t) + max(0, hostSlept(now, t))
+}
+
 // Tells a resume from the readings of the host clock a loop takes at the
 // wakeups of its wait.
 //

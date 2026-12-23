@@ -377,7 +377,7 @@ func traceH3QuicHandshake(t *testing.T, stats *H3QuicPacketStats) h3QuicHandshak
 	clock := newQuicDialReceiveClock(nil)
 	attempt := stats.beginHandshakeAttempt()
 	attempt.clock = clock
-	conn, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{
+	conn, err := dialLoopbackQuic(ctx, listener.Addr().String(), &tls.Config{
 		InsecureSkipVerify: true, // only this loopback fixture
 		NextProtos:         []string{alpn},
 	}, &quic.Config{

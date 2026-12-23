@@ -70,6 +70,10 @@ func unknownWrapReport(pack *protocol.Pack) bool {
 // rewritten at most once per uplinkStampCoarseness. A client that does not
 // follow peer progress stamps nothing.
 func (self *Client) notePeerArrival(peer Id) {
+	self.notePeerArrivalAt(peer, time.Now())
+}
+
+func (self *Client) notePeerArrivalAt(peer Id, now time.Time) {
 	if !self.followsPeerProgress() {
 		return
 	}
@@ -77,17 +81,18 @@ func (self *Client) notePeerArrival(peer Id) {
 	if !ok {
 		value, _ = self.peerArrivals.LoadOrStore(peer, &atomic.Int64{})
 	}
-	arrivalNanos := value.(*atomic.Int64)
-	nowNanos := time.Now().UnixNano()
-	if nowNanos-arrivalNanos.Load() < int64(uplinkStampCoarseness) {
+	arrivalTime := value.(*atomic.Int64)
+	arrivedAt := monotonicTime(arrivalTime.Load())
+	if !arrivedAt.IsZero() && now.Sub(arrivedAt.time()) < uplinkStampCoarseness {
 		return
 	}
-	arrivalNanos.Store(nowNanos)
+	arrivalTime.Store(int64(monotonicTimeOf(now)))
 }
 
 // When a frame from peer last arrived, at most uplinkStampCoarseness older
-// than the truth. Zero for a client that does not follow peer progress or has
-// heard nothing from peer.
+// than the truth, for a lifetime to count from: neither a step of the wall clock
+// nor the host's sleep counts. Zero for a client that does not follow peer
+// progress or has heard nothing from peer.
 func (self *Client) peerArrivedAt(peer Id) time.Time {
 	if !self.followsPeerProgress() {
 		return time.Time{}
@@ -96,9 +101,5 @@ func (self *Client) peerArrivedAt(peer Id) time.Time {
 	if !ok {
 		return time.Time{}
 	}
-	arrivalNanos := value.(*atomic.Int64).Load()
-	if arrivalNanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, arrivalNanos)
+	return monotonicTime(value.(*atomic.Int64).Load()).time()
 }

@@ -704,7 +704,7 @@ func TestPlatformAuthQuicProof(t *testing.T) {
 			noted <- outcome
 		}
 		address, pool := newPlatformAuthTestQuicServer(t, front, c.status)
-		conn, err := quic.DialAddr(context.Background(), address, &tls.Config{RootCAs: pool, ServerName: platformAuthTestConnectHost, NextProtos: []string{"platform-auth-test"}, MinVersion: tls.VersionTLS13}, &quic.Config{})
+		conn, err := dialLoopbackQuic(context.Background(), address, &tls.Config{RootCAs: pool, ServerName: platformAuthTestConnectHost, NextProtos: []string{"platform-auth-test"}, MinVersion: tls.VersionTLS13}, &quic.Config{})
 		if err != nil {
 			t.Fatal(err)
 		}
