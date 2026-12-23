@@ -696,3 +696,17 @@ func TestCellularTimeToConnectAndFirstByteWithinBudget(t *testing.T) {
 // TestRouteHttpPostQuantumStartsOfFifteenPhonesBehindOneAddressAreNotRefused
 // (nginx/route_http_shared_address_test.go); the device's side of a refusal
 // is TestCellularRefusedDialWaitsItsRetryAfter.
+
+// On a slow cell link every exit stays silent for longer than a second connect
+// waits (cellularFirstByteBudgets), so a client that did not ask for one keeps
+// its site's exit and its tunnel's 2 s stagger. Only a host on a data center's
+// link sets the waits.
+func TestCellularDefaultsSendNoSecondConnectThroughAnotherExit(t *testing.T) {
+	if wait := DefaultMultiClientSettings().SecondConnectWait; wait != 0 {
+		t.Errorf("a silent exit loses the site's next connect after %s by default", wait)
+	}
+	if settings := DefaultTunSettings(); settings.SecondConnectWait != 0 || settings.DialRaceTimeout < 2*time.Second {
+		t.Errorf("a tunnel's second connect leaves %s after the first packet and %s after the dial by default, want the 2 s stagger alone",
+			settings.SecondConnectWait, settings.DialRaceTimeout)
+	}
+}
