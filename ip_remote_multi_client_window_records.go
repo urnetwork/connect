@@ -5,7 +5,8 @@ package connect
 //
 // Beside its exits, a window keeps records for its whole life, each bounded
 // by a cap of its own: the user's removals (removedProviderListing), the
-// cool-off (destinationCooloff), Fixed IP's exits due and waited for, the
+// cool-off (destinationCooloff) and the providers tried last
+// (failedProviderOrder), Fixed IP's exits due and waited for, the
 // backup it dialed and the tries of a backup place
 // (ip_remote_multi_client_sticky_backup.go), the recent evaluation failures
 // (windowFailureRecorder), the exits lost to an outage of ours
@@ -42,9 +43,9 @@ import (
 // to 57, 63 and 64 entries, the counts on both sides of each doubling (64
 // maps of each, go1.27.5, 64-bit), and checked by the records' memory tests
 // (ip_remote_multi_client_window_records_test.go):
-//   - a removal (map[Id]uint64, slots inline): 277 B for one, 522 B for
-//     nine, 3,306 B for 57 to 64; a base of 256 B and 64 B a removal cover
-//     every count;
+//   - a removal, and a provider that failed (map[Id]uint64, slots inline):
+//     277 B for one, 522 B for nine, 3,306 B for 57 to 64; a base of 256 B and
+//     64 B a provider cover every count;
 //   - a cool-off entry (map[MultiHopId]cooloffEntry): a key past 128 B is
 //     kept outside its slot, 160 B by its size class, freed when its entry
 //     leaves; the slots measured 482 B for one to eight, 1,002 B to 14,
@@ -221,6 +222,7 @@ func (self *multiClientWindow) initRecordMemory() {
 	budget := self.settings.FlowMemoryBudget
 	self.removedProviders.memory.budget = budget
 	self.cooloff.memory.budget = budget
+	self.failedProviders.memory.budget = budget
 	for _, slot := range []*stickyRedial{&self.stickyRedial, &self.stickyBackupLoss, &self.stickyBackupSwitch} {
 		slot.memory.budget = budget
 	}
@@ -241,6 +243,7 @@ func (self *multiClientWindow) initRecordMemory() {
 func (self *multiClientWindow) endRecordMemory() {
 	self.removedProviders.endMemory()
 	self.cooloff.endMemory()
+	self.failedProviders.endMemory()
 	for _, slot := range []*stickyRedial{&self.stickyRedial, &self.stickyBackupLoss, &self.stickyBackupSwitch} {
 		slot.endMemory()
 	}

@@ -52,8 +52,10 @@ package connect
 // cooloffRoundAsksThePool). A candidate such a round lists after its
 // provider failed was listed knowingly, and the expansion evaluates it: the
 // refusal is only for a candidate listed before its provider failed, or one a
-// round returned despite excluding it. The entries stay, so the next round
-// that applies the exclusions leaves the providers out again. The window's
+// round returned despite excluding it. A round that skips the exclusions tries
+// the providers that failed last (ip_remote_multi_client_failed_last.go). The
+// entries stay, so the next round that applies the exclusions leaves the
+// providers out again. The window's
 // silent rebuild (the outcome watchdog's programmatic reconnect) clears the
 // cool-off, as a reconnect starts with none; the watchdog acts only on a
 // window that never formed, and the escape is what serves the rest.
@@ -334,6 +336,7 @@ func (self *multiClientWindow) noteFailedJudgment(destination MultiHopId, reason
 		}
 	}
 	self.cooloff.noteJudgment(destination, time.Now(), self.cooloffMaxCount(), acrossNetworkChange)
+	self.failedProviders.note(destination.Tail(), self.cooloffMaxCount())
 	keyValues := []any{
 		"window", self.windowName(),
 		"provider", destination.Tail(),
@@ -505,6 +508,7 @@ func (self *multiClientWindow) clearCooloff(reason string) {
 // those whose verdict spans an earlier change (see the file comment).
 func (self *multiClientWindow) clearCooloffForNetworkChange() {
 	dropped, kept := self.cooloff.clearForNetworkChange(time.Now())
+	self.failedProviders.clear()
 	if 0 < dropped || 0 < kept {
 		keyValues := []any{
 			"window", self.windowName(),

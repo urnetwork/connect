@@ -1,0 +1,175 @@
+package connect
+
+// ip_remote_multi_client_failed_last.go — the order a window tries providers
+// in: one that failed comes after every provider that has not failed since.
+//
+// The cool-off (ip_remote_multi_client_cooloff.go) leaves a provider that
+// failed out of discovery, but not while the window holds no exit: a window
+// offered one provider has to try it again. The provider then stood in the list
+// where it had before, which could be first. A user with Fixed IP on a phone,
+// whose window tries one provider at a time, could therefore stay without a
+// connection where one provider did not answer, though others there worked:
+// every search tried that one again, for 30 seconds each.
+//
+// Each round now orders what it lists by failure first: the providers that
+// have not failed, in the order discovery gave them, then the ones that did,
+// the oldest failure first. So a window goes once through all it is offered
+// before it tries any of them again, and what discovery prefers decides
+// between providers in the same state only. A window offered one provider
+// tries it again as before.
+//
+// Fixed IP is the user's wish to keep one exit, so the user's own exits keep
+// the place discovery gives them, failed or not: the exit the window lost last
+// (keepLostExit), and the one it last asked for by name, the backup or a fixed
+// exit it waited for (keepNamed). Such an exit is asked for by name once at
+// most, and one that did not answer just then is found again by discovery
+// alone. Behind all others the user would have lost it to a short outage of its
+// own. A new profile and a shuffle ask for new exits, and end this
+// (releaseKept).
+//
+// A failure is what the cool-off notes (noteFailedJudgment), and it counts
+// until the provider answers an evaluation or the network changes, which says
+// as little for the new path here as there. It outlasts the cool-off and the
+// window's silent rebuild, since a turn through a few providers that do not
+// answer takes longer than either.
+//
+// Bounds: the cool-off's own (EvaluationFailureCooloffMaxCount), the oldest
+// failure dropped first. What the failures hold is counted in the window's
+// ledger (ip_remote_multi_client_window_records.go). It has its own lock and
+// takes no other.
+
+import (
+	"cmp"
+	"slices"
+	"sync"
+)
+
+// The providers of a window that failed since they last answered.
+type failedProviderOrder struct {
+	stateLock sync.Mutex
+	// each provider's last failure, by its place in the count of failures
+	clientIdFailures map[Id]uint64
+	// the failures so far, never reset
+	count uint64
+	// the exits of the user's own, whose failures are not noted; zero for none
+	lostClientId  Id
+	namedClientId Id
+	// the most providers the map held since it was made, and what they hold,
+	// counted in the window's ledger
+	peakCount int
+	memory    windowRecordMemory
+}
+
+// Notes that the provider failed now, keeping at most maxCount providers, the
+// newest failures. The user's own exits are not noted.
+func (self *failedProviderOrder) note(clientId Id, maxCount int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if clientId == self.lostClientId || clientId == self.namedClientId {
+		return
+	}
+	if self.clientIdFailures == nil {
+		self.clientIdFailures = map[Id]uint64{}
+	}
+	self.count += 1
+	self.clientIdFailures[clientId] = self.count
+	self.peakCount = max(self.peakCount, len(self.clientIdFailures))
+	for max(0, maxCount) < len(self.clientIdFailures) {
+		var oldestClientId Id
+		oldest := uint64(0)
+		for failedClientId, failure := range self.clientIdFailures {
+			if oldest == 0 || failure < oldest {
+				oldestClientId, oldest = failedClientId, failure
+			}
+		}
+		delete(self.clientIdFailures, oldestClientId)
+	}
+	self.settleMemoryWithLock()
+}
+
+// The provider answered.
+func (self *failedProviderOrder) forget(clientId Id) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	delete(self.clientIdFailures, clientId)
+	self.settleMemoryWithLock()
+}
+
+// The provider is the exit a Fixed IP window loses now.
+func (self *failedProviderOrder) keepLost(clientId Id) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.lostClientId = clientId
+	delete(self.clientIdFailures, clientId)
+	self.settleMemoryWithLock()
+}
+
+// The provider is the exit a Fixed IP window asks for by name now.
+func (self *failedProviderOrder) keepNamed(clientId Id) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.namedClientId = clientId
+	delete(self.clientIdFailures, clientId)
+	self.settleMemoryWithLock()
+}
+
+// The user asks for new exits.
+func (self *failedProviderOrder) releaseKept() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.lostClientId = Id{}
+	self.namedClientId = Id{}
+}
+
+func (self *failedProviderOrder) clear() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.clientIdFailures = nil
+	self.settleMemoryWithLock()
+}
+
+// Drops the map once it is empty, and counts what it holds in the window's
+// ledger.
+//
+// called with stateLock
+func (self *failedProviderOrder) settleMemoryWithLock() {
+	if len(self.clientIdFailures) == 0 {
+		self.clientIdFailures = nil
+		self.peakCount = 0
+	}
+	self.memory.settleWithLock(windowRecordMapByteCount(self.peakCount, len(self.clientIdFailures), removedProviderMapBaseByteCount, removedProviderSlotByteCount, 0))
+}
+
+// Gives back what the failures count in the window's ledger, for the window's
+// close; they count nothing after.
+func (self *failedProviderOrder) endMemory() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memory.endWithLock()
+}
+
+// The destinations in the order a round tries them: those that have not failed
+// as they are, then the failed ones, the oldest failure first. The list given
+// is not changed.
+func (self *failedProviderOrder) order(destinations []enumeratedDestination) []enumeratedDestination {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if len(self.clientIdFailures) == 0 {
+		return destinations
+	}
+	ordered := slices.Clone(destinations)
+	slices.SortStableFunc(ordered, func(a enumeratedDestination, b enumeratedDestination) int {
+		// zero for none
+		return cmp.Compare(self.clientIdFailures[a.destination.Tail()], self.clientIdFailures[b.destination.Tail()])
+	})
+	return ordered
+}
+
+// Notes the exit a Fixed IP window removes with cause as the user's own. An exit
+// that was closed, by the user, a shuffle or a new profile, was not lost.
+func (self *multiClientWindow) keepLostExit(client *multiClientChannel, cause windowRemovalCause, stickyExit bool) {
+	if !stickyExit || cause == windowRemovalClosed || client.args == nil || client.args.Destination.Len() == 0 {
+		return
+	}
+	self.failedProviders.keepLost(client.args.Destination.Tail())
+}
