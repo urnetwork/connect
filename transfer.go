@@ -16210,6 +16210,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		}
 		self.observeLaneAck(implicitItem, self.lastCumulativeAckTime)
 		self.observeReliableLaneAck(implicitItem, self.lastCumulativeAckTime)
+		self.observeFifoRepairDelivery(implicitItem)
 		if 1 < implicitItem.sendCount && implicitItem.carrierRoute != nil && !implicitItem.carrierChanged {
 			// Any recovered item in the prefix advances its lane. An earlier
 			// original write must not hide it; the mask deduplicates promotion.
@@ -17212,6 +17213,7 @@ type sendItem struct {
 	// later physical copy clears only this original's captured evidence.
 	fifoRepairPending  bool
 	fifoRepairAccepted bool
+	fifoRepairMarks    uint8
 	// expectsAck records whether this item was written on the acknowledged
 	// lane. The resend queue is retention — an item there is charged to the
 	// window, resent on a timer, probed and lease-tracked — so an item that
