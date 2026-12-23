@@ -221,7 +221,10 @@ func TestSecondConnectAnswersATunnelDialThroughAnotherExit(t *testing.T) {
 							if _, ok := harness.synAck(path); ok {
 								return &trackedTunDialConn{}, nil
 							}
-							time.Sleep(10 * time.Millisecond)
+							select {
+							case <-ctx.Done():
+							case <-time.After(10 * time.Millisecond):
+							}
 						}
 						return nil, ctx.Err()
 					})
@@ -229,6 +232,8 @@ func TestSecondConnectAnswersATunnelDialThroughAnotherExit(t *testing.T) {
 				if conn != nil {
 					conn.Close()
 				}
+				// the losing attempts end
+				synctest.Wait()
 				if test.answeredAfter == 0 {
 					if err == nil {
 						t.Fatalf("the dial was answered after %s, want no answer from the silent exit", elapsed)
@@ -351,8 +356,12 @@ func BenchmarkSecondConnectPlacement(b *testing.B) {
 					update.startSynWait(exit, update.client.loadSelection(), path)
 					fileSecondConnectFlow(parent, update)
 				}
+				// as placement finds it: filed last, without an activity time
 				fresh := newMultiClientChannelUpdate(ctx, pathTo(1, 40000))
 				defer fresh.Close()
+				parent.stateLock.Lock()
+				parent.addFlowUpdateWithLock(fresh)
+				parent.stateLock.Unlock()
 				now := time.Now()
 				b.ReportAllocs()
 				for b.Loop() {

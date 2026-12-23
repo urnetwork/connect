@@ -95,11 +95,12 @@ func (self *RemoteUserNatMultiClient) silentExitsWithLock(update *multiClientCha
 	var exits []*multiClientChannel
 	var site secondConnectSite
 	for flow := self.flowOrders[multiClientFlowOrderUnanswered].tail; flow != nil; flow = flow.flowOrderPrev {
-		if inferredDialFailureTimeout <= now.Sub(flow.activityTime.time()) {
-			break
-		}
+		// the flow being placed is filed before its first packet is stamped
 		if flow == update {
 			continue
+		}
+		if inferredDialFailureTimeout <= now.Sub(flow.activityTime.time()) {
+			break
 		}
 		exit := flow.connectUnanswered(self.settings.SecondConnectWait, now)
 		if exit == nil || slices.Contains(exits, exit) {
