@@ -3953,10 +3953,10 @@ func (self *ClientStrategy) httpSerial(
 		responseHeaderTimeout != self.settings.ConnectTimeout
 
 	if err := validateHttpRequestForAttempts(request); err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 	if err := validateHttpRequestForAttempts(helloRequest); err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 	if request.Body != nil {
 		defer request.Body.Close()
@@ -5505,14 +5505,14 @@ func httpPostWithStrategyRaw(
 ) ([]byte, error) {
 	parsedUrl, err := url.Parse(requestUrl)
 	if err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 
 	// after a refusal of the credential on this route, wait for its turn
 	rateLimitSettings := clientStrategy.settings.HttpRateLimitSettings
 	rateLimitTicket, err := processHttpRateLimits.admit(ctx, rateLimitSettings, byJwt, "POST", parsedUrl)
 	if err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 
 	// the request's slot and its memory counted in its owner's ledger, held
@@ -5521,7 +5521,7 @@ func httpPostWithStrategyRaw(
 	// request waiting for its slot holds nothing of its own
 	memoryCtx, endMemory, err := clientStrategy.beginApiRequest(ctx, parsedUrl, requestTimeout)
 	if err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 	defer endMemory()
 
@@ -5532,7 +5532,7 @@ func httpPostWithStrategyRaw(
 		bytes.NewReader(requestBodyBytes),
 	)
 	if err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 
 	request.Header.Add("Content-Type", "text/json")
@@ -5551,7 +5551,7 @@ func httpPostWithStrategyRaw(
 
 	helloRequest, err := HelloRequestFromUrl(memoryCtx, requestUrl, byJwt)
 	if err != nil {
-		return nil, err
+		return nil, &RequestNotSentError{Err: err}
 	}
 
 	sendTime := time.Now()

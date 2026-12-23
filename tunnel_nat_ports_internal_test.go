@@ -137,11 +137,11 @@ func TestTunnelNatPortsHoldForAFlowsLife(t *testing.T) {
 				t.Fatalf("ipv6 %t: a reply to the port of the connection the SYN replaced was let through", ipv6)
 			}
 
-			time.Sleep(tunnelNatPortTcpIdleTimeout - time.Second)
+			time.Sleep(DefaultTunnelNatSettings().TcpIdleTimeout - time.Second)
 			if port := send(tcpFlagAck, 9001); port != second {
 				t.Fatalf("ipv6 %t: a connection idle under 15 minutes moved from %d to %d", ipv6, second, port)
 			}
-			time.Sleep(tunnelNatPortTcpIdleTimeout)
+			time.Sleep(DefaultTunnelNatSettings().TcpIdleTimeout)
 			if receive(second, tcpFlagAck) {
 				t.Fatalf("ipv6 %t: a reply to a connection idle 15 minutes was let through", ipv6)
 			}
@@ -157,11 +157,11 @@ func TestTunnelNatPortsHoldForAFlowsLife(t *testing.T) {
 			if !receive(third, tcpFlagFin|tcpFlagAck) {
 				t.Fatalf("ipv6 %t: the remote's FIN was refused", ipv6)
 			}
-			time.Sleep(tunnelNatPortTcpCloseTimeout - time.Second)
+			time.Sleep(DefaultTunnelNatSettings().TcpCloseTimeout - time.Second)
 			if port := send(tcpFlagAck, 9102); port != third {
 				t.Fatalf("ipv6 %t: the last ACK left from %d, its connection from %d", ipv6, port, third)
 			}
-			time.Sleep(tunnelNatPortTcpCloseTimeout)
+			time.Sleep(DefaultTunnelNatSettings().TcpCloseTimeout)
 			if left(tcpFlagAck, 9102) {
 				t.Fatalf("ipv6 %t: a segment of a connection closed a minute ago left", ipv6)
 			}
@@ -196,7 +196,7 @@ func TestTunnelNatPortsHoldForAFlowsLife(t *testing.T) {
 			if port := sendUdp(); port != quic {
 				t.Fatalf("ipv6 %t: a udp flow its replies kept alive moved from %d to %d", ipv6, quic, port)
 			}
-			time.Sleep(tunnelNatPortUdpIdleTimeout)
+			time.Sleep(DefaultTunnelNatSettings().UdpIdleTimeout)
 			if replyUdp(quic) {
 				t.Fatalf("ipv6 %t: a reply to a udp flow idle 5 minutes was let through", ipv6)
 			}
@@ -349,7 +349,7 @@ func TestTunnelNatEchoHoldsForAPingsLife(t *testing.T) {
 					t.Fatalf("ipv6 %t: a reply to a ping its replies keep alive was refused", ipv6)
 				}
 			}
-			time.Sleep(tunnelNatPortUdpIdleTimeout)
+			time.Sleep(DefaultTunnelNatSettings().UdpIdleTimeout)
 			if reply(ping) {
 				t.Fatalf("ipv6 %t: a reply to a ping idle 5 minutes was let through", ipv6)
 			}
@@ -423,7 +423,7 @@ func TestTunnelNatPortsEndAnsweredDnsQueries(t *testing.T) {
 			tunnelNat.ports.stateLock.Lock()
 			defer tunnelNat.ports.stateLock.Unlock()
 			for _, flow := range tunnelNat.ports.flows {
-				if flow.expired(time.Now()) {
+				if flow.expired(time.Now(), &tunnelNat.ports.settings) {
 					tunnelNat.ports.removeWithLock(flow)
 				}
 			}
@@ -453,12 +453,12 @@ func TestTunnelNatPortsEndAnsweredDnsQueries(t *testing.T) {
 		if n := flowCount(); n != queryCount+1 {
 			t.Fatalf("%d flows, want %d", n, queryCount+1)
 		}
-		time.Sleep(tunnelNatPortDnsAnsweredTimeout)
+		time.Sleep(DefaultTunnelNatSettings().DnsAnsweredTimeout)
 		// the 100 unanswered queries and the other flow remain
 		if n := flowCount(); n != queryCount/10+1 {
-			t.Fatalf("%s after the burst: %d flows, want the %d unanswered and the other flow", tunnelNatPortDnsAnsweredTimeout, n, queryCount/10)
+			t.Fatalf("%s after the burst: %d flows, want the %d unanswered and the other flow", DefaultTunnelNatSettings().DnsAnsweredTimeout, n, queryCount/10)
 		}
-		time.Sleep(tunnelNatPortUdpIdleTimeout)
+		time.Sleep(DefaultTunnelNatSettings().UdpIdleTimeout)
 		if n := flowCount(); n != 0 {
 			t.Fatalf("%d flows after the udp idle timeout", n)
 		}
@@ -645,7 +645,7 @@ func testTunnelNatPortsEvictTheCheapestFlowsFirst(t *testing.T, newSettings func
 		}
 		// past the provider's reaper the idle connections go a sixteenth at
 		// a time
-		time.Sleep(tunnelNatPortTcpReapTimeout)
+		time.Sleep(DefaultTunnelNatSettings().TcpReapTimeout)
 		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 65001, remoteOf(8), 443, tcpFlagSyn, 1)) {
 			t.Fatal("a new connection was refused with connections idle past the reaper")
 		}

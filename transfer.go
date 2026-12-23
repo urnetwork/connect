@@ -689,6 +689,7 @@ func DefaultClientSettingsWithBufferSizeAndMemoryTarget(bufferSize int, memoryTa
 		ForwardBufferSettings:   DefaultForwardBufferSettingsWithBufferSize(bufferSize),
 		ContractManagerSettings: defaultContractManagerSettingsWithMemoryTarget(bufferSize, memoryTargetByteCount),
 		ControlSyncOobSettings:  DefaultControlSyncOobSettings(),
+		RouteRecoverySettings:   DefaultRouteRecoverySettings(),
 		StreamManagerSettings:   defaultStreamManagerSettingsWithMemoryTarget(memoryTargetByteCount),
 		PeerManagerSettings:     DefaultPeerManagerSettings(),
 		WebRtcSettings:          defaultWebRtcSettingsWithMemoryTarget(memoryTargetByteCount),
@@ -1845,6 +1846,9 @@ type ClientSettings struct {
 	// construction (MultiClientSettings.CarrierReceiveRunBreak); non-positive
 	// leaves the carrier's reads out of the exit timers.
 	carrierReceiveRunBreak time.Duration
+	// Failed recovery attempts are bounded independently on each receive
+	// route, including the fallback reader. Zero values use the defaults.
+	RouteRecoverySettings RouteRecoverySettings
 	// The platform's clock the client judges signed deadlines on (contract
 	// deadlines, a resident move's times; platform_clock.go), and that its
 	// create-contract answers are measured into. Clients of one process share
@@ -2763,7 +2767,7 @@ func NewClientWithTag(
 	// potentially process-long parent context. Using the parent here let
 	// route/contract/stream/peer and ICE work survive Client.Close, overlap a
 	// subsequent connect, and produce the macOS reconnect CPU/pause pattern.
-	routeManager := NewRouteManagerWithLogger(client.ctx, clientTag, log)
+	routeManager := newRouteManager(client.ctx, clientTag, log, settings.RouteRecoverySettings)
 	routeManager.carrierReceiveRunBreak = settings.carrierReceiveRunBreak
 	contractManager := NewContractManager(client.ctx, client, settings.ContractManagerSettings)
 	webRtcManager := NewWebRtcManager(client.ctx, NewClientSignalSender(client), settings.WebRtcSettings)
@@ -5101,7 +5105,7 @@ func (self *Client) run() {
 		}, self.cancel)
 	}()
 
-	var fallbackRecoveryBudget routeRecoveryBudget
+	fallbackRecoveryBudget := newRouteRecoveryBudget(self.settings.RouteRecoverySettings)
 	var h1ReceiveCredit platformH1ReceiveCredit
 	defer h1ReceiveCredit.release()
 	for {
@@ -5121,7 +5125,7 @@ func (self *Client) run() {
 		// binds none (TransferCarrierProperties.boundSourceId)
 		var boundSourceId Id
 		var platformAttributesSource bool
-		recoveryBudget := &fallbackRecoveryBudget
+		recoveryBudget := fallbackRecoveryBudget
 		var carrier *receivePackCarrier
 		var forwardingLane *streamForwardingReceiveLane
 		var forwardingAssociation *streamForwardingAssociation

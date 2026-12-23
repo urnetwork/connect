@@ -8186,18 +8186,20 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	if isIpFragmentPacket(packet) {
 		// a fragment leaves with its datagram, from the datagram's flow
 		// (tunnelNatEgressFragments)
-		if !self.tunnelNatAdmitFragment(packet) {
+		mapping, held := self.tunnelNatAdmitFragment(packet)
+		if !held {
 			return false
 		}
 		self.stampUserSend()
-		result := self.egressIpv4Fragments.processOwned(
+		result := self.egressIpv4Fragments.processMapped(
+			mapping,
 			source,
 			TransferKey{},
 			provideMode,
 			packet,
 		)
 		if result.packet != nil {
-			if self.tunnelNatEgressFragments(source, provideMode, result.packet, result.fragments) && self.sendReassembledUdpFragmentsWithPolicy(
+			if self.tunnelNatEgressFragments(mapping, source, provideMode, result.packet, result.fragments) && self.sendReassembledUdpFragmentsWithPolicy(
 				source,
 				provideMode,
 				result.packet,

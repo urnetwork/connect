@@ -1768,8 +1768,9 @@ func (self *StreamSequence) Run() {
 		}
 		p2pTransports = append(p2pTransports, endpointTransport)
 	} else {
-		p2pToDestinationRouteManager := NewRouteManagerWithLogger(self.ctx, fmt.Sprintf("->s(%s)", self.streamId), self.streamManager.client.log)
-		p2pToSourceRouteManager := NewRouteManagerWithLogger(self.ctx, fmt.Sprintf("<-s(%s)", self.streamId), self.streamManager.client.log)
+		client := self.streamManager.client
+		p2pToDestinationRouteManager := newRouteManager(self.ctx, fmt.Sprintf("->s(%s)", self.streamId), client.log, client.settings.RouteRecoverySettings)
+		p2pToSourceRouteManager := newRouteManager(self.ctx, fmt.Sprintf("<-s(%s)", self.streamId), client.log, client.settings.RouteRecoverySettings)
 		if self.intermediaryRouteManagersForTest != nil {
 			self.intermediaryRouteManagersForTest(
 				p2pToDestinationRouteManager,

@@ -11,11 +11,10 @@ package connect
 // callback ever waits on it.
 //
 // The rate is a token bucket kept as a theoretical arrival time (the generic
-// cell rate algorithm): each wait reserves its bytes at once by moving the
-// arrival time on by the bytes' time at the rate, and waits for whatever of
-// that is past the bucket's burst. Concurrent waits therefore queue in
-// arrival order without polling, and a burst up to the bucket's size passes
-// at once. The arithmetic is in whole nanoseconds, so a wait is exact. A rate
+// cell rate algorithm). Only the oldest waiter runs a timer. It advances
+// the arrival time by the bytes' time at the rate when it succeeds, so
+// canceling it leaves all credit for the next waiter. A burst up to the
+// bucket's size passes at once. The arithmetic is in whole nanoseconds. A rate
 // change forgives the reservations and wakes every waiting one, which then
 // proceeds: the new rate paces what follows.
 //
@@ -48,15 +47,23 @@ func DefaultProviderShareLimiterSettings() *ProviderShareLimiterSettings {
 	}
 }
 
+// Pending reservations are linked in admission order. Only a queued
+// successor needs a wakeup channel.
+type providerShareWait struct {
+	previous, next *providerShareWait
+	turn           chan struct{}
+}
+
+// The bucket and wait queue are owned by the same rate generation.
 type ProviderShareLimiter struct {
 	settings *ProviderShareLimiterSettings
 
 	stateLock sync.Mutex
 	// bytes per second, 0 for no limit
 	byteRate ByteCount
-	// when every reserved byte is covered at the rate; a time before now is
-	// a full bucket
+	// When every committed byte is covered. A time before now is a full bucket.
 	arrivalTime time.Time
+	first, last *providerShareWait
 	// closed and replaced on every rate change, which wakes the waiting
 	// reservations
 	rateChange chan struct{}
@@ -99,6 +106,7 @@ func (self *ProviderShareLimiter) SetByteRate(byteRate ByteCount) {
 	}
 	self.byteRate = byteRate
 	self.arrivalTime = time.Time{}
+	self.first, self.last = nil, nil
 	close(self.rateChange)
 	self.rateChange = make(chan struct{})
 }
@@ -119,40 +127,97 @@ func (self *ProviderShareLimiter) Wait(ctx context.Context, byteCount ByteCount)
 	if self == nil || byteCount <= 0 {
 		return true
 	}
-	delay, reserved, rateChange := func() (time.Duration, time.Duration, chan struct{}) {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		if self.byteRate <= 0 {
-			return 0, 0, nil
-		}
-		now := self.now()
-		reserved := self.byteDurationWithLock(byteCount)
-		self.arrivalTime = self.arrivalTime.Add(reserved)
-		if self.arrivalTime.Before(now.Add(reserved)) {
-			// a full bucket at most
-			self.arrivalTime = now.Add(reserved)
-		}
-		burst := self.byteDurationWithLock(self.burstByteCountWithLock())
-		return self.arrivalTime.Sub(now.Add(burst)), reserved, self.rateChange
-	}()
-	if delay <= 0 {
+	self.stateLock.Lock()
+	if self.byteRate <= 0 {
+		self.stateLock.Unlock()
 		return true
 	}
-	select {
-	case <-self.after(delay):
-		return true
-	case <-rateChange:
-		return true
-	case <-ctx.Done():
-		func() {
-			self.stateLock.Lock()
-			defer self.stateLock.Unlock()
-			// a rate change since the reservation already forgave it
-			if self.rateChange == rateChange {
-				self.arrivalTime = self.arrivalTime.Add(-reserved)
-			}
-		}()
+	if ctx.Err() != nil {
+		self.stateLock.Unlock()
 		return false
+	}
+	rateChange := self.rateChange
+	start := self.now()
+	duration := self.byteDurationWithLock(byteCount)
+	burst := self.byteDurationWithLock(self.burstByteCountWithLock())
+	// Credit accrues from admission, including time spent behind earlier
+	// waiters. Only the head may commit that credit.
+	covered := self.coveredWithLock(start, duration)
+	if self.first == nil && !start.Add(burst).Before(covered) {
+		self.arrivalTime = covered
+		self.stateLock.Unlock()
+		return true
+	}
+	wait := &providerShareWait{previous: self.last}
+	if self.last == nil {
+		self.first = wait
+	} else {
+		self.last.next = wait
+		wait.turn = make(chan struct{})
+	}
+	self.last = wait
+	self.stateLock.Unlock()
+
+	if wait.turn != nil {
+		select {
+		case <-wait.turn:
+		case <-rateChange:
+			return ctx.Err() == nil
+		case <-ctx.Done():
+			self.finishWait(wait, rateChange, time.Time{})
+			return false
+		}
+		self.stateLock.Lock()
+		covered = self.coveredWithLock(start, duration)
+		self.stateLock.Unlock()
+	}
+	if delay := covered.Sub(self.now().Add(burst)); 0 < delay {
+		select {
+		case <-self.after(delay):
+		case <-rateChange:
+			return ctx.Err() == nil
+		case <-ctx.Done():
+		}
+	}
+	if ctx.Err() != nil {
+		self.finishWait(wait, rateChange, time.Time{})
+		return false
+	}
+	self.finishWait(wait, rateChange, covered)
+	return true
+}
+
+// Start a reservation at admission or after previously committed bytes.
+func (self *ProviderShareLimiter) coveredWithLock(start time.Time, duration time.Duration) time.Time {
+	if start.Before(self.arrivalTime) {
+		start = self.arrivalTime
+	}
+	return start.Add(duration)
+}
+
+// Unlink a canceled wait anywhere in the queue or commit a successful head.
+// A rate change already released the entire old queue.
+func (self *ProviderShareLimiter) finishWait(wait *providerShareWait, rateChange chan struct{}, covered time.Time) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.rateChange != rateChange {
+		return
+	}
+	if !covered.IsZero() {
+		self.arrivalTime = covered
+	}
+	if wait.next != nil {
+		wait.next.previous = wait.previous
+	} else {
+		self.last = wait.previous
+	}
+	if wait.previous != nil {
+		wait.previous.next = wait.next
+	} else {
+		self.first = wait.next
+		if self.first != nil {
+			close(self.first.turn)
+		}
 	}
 }
 

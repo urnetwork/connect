@@ -637,6 +637,8 @@ type UpgradeMux struct {
 	// with a query (SetSplitBypass). Installed by the device outside the
 	// swappable settings, like the blocker.
 	splitBypass atomic.Pointer[SplitBypass]
+	// Includes delivery to the downstream callback or stream.
+	nativeLookups *lifecycleAdmission
 
 	// tunnelReady, when set, reports whether the tunnel is ready to carry
 	// traffic (SetTunnelReady). Installed by the device outside the swappable
@@ -963,6 +965,7 @@ func newUpgradeMuxState(
 		source:                     source,
 		provideMode:                provideMode,
 		inflight:                   map[DohKey]*dnsFlight{},
+		nativeLookups:              newLifecycleAdmission(),
 		dnsTcpSem:                  make(chan struct{}, maxDnsTcpConnections),
 		dnsTcpFlows:                map[dnsTcpFlowKey]dnsTcpFlow{},
 		dnsProberWake:              make(chan struct{}, 1),
@@ -1212,32 +1215,47 @@ func (self *UpgradeMux) handleDnsTcpConnection(conn net.Conn) {
 		if _, err := io.ReadFull(conn, query); err != nil {
 			return
 		}
-		response := self.resolveDnsTcpQuery(query)
-		if len(response) == 0 || 0xffff < len(response) {
-			return
-		}
-		frame := make([]byte, 2+len(response))
-		binary.BigEndian.PutUint16(frame[:2], uint16(len(response)))
-		copy(frame[2:], response)
-		for 0 < len(frame) {
-			n, err := conn.Write(frame)
-			if err != nil || n <= 0 {
-				return
+		if !self.answerDnsTcpQuery(query, func(response []byte) bool {
+			if len(response) == 0 || 0xffff < len(response) {
+				return false
 			}
-			frame = frame[n:]
+			frame := make([]byte, 2+len(response))
+			binary.BigEndian.PutUint16(frame[:2], uint16(len(response)))
+			copy(frame[2:], response)
+			for 0 < len(frame) {
+				n, err := conn.Write(frame)
+				if err != nil || n <= 0 {
+					return false
+				}
+				frame = frame[n:]
+			}
+			return true
+		}) {
+			return
 		}
 	}
 }
 
+// Returns the complete response for callers without a stream.
 func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
+	var response []byte
+	self.answerDnsTcpQuery(query, func(wire []byte) bool {
+		response = wire
+		return true
+	})
+	return response
+}
+
+// Keeps a native lookup admitted until the stream write has finished.
+func (self *UpgradeMux) answerDnsTcpQuery(query []byte, deliver func([]byte) bool) bool {
 	var parser dnsmessage.Parser
 	header, err := parser.Start(query)
 	if err != nil || header.Response {
-		return nil
+		return false
 	}
 	question, err := parser.Question()
 	if err != nil {
-		return nil
+		return false
 	}
 	domain := strings.ToLower(strings.TrimSuffix(question.Name.String(), "."))
 	responder := &dnsResponder{id: header.ID, question: question, edns: DnsQueryHasOpt(&parser)}
@@ -1266,20 +1284,17 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 	if isResolverArpaDomain(domain) {
 		response, _ := buildDnsResponse(header.ID, question, nil, 0)
 		self.recordDnsLookup(dnsAddressLookup(responder, domain, nil, false, dnsAnswerOrigin{source: DnsLookupSourceLocal}))
-		return response
+		return deliver(response)
 	}
 
 	// a bypassed name resolves natively, as over UDP (answerSplitBypassDns)
 	if splitBypass := self.splitBypass.Load(); splitBypass != nil && splitBypass.ResolvesNatively(domain) {
-		response, addrs, rcode := splitBypass.ResolveNatively(self.ctx, header.ID, question, domain)
-		if response == nil {
-			return serverFailure()
-		}
-		if 0 < len(addrs) {
-			self.reverse.record(addrs, domain)
-		}
-		self.recordDnsLookup(dnsNativeLookup(responder, domain, addrs, rcode))
-		return response
+		delivered := false
+		splitBypass.nativeQuery(self.ctx, self, nativeQueryStream, header.ID, question, domain, func(response []byte, addrs []netip.Addr, rcode dnsmessage.RCode) {
+			self.recordDnsLookup(dnsNativeLookup(responder, domain, addrs, rcode))
+			delivered = deliver(response)
+		})
+		return delivered
 	}
 
 	if blocker := self.getBlocker(); blocker != nil && blocker.BlockHost(domain) {
@@ -1296,7 +1311,7 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 		}
 		response, _ := buildDnsResponse(header.ID, question, addrs, responseTtl)
 		self.recordDnsLookup(dnsAddressLookup(responder, domain, addrs, true, dnsAnswerOrigin{source: DnsLookupSourceBlocker}))
-		return response
+		return deliver(response)
 	}
 
 	timeout := dnsTcpIoTimeout
@@ -1316,7 +1331,7 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 	self.firstLoad.dnsDone(key, result.usable)
 	if !result.usable {
 		self.recordTunnelDohFailure(tunnelDohGeneration)
-		return serverFailure()
+		return deliver(serverFailure())
 	}
 	if result.stale {
 		self.recordTunnelDohFailure(tunnelDohGeneration)
@@ -1345,14 +1360,14 @@ func (self *UpgradeMux) resolveDnsTcpQuery(query []byte) []byte {
 
 	patched, ok := dnsResponseForResponder(response, responder)
 	if !ok {
-		return serverFailure()
+		return deliver(serverFailure())
 	}
 	blockAnswer := dnsResponseBlockAnswer(response)
 	if blockAnswer {
 		self.blockedAnswerCount.Add(1)
 	}
 	self.recordDnsLookup(dnsForwardedLookup(responder, domain, response, blockAnswer, dnsForwardOrigin(dnsTunnelLookupSource(primary), result)))
-	return patched
+	return deliver(patched)
 }
 
 func dnsTcpFlowKeyFrom(ip net.IP, port int) (dnsTcpFlowKey, bool) {
@@ -1781,10 +1796,7 @@ func (self *UpgradeMux) answerSplitBypassDns(responder dnsResponder, domain stri
 	if splitBypass == nil || !splitBypass.ResolvesNatively(domain) {
 		return false
 	}
-	splitBypass.AnswerNatively(responder.id, responder.question, domain, func(response []byte, addrs []netip.Addr, rcode dnsmessage.RCode) {
-		if 0 < len(addrs) {
-			self.reverse.record(addrs, domain)
-		}
+	splitBypass.nativeQuery(self.ctx, self, nativeQueryDatagram, responder.id, responder.question, domain, func(response []byte, addrs []netip.Addr, rcode dnsmessage.RCode) {
 		reverse := responder.reverse
 		self.mux.deliverDownstream(responder.source, responder.provideMode, reverse, ipOosPacket(reverse, response))
 		self.recordDnsLookup(dnsNativeLookup(&responder, domain, addrs, rcode))
@@ -3774,12 +3786,10 @@ func buildDnsStatusResponse(id uint16, question dnsmessage.Question, rcode dnsme
 	return builder.Finish()
 }
 
-func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Addr, ttl uint32) ([]byte, error) {
-	// the response's size, not NewBuilder's 512 bytes: the header (12), the
-	// question's name (its labels and the root), type and class (4), and an
-	// answer an address of the question's family, its name compressed to
-	// the question's (2), its type, class, ttl and data length (10) and the
-	// address
+// Wire sizes shared by the builder and the native datagram limit. The base
+// includes the header, labels, root, type and class. Each answer uses a
+// compressed name, fixed fields and the address of the question's family.
+func dnsResponseSizes(question dnsmessage.Question) (base int, perAddr int) {
 	addressLength := 0
 	switch question.Type {
 	case dnsmessage.TypeA:
@@ -3787,10 +3797,17 @@ func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Add
 	case dnsmessage.TypeAAAA:
 		addressLength = 16
 	}
-	size := 12 + int(question.Name.Length) + 1 + 4
+	base = 12 + int(question.Name.Length) + 1 + 4
 	if 0 < addressLength {
-		size += len(addrs) * (2 + 10 + addressLength)
+		perAddr = 2 + 10 + addressLength
 	}
+	return base, perAddr
+}
+
+// Builds a compressed address answer.
+func buildDnsResponse(id uint16, question dnsmessage.Question, addrs []netip.Addr, ttl uint32) ([]byte, error) {
+	base, perAddr := dnsResponseSizes(question)
+	size := base + len(addrs)*perAddr
 	builder := dnsmessage.NewBuilder(make([]byte, 0, size), dnsmessage.Header{
 		ID:                 id,
 		Response:           true,
@@ -4475,6 +4492,7 @@ func (self *UpgradeMux) closeRetained() {
 }
 
 func (self *UpgradeMux) Close() {
+	self.nativeLookups.close()
 	self.cancel()
 	self.closeRetained()
 	if self.firstLoad != nil {
@@ -4493,25 +4511,20 @@ func (self *UpgradeMux) Close() {
 	self.mux.Close()
 }
 
-// Joins only the internal IpMux TUN pump after the owner has called Close.
-// TCP/53 accept/connection handlers, maintenance and resolver wrapper workers
-// are outside this boundary. A callback on the pump must use Close and let an
-// independent owner wait here; waiting on its own pump would self-join.
+// Joins the internal pump and native lookups through delivery after Close.
+// Other connection handlers, maintenance and resolver workers are independent.
+// Callbacks use Close and leave this wait to an independent owner.
 func (self *UpgradeMux) WaitForPump(ctx context.Context) error {
-	select {
-	case <-self.mux.pumpDone:
-		return nil
-	default:
-	}
-	select {
-	case <-self.mux.pumpDone:
-		return nil
-	case <-ctx.Done():
+	for _, done := range []<-chan struct{}{self.mux.pumpDone, self.nativeLookups.Done()} {
 		select {
-		case <-self.mux.pumpDone:
-			return nil
-		default:
-			return ctx.Err()
+		case <-done:
+		case <-ctx.Done():
+			select {
+			case <-done:
+			default:
+				return ctx.Err()
+			}
 		}
 	}
+	return nil
 }
