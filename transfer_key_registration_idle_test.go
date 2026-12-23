@@ -20,14 +20,18 @@ const clientKeyPublisherFrame = "github.com/urnetwork/connect.(*ClientKeyManager
 
 // A client that requires processed key registration over an in-process api
 // control, in the caller's bubble, and the keys the control registered, in
-// order. The cleanup joins the client and the control.
-func newClientKeyRegistrationLocalFixture(t *testing.T) (*Client, func() [][]byte) {
+// order. The control answers nothing while answer is held. The cleanup joins
+// the client and the control.
+func newClientKeyRegistrationLocalFixture(t *testing.T) (client *Client, registeredKeys func() [][]byte, answer *sync.Mutex) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	var stateLock sync.Mutex
 	registered := [][]byte{}
+	answer = &sync.Mutex{}
 	strategy := newMemoryBoundPlatformStrategy(ctx, &memoryBoundPlatformPeers{})
 	control := NewApiOutOfBandControlWithLocalControl(ctx, strategy, "synthetic-registration-token", "https://local.invalid", privateLocalControl(func(_ context.Context, _ string, args *ConnectControlArgs) (*ConnectControlResult, error) {
+		answer.Lock()
+		defer answer.Unlock()
 		raw, err := base64.StdEncoding.DecodeString(args.Pack)
 		if err != nil {
 			t.Error(err)
@@ -53,7 +57,7 @@ func newClientKeyRegistrationLocalFixture(t *testing.T) (*Client, func() [][]byt
 	settings := closeWaitClientSettings()
 	settings.ClientKeyRegistrationRequired = true
 	settings.ClientKeySeed = bytes.Repeat([]byte{41}, ed25519.SeedSize)
-	client := NewClient(ctx, NewId(), control, settings)
+	client = NewClient(ctx, NewId(), control, settings)
 	t.Cleanup(func() {
 		cancel()
 		if err := client.CloseAndWait(context.Background()); err != nil {
@@ -68,7 +72,7 @@ func newClientKeyRegistrationLocalFixture(t *testing.T) (*Client, func() [][]byt
 		stateLock.Lock()
 		defer stateLock.Unlock()
 		return append([][]byte{}, registered...)
-	}
+	}, answer
 }
 
 // Once registered, no publisher waits for a rotation; a rotation registers the
@@ -76,7 +80,7 @@ func newClientKeyRegistrationLocalFixture(t *testing.T) (*Client, func() [][]byt
 func TestClientKeyRegistrationPublisherEndsOnceRegistered(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
-		client, registered := newClientKeyRegistrationLocalFixture(t)
+		client, registered, answer := newClientKeyRegistrationLocalFixture(t)
 		manager := client.ClientKeyManager()
 		if err := manager.WaitForRegistration(t.Context()); err != nil {
 			t.Fatal(err)
@@ -88,12 +92,17 @@ func TestClientKeyRegistrationPublisherEndsOnceRegistered(t *testing.T) {
 		first := manager.PublicKey()
 
 		for _, seed := range []byte{42, 43} {
-			if err := manager.SetSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)); err != nil {
-				t.Fatal(err)
-			}
-			if manager.Registered() {
-				t.Fatal("a rotation kept the old key's readiness")
-			}
+			func() {
+				// the new key cannot be registered yet
+				answer.Lock()
+				defer answer.Unlock()
+				if err := manager.SetSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize)); err != nil {
+					t.Fatal(err)
+				}
+				if manager.Registered() {
+					t.Fatal("a rotation kept the old key's readiness")
+				}
+			}()
 			if err := manager.WaitForRegistration(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +123,7 @@ func TestClientKeyRegistrationPublisherEndsOnceRegistered(t *testing.T) {
 func TestClientKeyRegistrationPublisherRestartsForEachGeneration(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
-		client, registered := newClientKeyRegistrationLocalFixture(t)
+		client, registered, _ := newClientKeyRegistrationLocalFixture(t)
 		manager := client.ClientKeyManager()
 		if err := manager.WaitForRegistration(t.Context()); err != nil {
 			t.Fatal(err)
