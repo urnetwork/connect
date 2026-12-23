@@ -29,6 +29,11 @@ package connect
 // each other up. A handoff goes by no order: the replacement takes the place of
 // the carrier it replaces.
 //
+// A budget none of whose h1 claims ever met a carrier knows no such order: its
+// claims are admitted without a look at each other (carrierClaimCount), and
+// neither a connection nor its end wakes those that wait. One budget can have the
+// claims of a hundred devices, each of which asks at every change.
+//
 // All of it is guarded by the root's mutex. The room of a claim is tracked on
 // each level of the budget's hierarchy, as the claim is.
 
@@ -39,6 +44,23 @@ import (
 // The room this h1 claim keeps for a carrier it does not have now.
 func (self *platformTransportBudgetReservation) carrierRoomLocked() ByteCount {
 	return max(0, self.carrierByteCount-self.carrierUsedByteCount)
+}
+
+// Counts this h1 claim among those that keep or wait for a carrier's room, from
+// its first time on.
+func (self *platformTransportBudgetReservation) noteCarrierRoomLocked() {
+	if !self.countsCarrierRoom {
+		self.countsCarrierRoom = true
+		self.budget.carrierClaimCount += 1
+	}
+}
+
+// Wakes the claims that wait after a change of what only the rules for carriers
+// look at.
+func (self *PlatformTransportBudget) notifyCarrierRulesLocked() {
+	if 0 < self.root.carrierClaimCount {
+		self.notifyChangedLocked()
+	}
 }
 
 // Whether this claim holds a place: its transport is connected over h1, has the
@@ -158,6 +180,7 @@ func (self *platformTransportBudgetReservation) giveBackForCarrier(carrierByteCo
 		claim.pending = true
 		claim.connected = false
 		claim.carrierByteCount = carrierByteCount
+		claim.noteCarrierRoomLocked()
 	}
 	self.move.moving, self.move.goesDirect = false, false
 	// a dial through the extender failed since: it waits as every other
@@ -191,6 +214,7 @@ func (self *platformTransportBudgetReservation) keepCarrierRoom(carrierByteCount
 	}
 	for claim := self; claim != nil; claim = claim.parent {
 		claim.carrierByteCount = carrierByteCount
+		claim.noteCarrierRoomLocked()
 	}
 	return true
 }
@@ -221,7 +245,9 @@ func (self *platformTransportBudgetReservation) setConnected(extender bool) {
 		claim.turnOver = false
 		claim.carrierByteCount = 0
 		if extender {
+			// its first dial may have found the memory, so nothing noted it yet
 			claim.carrierByteCount = claim.carrierUsedByteCount
+			claim.noteCarrierRoomLocked()
 		}
 	})
 }
@@ -266,7 +292,7 @@ func (self *platformTransportBudgetReservation) setCarrierRoom(set func(claim *p
 		set(claim)
 	}
 	if room != self.carrierByteCount || connected != self.connected {
-		budget.notifyChangedLocked()
+		budget.notifyCarrierRulesLocked()
 	}
 }
 
@@ -318,6 +344,9 @@ func (self *platformTransportBudgetReservation) othersWait() bool {
 // with those for a transport to return to its extender, and what its own
 // transport's room still needs beside it.
 func (self *platformTransportBudgetReservation) keptCarrierRoomLocked() (byteCount platformTransportBudgetBytes) {
+	if self.budget.carrierClaimCount == 0 {
+		return
+	}
 	for candidate := range self.budget.reservations {
 		if candidate == self || candidate == self.carrierOf {
 			continue
@@ -353,6 +382,9 @@ func (self *platformTransportBudgetReservation) hasCarrierRoomLocked() bool {
 // place goes first. Then the more important priority goes first, then a
 // transport that h3 does not carry, and then the older transport.
 func (self *PlatformTransportBudget) firstH1WaiterLocked() *platformTransportBudgetReservation {
+	if self.carrierClaimCount == 0 {
+		return nil
+	}
 	waits := func(candidate *platformTransportBudgetReservation) bool {
 		return candidate.class == platformTransportBudgetH1 && candidate.waiting &&
 			candidate.fitsWithCarrierLocked(candidate.carrierByteCount)

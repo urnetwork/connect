@@ -92,7 +92,7 @@ func (self *platformTransportBudgetReservation) setModeConnected(connected bool)
 	self.startLeaseTurnLocked()
 	self.reconnecting = self.connectedModeCount == 0
 	// it changes which h1 claims have the room to take over
-	self.budget.notifyChangedLocked()
+	self.budget.notifyCarrierRulesLocked()
 }
 
 func (self *platformTransportBudgetReservation) startLeaseTurnLocked() {
@@ -119,8 +119,8 @@ func (self *platformTransportBudgetReservation) endLeaseTurn(turn uint64) {
 	}
 	self.turnOver = true
 	self.reconnecting = false
-	// an h1 claim that waits may revoke the lease now
-	budget.notifyChangedLocked()
+	// an h1 claim that was given back may revoke the lease now
+	budget.notifyCarrierRulesLocked()
 }
 
 // Whether this h1 claim may revoke the h3 lease.
@@ -135,6 +135,9 @@ func (self *platformTransportBudgetReservation) canRevokeLeaseLocked(lease *plat
 // carries, and the ones that were never given back or have a fixed place. A
 // lease leaves the room free for every other lease, which may connect yet.
 func (self *platformTransportBudgetReservation) takeoverClaimLocked() (takeover *platformTransportBudgetReservation) {
+	if self.budget.carrierClaimCount == 0 {
+		return nil
+	}
 	switch self.class {
 	case platformTransportBudgetH3Auto, platformTransportBudgetExtender:
 	case platformTransportBudgetH1:

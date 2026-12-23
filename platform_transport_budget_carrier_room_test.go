@@ -312,3 +312,56 @@ func TestAConnectionKeepsTheRoomOfItsOwnCarrierAlone(t *testing.T) {
 		}
 	}
 }
+
+// A budget of transports none of which ever met an extender's carrier. That one of
+// them connects, over h1 or h3, proves tcp or loses its connection admits no claim
+// that waits, and wakes none. Each used to wake every claim, and each claim looked
+// at every other: with the 64 tunnels of a prober in one budget a change took
+// three times as long as before h1 claims were given back. Once a claim was given
+// back for a carrier, the others are woken.
+func TestAConnectionWakesNoClaimInABudgetWithoutCarriers(t *testing.T) {
+	budget := NewPlatformTransportBudget(4*(leaseTestPlace+leaseTestH3ByteCount), 0)
+	transports := newLeaseTestTransports(t, budget, 3)
+	connecting, carried, waiting := transports[0], transports[1], transports[2]
+	if !connecting.ask() || !carried.askLease() {
+		t.Fatalf("no memory: %+v", budget.Stats())
+	}
+	check := func(wakes bool) {
+		t.Helper()
+		for _, change := range []struct {
+			what string
+			do   func()
+		}{
+			{"h1 connects", func() { connecting.claim.setConnected(false) }},
+			{"h1 proves tcp", func() { connecting.claim.proveDirect() }},
+			{"h1 breaks", func() { connecting.claim.setDisconnected() }},
+			{"h3 connects", func() { carried.lease.setModeConnected(true) }},
+			{"h3 breaks", func() { carried.lease.setModeConnected(false) }},
+			{"the turn of h3 ends", func() {
+				turn, _ := carried.lease.currentLeaseTurn()
+				carried.lease.endLeaseTurn(turn)
+			}},
+		} {
+			notify := budget.CapacityNotify()
+			change.do()
+			woken := false
+			select {
+			case <-notify:
+				woken = true
+			default:
+			}
+			if woken != wakes {
+				t.Errorf("%s: the claims that wait are woken: %t, want %t", change.what, woken, wakes)
+			}
+		}
+	}
+	check(false)
+	if !waiting.ask() {
+		t.Fatalf("no h1: %+v", budget.Stats())
+	}
+	waiting.giveBack(t)
+	check(true)
+
+	waiting.claim.Release()
+	check(false)
+}

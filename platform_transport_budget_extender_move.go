@@ -97,6 +97,9 @@ func (self *platformTransportBudgetReservation) proveDirect() {
 
 func (self *PlatformTransportBudget) noteDirectProofLocked() {
 	self.directProofCount += 1
+	if self.carrierClaimCount == 0 && self.probe == nil {
+		return
+	}
 	for candidate := range self.reservations {
 		candidate.takeDirectProofLocked()
 	}

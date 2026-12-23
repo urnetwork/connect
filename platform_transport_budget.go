@@ -101,7 +101,10 @@ type PlatformTransportBudget struct {
 	activeHandoff           *platformTransportBudgetReservation
 	handoffAcquisitionCount uint64
 	reservations            map[*platformTransportBudgetReservation]bool
-	nextSequence            uint64
+	// how many of them are h1 claims that kept or waited for the room of an
+	// extender's carrier, once or now (noteCarrierRoomLocked)
+	carrierClaimCount int
+	nextSequence      uint64
 	// how often a transport proved that tcp works without an extender, and
 	// whether a move off an extender failed on this network
 	// (platform_transport_budget_extender_move.go)
@@ -188,6 +191,8 @@ type platformTransportBudgetReservation struct {
 	// (platform_transport_budget_carrier_room.go).
 	carrierByteCount     ByteCount
 	carrierUsedByteCount ByteCount
+	// it is one of the budget's carrierClaimCount
+	countsCarrierRoom bool
 	// the transport of this h1 claim is connected
 	connected bool
 	// the owner of this h1 claim or Auto h3 lease is waiting for it, or asking
@@ -1482,6 +1487,9 @@ func (self *platformTransportBudgetReservation) releaseLocked() {
 	self.pending = false
 	self.waiting = false
 	self.acquired = false
+	if self.countsCarrierRoom {
+		budget.carrierClaimCount -= 1
+	}
 	delete(budget.reservations, self)
 	delete(budget.root.closingClaims, self)
 }

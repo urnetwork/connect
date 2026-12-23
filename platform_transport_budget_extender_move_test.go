@@ -497,6 +497,44 @@ func TestATransportLeavesItsExtenderThoughALeaseOfAConnectedOneWaits(t *testing.
 	}
 }
 
+// Every transport found its memory at its first dial, one of them that for its
+// extender too, and there is none for the last. The proof that tcp works wakes the
+// one with the extender, which leaves it for the last. It used to learn of the proof
+// only if a transport had been refused the memory for an extender before.
+func TestAProofWakesATransportThatFoundItsExtendersMemoryAtOnce(t *testing.T) {
+	budget := NewPlatformTransportBudget(leaseTestPlace+2*carrierRoomTestH1ByteCount-1, 0)
+	extended := newCarrierRoomTestTransport(budget, "extended", 0)
+	extended.claim.noteDial(true)
+	if !extended.ask() {
+		t.Fatalf("no h1: %+v", budget.Stats())
+	}
+	extended.connect(t)
+	direct := newCarrierRoomTestTransport(budget, "direct", 0)
+	direct.claim.noteDial(true)
+	if !direct.ask() {
+		t.Fatalf("no h1: %+v", budget.Stats())
+	}
+	direct.claim.setConnected(false)
+	last := newCarrierRoomTestTransport(budget, "last", 0)
+	if last.ask() {
+		t.Fatalf("there is memory for all: %+v", budget.Stats())
+	}
+
+	notify := budget.CapacityNotify()
+	if extended.claim.startMove() {
+		t.Fatal("the transport leaves its extender before tcp is proven")
+	}
+	direct.claim.proveDirect()
+	select {
+	case <-notify:
+	default:
+		t.Error("the proof does not wake the transport with the extender")
+	}
+	if !extended.claim.startMove() {
+		t.Errorf("the transport stays with its extender: %+v", budget.Stats())
+	}
+}
+
 // A proof makes a transport that waits for its extender's carrier dial without it,
 // once. When that dial fails while the proof stands, the transport waits for the
 // carrier again, and the next proof is worth another dial.
