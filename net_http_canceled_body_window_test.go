@@ -22,7 +22,8 @@ import (
 // A strategy with a phone's HTTP/2 windows and an owner's 1-MiB ledger, over one
 // route to an HTTP/2 server in the test's bubble. The server answers with as
 // many bytes as the query's `bytes`, after a `held` request got its turn from
-// answerHeld.
+// answerHeld, without a Content-Length for an `unsized` one, and with the
+// `status` asked for.
 type canceledBodyWindowTest struct {
 	strategy *ClientStrategy
 	dialer   *clientDialer
@@ -30,6 +31,14 @@ type canceledBodyWindowTest struct {
 	budget     *TransferMemoryBudget
 	answerHeld chan struct{}
 	dialCount  atomic.Int64
+	// the requests the server has, and the bytes the clients' connections read
+	requestCount     atomic.Int64
+	arrivedByteCount atomic.Int64
+	// the requests' `id`, as they came, and the server's ends of the
+	// connections
+	stateLock  sync.Mutex
+	requestIds []string
+	conns      []net.Conn
 	// closed, the server reads nothing more from its connections so far
 	deaf atomic.Pointer[chan struct{}]
 	stop func()
@@ -58,6 +67,18 @@ func (self *canceledBodyWindowTestDeafConn) Close() error {
 	return self.Conn.Close()
 }
 
+// A client's connection that counts what is read from it.
+type canceledBodyWindowTestCountedConn struct {
+	net.Conn
+	readByteCount *atomic.Int64
+}
+
+func (self *canceledBodyWindowTestCountedConn) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	self.readByteCount.Add(int64(n))
+	return n, err
+}
+
 func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 	const kib = 1024
 	test := &canceledBodyWindowTest{
@@ -70,7 +91,14 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 	listener := newBodyLedgerTestPipeListener()
 	httpServer := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			test.requestCount.Add(1)
+			defer test.requestCount.Add(-1)
 			byteCount, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
+			func() {
+				test.stateLock.Lock()
+				defer test.stateLock.Unlock()
+				test.requestIds = append(test.requestIds, r.URL.Query().Get("id"))
+			}()
 			if r.URL.Query().Has("held") {
 				select {
 				case <-test.answerHeld:
@@ -78,7 +106,14 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 					return
 				}
 			}
-			w.Header().Set("Content-Length", strconv.Itoa(byteCount))
+			if r.URL.Query().Has("unsized") {
+				w.(http.Flusher).Flush()
+			} else {
+				w.Header().Set("Content-Length", strconv.Itoa(byteCount))
+			}
+			if status, err := strconv.Atoi(r.URL.Query().Get("status")); err == nil {
+				w.WriteHeader(status)
+			}
 			w.Write(bytes.Repeat([]byte{0x5a}, byteCount))
 		}),
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}},
@@ -109,6 +144,11 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 		settings:      settings,
 		dialTlsContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
 			conn, peer := net.Pipe()
+			func() {
+				test.stateLock.Lock()
+				defer test.stateLock.Unlock()
+				test.conns = append(test.conns, peer)
+			}()
 			select {
 			case listener.conns <- &canceledBodyWindowTestDeafConn{Conn: peer, deaf: *test.deaf.Load(), closed: make(chan struct{})}:
 			case <-listener.closed:
@@ -116,7 +156,7 @@ func newCanceledBodyWindowTest(t *testing.T) *canceledBodyWindowTest {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			owned, err := ownClientHttpPoolConn(ctx, conn)
+			owned, err := ownClientHttpPoolConn(ctx, &canceledBodyWindowTestCountedConn{Conn: conn, readByteCount: &test.arrivedByteCount})
 			if err != nil {
 				return nil, err
 			}
@@ -367,8 +407,9 @@ func TestCanceledAnswersOnAConnectionThatCannotWriteReturnAtOnce(t *testing.T) {
 			}
 			pool := api.dialer.httpPool
 
-			// asks for count answers, and once each runs in name ends them
-			cancelRequests := func(count int, name string, beforeCancel func()) {
+			// asks for count answers with get, and once each runs in name ends
+			// them
+			cancelRequests := func(count int, get func(ctx context.Context), name string, beforeCancel func()) {
 				requestCtx, requestCancel := context.WithCancel(ctx)
 				defer requestCancel()
 				var requests sync.WaitGroup
@@ -376,7 +417,7 @@ func TestCanceledAnswersOnAConnectionThatCannotWriteReturnAtOnce(t *testing.T) {
 					requests.Add(1)
 					go func() {
 						defer requests.Done()
-						api.get(requestCtx, "bytes=2048")
+						get(requestCtx)
 					}()
 				}
 				if got := waitCanceledBodyWindowTestGoroutines(ctx, name, func(got int) bool { return got == count }); got != count {
@@ -399,7 +440,7 @@ func TestCanceledAnswersOnAConnectionThatCannotWriteReturnAtOnce(t *testing.T) {
 			closing := "created by github.com/urnetwork/connect.closeCanceledHttpResponseBody"
 			atMostAnswers := func(count int) bool { return 1 <= count && count <= answerCount }
 			// the answers have come and wait for room
-			cancelRequests(answerCount, "readHttpResponseBodyReserved(", func() { close(*api.deaf.Load()) })
+			cancelRequests(answerCount, func(ctx context.Context) { api.get(ctx, "bytes=2048") }, "readHttpResponseBodyReserved(", func() { close(*api.deaf.Load()) })
 			// what the requests held is back while the closes wait
 			if held := api.budget.HeldByteCount() - shareByteCount; held != 0 {
 				t.Errorf("%s: the canceled requests hold %d of the ledger", test.name, held)
@@ -419,8 +460,9 @@ func TestCanceledAnswersOnAConnectionThatCannotWriteReturnAtOnce(t *testing.T) {
 				if count := waitCanceledBodyWindowTestGoroutines(ctx, closing, atMostAnswers); !atMostAnswers(count) {
 					t.Errorf("%s: %d closes wait for the connection once the requests returned, want 1 to %d", test.name, count, answerCount)
 				}
-				// no request is sent on the connection, so no answer comes
-				cancelRequests(4*answerCount, "http2.(*ClientConn).roundTrip(", func() {})
+				// no request is sent on the connection, so no answer comes;
+				// requests for small answers, which take no turns
+				cancelRequests(4*answerCount, func(ctx context.Context) { api.getSmall(ctx, 2048) }, "http2.(*ClientConn).roundTrip(", func() {})
 				if count := waitCanceledBodyWindowTestGoroutines(ctx, closing, atMostAnswers); !atMostAnswers(count) {
 					t.Errorf("%s: %d closes wait after more requests were canceled, want 1 to %d", test.name, count, answerCount)
 				}

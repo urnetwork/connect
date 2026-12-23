@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	quic "github.com/urnetwork/quic-go"
 	"github.com/urnetwork/quic-go/http3"
 )
 
@@ -115,13 +116,36 @@ func (self *singleConnListener) Addr() net.Addr {
 	return self.addr
 }
 
+// extenderStreamCloseWriteTimeout bounds how long the close of a taken-over
+// stream lets a write that is in progress finish. A client that closes while the
+// extender sends to it reads on, to the end of the stream, so the write needs
+// about a round trip.
+const extenderStreamCloseWriteTimeout = 1 * time.Second
+
 // streamConn adapts one taken-over http3 stream to a connection, so the udp
 // carriers reach the same relay as the tcp carrier. The quic connection stays
 // owned by the carrier, so closing this closes only the stream.
+//
+// quic's Close must not run beside a Write, and does not end a Read. So this
+// Close ends both first, as a socket's does, and then finishes the stream: with
+// its end, or with a reset where a write was cut, since the client would take the
+// end after a part of a frame for the end of what was sent.
 type streamConn struct {
 	stream     *http3.Stream
 	localAddr  net.Addr
 	remoteAddr net.Addr
+
+	// held for the length of a write, so that the close finishes the stream only
+	// after the write it interrupted has returned
+	writeLock sync.Mutex
+	// a write failed, and may have sent a part of its frame (writeLock)
+	writeCut bool
+	// the stream was ended or reset (writeLock)
+	finished bool
+
+	stateLock     sync.Mutex
+	closed        bool
+	writeDeadline time.Time
 }
 
 func newStreamConn(stream *http3.Stream, localAddr net.Addr, remoteAddr net.Addr) *streamConn {
@@ -132,15 +156,71 @@ func newStreamConn(stream *http3.Stream, localAddr net.Addr, remoteAddr net.Addr
 	}
 }
 
+func (self *streamConn) isClosed() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.closed
+}
+
 func (self *streamConn) Read(b []byte) (int, error) {
-	return self.stream.Read(b)
+	if self.isClosed() {
+		return 0, net.ErrClosed
+	}
+	n, err := self.stream.Read(b)
+	if err != nil && self.isClosed() {
+		// the close cancels a read, which must not be taken for the client's
+		// doing
+		err = net.ErrClosed
+	}
+	return n, err
 }
 
 func (self *streamConn) Write(b []byte) (int, error) {
-	return self.stream.Write(b)
+	self.writeLock.Lock()
+	defer self.writeLock.Unlock()
+	if self.isClosed() {
+		return 0, net.ErrClosed
+	}
+	n, err := self.stream.Write(b)
+	if err != nil {
+		self.writeCut = true
+		if self.isClosed() {
+			err = net.ErrClosed
+		}
+	}
+	return n, err
 }
 
+// Close ends the read in progress, and the write in progress after
+// extenderStreamCloseWriteTimeout at most, and returns once the stream is
+// finished.
 func (self *streamConn) Close() error {
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.closed {
+			return
+		}
+		// under the lock, so no deadline set later undoes the interruption
+		self.closed = true
+		// nothing reads what the client still sends, as after any request
+		self.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
+		writeDeadline := time.Now().Add(extenderStreamCloseWriteTimeout)
+		if self.writeDeadline.IsZero() || writeDeadline.Before(self.writeDeadline) {
+			self.stream.SetWriteDeadline(writeDeadline)
+		}
+	}()
+
+	self.writeLock.Lock()
+	defer self.writeLock.Unlock()
+	if self.finished {
+		return nil
+	}
+	self.finished = true
+	if self.writeCut {
+		self.stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+		return nil
+	}
 	return self.stream.Close()
 }
 
@@ -153,13 +233,30 @@ func (self *streamConn) RemoteAddr() net.Addr {
 }
 
 func (self *streamConn) SetDeadline(t time.Time) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return net.ErrClosed
+	}
+	self.writeDeadline = t
 	return self.stream.SetDeadline(t)
 }
 
 func (self *streamConn) SetReadDeadline(t time.Time) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return net.ErrClosed
+	}
 	return self.stream.SetReadDeadline(t)
 }
 
 func (self *streamConn) SetWriteDeadline(t time.Time) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return net.ErrClosed
+	}
+	self.writeDeadline = t
 	return self.stream.SetWriteDeadline(t)
 }
