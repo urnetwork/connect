@@ -12498,6 +12498,23 @@ sendSequenceLoop:
 				need = minimumRetainedByteCount
 			}
 			memoryShort := 0 < need && budget.Available()+self.resendMemoryGrant < need
+			if memoryShort && self.resendQueue.Len() == 0 {
+				// Nothing of this sequence is in flight, so no acknowledgement
+				// will free its room. Its next message may pass a root cut.
+				if 0 < self.resendMemoryGrant {
+					budget.Release(self.resendMemoryGrant)
+					self.resendMemoryGrant = 0
+				}
+				if budget.tryReserveNextMessage(need) {
+					if memoryWaiter != nil {
+						// a grant that raced the abandon is released by it
+						memoryWaiter.abandon()
+						memoryWaiter = nil
+					}
+					self.resendMemoryGrant = need
+					continue sendSequenceLoop
+				}
+			}
 			retainedMemoryShort = memoryShort
 			if memoryShort && memoryWaiter == nil {
 				// Retained bytes hold this loop: wait in the budget's line,
@@ -12515,7 +12532,9 @@ sendSequenceLoop:
 				memoryWaiter = waiter
 			}
 			keepProducerTurn := producerWaiting && head == nil && preparedFlightAvailable && !flightBlocked
-			if !memoryShort && !keepProducerTurn {
+			// The room of a next message past a cut would only be taken again.
+			keepNextMessage := 0 < need && self.resendQueue.Len() == 0 && budget.Available() < need
+			if !memoryShort && !keepProducerTurn && !keepNextMessage {
 				// Something else holds this loop, or nothing does. A turn it
 				// cannot use passes on now instead of idling here.
 				if memoryWaiter != nil {

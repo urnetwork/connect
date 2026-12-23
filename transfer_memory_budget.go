@@ -46,11 +46,12 @@ import (
 // overlap under the root; what they may promise a peer they scale by the root's
 // live share of its nominal total (rootShareByteCount), and TotalNotify wakes
 // the owners that publish such a promise. A live limit bounds the data that is
-// held, not the message that is delivered as it arrives: the exact next message
+// held, not the one message that keeps a sequence going: the exact next message
 // of a receive sequence, and where the sequence holds later messages the run
 // just above it within ReceiveBufferSettings.ReceiveHeadRunMaxByteCount, reserve
-// up to the nominal total (tryReserveHeadRecoveryWithLock), so a cut below what
-// the tree holds cannot stop its sequences or pin their holds.
+// up to the nominal total (tryReserveHeadRecoveryWithLock), and so does the next
+// message of a send sequence with none in flight (tryReserveNextMessage). So a
+// cut below what the tree holds cannot stop its sequences or pin their holds.
 // The envelopes of open send sequences keep to a share of the live limit, and
 // idle data lanes close when it falls (sendSequenceEnvelopes).
 //
@@ -469,6 +470,20 @@ func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount,
 // root's lock.
 func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteCount) bool {
 	return self.tryReserveUnderWithLock(byteCount, 0, true)
+}
+
+// Reserves byteCount for the next message of a send sequence that has none in
+// flight, up to the root's nominal total, as for the exact next message of a
+// receive sequence (tryReserveHeadRecoveryWithLock). A root cut below what the
+// tree holds would otherwise keep it unsent until other owners give their bytes
+// back, and they may not: a data lane with a message to send is not idle, so its
+// envelope stays while the message waits. A sequence holds at most one message
+// this way, and its acknowledgement frees it.
+func (self *TransferMemoryBudget) tryReserveNextMessage(byteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	return self.tryReserveHeadRecoveryWithLock(byteCount)
 }
 
 // The total a head recovery reservation may fill: for the admission root, the

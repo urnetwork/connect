@@ -342,3 +342,105 @@ func TestDataLaneClosedByARootCutStaysClosedWhileItsPeerKeepsIt(t *testing.T) {
 		}
 	})
 }
+
+// Every lane has a request in flight and another one behind it when the root is
+// cut. The one behind it had no room, so its lane never went idle and never
+// closed, and the lanes kept the root full: no request was sent again. With
+// nothing in flight a lane now sends its next message past the cut, goes idle
+// with its acknowledgement, and closes.
+func TestDataLanesSendTheirNextMessageAfterARootCut(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		self := newLaneShareFixture(t, 3, mib(4), kib(400))
+		self.openLanes(4)
+		for lane := uint32(1); lane <= 4; lane++ {
+			for exit := range self.exits {
+				self.request(exit, lane)
+			}
+		}
+		// half of what the cut leaves is six sequences, fifteen are open
+		self.root.SetTotalByteCount(kib(400) + 12*laneShareEnvelopeByteCount)
+		var waiting sync.WaitGroup
+		for lane := uint32(1); lane <= 4; lane++ {
+			for exit := range self.exits {
+				waiting.Add(1)
+				go func() {
+					defer waiting.Done()
+					if !self.sendRequest(exit, lane, time.Minute) {
+						t.Errorf("exit %d refused the second request on lane %d", exit, lane)
+					}
+				}()
+			}
+		}
+		defer waiting.Wait()
+		synctest.Wait()
+		if count := self.openCount(); count != 15 {
+			t.Fatalf("premise: %d sequences are open, want 15", count)
+		}
+		self.carry()
+		self.requireDelivered(15 + 24)
+		if count := self.openCount(); count != 6 {
+			t.Fatalf("%d sequences are open after their requests were answered, want six", count)
+		}
+		if used, want := self.root.UsedByteCount(), kib(400)+6*laneShareEnvelopeByteCount; used != want {
+			t.Fatalf("the root holds %d, want %d", used, want)
+		}
+	})
+}
+
+// A phone's shape: seven exits, forty-four open sequences, all with a request
+// in flight, and a root that the memory brake cuts below what they, the key
+// pins and the nat hold. Every message to the phone was refused from then on,
+// small ones too, until the exits were removed. The requests are now answered
+// without a retransmission, the root falls below its limit, a page of 252
+// requests is answered after it, and no exit is lost.
+func TestExitsDeliverAfterTheRootIsCutBelowTheirOpenSequences(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		nominal := kib(7340)
+		self := newLaneShareFixture(t, 7, nominal, kib(1505))
+		self.openLanes(5)
+		self.request(0, 6)
+		self.request(1, 6)
+		self.carry()
+		sent := 7*6 + 2
+		laneZeros := []*SendSequence{}
+		for exit := range self.exits {
+			lanes, laneZero := self.open(exit)
+			laneZeros = append(laneZeros, laneZero)
+			for lane := range lanes {
+				self.request(exit, lane)
+				sent++
+			}
+			self.request(exit, 0)
+			sent++
+		}
+		if count := self.openCount(); count != 44 {
+			t.Fatalf("premise: %d sequences are open, want 44", count)
+		}
+		self.root.SetTotalByteCount(nominal / 2)
+		if used := self.root.UsedByteCount(); used <= nominal/2 {
+			t.Fatalf("premise: the root holds %d, no more than its limit", used)
+		}
+		self.carry()
+		self.requireDelivered(sent)
+		if used := self.root.UsedByteCount(); nominal/2 < used {
+			t.Fatalf("the root holds %d of %d after the requests were answered", used, nominal/2)
+		}
+		for index := range 252 {
+			self.request(index%7, uint32(1+index/7%laneShareLaneCount))
+			sent++
+			if index%7 == 6 {
+				self.carry()
+			}
+		}
+		self.requireDelivered(sent)
+		for exit := range self.exits {
+			if _, laneZero := self.open(exit); laneZero != laneZeros[exit] || laneZero.ctx.Err() != nil {
+				t.Fatalf("exit %d lost its lane zero", exit)
+			}
+		}
+	})
+}
