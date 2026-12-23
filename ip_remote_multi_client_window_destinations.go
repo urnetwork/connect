@@ -36,6 +36,11 @@ package connect
 // Only the api generator itself is asked this way (windowDiscoveryGenerator).
 // Any other generator is asked as before, and the platform then limits each
 // answer on its own, as for an older client.
+//
+// A named candidate is not excluded, so an answer may still list it, and a
+// generator asked as before is not told of it. While a pass evaluates a
+// candidate, the next answer may therefore list its provider again beside
+// another. The window then takes the other (withoutWindowRepeats).
 
 import (
 	"context"
@@ -213,4 +218,33 @@ func discoveryRoundRequest(
 		}
 	}
 	return
+}
+
+// An answer without its repeats, the providers whose exit the window holds, as
+// a round's exclusions name them (discoveryRoundExclusions), or whose candidate
+// it has handed out and not yet admitted or dropped (windowCandidateName). An
+// answer of repeats alone is all the window is offered and stays as it is: a
+// window with one provider fills with that provider's exits. Read once the
+// answer is in, since a candidate may be admitted while the request is out. It
+// does not reach a candidate listed earlier that still waits for a pass. Must
+// be called with no lock held.
+func (self *multiClientWindow) withoutWindowRepeats(destinations []enumeratedDestination) []enumeratedDestination {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	held := map[MultiHopId]bool{}
+	for _, client := range self.clients {
+		if !client.isWarning() || client.serviceRefreshReservation.Load() != nil {
+			held[client.Destination()] = true
+		}
+	}
+	others := []enumeratedDestination{}
+	for _, enumerated := range destinations {
+		if !held[enumerated.destination] && self.candidateDestinations[enumerated.destination] == 0 {
+			others = append(others, enumerated)
+		}
+	}
+	if len(others) == 0 {
+		return destinations
+	}
+	return others
 }

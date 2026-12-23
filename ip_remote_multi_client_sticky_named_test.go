@@ -44,6 +44,8 @@ type stickyNamedTestNetwork struct {
 	// the window clients minted and handed back unused
 	mintCount    int
 	removedCount int
+	// how long each provider's messages take to a window client, none when unset
+	answerDelays map[Id]time.Duration
 }
 
 func newStickyNamedTestNetwork(ctx context.Context) *stickyNamedTestNetwork {
@@ -53,6 +55,8 @@ func newStickyNamedTestNetwork(ctx context.Context) *stickyNamedTestNetwork {
 		providers: map[Id]*Client{},
 		cuts:      map[Id]map[Id]func(){},
 		kills:     map[Id]map[Id]func(){},
+
+		answerDelays: map[Id]time.Duration{},
 	}
 }
 
@@ -68,6 +72,53 @@ func (self *stickyNamedTestNetwork) addProvider(discovered bool) Id {
 		self.discoveredIds = append(self.discoveredIds, provider.ClientId())
 	}
 	return provider.ClientId()
+}
+
+// A discovered provider whose messages take delay to every window client.
+func (self *stickyNamedTestNetwork) addProviderWithAnswerDelay(delay time.Duration) Id {
+	providerId := self.addProvider(false)
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.answerDelays[providerId] = delay
+	self.discoveredIds = append(self.discoveredIds, providerId)
+	return providerId
+}
+
+// Hands on each message of route after delay, in order.
+func (self *stickyNamedTestNetwork) delayRoute(route Route, delay time.Duration) Route {
+	type heldMessage struct {
+		message []byte
+		dueTime time.Time
+	}
+	delayed := make(Route)
+	held := make(chan heldMessage, 1024)
+	go func() {
+		for {
+			select {
+			case message := <-route:
+				held <- heldMessage{message, time.Now().Add(delay)}
+			case <-self.ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case next := <-held:
+				time.Sleep(time.Until(next.dueTime))
+				select {
+				case delayed <- next.message:
+				case <-self.ctx.Done():
+					MessagePoolReturn(next.message)
+					return
+				}
+			case <-self.ctx.Done():
+				return
+			}
+		}
+	}()
+	return delayed
 }
 
 func (self *stickyNamedTestNetwork) closeProviders(t *testing.T) {
@@ -148,10 +199,14 @@ func (self *stickyNamedTestNetwork) NewClient(ctx context.Context, args *MultiCl
 	for providerId, provider := range self.providers {
 		toProvider := make(Route)
 		toClient := make(Route)
+		fromProvider := toClient
+		if delay := self.answerDelays[providerId]; 0 < delay {
+			fromProvider = self.delayRoute(toClient, delay)
+		}
 		clientSend := NewSendClientTransport(DestinationId(providerId))
 		clientReceive := NewReceiveGatewayTransport()
 		client.RouteManager().UpdateTransport(clientSend, []Route{toProvider})
-		client.RouteManager().UpdateTransport(clientReceive, []Route{toClient})
+		client.RouteManager().UpdateTransport(clientReceive, []Route{fromProvider})
 		client.ContractManager().AddNoContractPeer(providerId)
 		providerSend := NewSendClientTransport(DestinationId(args.ClientId))
 		providerReceive := NewReceiveGatewayTransport()
@@ -219,8 +274,15 @@ func (self *stickyNamedTestNetwork) endDiscovery() {
 	self.discoveryEnded = true
 }
 
-// A connection on the network under the profile. Called inside the bubble.
-func newStickyNamedTestClient(t *testing.T, network *stickyNamedTestNetwork, profile *PerformanceProfile, strict bool) *RemoteUserNatMultiClient {
+// A connection on the network under the profile, its settings changed by
+// configure. Called inside the bubble.
+func newStickyNamedTestClient(
+	t *testing.T,
+	network *stickyNamedTestNetwork,
+	profile *PerformanceProfile,
+	strict bool,
+	configure ...func(settings *MultiClientSettings),
+) *RemoteUserNatMultiClient {
 	settings := DefaultMultiClientSettings()
 	settings.Log = NewNoopLogger()
 	// from the start, so no window forms under another profile
@@ -230,6 +292,9 @@ func newStickyNamedTestClient(t *testing.T, network *stickyNamedTestNetwork, pro
 		settings.StrictWindowSizeHardMax = true
 		settings.StrictWindowHandover = true
 		settings.EvaluationPoolMultiple = 1
+	}
+	for _, configure := range configure {
+		configure(settings)
 	}
 	multi := NewRemoteUserNatMultiClient(network.ctx, network, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {}, protocol.ProvideMode_Network, settings)
 	t.Cleanup(func() {
