@@ -457,6 +457,7 @@ callee. The caller must not return it and must not use it afterwards.
 
 - `TcpSequence.receivePacket`, `TcpSequence.receiveBatch`
 - `ipPacketGroupBatch.offer`
+- `ipFragmentGate.processMapped`
 - `RemoteUserNatMultiClient.SendNativePacketBatch`, `SendNativePacketBatchWithResults`
 - `UpgradeMux.SendNativePacketBatch`
 

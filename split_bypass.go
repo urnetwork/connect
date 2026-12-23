@@ -76,8 +76,8 @@ type SplitBypassSettings struct {
 	// The most native lookups at once. A query past it is dropped, and the
 	// client retries it. Non-positive allows one at a time.
 	MaxInflightNativeLookups int
-	// The most addresses a native answer carries, so it fits UDP/53 with no
-	// EDNS (512 bytes) and needs no TCP retry. Non-positive: no cap.
+	// The most addresses a native answer carries. Non-positive removes this
+	// count cap. Datagram answers also fit the 512-byte wire limit.
 	MaxNativeAnswerAddrs int
 	// How long an address a native answer gave keeps its name, for the held
 	// route to match a bypass by name (ClassifyHeld). Longer than the
@@ -131,7 +131,7 @@ type SplitBypass struct {
 
 	// one slot per native lookup in flight
 	lookupSlots chan struct{}
-	lookupWg    sync.WaitGroup
+	lookups     *lifecycleAdmission
 
 	stateLock sync.Mutex
 	// the names native answers gave each address
@@ -171,25 +171,22 @@ func NewSplitBypass(ctx context.Context, settings *SplitBypassSettings) *SplitBy
 		settings:     settings,
 		nativeLookup: nativeLookup,
 		lookupSlots:  make(chan struct{}, max(1, settings.MaxInflightNativeLookups)),
+		lookups:      newLifecycleAdmission(),
 		learnedNames: map[netip.Addr]*splitBypassLearned{},
 	}
 }
 
 // Ends the lookups in flight; their queries go unanswered.
 func (self *SplitBypass) Close() {
+	self.lookups.close()
 	self.cancel()
 }
 
 // Close, and waits for the lookups in flight to end.
 func (self *SplitBypass) CloseAndWait(ctx context.Context) error {
 	self.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		self.lookupWg.Wait()
-	}()
 	select {
-	case <-done:
+	case <-self.lookups.Done():
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -277,11 +274,21 @@ func (self *splitBypassRules) decide(addr netip.Addr, names []string) bool {
 	return match.routeOverride != nil && match.routeOverride.Local
 }
 
-// Resolves one query natively and returns the response, and the addresses it
-// carries. A/AAAA ask the native resolver; every other type answers empty
-// (the file comment says why). A miss answers empty NOERROR, as the mux's
-// resolver does; a failure answers SERVFAIL.
+// Resolves synchronously with the same admission and answer limits as held
+// datagrams. No answer is returned on cancellation or refusal.
 func (self *SplitBypass) ResolveNatively(ctx context.Context, id uint16, question dnsmessage.Question, domain string) ([]byte, []netip.Addr, dnsmessage.RCode) {
+	var response []byte
+	var addrs []netip.Addr
+	rcode := dnsmessage.RCodeServerFailure
+	self.nativeQuery(ctx, nil, nativeQueryDirect, id, question, domain, func(wire []byte, addresses []netip.Addr, code dnsmessage.RCode) {
+		response, addrs, rcode = wire, addresses, code
+	})
+	return response, addrs, rcode
+}
+
+// Address questions ask the native resolver. Other types and misses answer
+// empty. A lookup failure answers with a server failure.
+func (self *SplitBypass) resolveNativeQuery(ctx context.Context, tcp bool, id uint16, question dnsmessage.Question, domain string) ([]byte, []netip.Addr, dnsmessage.RCode) {
 	var network string
 	switch question.Type {
 	case dnsmessage.TypeA:
@@ -308,7 +315,17 @@ func (self *SplitBypass) ResolveNatively(ctx context.Context, id uint16, questio
 		response, _ := buildDnsStatusResponse(id, question, dnsmessage.RCodeServerFailure, false)
 		return response, nil, dnsmessage.RCodeServerFailure
 	}
-	addrs := make([]netip.Addr, 0, len(resolvedAddrs))
+	limit := len(resolvedAddrs)
+	if 0 < self.settings.MaxNativeAnswerAddrs {
+		limit = min(limit, self.settings.MaxNativeAnswerAddrs)
+	}
+	if !tcp {
+		// The held path has no stream fallback, even for an extended query.
+		const dnsDatagramByteCount = 512
+		base, perAddr := dnsResponseSizes(question)
+		limit = min(limit, (dnsDatagramByteCount-base)/perAddr)
+	}
+	addrs := make([]netip.Addr, 0, limit)
 	for _, addr := range resolvedAddrs {
 		addr = addr.Unmap()
 		switch {
@@ -323,13 +340,10 @@ func (self *SplitBypass) ResolveNatively(ctx context.Context, id uint16, questio
 			continue
 		}
 		addrs = append(addrs, addr)
-		if 0 < self.settings.MaxNativeAnswerAddrs && self.settings.MaxNativeAnswerAddrs <= len(addrs) {
+		if len(addrs) == limit {
 			break
 		}
 	}
-	// named before the answer goes out, so the first packet to an address
-	// already matches the bypass by name
-	self.learn(addrs, domain)
 	response, err := buildDnsResponse(id, question, addrs, self.settings.NativeAnswerTtl)
 	if err != nil {
 		response, _ = buildDnsStatusResponse(id, question, dnsmessage.RCodeServerFailure, false)
@@ -352,27 +366,72 @@ func containsAddr(addrs []netip.Addr, addr netip.Addr) bool {
 // (MaxInflightNativeLookups) or the bypass is closed: the query is dropped and
 // the client retries.
 func (self *SplitBypass) AnswerNatively(id uint16, question dnsmessage.Question, domain string, answer func(response []byte, addrs []netip.Addr, rcode dnsmessage.RCode)) bool {
-	if self.ctx.Err() != nil {
+	return self.nativeQuery(self.ctx, nil, nativeQueryDatagram, id, question, domain, answer)
+}
+
+// Only datagram queries need a worker. Stream handlers already have one.
+type nativeQueryMode int
+
+const (
+	nativeQueryDirect nativeQueryMode = iota
+	nativeQueryDatagram
+	nativeQueryStream
+)
+
+// Register through delivery with both owners before launching a worker. A
+// held query has no mux owner. All transports share the device's lookup cap.
+func (self *SplitBypass) nativeQuery(ctx context.Context, mux *UpgradeMux, mode nativeQueryMode, id uint16, question dnsmessage.Question, domain string, answer func([]byte, []netip.Addr, dnsmessage.RCode)) bool {
+	if ctx.Err() != nil || self.ctx.Err() != nil || !self.lookups.start() {
 		return false
+	}
+	if mux != nil && !mux.nativeLookups.start() {
+		self.lookups.finish()
+		return false
+	}
+	finish := func() {
+		if mux != nil {
+			mux.nativeLookups.finish()
+		}
+		self.lookups.finish()
 	}
 	select {
 	case self.lookupSlots <- struct{}{}:
 	default:
 		self.nativeRefusedCount.Add(1)
+		finish()
 		return false
 	}
-	self.lookupWg.Add(1)
-	go HandleError(func() {
-		defer self.lookupWg.Done()
+	run := func() {
+		defer finish()
 		defer func() {
 			<-self.lookupSlots
 		}()
-		response, addrs, rcode := self.ResolveNatively(self.ctx, id, question, domain)
-		if self.ctx.Err() != nil || response == nil {
+		lookupCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(self.ctx, cancel)()
+		if self.ctx.Err() != nil || lookupCtx.Err() != nil {
+			return
+		}
+		response, addrs, rcode := self.resolveNativeQuery(lookupCtx, mode == nativeQueryStream, id, question, domain)
+		if self.ctx.Err() != nil || lookupCtx.Err() != nil || response == nil {
+			return
+		}
+		// Learn only the addresses going out, before the first packet can arrive.
+		self.learn(addrs, domain)
+		if mux != nil && 0 < len(addrs) {
+			mux.reverse.record(addrs, domain)
+		}
+		// A learned-name callback can synchronously close either owner.
+		if self.ctx.Err() != nil || lookupCtx.Err() != nil {
 			return
 		}
 		answer(response, addrs, rcode)
-	})
+	}
+	if mode == nativeQueryDatagram {
+		go HandleError(run)
+	} else {
+		run()
+	}
 	return true
 }
 
@@ -484,8 +543,8 @@ func (self *SplitBypass) ClassifyHeld(source TransferPath, provideMode protocol.
 		self.heldDropPacketCount.Add(1)
 		return SplitBypassHeldDrop
 	}
-	if ipPath.Protocol == IpProtocolUdp && ipPath.DestinationPort == 53 {
-		if self.answerHeldDns(source, provideMode, packet, payload, deliver) {
+	if ipPath.DestinationPort == 53 && (ipPath.Protocol == IpProtocolUdp || ipPath.Protocol == IpProtocolTcp) {
+		if ipPath.Protocol == IpProtocolUdp && self.answerHeldDns(source, provideMode, packet, payload, deliver) {
 			self.heldDnsAnswerCount.Add(1)
 			return SplitBypassHeldClaimed
 		}

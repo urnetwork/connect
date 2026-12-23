@@ -2313,3 +2313,76 @@ func TestRouteSelectorTwoRouteReadAllocations(t *testing.T) {
 		t.Fatalf("a two-route read allocated %f objects, want 0", allocations)
 	}
 }
+
+// A transition through the immutable single-route and empty cases must
+// release every retired channel from the reusable backing array.
+func TestRouteSelectorReleasesRetiredReadRoutes(t *testing.T) {
+	manager := NewRouteManager(t.Context(), "shrinking")
+	transport := NewReceiveGatewayTransport()
+	selector := manager.OpenMultiRouteReader(DestinationId(NewId())).(*MultiRouteSelector)
+	defer manager.CloseMultiRouteReader(selector)
+	routes := []Route{make(Route, 4), make(Route, 4), make(Route, 4), make(Route, 4)}
+	for _, count := range []int{4, 2, 1, 0, 4, 0} {
+		manager.UpdateTransport(transport, routes[:count])
+		if count > 0 {
+			routes[0] <- []byte{1}
+		}
+		frame, err := selector.Read(t.Context(), 0)
+		if err != nil || (len(frame) > 0) != (count > 0) {
+			t.Fatalf("count %d read %v, %v", count, frame, err)
+		}
+		backing := selector.readRoutes[:cap(selector.readRoutes)]
+		if len(backing) < 4 {
+			t.Fatalf("scratch discarded at %d routes", count)
+		}
+		used := count
+		if count <= 1 {
+			used = 0
+		}
+		for i, route := range backing {
+			if i < used && !slices.Contains(routes[:count], route) || i >= used && route != nil {
+				t.Fatalf("count %d scratch slot %d retains %v", count, i, route)
+			}
+		}
+	}
+}
+
+// New clients give each lane its own allowance and renewal interval.
+func TestRouteRecoveryClientSettings(t *testing.T) {
+	budgetFor := func(attempts int, window time.Duration) *routeRecoveryBudget {
+		t.Helper()
+		settings := closeWaitClientSettings()
+		settings.RouteRecoverySettings.MaxAttempts = attempts
+		settings.RouteRecoverySettings.WindowDuration = window
+		client := NewClient(t.Context(), NewId(), NewNoContractClientOob(), settings)
+		t.Cleanup(func() {
+			if err := client.CloseAndWait(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		manager := client.RouteManager()
+		route := make(Route, 1)
+		selector := manager.OpenMultiRouteReader(DestinationId(NewId())).(*MultiRouteSelector)
+		t.Cleanup(func() { manager.CloseMultiRouteReader(selector) })
+		manager.UpdateTransport(NewReceiveGatewayTransport(), []Route{route})
+		return selector.activeRoutesSnapshot.Load().receiveDisposition(route, nil).recoveryBudget
+	}
+	first := budgetFor(1, 7*time.Second)
+	second := budgetFor(2, 3*time.Second)
+	defaults := budgetFor(0, -1)
+	start := time.Unix(50, 0)
+	if !first.allow(start) || first.allow(start) || !second.allow(start) || !second.allow(start) || second.allow(start) {
+		t.Fatal("client allowance was not enforced")
+	}
+	if first.canTry(start.Add(3*time.Second)) || !second.allow(start.Add(3*time.Second)) || !first.allow(start.Add(7*time.Second)) {
+		t.Fatal("client renewal windows were not independent")
+	}
+	for range 32 {
+		if !defaults.allow(start) {
+			t.Fatal("partial settings reduced default allowance")
+		}
+	}
+	if defaults.canTry(start.Add(time.Second-time.Nanosecond)) || !defaults.allow(start.Add(time.Second)) {
+		t.Fatal("partial settings changed default window")
+	}
+}

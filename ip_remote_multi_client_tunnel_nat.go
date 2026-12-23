@@ -77,12 +77,12 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgress(source TransferPath, provi
 // The admission of a fragment the caller owns to the fragment gate; false
 // drops it, counted, from a source the nat does not hold (see
 // TunnelNat.admitFragment).
-func (self *RemoteUserNatMultiClient) tunnelNatAdmitFragment(packet []byte) bool {
-	if self.tunnelNat().admitFragment(packet) {
-		return true
+func (self *RemoteUserNatMultiClient) tunnelNatAdmitFragment(packet []byte) (*tunnelNatMapping, bool) {
+	if mapping, held := self.tunnelNat().admitFragment(packet); held {
+		return mapping, true
 	}
 	self.countTunnelNatUnheldDrops(tunnelNatUnheldFamily(packet), 1)
-	return false
+	return nil, false
 }
 
 // Counts count packets of an unheld family (tunnelNatUnheldFamily) the nat
@@ -154,8 +154,8 @@ func (self *RemoteUserNatMultiClient) tunnelNatEgressGroup(source TransferPath, 
 // holds, fragmented, is answered with a reset to its socket, as
 // tunnelNatEgress answers a whole one, and a datagram from a source the nat no
 // longer holds counts each of its fragments.
-func (self *RemoteUserNatMultiClient) tunnelNatEgressFragments(source TransferPath, provideMode protocol.ProvideMode, reassembled []byte, fragments [][]byte) bool {
-	switch self.tunnelNat().egressFragments(reassembled, fragments) {
+func (self *RemoteUserNatMultiClient) tunnelNatEgressFragments(mapping *tunnelNatMapping, source TransferPath, provideMode protocol.ProvideMode, reassembled []byte, fragments [][]byte) bool {
+	switch self.tunnelNat().egressMappedFragments(mapping, reassembled, fragments) {
 	case tunnelNatEgressLeft:
 		return true
 	case tunnelNatEgressNoConnection:

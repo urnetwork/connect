@@ -554,7 +554,7 @@ func TestTunnelScrubForgetsEndedAndIdleConnections(t *testing.T) {
 		})
 		// 44003 stays open and idle
 
-		time.Sleep(tunnelNatPortTcpCloseTimeout)
+		time.Sleep(DefaultTunnelNatSettings().TcpCloseTimeout)
 		for port, want := range map[uint16]bool{44000: false, 44001: false, 44002: true, 44003: true} {
 			if got := live(port); got != want {
 				t.Fatalf("after the close timeout: the connection from %d live %t, want %t", port, got, want)
@@ -564,7 +564,7 @@ func TestTunnelScrubForgetsEndedAndIdleConnections(t *testing.T) {
 			t.Fatalf("a new connection on a reset one's tuple kept its offset")
 		}
 
-		time.Sleep(tunnelNatPortTcpIdleTimeout)
+		time.Sleep(DefaultTunnelNatSettings().TcpIdleTimeout)
 		for _, port := range []uint16{44002, 44003} {
 			if live(port) {
 				t.Fatalf("after the idle timeout: the connection from %d is still live", port)

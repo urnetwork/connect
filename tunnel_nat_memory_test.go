@@ -108,7 +108,7 @@ func TestTunnelNatCountsEachFlowItsMeasuredCost(t *testing.T) {
 		}
 
 		// the datagrams' flows expire, and the next new flow sweeps them
-		time.Sleep(tunnelNatPortUdpIdleTimeout)
+		time.Sleep(DefaultTunnelNatSettings().UdpIdleTimeout)
 		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 1025, remote, 443, tcpFlagSyn, 1)) {
 			t.Fatal("a SYN was refused")
 		}
@@ -156,7 +156,7 @@ func TestTunnelNatRemakesItsTablesOnceACapOfFlowsHasEnded(t *testing.T) {
 		if _, tableChargedFlowCount := tunnelNatMemoryTestCounts(tunnelNat); tableChargedFlowCount != maxFlowCount {
 			t.Fatalf("tables that have held %d flows, want the cap of %d", tableChargedFlowCount, maxFlowCount)
 		}
-		time.Sleep(tunnelNatPortUdpIdleTimeout)
+		time.Sleep(DefaultTunnelNatSettings().UdpIdleTimeout)
 		if !tunnelNat.Egress(tunnelNatPortsTestSegment(t, local, 1024, remote, 443, tcpFlagAck, 2)) {
 			t.Fatal("the live connection's segment was refused")
 		}
@@ -487,7 +487,7 @@ func tunnelNatPortsTestReferenceMakeRoomWithLock(ports *tunnelNatPorts, now time
 	sweep := func() {
 		ports.sweepTime = now
 		for _, flow := range ports.flows {
-			if flow.expired(now) {
+			if flow.expired(now, &ports.settings) {
 				ports.removeWithLock(flow)
 			}
 		}
@@ -499,7 +499,7 @@ func tunnelNatPortsTestReferenceMakeRoomWithLock(ports *tunnelNatPorts, now time
 			if tcpOnly && flow.key.protocol != ipProtocolNumberTcp {
 				continue
 			}
-			if rank := flow.evictionRank(now); rank < tunnelNatPortLiveRank {
+			if rank := flow.evictionRank(now, &ports.settings); rank < tunnelNatPortLiveRank {
 				candidates = append(candidates, tunnelNatPortEvictionCandidate{flow: flow, rank: rank})
 			} else if leastActiveLive == nil || flow.activeTime.Before(leastActiveLive.activeTime) {
 				leastActiveLive = flow
@@ -525,7 +525,7 @@ func tunnelNatPortsTestReferenceMakeRoomWithLock(ports *tunnelNatPorts, now time
 	}
 	full, tcpFull := ports.fullWithLock(tcp)
 	if !full {
-		if tunnelNatPortSweepInterval <= now.Sub(ports.sweepTime) {
+		if ports.settings.SweepInterval <= now.Sub(ports.sweepTime) {
 			sweep()
 		}
 		return true
@@ -577,11 +577,11 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 	}
 	defaults := DefaultTunnelNatSettings()
 	timeouts := []time.Duration{
-		tunnelNatPortDnsAnsweredTimeout,
-		tunnelNatPortTcpCloseTimeout,
-		tunnelNatPortTcpReapTimeout,
-		tunnelNatPortUdpIdleTimeout,
-		tunnelNatPortTcpIdleTimeout,
+		defaults.DnsAnsweredTimeout,
+		defaults.TcpCloseTimeout,
+		defaults.TcpReapTimeout,
+		defaults.UdpIdleTimeout,
+		defaults.TcpIdleTimeout,
 	}
 	for seed := uint64(1); seed <= 2000; seed += 1 {
 		// a fixed generator, so that a seed replays its tables and activity
@@ -614,12 +614,10 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 		}
 		for trial := range trialCount {
 			newTable := func() *tunnelNatPorts {
-				return newTunnelNatPortsWithMemory(maxFlowCount, tunnelNatPortMemory{
-					budget:         NewTransferMemoryBudget(1024 * 1024 * 1024),
-					flowByteCount:  defaults.FlowMemoryByteCount,
-					tableByteCount: defaults.FlowTableMemoryByteCount,
-					openByteCount:  defaults.FlowOpenMemoryByteCount,
-				})
+				settings := *defaults
+				settings.MaxFlowCount = maxFlowCount
+				settings.MemoryBudget = NewTransferMemoryBudget(1024 * 1024 * 1024)
+				return newTunnelNatPorts(settings)
 			}
 			reference, onePass := newTable(), newTable()
 			tables := []*tunnelNatPorts{reference, onePass}
@@ -698,9 +696,9 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 					d := time.Duration(r.Int64N(int64(10 * time.Second)))
 					switch p := r.IntN(100); {
 					case allLive && p < 10:
-						d = tunnelNatPortDnsAnsweredTimeout + time.Duration(r.IntN(3)-1)
+						d = defaults.DnsAnsweredTimeout + time.Duration(r.IntN(3)-1)
 					case allLive && p < 50:
-						d = time.Duration(r.Int64N(int64(tunnelNatPortTcpReapTimeout / 2)))
+						d = time.Duration(r.Int64N(int64(defaults.TcpReapTimeout / 2)))
 					case allLive:
 					case p < 40:
 						d = timeouts[r.IntN(len(timeouts))] + []time.Duration{0, -time.Nanosecond, time.Nanosecond, -time.Second, time.Second}[r.IntN(5)]
@@ -736,7 +734,7 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 					for _, kind := range kinds {
 						d := time.Duration(r.Int64N(int64(10 * time.Second)))
 						if kind == expiringKind {
-							d += tunnelNatPortTcpCloseTimeout
+							d += defaults.TcpCloseTimeout
 						}
 						flow := newFlow(kind != otherKind, unique(now.Add(-d), -time.Nanosecond), false)
 						flow.replied = kind != otherKind
@@ -835,7 +833,7 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 					// what the room takes, read from the table before it
 					full, tcpFull := reference.fullWithLock(tcp)
 					if !full {
-						if tunnelNatPortSweepInterval <= now.Sub(reference.sweepTime) {
+						if defaults.SweepInterval <= now.Sub(reference.sweepTime) {
 							coverage.notFullSweep += 1
 						} else {
 							coverage.notFull += 1
@@ -843,7 +841,7 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 					} else {
 						flowCount, tcpFlowCount := len(reference.flows), reference.tcpFlowCount
 						for _, flow := range live {
-							if flow.expired(now) {
+							if flow.expired(now, defaults) {
 								flowCount -= 1
 								if flow.key.protocol == ipProtocolNumberTcp {
 									tcpFlowCount -= 1
@@ -864,10 +862,10 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 							var candidateKeys []time.Time
 							var liveTimes []time.Time
 							for _, flow := range live {
-								if flow.expired(now) || tcpFullAfter && flow.key.protocol != ipProtocolNumberTcp {
+								if flow.expired(now, defaults) || tcpFullAfter && flow.key.protocol != ipProtocolNumberTcp {
 									continue
 								}
-								switch rank := flow.evictionRank(now); {
+								switch rank := flow.evictionRank(now, defaults); {
 								case rank < tunnelNatPortLiveRank:
 									// a rank's flows come before every later rank's
 									candidateKeys = append(candidateKeys, flow.activeTime.Add(time.Duration(rank)*1000*time.Hour))
@@ -949,7 +947,7 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 					sameFlows := true
 					for _, flow := range live {
 						held, referenceHeld := onePass.flows[flow.key] == flow, reference.flows[flow.key] == flow
-						if flow.expired(now) {
+						if flow.expired(now, defaults) {
 							if held != referenceHeld {
 								fail("an expired flow held %t, by the sweep and scan %t", held, referenceHeld)
 							}
@@ -958,7 +956,7 @@ func TestTunnelNatOnePassRoomMatchesTheSweepAndScan(t *testing.T) {
 						if held != referenceHeld {
 							sameFlows = false
 						}
-						key := flow.activeTime.Add(time.Duration(flow.evictionRank(now)) * 1000 * time.Hour)
+						key := flow.activeTime.Add(time.Duration(flow.evictionRank(now, defaults)) * 1000 * time.Hour)
 						if !held {
 							evictedKeys = append(evictedKeys, key)
 						}

@@ -172,6 +172,9 @@ type httpRateLimit struct {
 	// again nor ends the run.
 	refusalCount int
 	generation   uint64
+	// Every refusal, including another answer from the same generation,
+	// advances this boundary for successes.
+	lastRefusal uint64
 	// no request is sent before this
 	notBefore time.Time
 	// while requests wait, each goes this long after the one before
@@ -189,7 +192,7 @@ type httpRateLimit struct {
 type httpRateLimits struct {
 	stateLock sync.Mutex
 	keyLimits map[httpRateLimitKey]*httpRateLimit
-	// the last generation a limit took, so no two counted refusals share one
+	// Each refusal gets a unique sequence, even after a limit expires.
 	generation uint64
 	// len(keyLimits), read without the lock: a request finds no limit in one
 	// load
@@ -212,8 +215,9 @@ type httpRateLimitTicket struct {
 	host   string
 	path   string
 	// whether a limit admitted the request, and the limit's generation then
-	limited    bool
-	generation uint64
+	limited     bool
+	generation  uint64
+	lastRefusal uint64
 }
 
 func (self *httpRateLimitTicket) key() httpRateLimitKey {
@@ -278,6 +282,7 @@ func (self *httpRateLimits) admit(
 				limit.updateTime = now
 				ticket.limited = true
 				ticket.generation = limit.generation
+				ticket.lastRefusal = limit.lastRefusal
 				return 0, nil
 			}
 			endTime := startTime.Add(settings.MaxWait)
@@ -315,7 +320,7 @@ func (self *httpRateLimits) admit(
 // Records the answer to an admitted request. statusErr is the answer when it
 // is not a 200, nil for a 200. A refusal (a 429) starts or extends the limit,
 // with the wait statusErr.RetryAfter asks for. Any other answer, to a request
-// sent after the last refusal counted, ends the run of refusals, and the limit
+// sent after the latest refusal, ends the run of refusals, and the limit
 // itself once no request waits. A request without an answer records nothing.
 func (self *httpRateLimits) record(
 	ticket httpRateLimitTicket,
@@ -341,13 +346,11 @@ func (self *httpRateLimits) record(
 		limit = nil
 	}
 	if !refused {
-		if limit == nil {
+		if limit == nil || !ticket.limited || ticket.lastRefusal != limit.lastRefusal {
 			return
 		}
-		if ticket.limited && ticket.generation == limit.generation {
-			limit.refusalCount = 0
-		}
-		if limit.refusalCount == 0 && limit.waitCount == 0 {
+		limit.refusalCount = 0
+		if limit.waitCount == 0 {
 			delete(self.keyLimits, key)
 			self.limitCount.Store(int64(len(self.keyLimits)))
 		}
@@ -364,8 +367,9 @@ func (self *httpRateLimits) record(
 		self.keyLimits[key] = limit
 		self.limitCount.Store(int64(len(self.keyLimits)))
 	}
+	self.generation += 1
+	limit.lastRefusal = self.generation
 	if limit.generation == 0 || ticket.limited && ticket.generation == limit.generation {
-		self.generation += 1
 		limit.generation = self.generation
 		limit.refusalCount += 1
 	}

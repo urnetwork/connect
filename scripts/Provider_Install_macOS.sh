@@ -518,6 +518,12 @@ release_sig_check ()
 
 # ---------------------------------------------------------------- locking
 
+lock_held=0
+previous_dir=""
+previous_bin=""
+workdir=""
+created_install_path=0
+
 lock_dir ()
 {
     echo "$install_path/.lock"
@@ -537,8 +543,8 @@ take_lock ()
         rm -rf "$tl_dir"
         mkdir "$tl_dir" 2>/dev/null || die "could not take the lock $tl_dir"
     fi
-    echo $$ > "$tl_dir/pid"
     lock_held=1
+    echo $$ > "$tl_dir/pid" || die "could not write the lock owner in $tl_dir"
 }
 
 release_lock ()
@@ -557,14 +563,17 @@ cleanup ()
         load_job "$provider_label" "$(provider_plist)" > /dev/null 2>&1 &&
             warn "the update failed; the provider was started again on the version it had"
     fi
-    if [ -n "${previous_bin:-}" ]; then
-        rm -f "$previous_bin"
+    if [ -n "$previous_dir" ]; then
+        rm -rf "$previous_dir"
+        previous_dir=""
+        previous_bin=""
+    fi
+    # Only the lock owner can clean up a failed first install.
+    if [ "$lock_held" -eq 1 ] && [ "$created_install_path" -eq 1 ] && [ ! -e "$install_path/bin/urnetwork" ]; then
+        rm -rf "$install_path"
+        lock_held=0
     fi
     release_lock
-    # a first install that failed before installing anything leaves nothing
-    if [ "${created_install_path:-0}" -eq 1 ] && [ ! -e "$install_path/bin/urnetwork" ]; then
-        rm -rf "$install_path"
-    fi
     if [ -n "${workdir:-}" ] && [ -d "$workdir" ]; then
         rm -rf "$workdir"
     fi
@@ -1111,14 +1120,20 @@ keep_previous_bin ()
     if [ ! -f "$kp_bin" ] || cmp -s "$kp_bin.new" "$kp_bin"; then
         return 0
     fi
-    rm -f "$kp_bin.kept"
-    if ! ln "$kp_bin" "$kp_bin.kept" 2>/dev/null && ! cp -p "$kp_bin" "$kp_bin.kept"; then
-        rm -f "$kp_bin.kept"
+    # Each invocation owns its backup, even while waiting for sign-in.
+    # Keep it beside the installed binary so rollback is an atomic rename.
+    previous_dir="$(mktemp -d "$install_path/bin/.rollback.XXXXXX")" || return 1
+    if ! ln "$kp_bin" "$previous_dir/urnetwork" 2>/dev/null && ! cp -p "$kp_bin" "$previous_dir/urnetwork"; then
         return 1
     fi
-    previous_bin="$kp_bin.kept"
-    previous_version="$(cat "$install_path/.version" 2>/dev/null)"
-    previous_date="$(cat "$install_path/.date" 2>/dev/null)"
+    # Older installations may have either, both or neither.
+    for kp_file in .version .date; do
+        if [ -f "$install_path/$kp_file" ]; then
+            cp -p "$install_path/$kp_file" "$previous_dir/$kp_file" || return 1
+        fi
+    done
+    previous_bin="$previous_dir/urnetwork"
+    return 0
 }
 
 # provider_stays_up: whether the provider that runs now still runs, as the
@@ -1164,21 +1179,26 @@ roll_back ()
 {
     warn "$version does not stay running on this Mac"
     [ -n "${previous_bin:-}" ] || die "there is no other version here to go back to; see \`urnet-tools logs'"
-    [ "${lock_held:-0}" -eq 1 ] || take_lock
+    [ "$lock_held" -eq 1 ] || die "cannot roll back outside the install transaction"
+    previous_version="$(cat "$previous_dir/.version" 2>/dev/null || :)"
     rb_before="${previous_version:-the version from before}"
     warn "going back to $rb_before"
     # from here on, cleanup keeps this file
     rb_bin="$previous_bin"
+    rb_dir="$previous_dir"
+    previous_dir=""
     previous_bin=""
     mv -f "$rb_bin" "$install_path/bin/urnetwork" || die "could not put $rb_before back; it is in $rb_bin"
     # and starts the provider if this is interrupted
     restart_on_exit=1
-    if [ -n "$previous_version" ]; then
-        echo "$previous_version" > "$install_path/.version"
-        echo "$previous_date" > "$install_path/.date"
-    else
-        rm -f "$install_path/.version" "$install_path/.date"
-    fi
+    for rb_file in .version .date; do
+        if [ -f "$rb_dir/$rb_file" ]; then
+            mv -f "$rb_dir/$rb_file" "$install_path/$rb_file" || die "could not restore $rb_file from $rb_dir"
+        else
+            rm -f "$install_path/$rb_file" || die "could not remove $rb_file"
+        fi
+    done
+    rmdir "$rb_dir"
     unload_job "$provider_label"
     rb_started=0
     rb_up=0
@@ -1443,7 +1463,10 @@ do_install ()
             die "could not copy the provider binary to $install_path/bin"
         fi
         stage_tools || die "could not write urnet-tools to $install_path/bin"
-        keep_previous_bin || die "could not keep a copy of the installed version in $install_path/bin; nothing was changed"
+        if ! keep_previous_bin; then
+            rm -f "$install_path/bin/urnetwork.new" "$install_path/bin/urnet-tools.new"
+            die "could not keep a copy of the installed version in $install_path/bin; nothing was changed"
+        fi
     fi
     write_provider_plist || die "could not write the provider launch agent"
     write_update_plist || die "could not write the update launch agent"
@@ -1496,8 +1519,6 @@ do_install ()
         start_provider quiet || true
     fi
 
-    release_lock
-
     say "Installed $version to $install_path"
     if [ "$tag" != "latest" ] && [ "$(get_setting auto_update 1)" = "1" ]; then
         say "Automatic updates will move you to the latest release; run \`urnet-tools auto-update off' to stay on $version"
@@ -1506,25 +1527,36 @@ do_install ()
     if [ "$from_installer" -eq 1 ]; then
         if ! has_identity && [ "$start_after" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
             if [ -z "$auth_code" ] && has_tty; then
+                # Pin the installed file across the prompt. Without hard
+                # links keep the lock until the start check finishes.
+                if ln "$install_path/bin/urnetwork" "$workdir/installed" 2>/dev/null; then
+                    release_lock
+                fi
                 printf '\n'
                 printf 'Sign in to start mining. Paste an auth code from https://ur.io\n(or press Enter to skip and sign in later): ' > /dev/tty
                 read -r auth_code < /dev/tty || auth_code=""
+                if [ "$lock_held" -eq 0 ]; then
+                    take_lock
+                    [ "$install_path/bin/urnetwork" -ef "$workdir/installed" ] ||
+                        die "the provider changed during sign-in; run \`urnetwork auth' on the installed version"
+                fi
             fi
             if [ -n "$auth_code" ]; then
                 "$install_path/bin/urnetwork" auth "$auth_code" < /dev/null ||
                     warn "sign-in failed; get a new auth code at https://ur.io and run \`urnetwork auth CODE'"
             fi
         fi
-            if [ "$start_after" -eq 1 ] && has_identity; then
-                if [ -n "${previous_bin:-}" ] && is_registered && ! job_running "$provider_label"; then
-                    # started here for the first time over an earlier version
-                    start_new_version
-                else
-                    start_provider quiet || true
-                fi
+        if [ "$start_after" -eq 1 ] && has_identity; then
+            if [ -n "${previous_bin:-}" ] && is_registered && ! job_running "$provider_label"; then
+                # started here for the first time over an earlier version
+                start_new_version
+            else
+                start_provider quiet || true
             fi
-            print_next_steps
+        fi
+        print_next_steps
     fi
+    # The exit trap discards this transaction's backup before unlocking.
 }
 
 print_next_steps ()
@@ -1901,7 +1933,6 @@ do_uninstall ()
     unload_job "$provider_label"
     unload_job "$update_label"
     run rm -f "$(provider_plist_in_agents)" "$(update_plist)"
-    release_lock
     say "Removing $install_path"
     # only what the installer put there, never the folder as a whole: the
     # path may be one the user chose with -i
@@ -1909,8 +1940,9 @@ do_uninstall ()
         "$install_path/bin/urnetwork.new" "$install_path/bin/urnet-tools.new" "$install_path/bin/urnetwork.kept" \
         "$install_path/settings" "$install_path/.version" "$install_path/.date" \
         "$(provider_plist_parked)"
-    run rm -rf "$install_path/.lock"
-    run rmdir "$install_path/launchd" "$install_path/bin" "$install_path" 2>/dev/null
+    run rmdir "$install_path/launchd" "$install_path/bin" 2>/dev/null
+    release_lock
+    run rmdir "$install_path" 2>/dev/null
     [ -d "$install_path" ] && [ "$dry_run" -eq 0 ] && say "Left $install_path in place because it has other files in it"
     run rm -f "$log_dir/provider.log" "$log_dir/provider.log.1" "$log_dir/update.log" "$log_dir/update.log.1"
     run rmdir "$log_dir" 2>/dev/null
