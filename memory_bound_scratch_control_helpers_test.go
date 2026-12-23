@@ -119,9 +119,17 @@ func memoryBoundScratchControlInFlightBound() int {
 // ApiRequestConcurrencyLedgerMultiple), 32. A request, and a window's
 // discovery, is counted in the API share and never waits for it (owner
 // 2026-12-19: count all, limit the big), so the limit, not the share, bounds
-// them, each holding a slot.
+// them, each holding a slot. Those whose answers may be large, a discovery
+// among them, are fewer (memoryBoundScratchControlDiscoveryBound).
 func memoryBoundScratchControlRequestBound() int {
 	return DefaultClientStrategySettings().apiRequestMaxCount(memoryBoundScratchControlIosConnectLedgerByteCount)
+}
+
+// How many discoveries the iOS device's connect ledger lets run at once: the
+// places of the requests whose answers may be large
+// (net_http_answer_places.go), 8.
+func memoryBoundScratchControlDiscoveryBound() int {
+	return max(1, int(memoryBoundScratchControlShareByteCount()/DefaultClientStrategySettings().ResponseBodyReserveByteCount))
 }
 
 // How many exit setups the iOS device's connect ledger admits at once: their
@@ -1044,13 +1052,13 @@ func newMemoryBoundScratchControlDeviceWithSettings(
 
 // Waits until n operations wait in admission to the device's connect ledger:
 // woken at each wait (ClientStrategySettings.apiMemoryWaitForTest), it reads
-// the queues of the ledger, of its API share's request slots and of its exit
-// setups' room.
+// the queues of the ledger, of its API share's request slots, of its exit
+// setups' room and of the places of the requests with large answers.
 func (self *memoryBoundScratchControlDevice) waitQueued(n int) {
 	self.t.Helper()
 	timeout := time.After(time.Minute)
 	share := self.strategy.responseBodyBudget.Load()
-	queues := []*TransferMemoryBudget{self.ledger, share.requestSlots, share.setupRoom}
+	queues := []*TransferMemoryBudget{self.ledger, share.requestSlots, share.setupRoom, self.strategy.responseBodyBudget.answerPlaces}
 	for {
 		changed := self.queuedChanged.NotifyChannel()
 		queuedCount := 0

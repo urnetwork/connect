@@ -24,13 +24,19 @@ package connect
 //     decodes the bytes itself, and is never refused or held for the share.
 //     What bounds the requests is a concurrency limit, a slot each request
 //     takes after its rate limit's turn and before it builds anything,
-//     waiting in arrival order within its context, holding nothing: the
-//     owner's ledger times ApiRequestConcurrencyLedgerMultiple over
-//     ApiRequestMemoryByteCount, 32 requests at the iOS 1-MiB connect ledger.
+//     waiting in arrival order within its context, holding at most its place
+//     (the next item): the owner's ledger times
+//     ApiRequestConcurrencyLedgerMultiple over ApiRequestMemoryByteCount, 32
+//     requests at the iOS 1-MiB connect ledger.
 //     The retries of one call are one request at a time: between them the
 //     call holds nothing (apiRequestScope.pause), neither its slot nor its
 //     count, through the retry's pause and its turn after a refusal of its
 //     credential.
+//   - A request whose answer may be large takes one of the few places of such
+//     requests before its slot, 8 at the iOS share, waiting for it within its
+//     own timeout, so the answers that wait for room leave the connection they
+//     share with the others some of its receive window
+//     (net_http_answer_places.go).
 //   - A copy of a request that runs at once on another route (a race on a
 //     network where no route delivered yet, a silent route's copy, a last
 //     resort, a round of hellos) is outside the limit: it counts
@@ -84,8 +90,9 @@ package connect
 // (net_http_api_ledger_handover.go).
 //
 // No wait holds what another wait needs, and nothing needed to free a share
-// waits on that share: a request waits for its slot holding nothing; a copy
-// never waits under the line; a setup waits for its room holding nothing,
+// waits on that share: a request waits for its place holding nothing, and for
+// its slot holding at most its place, which no holder of a slot waits for; a
+// copy never waits under the line; a setup waits for its room holding nothing,
 // and its requests take no slot and never wait in line for their answers; a
 // read or a dial past the share waits only for a turn whose holder waits on
 // nothing in the ledger. So the ledger cannot deadlock.
@@ -93,6 +100,7 @@ package connect
 import (
 	"context"
 	"net"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -109,9 +117,10 @@ const (
 	// its count alone: work on the way to a request that makes none while it
 	// holds it (a post-quantum key's derivation)
 	apiOperationCounted apiOperationHold = iota
-	// a slot of the requests' concurrency limit, as a request takes one: an
-	// operation that is a request and the work on its answer (a window's
-	// discovery), which the limit bounds as it bounds the requests
+	// a place among the large answers and a slot of the requests' concurrency
+	// limit, as a request takes them: an operation that is a request and the
+	// work on its answer (a window's discovery), which the limits bound as they
+	// bound the requests
 	apiOperationRequest
 	// its room, admitted: large work (an exit's setup)
 	apiOperationAdmitted
@@ -133,6 +142,9 @@ type apiRequestMemory struct {
 	// the request's concurrency slot in share.requestSlots, held until the
 	// own count goes back
 	slot bool
+	// the request's place among those whose answers may be large
+	// (net_http_answer_places.go), in ledger.answerPlaces, held as long
+	answerPlace bool
 	// what each copy of a request counts
 	copyByteCount ByteCount
 	// an operation covers the requests made with it and their copies
@@ -151,6 +163,9 @@ type apiRequestMemory struct {
 	// what they would count in all on their own
 	leaseCount     int
 	leaseByteCount ByteCount
+	// how long the place was waited for, until a request made with it in its
+	// context returned (unpaidWaitTime)
+	answerPlaceWaitTime time.Duration
 	// the owner ended: once no attempt holds the own count and no covered
 	// request is in flight, it goes back to the share
 	ended    bool
@@ -187,8 +202,8 @@ func (self *ClientStrategy) apiMemoryShare() *responseBodyLedgerShare {
 
 // Reserves byteCount of room, a request's slot or a setup's room: over the
 // backstop's line only while room holds nothing else (waitTurn), and
-// otherwise in arrival order, holding nothing while it waits. False when ctx
-// ended first, with nothing reserved.
+// otherwise in arrival order (reserveApiRoomInOrder). False when ctx ended
+// first, with nothing reserved.
 func (self *ClientStrategy) reserveApiRoom(ctx context.Context, room *TransferMemoryBudget, byteCount ByteCount) bool {
 	if backstop := self.MemoryBackstop(); backstop != nil {
 		reserved, ok, _ := backstop.waitTurn(ctx, room, byteCount, nil)
@@ -199,6 +214,12 @@ func (self *ClientStrategy) reserveApiRoom(ctx context.Context, room *TransferMe
 			return false
 		}
 	}
+	return self.reserveApiRoomInOrder(ctx, room, byteCount)
+}
+
+// Reserves byteCount of room in arrival order, holding nothing while it waits.
+// False when ctx ended first, with nothing reserved.
+func (self *ClientStrategy) reserveApiRoomInOrder(ctx context.Context, room *TransferMemoryBudget, byteCount ByteCount) bool {
 	reserved, waiter := room.tryReserveOrQueue(byteCount)
 	if reserved {
 		return true
@@ -219,21 +240,40 @@ func (self *ClientStrategy) reserveApiRoom(ctx context.Context, room *TransferMe
 }
 
 // One request's or operation's memory in the share: byteCount counted, after
-// the request's slot (slot) or the setup's room (roomByteCount), each waited
-// for within ctx (reserveApiRoom). Nil, with nothing held, without a share;
-// the error is ctx's when it ended first.
+// the place of a request whose answer may be large, waited for within the
+// request's timeout (answerPlaceTimeout, 0 for no place), the request's slot
+// (slot) and the setup's room (roomByteCount), each waited for within ctx. The
+// place first: a request waits for it holding nothing, and nothing that holds a
+// slot waits for a place. Nil, with nothing held, without a share; the error is
+// ctx's when it ended first (takeAnswerPlace for the place's timeout).
 func (self *ClientStrategy) newApiRequestMemory(
 	ctx context.Context,
 	share *responseBodyLedgerShare,
 	byteCount ByteCount,
 	operation bool,
+	answerPlaceTimeout time.Duration,
 	slot bool,
 	roomByteCount ByteCount,
 ) (*apiRequestMemory, error) {
 	if share == nil {
 		return nil, nil
 	}
+	answerPlace := 0 < answerPlaceTimeout
+	var answerPlaceWaitTime time.Duration
+	if answerPlace {
+		var err error
+		answerPlaceWaitTime, err = self.takeAnswerPlace(ctx, answerPlaceTimeout)
+		if err != nil {
+			return nil, err
+		}
+	}
+	releaseAnswerPlace := func() {
+		if answerPlace {
+			self.responseBodyBudget.releaseAnswerPlace()
+		}
+	}
 	if slot && !self.reserveApiRoom(ctx, share.requestSlots, 1) {
+		releaseAnswerPlace()
 		return nil, context.Cause(ctx)
 	}
 	roomByteCount = min(max(0, roomByteCount), max(0, share.setupRoom.TotalByteCount()))
@@ -241,41 +281,48 @@ func (self *ClientStrategy) newApiRequestMemory(
 		if slot {
 			share.requestSlots.Release(1)
 		}
+		releaseAnswerPlace()
 		return nil, context.Cause(ctx)
 	}
 	byteCount = max(0, byteCount)
 	self.responseBodyBudget.count(byteCount)
 	return &apiRequestMemory{
-		ledger:          &self.responseBodyBudget,
-		share:           share,
-		byteCount:       byteCount,
-		roomByteCount:   roomByteCount,
-		slot:            slot,
-		copyByteCount:   max(0, self.settings.ApiRequestCopyMemoryByteCount),
-		operation:       operation,
-		backstop:        self.MemoryBackstop(),
-		copyWaitForTest: self.settings.apiMemoryWaitForTest,
-		ownFree:         make(chan struct{}),
+		ledger:              &self.responseBodyBudget,
+		share:               share,
+		byteCount:           byteCount,
+		roomByteCount:       roomByteCount,
+		slot:                slot,
+		answerPlace:         answerPlace,
+		copyByteCount:       max(0, self.settings.ApiRequestCopyMemoryByteCount),
+		operation:           operation,
+		backstop:            self.MemoryBackstop(),
+		copyWaitForTest:     self.settings.apiMemoryWaitForTest,
+		ownFree:             make(chan struct{}),
+		answerPlaceWaitTime: answerPlaceWaitTime,
 	}, nil
 }
 
 // Begins one API request of the strategy (httpPostWithStrategyRaw,
-// HttpGetWithStrategyRaw): its memory in the API share, the operation's that
-// covers it, the memory its call already holds (apiRequestScope), or a new
-// slot and count of ApiRequestMemoryByteCount. Returns ctx with the memory,
+// HttpGetWithStrategyRaw) for target, whose own timeout is the strategy's
+// RequestTimeout or the longer requestTimeout (httpSerial): its memory in the
+// API share, the operation's that covers it, the memory its call already holds
+// (apiRequestScope), or a new slot and count of ApiRequestMemoryByteCount,
+// after a place when its answer may be large. Returns ctx with the memory and
+// with what a wait for the place left of the timeout (withApiRequestWait),
 // where the request's attempts and its answer's read find it, and the end,
 // which the caller calls once the request returns, on every path. An error,
 // with nothing held, when ctx ended first.
-func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Context, func(), error) {
+func (self *ClientStrategy) beginApiRequest(ctx context.Context, target *url.URL, requestTimeout time.Duration) (context.Context, func(), error) {
 	share := self.apiMemoryShare()
 	if share == nil {
 		return ctx, func() {}, nil
 	}
+	ownTimeout := max(self.settings.RequestTimeout, requestTimeout)
 	// a request made with an operation's memory, or within another
 	// request's, is covered by it
 	if memory := apiRequestMemoryFrom(ctx); memory != nil && memory.ledger == &self.responseBodyBudget {
 		if endLease, ok := memory.lease(self.settings.ApiRequestMemoryByteCount); ok {
-			return ctx, endLease, nil
+			return withApiRequestWait(ctx, ownTimeout, memory.unpaidWaitTime()), endLease, nil
 		}
 	}
 	scope, _ := ctx.Value(apiRequestScopeKey{}).(*apiRequestScope)
@@ -284,10 +331,15 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 			return withApiRequestMemory(ctx, memory), endLease, nil
 		}
 	}
-	memory, err := self.newApiRequestMemory(ctx, share, self.settings.ApiRequestMemoryByteCount, false, true, 0)
+	answerPlaceTimeout := time.Duration(0)
+	if self.settings.smallApiAnswerByteCount(target) <= 0 {
+		answerPlaceTimeout = ownTimeout
+	}
+	memory, err := self.newApiRequestMemory(ctx, share, self.settings.ApiRequestMemoryByteCount, false, answerPlaceTimeout, true, 0)
 	if err != nil {
 		return ctx, nil, err
 	}
+	ctx = withApiRequestWait(ctx, ownTimeout, memory.answerPlaceWaitTime)
 	if scope.hold(memory) {
 		// the call ends it once the answer is decoded
 		return withApiRequestMemory(ctx, memory), func() {}, nil
@@ -297,27 +349,30 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context) (context.Contex
 
 // Begins one API operation that makes requests and works on their answers (a
 // window's discovery, an exit's setup): byteCount counted in the API share,
-// and before it, within ctx (reserveApiRoom), what hold says: a slot of the
-// requests' concurrency limit for a discovery, or for an exit's setup its
-// room. Returns ctx with the operation's memory, which covers every request
-// made in it, the memory itself, nil without a share or for a non-positive
-// byteCount, when the operation's requests are counted as any request, and
-// the end, which the caller calls once the operation ends, on every path. An
-// error, with nothing held, when ctx ended first.
+// and before it, within ctx, what hold says: for a discovery a place among the
+// large answers, waited for as a request of the strategy's RequestTimeout waits,
+// and a slot of the requests' concurrency limit, or for an exit's setup its
+// room. Returns ctx with the operation's memory, which covers every request made
+// in it, the memory itself, nil without a share or for a non-positive byteCount,
+// when the operation's requests are counted as any request, and the end, which
+// the caller calls once the operation ends, on every path. An error, with
+// nothing held, when ctx ended first.
 func (self *ClientStrategy) beginApiOperation(ctx context.Context, byteCount ByteCount, hold apiOperationHold) (context.Context, *apiRequestMemory, func(), error) {
-	if byteCount <= 0 {
+	share := self.apiMemoryShare()
+	if share == nil || byteCount <= 0 {
 		return ctx, nil, func() {}, nil
 	}
 	roomByteCount := ByteCount(0)
 	if hold == apiOperationAdmitted {
 		roomByteCount = byteCount
 	}
-	memory, err := self.newApiRequestMemory(ctx, self.apiMemoryShare(), byteCount, true, hold == apiOperationRequest, roomByteCount)
+	answerPlaceTimeout := time.Duration(0)
+	if hold == apiOperationRequest {
+		answerPlaceTimeout = self.settings.RequestTimeout
+	}
+	memory, err := self.newApiRequestMemory(ctx, share, byteCount, true, answerPlaceTimeout, hold == apiOperationRequest, roomByteCount)
 	if err != nil {
 		return ctx, nil, nil, err
-	}
-	if memory == nil {
-		return ctx, nil, func() {}, nil
 	}
 	return withApiRequestMemory(ctx, memory), memory, memory.end, nil
 }
@@ -353,8 +408,22 @@ func (self *apiRequestMemory) lease(byteCount ByteCount) (endLease func(), ok bo
 	}, true
 }
 
+// How long a request that the memory's operation covers waited for the
+// operation's place, a part of the request's own timeout: those begun before the
+// first of them returned waited, and a later one did not. A request made within
+// another request has that one's end already.
+func (self *apiRequestMemory) unpaidWaitTime() time.Duration {
+	if !self.operation {
+		return 0
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.answerPlaceWaitTime
+}
+
 func (self *apiRequestMemory) endLease(byteCount ByteCount) {
 	self.stateLock.Lock()
+	self.answerPlaceWaitTime = 0
 	self.leaseCount -= 1
 	self.leaseByteCount -= byteCount
 	split := self.split
@@ -400,7 +469,8 @@ func (self *apiRequestMemory) releasableWithLock() bool {
 	return true
 }
 
-// Gives back the own count, the setup's room and the request's slot, once.
+// Gives back the own count, the setup's room, the request's slot and its place,
+// once.
 func (self *apiRequestMemory) release() {
 	self.ledger.uncount(self.byteCount)
 	if 0 < self.roomByteCount {
@@ -408,6 +478,9 @@ func (self *apiRequestMemory) release() {
 	}
 	if self.slot {
 		self.share.requestSlots.Release(1)
+	}
+	if self.answerPlace {
+		self.ledger.releaseAnswerPlace()
 	}
 }
 

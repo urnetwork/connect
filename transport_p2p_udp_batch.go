@@ -29,6 +29,9 @@ type p2pUdpBatchNet struct {
 	// The default ~200 KB Linux buffer overflows under fast-path bursts and
 	// drops the peer's ACKs, which times out the sender's whole window.
 	socketBufferByteCount int
+	// counts what a socket retains of a datagram the system had no room for, nil
+	// for none
+	memoryBudget *TransferMemoryBudget
 }
 
 // newP2pUdpBatchNet creates a route-neutral socket wrapper. A zero or negative
@@ -38,6 +41,7 @@ func newP2pUdpBatchNet(
 	queueSize int,
 	batchSize int,
 	socketBufferByteCount int,
+	memoryBudget *TransferMemoryBudget,
 ) transport.Net {
 	if selectedNet == nil || queueSize <= 0 || batchSize <= 0 {
 		return selectedNet
@@ -47,6 +51,7 @@ func newP2pUdpBatchNet(
 		queueSize:             queueSize,
 		batchSize:             min(queueSize, batchSize),
 		socketBufferByteCount: socketBufferByteCount,
+		memoryBudget:          memoryBudget,
 	}
 }
 
@@ -75,7 +80,7 @@ func (self *p2pUdpBatchNet) ListenUDP(
 		return nil, err
 	}
 	applyP2pUdpSocketBuffers(connection, self.socketBufferByteCount)
-	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize), nil
+	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize, self.memoryBudget), nil
 }
 
 // ListenPacket covers Pion call sites that request the net.PacketConn shape.
@@ -97,6 +102,7 @@ func (self *p2pUdpBatchNet) ListenPacket(
 		network,
 		self.queueSize,
 		self.batchSize,
+		self.memoryBudget,
 	), nil
 }
 
@@ -111,7 +117,7 @@ func (self *p2pUdpBatchNet) DialUDP(
 	if err != nil {
 		return nil, err
 	}
-	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize), nil
+	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize, self.memoryBudget), nil
 }
 
 // One queued write owns a pooled copy and a value-form destination.
@@ -196,6 +202,7 @@ type p2pUdpBatchConn struct {
 	spaceMonitor      *Monitor
 	writeDeadlineLock sync.Mutex
 	writeDeadline     time.Time
+	memoryBudget      *TransferMemoryBudget
 }
 
 // newP2pUdpBatchConn starts one writer that preserves socket write order.
@@ -204,6 +211,7 @@ func newP2pUdpBatchConn(
 	network string,
 	queueSize int,
 	batchSize int,
+	memoryBudget *TransferMemoryBudget,
 ) *p2pUdpBatchConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	batchConnection := &p2pUdpBatchConn{
@@ -214,6 +222,7 @@ func newP2pUdpBatchConn(
 		batchSize:    batchSize,
 		writer:       newP2pUdpBatchWriter(connection, network, batchSize),
 		spaceMonitor: NewMonitor(),
+		memoryBudget: memoryBudget,
 	}
 	batchConnection.workerWaitGroup.Add(1)
 	go HandleError(batchConnection.run)
@@ -244,6 +253,7 @@ func (self *p2pUdpBatchConn) run() {
 			self.stop(err)
 		},
 	)
+	room.memoryBudget = self.memoryBudget
 	defer room.Close()
 
 	writes := make([]p2pUdpQueuedWrite, self.batchSize)

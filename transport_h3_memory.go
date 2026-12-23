@@ -27,7 +27,12 @@ const (
 	platformH3SentPacketRecordByteCount ByteCount = 192
 	// packets in flight carrying no root: ACKs, PINGs and other control
 	platformH3ControlPacketCount = 16
-	// TLS and QUIC connection, stream and worker state besides queued packets
+	// TLS and QUIC connection, stream and worker state besides queued packets,
+	// and the packet quic-go keeps for up to 5 s once the system had no room for
+	// a write (sendNoRoom): at most 1,452 bytes on every platform. Measured on the
+	// 32-MiB profile, heap and stacks: 81-82 KB once connected, 86-87 KB after
+	// 1.6 MB each way, and 95-97 KB in a handshake without an answer, so at least
+	// 34 KB are free for it.
 	platformH3ConnectionStateByteCount ByteCount = 128 * 1024
 	// the reassembler's replay window of retired message ids
 	platformH3ReplayWindowByteCount ByteCount = 16 * 1024

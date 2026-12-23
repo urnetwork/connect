@@ -1305,6 +1305,17 @@ func (self *pionLeveledLogger) Errorf(format string, args ...any) {
 	self.log.Errorf("[pion:"+self.scope+"]"+format, args...)
 }
 
+// The ledger of what a peer connection's sockets retain, which its reservation,
+// the SCTP receive window alone, does not hold. One factory makes the sockets of
+// public and network peers, so they are not told apart: they count in the budget
+// of the public ones, or in the network peers' when it is the only one.
+func (self *WebRtcSettings) socketMemoryBudget() *TransferMemoryBudget {
+	if self.MemoryBudget != nil {
+		return self.MemoryBudget
+	}
+	return self.NetworkPeerMemoryBudget
+}
+
 // peerConnectionAdmissionState is the ownership half of a shared byte budget.
 // TransferMemoryBudget already makes the byte ceiling exact across managers;
 // this bounded registry makes reclamation equally global. Without it, a fresh

@@ -317,3 +317,36 @@ func TestKeepAlivesRememberedAreBounded(t *testing.T) {
 		}
 	}
 }
+
+// What a channel remembers its keepalives in is counted in the flows' ledger
+// from the first one until the channel ends, whatever the ledger holds, and does
+// not give way as the stats do. A channel that has ended remembers none.
+func TestKeepAlivesRememberedAreCountedUntilTheExitEnds(t *testing.T) {
+	budget := NewTransferMemoryBudget(1)
+	settings := DefaultMultiClientSettings()
+	settings.FlowMemoryBudget = budget
+	channel := &multiClientChannel{settings: settings}
+	requireCounted := func(when string, want ByteCount) {
+		t.Helper()
+		if counted := budget.CountedByteCount(); counted != want {
+			t.Fatalf("KEEPALIVES_NOT_COUNTED: %s the flows' ledger counts %d bytes, want %d", when, counted, want)
+		}
+	}
+	requireCounted("before a keepalive", 0)
+	for i := range 2 * keepAliveSendMaxCount {
+		channel.noteKeepAliveSend(reraceFlow(4, 1, 45301+i))
+		requireCounted("with keepalives remembered", keepAliveSendsByteCount)
+	}
+	channel.releaseRetained(keepAliveSendsByteCount)
+	requireCounted("after the stats gave way", keepAliveSendsByteCount)
+	channel.endWindowStatsMemory()
+	requireCounted("after the channel ended", 0)
+
+	ended := &multiClientChannel{settings: settings}
+	ended.endWindowStatsMemory()
+	ended.noteKeepAliveSend(reraceFlow(4, 1, 45301))
+	requireCounted("after an ended channel's keepalive", 0)
+	if ended.keepAlives.sends != nil {
+		t.Fatal("an ended channel remembers a keepalive that nothing counts")
+	}
+}

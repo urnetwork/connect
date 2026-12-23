@@ -918,10 +918,12 @@ func TestExtenderActivatorReplacementOfAnotherIdentityStartsDue(t *testing.T) {
 	state.publicKey = []byte("another identity")
 	settings := *fixture.activatorSettings
 	settings.PreviousState = state
-	fixture.activator = NewExtenderActivator(fixture.activatorCtx, &settings)
-	if status := fixture.activator.Status().Family(4); status.Activated {
+	// read as it starts, before its loop runs: that posts at once, and an
+	// activation of its own is not one carried over
+	if status := newExtenderActivator(fixture.activatorCtx, &settings).Status().Family(4); status.Activated {
 		t.Fatalf("v4 status = %+v, expected nothing carried over", status)
 	}
+	fixture.activator = NewExtenderActivator(fixture.activatorCtx, &settings)
 	fixture.waitPass()
 	fixture.waitPost()
 	fixture.waitPost()

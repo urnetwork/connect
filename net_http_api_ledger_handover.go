@@ -30,20 +30,26 @@ package connect
 // go on waiting. A close is where many can wait, and the next device takes
 // over whatever they were let to hold.
 //
-// The step never waits and never fails: what large work reserved is reserved
-// in the next share when it fits, and is otherwise counted there, carried
-// over, since the work runs already and its memory is real whether the next
-// owner has the room or not. What large work gives back then comes off the
-// carried bytes first, so the memory held past the share's admission goes as
-// soon as anything ends. The next owner pays for that: while bytes are carried
-// its own reads free no room as they end.
+// The step never waits and never fails: of what large work reserved, the next
+// share reserves what it has room for and counts the rest, carried over, since
+// the work runs already and its memory is real whether the next owner has the
+// room or not. So while bytes are carried the share is full, and owners of
+// different sizes in turn do not add to what is held. What large work gives
+// back comes off the carried bytes first, so the memory held past the share's
+// admission goes as soon as anything ends. The next owner pays for that: while
+// bytes are carried its own reads wait for room, until the earlier ones have
+// ended, at the latest with their requests' timeout.
 //
 // Only bytes move. A request's slot of the concurrency limit and an exit
 // setup's room, which bound how much runs and count no memory, stay in the
 // share they were taken in, and so do the waits for them, in their order: the
 // requests of an owner that left go on under its limit, and take no slot or
 // setup's room of the next owner's. Two limits' requests can be in flight for a
-// while, all of them counted. The answers of both share the next owner's room,
+// while, all of them counted. The places of the requests with large answers
+// (net_http_answer_places.go) are the strategy's instead, for they bound what
+// stops on connections the next owner can use too: those that wait for one go on
+// waiting, in their order and before the next owner's, as many at a time as the
+// current share allows. The answers of both share the next owner's room,
 // though, and its answers can wait for stalled ones of the owner that left
 // until those end, at the latest with their requests' timeout: the room bounds
 // what is held, whoever began it. An answer waiting for its room holds nothing
@@ -78,6 +84,17 @@ type apiLedger struct {
 	// the next had no room for, which is counted
 	reservedByteCount ByteCount
 	carriedByteCount  ByteCount
+
+	// the places of the requests whose answers may be large
+	// (net_http_answer_places.go): set before the first share, and as many as
+	// the current share's reads that can stop unread
+	answerPlaces *TransferMemoryBudget
+
+	// The overflow turn of the strategy's reads: holds one token while a read
+	// of unknown length holds capacity past what the share grants. Made before
+	// the first share, and the same one in every share after it, so the bytes
+	// past the share are one answer's at most, whoever owns the ledger.
+	overflowTurn chan struct{}
 }
 
 // The strategy's current share, nil before its first owner's ledger.
@@ -86,19 +103,29 @@ func (self *apiLedger) Load() *responseBodyLedgerShare {
 }
 
 // Makes next the strategy's share, with everything the strategy's API work
-// holds, and returns the share it replaced. With onlyFrom, only when that is
-// the current share's owner; false otherwise, with nothing changed.
+// holds and answerPlaceCount places for the requests whose answers may be large
+// (responseBodyWaitingReadCount), and returns the share it replaced. With
+// onlyFrom, only when that is the current share's owner; false otherwise, with
+// nothing changed.
 //
 // As it returns the replaced share holds none of the work. With answers waiting
 // in it, it can still show the room of some for a few milliseconds, with no
 // memory behind it: what the handover gives back there is granted to them, and
 // each returns its grant as its goroutine runs (reserveInOrder).
-func (self *apiLedger) handOver(next *responseBodyLedgerShare, onlyFrom *TransferMemoryBudget) (previous *responseBodyLedgerShare, ok bool) {
+func (self *apiLedger) handOver(next *responseBodyLedgerShare, answerPlaceCount int64, onlyFrom *TransferMemoryBudget) (previous *responseBodyLedgerShare, ok bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	previous = self.share.Load()
 	if onlyFrom != nil && (!previous.owned() || previous.owner != onlyFrom) {
 		return nil, false
+	}
+	if self.overflowTurn == nil {
+		self.overflowTurn = make(chan struct{}, 1)
+	}
+	if self.answerPlaces == nil {
+		self.answerPlaces = NewTransferMemoryBudget(ByteCount(answerPlaceCount))
+	} else {
+		self.answerPlaces.SetTotalByteCount(ByteCount(answerPlaceCount))
 	}
 	self.share.Store(next)
 	if previous == nil {
@@ -109,16 +136,13 @@ func (self *apiLedger) handOver(next *responseBodyLedgerShare, onlyFrom *Transfe
 	reservedByteCount, carriedByteCount := self.reservedByteCount, self.carriedByteCount
 	largeByteCount := reservedByteCount + carriedByteCount
 	next.share.Count(self.countedByteCount)
-	if next.share.TryReserve(largeByteCount) {
-		self.reservedByteCount, self.carriedByteCount = largeByteCount, 0
-	} else if next.share.TryReserve(reservedByteCount) {
-		// as it was, so a next share of the same size, an unowned one above
-		// all, has no more room than this one
-		next.share.Count(carriedByteCount)
-	} else {
-		next.share.Count(largeByteCount)
-		self.reservedByteCount, self.carriedByteCount = 0, largeByteCount
+	self.reservedByteCount = min(largeByteCount, max(0, next.share.Available()))
+	if !next.share.TryReserve(self.reservedByteCount) {
+		// other work of the next owner's ledger took the room
+		self.reservedByteCount = 0
 	}
+	self.carriedByteCount = largeByteCount - self.reservedByteCount
+	next.share.Count(self.carriedByteCount)
 	previous.share.Uncount(self.countedByteCount + carriedByteCount)
 	previous.share.Release(reservedByteCount)
 	close(previous.left)

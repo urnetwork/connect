@@ -1265,6 +1265,9 @@ type peerEncryptionSession struct {
 	// Nil test barriers expose supervisor entry and its child-worker join.
 	afterRunStartedForTest  func()
 	beforeWorkerWaitForTest func()
+	// Nil test barrier on the worker of an epoch's control, before the control
+	// is checked against the session's epochs and sent.
+	beforeEncryptedControlForTest func(*tlsHandshakeEpoch, *protocol.EncryptedControl)
 	// Nil test observer borrows the constructed unknown-wrap nack before send.
 	unknownWrapNackForTest func(*protocol.EncryptedControl)
 	// Nil test barriers around certificate verification on send: after a send
@@ -1518,6 +1521,27 @@ func (self *peerEncryptionSession) currentEpoch() *tlsHandshakeEpoch {
 func (self *peerEncryptionSession) isCurrentEpoch(e *tlsHandshakeEpoch) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	return self.epoch == e
+}
+
+// provesIdentityWithLock reports whether e's identity proof is still owed to
+// the peer: e is the newest epoch, or the established one while a newer epoch
+// handshakes. This side seals with an established epoch until the newer one
+// establishes, and the peer opens none of it before it has verified e's proof.
+// Caller holds stateLock.
+func (self *peerEncryptionSession) provesIdentityWithLock(e *tlsHandshakeEpoch) bool {
+	return self.epoch == e || self.establishedEpoch == e
+}
+
+// sendsControl reports whether a control of epoch e may still be sent.
+// Handshake bytes are the newest epoch's alone; an identity proof goes out as
+// long as it is owed (provesIdentityWithLock).
+func (self *peerEncryptionSession) sendsControl(e *tlsHandshakeEpoch, controlType protocol.EncryptedControlType) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if controlType == protocol.EncryptedControlType_EncryptedControlIdentityProof {
+		return self.provesIdentityWithLock(e)
+	}
 	return self.epoch == e
 }
 
@@ -1931,8 +1955,9 @@ func (self *peerEncryptionSession) peerCertificatesOfEpoch(e *tlsHandshakeEpoch)
 // flow to this session's peer. The enqueue is bound to the epoch, not the
 // longer-lived session: timeout/reset must release a control pack blocked by
 // intentional send backpressure and must not inject stale TLS bytes into the
-// replacement epoch. If a current live epoch cannot enqueue because all send
-// sequences closed, the session is closed so the next Acquire starts fresh.
+// replacement epoch (sendsControl). If a current live epoch cannot enqueue
+// because all send sequences closed, the session is closed so the next Acquire
+// starts fresh.
 // afterSent, when not nil, runs on the send worker once the send path has
 // accepted the control, and never when it did not.
 func (self *peerEncryptionSession) sendEncryptedControl(
@@ -1971,7 +1996,10 @@ func (self *peerEncryptionSession) sendEncryptedControlOnWorker(
 	ec *protocol.EncryptedControl,
 	afterSent func(),
 ) {
-	if e.ctx == nil || !self.isCurrentEpoch(e) || e.ctx.Err() != nil {
+	if self.beforeEncryptedControlForTest != nil {
+		self.beforeEncryptedControlForTest(e, ec)
+	}
+	if e.ctx == nil || !self.sendsControl(e, ec.ControlType) || e.ctx.Err() != nil {
 		return
 	}
 	// stamp this epoch's wire identity so the peer can route the control
@@ -2084,8 +2112,9 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 	}
 	// If this epoch has already been reset out from under us, don't emit
 	// an identity proof bound to a dead handshake — just wake subscribers
-	// so they re-read the (now superseded) state.
-	if !self.isCurrentEpoch(e) {
+	// so they re-read the (now superseded) state. An epoch the peer's early
+	// proof has established since is not dead: this side seals with it.
+	if !self.sendsControl(e, protocol.EncryptedControlType_EncryptedControlIdentityProof) {
 		return
 	}
 	if err == nil || logFailure {
@@ -2190,7 +2219,9 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 // the new cipher are undecryptable. Resending is unilateral and cheap: the
 // receive side dedups verified proofs. Local establishment is deliberately NOT
 // a stop condition — the asymmetric case (their proof arrived, ours was lost)
-// leaves the peer waiting after we are locally established.
+// leaves the peer waiting after we are locally established. Nor is a newer
+// epoch, while e stays the established one (provesIdentityWithLock): the
+// newer ClientHello waits, in order, behind what e sealed.
 //
 // Each resend is sent on this worker (sendEncryptedControlInline), so a
 // session holds one worker for the window, not one more for each resend: a
@@ -2226,7 +2257,7 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 		payload, ok := func() ([]byte, bool) {
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
-			if self.epoch != e || e.identityFailed || !e.identityProofSent {
+			if !self.provesIdentityWithLock(e) || e.identityFailed || !e.identityProofSent {
 				return nil, false
 			}
 			if len(e.tlsExporter) == 0 {
