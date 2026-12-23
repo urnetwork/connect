@@ -736,6 +736,8 @@ type PlatformTransportSettings struct {
 	// aggregate budget cannot hold every caller. Foreground client windows use
 	// the zero value; background/provider transports use the background value.
 	// Explicit H3 ignores this value and always outranks optional Auto H3.
+	// H1 claims that wait for their extender carriers' memory are ordered by it
+	// too (platform_transport_budget_carrier_room.go).
 	PlatformTransportBudgetPriority int
 	// H3BudgetFallbackTimeout is how long a transport whose target is an h3
 	// mode (h3, h3dns, h3dnspump) waits for PlatformTransportBudget to admit
@@ -2431,10 +2433,11 @@ func NewPlatformTransportWithTargetMode(
 	}
 	if settings.PlatformTransportBudget != nil {
 		if h1Enabled && transport.h1BudgetReservation == nil {
-			transport.h1BudgetReservation = settings.PlatformTransportBudget.register(
+			transport.h1BudgetReservation = settings.PlatformTransportBudget.registerWithPriority(
 				platformTransportBudgetH1,
 				transport.h1BudgetByteCount(),
 				true,
+				settings.PlatformTransportBudgetPriority,
 			)
 		}
 		// registered now, acquired once the transport is first released
@@ -2647,7 +2650,7 @@ func (self *PlatformTransport) modeInitialDelay(mode TransportMode) time.Duratio
 func (self *PlatformTransport) runMode(mode TransportMode, initialDelay time.Duration) {
 	switch mode {
 	case TransportModeH1:
-		self.runH1(self.ctx, initialDelay)
+		self.runH1(self.ctx, initialDelay, self.h1BudgetReservation)
 	case TransportModeH3:
 		self.runH3(self.ctx, TransportModeH3, initialDelay, 1)
 	case TransportModeH3Dns:
@@ -3239,7 +3242,11 @@ func (self *PlatformTransport) logAuthError(clientId Id, mode TransportMode, err
 // which it cancels once the target carries traffic
 // (transport_h3_budget_fallback.go). A return while ctx is still live is
 // unexpected and closes the transport, as it always has.
-func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Duration) {
+//
+// h1Claim is the claim the runner holds, nil without a budget. It gives it back
+// only to wait for it with its extender carrier's memory
+// (transport_h1_carrier_claim.go).
+func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Duration, h1Claim *platformTransportBudgetReservation) {
 	// connect and update route manager for this transport
 	defer func() {
 		if ctx.Err() == nil {
@@ -3270,10 +3277,17 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 	// a compulsory move's replacement tries its target once per carrier
 	// (transport_move.go)
 	moveTargetAttempted := false
+	carrierWait := &h1CarrierWait{claim: h1Claim}
 
 	for {
 		// parked until the dial's pacing (transport_refusal_hold.go)
 		runner.set(platformRunnerIdle)
+		if h1Claim.setDisconnected() {
+			carrierWait.placeEndTime = time.Now().Add(h1CarrierPlaceTimeout)
+		}
+		if self.h1DialParked() {
+			h1Claim.dropCarrierRoom()
+		}
 		// stand down while a strictly better mode is active
 		func() {
 			for {
@@ -3313,6 +3327,17 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		}
 		if parked {
 			hadConnection = false
+		}
+		switch self.waitH1Claim(ctx, carrierWait) {
+		case dialWaitClosed:
+			return
+		case dialWaitHeld:
+			hadConnection = false
+			continue
+		}
+		if !self.keepH1CarrierRoom(carrierWait) {
+			hadConnection = false
+			continue
 		}
 		auth := self.authSnapshot()
 		// read after the auth snapshot (transport_client_limit.go)
@@ -3537,6 +3562,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// each of the strategy's attempts of the dial holds its memory in the
 		// ledger too (net_http_dial_attempt_memory.go)
 		dialCtx = withDialAttemptMemory(dialCtx, dialMemory)
+		extenderDial := &h1ExtenderDial{claim: h1Claim}
+		dialCtx = withH1ExtenderDial(dialCtx, extenderDial)
 		// the strategy's dialer reports the dial's tcp attempts, which the h3
 		// carriers wait on (transport_h1_dial_progress.go)
 		h1DialGeneration, h1DialRoundTrip := self.noteH1DialStart()
@@ -3599,6 +3626,15 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// failed, and the carriers wait on its next dial rather than start
 			// at once (transport_retry_after.go)
 			rateLimited := platformRateLimited(err)
+			if refusedByteCount := extenderDial.refused(); 0 < refusedByteCount && !closing && !kickedDuringDial &&
+				!heldDuringDial && refusal == 0 && !rateLimited &&
+				self.giveBackH1Claim(carrierWait, refusedByteCount, false) {
+				// this host had no memory for the dial's extender carrier,
+				// which says nothing about the backend: wait for it
+				// (waitH1Claim)
+				hadConnection = false
+				continue
+			}
 			// a canceled dial is local teardown -- this transport or its owner
 			// shutting down mid-connect -- not a backend signal. Without this
 			// carve-out, closing a multi-client window cancels many transports
@@ -3632,6 +3668,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if rateLimited || platformDialRefused(err) || refusal != 0 {
 				runner.set(platformRunnerRefused)
 			}
+			self.yieldH1CarrierRoom(carrierWait)
 			retryDelay := self.dialRetryDelay(reconnect, err)
 			if rateLimited {
 				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
@@ -3656,6 +3693,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// auth succeeded: the backend is reachable
 		self.noteDialSuccess()
 		self.setH1DialFailed(false)
+		h1Claim.setConnected(dialExtenderIp.IsValid())
+		carrierWait.waitCount = 0
 		if kickedDuringDial {
 			// the dial completed just as the network changed, so it may ride
 			// the path that went away: replace it now rather than find out
