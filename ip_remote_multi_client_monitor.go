@@ -22,7 +22,10 @@ type WindowExpandEvent struct {
 	inactive bool
 	// EventTime   time.Time
 	// CurrentSize int
-	TargetSize   int
+	TargetSize int
+	// Whether the window counts as connected: it holds its minimum, or a
+	// usable exit while its last search added none
+	// (ip_remote_multi_client_search.go).
 	MinSatisfied bool
 	// Reason is the machine-readable stall diagnosis while the window is still
 	// forming: one of the WindowStall* constants (evaluating,

@@ -106,7 +106,12 @@ func (self *stickyNamedTestNetwork) delayRoute(route Route, delay time.Duration)
 		for {
 			select {
 			case next := <-held:
-				time.Sleep(time.Until(next.dueTime))
+				select {
+				case <-time.After(time.Until(next.dueTime)):
+				case <-self.ctx.Done():
+					MessagePoolReturn(next.message)
+					return
+				}
 				select {
 				case delayed <- next.message:
 				case <-self.ctx.Done():
@@ -283,6 +288,18 @@ func newStickyNamedTestClient(
 	strict bool,
 	configure ...func(settings *MultiClientSettings),
 ) *RemoteUserNatMultiClient {
+	return newStickyNamedTestClientWithGenerator(t, network, network, profile, strict, configure...)
+}
+
+// The same through a generator that answers for the network.
+func newStickyNamedTestClientWithGenerator(
+	t *testing.T,
+	network *stickyNamedTestNetwork,
+	generator MultiClientGenerator,
+	profile *PerformanceProfile,
+	strict bool,
+	configure ...func(settings *MultiClientSettings),
+) *RemoteUserNatMultiClient {
 	settings := DefaultMultiClientSettings()
 	settings.Log = NewNoopLogger()
 	// from the start, so no window forms under another profile
@@ -296,7 +313,7 @@ func newStickyNamedTestClient(
 	for _, configure := range configure {
 		configure(settings)
 	}
-	multi := NewRemoteUserNatMultiClient(network.ctx, network, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {}, protocol.ProvideMode_Network, settings)
+	multi := NewRemoteUserNatMultiClient(network.ctx, generator, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {}, protocol.ProvideMode_Network, settings)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
