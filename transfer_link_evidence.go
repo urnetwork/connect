@@ -90,15 +90,27 @@ func (self *Client) exitTimerDeadline(
 	warmTimeout time.Duration,
 	now time.Time,
 ) time.Time {
+	deadline, _ := self.exitTimer(anchor, timeout, warmTimeout, now)
+	return deadline
+}
+
+// exitTimerDeadline, and which of the two bounds that deadline is, for the
+// line that names the timer that fired.
+func (self *Client) exitTimer(
+	anchor time.Time,
+	timeout time.Duration,
+	warmTimeout time.Duration,
+	now time.Time,
+) (time.Time, time.Duration) {
 	if self == nil || self.settings == nil || self.settings.linkEvidence == nil || self.routeManager == nil {
-		return anchor.Add(timeout)
+		return anchor.Add(timeout), timeout
 	}
 	shortTimeout := timeout
 	if 0 < warmTimeout && warmTimeout < timeout {
 		shortTimeout = warmTimeout
 	}
 	if now.Before(anchor.Add(shortTimeout)) {
-		return anchor.Add(shortTimeout)
+		return anchor.Add(shortTimeout), shortTimeout
 	}
 	evidence := self.settings.linkEvidence(now)
 	// the client's own carrier: an empty route set is our silence, and a
@@ -114,7 +126,7 @@ func (self *Client) exitTimerDeadline(
 		evidence.silent = true
 	}
 	if evidence.silent {
-		return now.Add(shortTimeout)
+		return now.Add(shortTimeout), shortTimeout
 	}
 	// the carrier's own reads, the platform's heartbeats included: the link
 	// delivers even with one exit or an idle tunnel, and a run of reads that
@@ -131,7 +143,7 @@ func (self *Client) exitTimerDeadline(
 	if anchor.Before(evidence.freshSince) {
 		anchor = evidence.freshSince
 	}
-	deadline := anchor.Add(timeout)
+	deadline, fires := anchor.Add(timeout), timeout
 	if evidence.warm && shortTimeout < timeout {
 		warmAnchor := anchor
 		if warmAnchor.Before(evidence.warmSince) {
@@ -141,8 +153,8 @@ func (self *Client) exitTimerDeadline(
 			warmAnchor = refusedAt
 		}
 		if warmDeadline := warmAnchor.Add(shortTimeout); warmDeadline.Before(deadline) {
-			deadline = warmDeadline
+			deadline, fires = warmDeadline, shortTimeout
 		}
 	}
-	return deadline
+	return deadline, fires
 }

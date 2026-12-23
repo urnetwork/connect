@@ -17442,7 +17442,10 @@ type ReceiveBufferSettings struct {
 	SuccessorBudget *TransferMemoryBudget
 	// Nil by default. Metadata-only diagnostic trace; must not block.
 	ProgressObserver func(TransferProgressEvent)
-	GapTimeout       time.Duration
+	// How long the delivery point may stand still behind a missing item before
+	// the sequence ends. A delivery point that moves restarts it, however long
+	// the later items have been held (ReceiveSequence.gapSince).
+	GapTimeout time.Duration
 	// A shorter gap timeout that ends a window client's sequence only while
 	// its owner's evidence shows the device's link delivers
 	// (transfer_link_evidence.go): a hole an exit has not repaired while the
@@ -18719,8 +18722,12 @@ type ReceiveSequence struct {
 
 	receiveQueue       *receiveQueue
 	nextSequenceNumber uint64
-	// When the earliest item past the open hole arrived, as last published to
-	// the client (publishReceiveGap); zero with no hole. Owned by Run.
+	// When nextSequenceNumber last moved; zero before the first move. A hole's
+	// age counts from no earlier (gapSince). Owned by Run.
+	deliveryPointTime time.Time
+	// When the delivery point began to stand behind the open hole, as last
+	// published to the client (publishReceiveGap); zero with no hole. Owned by
+	// Run.
 	publishedGapSince time.Time
 
 	idleCondition *IdleCondition
@@ -20142,9 +20149,11 @@ func (self *ReceiveSequence) Run() {
 	var immediateGapItem receiveItem
 	startTime := time.Now()
 	var gapHandoff struct {
-		active            bool
-		next              uint64
-		receivedAt        time.Time
+		active bool
+		next   uint64
+		since  time.Time
+		// the gap timer that fired: GapTimeout or WarmGapTimeout
+		timeout           time.Duration
 		dataRemaining     int
 		protocolRemaining int
 	}
@@ -20171,7 +20180,7 @@ func (self *ReceiveSequence) Run() {
 		var timeout time.Duration
 		// the earliest hole's absolute deadline; zero when none
 		var gapDeadline time.Time
-		// when the earliest item past that hole arrived; zero when none
+		// when the stream began to stand behind that hole; zero when none
 		var gapSince time.Time
 		var expiredGap *receiveItem
 		deliveryBlocked := false
@@ -20217,7 +20226,9 @@ func (self *ReceiveSequence) Run() {
 					if gapHandoff.active && gapHandoff.next != self.nextSequenceNumber {
 						gapHandoff.active = false
 					}
-					gapTime := item.receiveTime
+					// the stream stands behind this hole since then
+					gapSince = self.gapSince(item.receiveTime)
+					gapTime := gapSince
 					if item == &immediateGapItem && gapTime.Before(startTime) {
 						// The history outlives a worker. A hole it brings here
 						// gets a whole timeout of this one, or the worker could
@@ -20225,13 +20236,14 @@ func (self *ReceiveSequence) Run() {
 						// missing one included, and so would every one after it.
 						gapTime = startTime
 					}
-					itemGapDeadline := self.gapTimeoutDeadline(gapTime, time.Now())
+					itemGapDeadline, itemGapTimer := self.gapTimeoutDeadline(gapTime, time.Now())
 					itemGapTimeout := time.Until(itemGapDeadline)
 					if itemGapTimeout <= 0 || gapHandoff.active {
 						if !gapHandoff.active {
 							gapHandoff.active = true
 							gapHandoff.next = self.nextSequenceNumber
-							gapHandoff.receivedAt = item.receiveTime
+							gapHandoff.since = gapSince
+							gapHandoff.timeout = itemGapTimer
 							// Each mailbox owns a fixed prefix. Only an unbuffered
 							// mailbox also gets one immediate rendezvous probe.
 							gapHandoff.dataRemaining = len(self.packs)
@@ -20247,11 +20259,9 @@ func (self *ReceiveSequence) Run() {
 							}
 						}
 						expiredGap = item
-						gapSince = item.receiveTime
 						break
 					}
 					gapDeadline = itemGapDeadline
-					gapSince = item.receiveTime
 					if itemGapTimeout < timeout {
 						timeout = itemGapTimeout
 					}
@@ -20286,7 +20296,7 @@ func (self *ReceiveSequence) Run() {
 						if self.log.V(1).Enabled() {
 							self.log.Infof("[r]seq+ %d->%d (queue) %s<-%s s(%s)\n", self.nextSequenceNumber, self.nextSequenceNumber+1, self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 						}
-						self.nextSequenceNumber = self.nextSequenceNumber + 1
+						self.moveDeliveryPoint(self.nextSequenceNumber+1, time.Now())
 						self.publishReceiveMemoryFloor()
 						self.receiveHead(item)
 					} else {
@@ -20441,11 +20451,11 @@ func (self *ReceiveSequence) Run() {
 			if self.ctx.Err() != nil {
 				return
 			}
-			self.log.Errorf("[r]%s<-%s s(%s) exit gap timeout expected=%d queued=%d age=%s budget=%s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.nextSequenceNumber, expiredGap.sequenceNumber, time.Since(gapHandoff.receivedAt), self.receiveBufferSettings.GapTimeout)
+			self.log.Errorf("[r]%s<-%s s(%s) exit gap timeout expected=%d queued=%d age=%s budget=%s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, self.nextSequenceNumber, expiredGap.sequenceNumber, time.Since(gapHandoff.since), gapHandoff.timeout)
 			self.client.countReceiveGapTimeout()
 			// the eviction notice: the peer's return stream on this sequence
 			// stays frozen, so its owner moves the flows instead of waiting
-			self.client.receiveGapTimedOut(self.source)
+			self.client.receiveGapTimedOut(self.source, gapHandoff.timeout)
 			return
 		}
 
@@ -20806,7 +20816,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		if self.log.V(2).Enabled() {
 			self.log.Infof("[r]seq= %d->%d %s<-%s s(%s)\n", self.nextSequenceNumber, item.sequenceNumber, self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 		}
-		self.nextSequenceNumber = item.sequenceNumber
+		self.moveDeliveryPoint(item.sequenceNumber, receiveTime)
 		self.publishReceiveMemoryFloor()
 		// the head must have a contract frame to reset the contract
 	}
@@ -20862,7 +20872,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 				}
 			}
 			if self.updateContract(item) {
-				self.nextSequenceNumber = self.nextSequenceNumber + 1
+				self.moveDeliveryPoint(self.nextSequenceNumber+1, receiveTime)
 				self.publishReceiveMemoryFloor()
 				self.adoptReceiveMemoryOwner(item)
 				self.receiveHead(item)

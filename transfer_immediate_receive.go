@@ -560,7 +560,7 @@ func (self *ReceiveSequence) drainImmediateRanges() {
 				sequenceNumber: span.last, messageId: immediateMessageId(self.source.SourceId, self.sequenceId, span.last),
 				unwrapped: span.unwrapped, immediateSequenceNumber: span.last, immediateSequenceNumberSet: true}}
 		q.items = append(q.items, r)
-		self.nextSequenceNumber = span.last + 1
+		self.moveDeliveryPoint(span.last+1, time.Now())
 		returns := q.advanceLocked(r)
 		q.mutex.Unlock()
 		returnReceiveDeliveryItems(returns)

@@ -126,7 +126,8 @@ func (self *multiClientWindow) windowWarm(now time.Time) bool {
 // SendStallTimeout, measured from the start of the unacked run (a busy-probe
 // answer is not delivery), a send hole at the exit open for SendStallTimeout
 // (it acknowledged a sequence's later items and not its head, however much
-// else it acknowledges), or a receive hole open for ReceiveGapStallTimeout.
+// else it acknowledges), or a return stream that has stood behind a hole for
+// ReceiveGapStallTimeout.
 // A cold window holds no exit stalled. A channel whose own carrier is down is
 // not stalled: its silence is ours, and sendStalled rebases its clock for the
 // outage. Takes this channel's stateLock, the client's hole and gap registry
@@ -201,29 +202,25 @@ func (self *multiClientChannel) restoreUnsafe(now time.Time, warm bool) bool {
 	return false
 }
 
-// The Client's notice that a receive hole from this exit outlived GapTimeout
-// and ended its sequence (Client.receiveGapTimedOut): every flow behind it is
-// frozen. In a warm window the channel ends with errReceiveGapTimeout and the
-// resize pass removes it, so its flows re-home now. In a cold window the
-// silence may be ours, and the exit is kept. The eviction's evidence began
-// with the hole: the oldest receive gap the Client still holds open, which the
-// ending sequence clears only after this returns, else GapTimeout ago. The
-// cool-off reads it against a network change
-// (ip_remote_multi_client_cooloff.go). The error names GapTimeout, and the
-// line also gives the hole's age, which differs where the device's link
-// evidence moved the deadline (transfer_link_evidence.go). Runs on the
-// receive sequence's worker with no lock held.
-func (self *multiClientChannel) receiveGapTimedOut(source TransferPath) {
+// The Client's notice that a receive hole from this exit outlived gapTimeout,
+// the gap timer that fired, and ended its sequence (Client.receiveGapTimedOut):
+// every flow behind it is frozen. In a warm window the channel ends with
+// errReceiveGapTimeout and the resize pass removes it, so its flows re-home
+// now. In a cold window the silence may be ours, and the exit is kept. The
+// eviction's evidence began when the stream came to stand still: the oldest
+// receive gap the Client still holds open, which the ending sequence clears
+// only after this returns, else gapTimeout ago. The cool-off reads it against
+// a network change (ip_remote_multi_client_cooloff.go). The error names the
+// timer, and the line also gives the hole's age, which differs where the
+// device's link evidence moved the deadline (transfer_link_evidence.go). Runs
+// on the receive sequence's worker with no lock held.
+func (self *multiClientChannel) receiveGapTimedOut(source TransferPath, gapTimeout time.Duration) {
 	if self.IsDone() {
 		return
 	}
 	now := time.Now()
-	gapTimeout := time.Duration(0)
 	gapSince := time.Time{}
 	if self.client != nil {
-		if self.client.settings != nil && self.client.settings.ReceiveBufferSettings != nil {
-			gapTimeout = self.client.settings.ReceiveBufferSettings.GapTimeout
-		}
 		gapSince = self.client.oldestReceiveGap()
 	}
 	if gapSince.IsZero() && 0 < gapTimeout {
