@@ -1,0 +1,139 @@
+package connect
+
+// transport_h1_extender_move.go -- an h1 transport's move from its extender to a
+// direct connection, for the memory of another transport
+// (platform_transport_budget_extender_move.go).
+
+import (
+	"errors"
+	"time"
+)
+
+// The outcome of a route that an h1 dial left out. It says nothing about the
+// route.
+var errH1DialRouteLeftOut = errors.New("the h1 dial leaves this route out")
+
+// Whether the dial takes some of the strategy's routes only. It ends with the
+// round that tried those.
+func (self *h1ExtenderDial) isPartial() bool {
+	return self != nil && (self.directOnly || self.extenderOnly)
+}
+
+func (self *h1ExtenderDial) leavesOut(dialer *clientDialer) bool {
+	return self.isPartial() && dialer.IsExtender() != self.extenderOnly
+}
+
+// What the transport's next dial knows of its extenders. A move leaves them out,
+// and so does the first dial by a proof. A transport whose direct connection was
+// lost soon leaves the other routes out once, or the race of a dial could give
+// it the next such connection.
+func (self *PlatformTransport) startH1ExtenderDial(wait *h1CarrierWait) *h1ExtenderDial {
+	dial := &h1ExtenderDial{claim: wait.claim}
+	wait.moving, dial.directOnly = wait.claim.startDirectDial()
+	wait.returns = wait.returns && wait.claim.areMovesStopped()
+	if wait.returns && !dial.directOnly && !wait.direct && self.clientStrategy != nil && self.clientStrategy.dialsWithExtender() {
+		wait.returns = false
+		dial.extenderOnly = true
+	}
+	return dial
+}
+
+// Whether a websocket dial of this transport can connect without an extender.
+func (self *PlatformTransport) dialsWithoutExtender() bool {
+	return self.clientStrategy != nil && self.clientStrategy.dialsWithoutExtender()
+}
+
+// Starts what a new h1 connection proves: one without an extender proves tcp once
+// it has been up for H1DirectProofTimeout, and one that a move made has lasted
+// after H1MoveTrialTimeout. The end is called when the connection is over.
+func (self *PlatformTransport) startH1DirectProof(wait *h1CarrierWait, extender bool) (end func()) {
+	claim := wait.claim
+	if claim == nil || extender || self.settings.H1DirectProofTimeout <= 0 {
+		return func() {}
+	}
+	proof := time.AfterFunc(self.settings.H1DirectProofTimeout, claim.proveDirect)
+	trial := &time.Timer{}
+	if wait.moved {
+		trial = time.AfterFunc(max(0, self.settings.H1MoveTrialTimeout), claim.endMoveTrial)
+	}
+	return func() {
+		proof.Stop()
+		if wait.moved {
+			trial.Stop()
+		}
+		claim.endDirectProof()
+	}
+}
+
+// For the watch of a connection through an extender: whether to end it for a
+// direct dial now, and when to ask again.
+func (self *PlatformTransport) leavesExtender(wait *h1CarrierWait) (leaves bool, notify <-chan struct{}) {
+	// before the claims are read
+	notify = wait.claim.budget.CapacityNotify()
+	if !wait.claim.startMove() {
+		return false, notify
+	}
+	if !self.dialsWithoutExtender() {
+		// extenders alone since the dial
+		wait.claim.endMove()
+		return false, notify
+	}
+	wait.moving = true
+	return true, notify
+}
+
+// The dial of a move failed. Returns whether the runner goes back to its
+// extender at once, in the room it kept.
+func (self *PlatformTransport) failH1Move(wait *h1CarrierWait, canceled bool) bool {
+	if !wait.moving {
+		return false
+	}
+	wait.moving = false
+	if canceled {
+		wait.claim.endMove()
+		return false
+	}
+	self.log.Infof("[t]no direct connection in place of the extender's: back to the extender\n")
+	wait.claim.stopMoves()
+	wait.returns = true
+	return true
+}
+
+// A direct connection ended after duration. One that had proven tcp and is lost
+// within H1MoveTrialTimeout ends the moves, and so does one that a move made.
+// The transport that had moved waits for its extender again, and for
+// H1MoveTrialTimeout for nothing else. The budget keeps the memory for it
+// (returnRoomLocked), and the direct connections that have some of it do not last
+// longer on such a network: a transport whose own is lost as soon leaves its
+// memory while that one needs it, and dials its extender next. So does one that
+// h3 carries, for those that wait. Every other keeps its memory and dials again at
+// once: a direct connection that does not last may be all that the network and the
+// extender let it have.
+func (self *PlatformTransport) endH1DirectConnection(wait *h1CarrierWait, duration time.Duration, lost bool) {
+	moved := wait.moved
+	wait.moved = false
+	if wait.claim == nil {
+		return
+	}
+	if !lost || self.settings.H1MoveTrialTimeout <= duration {
+		wait.claim.endMoveTrial()
+		return
+	}
+	if moved || 0 < self.settings.H1DirectProofTimeout && self.settings.H1DirectProofTimeout <= duration {
+		self.log.Infof("[t]a direct connection lasted %s: no transport leaves its extender on this network\n", duration)
+		wait.claim.stopMoves()
+	}
+	if !wait.claim.areMovesStopped() {
+		return
+	}
+	if !moved && !wait.claim.leavesMemory() {
+		return
+	}
+	wait.returns = true
+	if moved {
+		wait.returnEndTime = time.Now().Add(self.settings.H1MoveTrialTimeout)
+	}
+	if moved || wait.claim.othersWait() {
+		self.giveBackH1Claim(wait, wait.claim.lastCarrierByteCount(), !moved)
+	}
+}

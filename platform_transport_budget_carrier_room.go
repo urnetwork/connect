@@ -159,6 +159,10 @@ func (self *platformTransportBudgetReservation) giveBackForCarrier(carrierByteCo
 		claim.connected = false
 		claim.carrierByteCount = carrierByteCount
 	}
+	self.move.moving, self.move.goesDirect = false, false
+	// a dial through the extender failed since: it waits as every other
+	self.move.trial = self.move.trial && !last
+	self.takeDirectProofLocked()
 	budget.notifyChangedLocked()
 	return true
 }
@@ -207,6 +211,13 @@ func (self *platformTransportBudgetReservation) setConnected(extender bool) {
 	}
 	self.setCarrierRoom(func(claim *platformTransportBudgetReservation) {
 		claim.connected = true
+		claim.move = platformTransportBudgetExtenderMove{
+			canDialDirect:  claim.move.canDialDirect,
+			seenProofCount: claim.move.seenProofCount,
+			provable:       !extender,
+			unproven:       !extender && claim.move.moving,
+			trial:          !extender && claim.move.moving,
+		}
 		claim.turnOver = false
 		claim.carrierByteCount = 0
 		if extender {
@@ -237,6 +248,8 @@ func (self *platformTransportBudgetReservation) dropCarrierRoom() {
 	}
 	self.setCarrierRoom(func(claim *platformTransportBudgetReservation) {
 		claim.connected = false
+		claim.move.moving, claim.move.trial = false, false
+		claim.move.leftCarrierByteCount = 0
 		claim.carrierByteCount = 0
 	})
 }
@@ -302,13 +315,22 @@ func (self *platformTransportBudgetReservation) othersWait() bool {
 }
 
 // The bytes of every other claim's carrier room, which this claim leaves free,
-// and what its own transport's room still needs beside it.
+// with those for a transport to return to its extender, and what its own
+// transport's room still needs beside it.
 func (self *platformTransportBudgetReservation) keptCarrierRoomLocked() (byteCount platformTransportBudgetBytes) {
 	for candidate := range self.budget.reservations {
-		if candidate == self || candidate == self.carrierOf || !candidate.acquired {
+		if candidate == self || candidate == self.carrierOf {
 			continue
 		}
-		byteCount = byteCount.addByteCount(candidate.carrierRoomLocked())
+		if returnByteCount := candidate.returnRoomLocked(); 0 < returnByteCount {
+			// an h3 lease leaves the memory free for an h1 claim that waits
+			// (pendingH1CapacityLocked)
+			if self.class != platformTransportBudgetH3Auto || !candidate.waiting {
+				byteCount = byteCount.addByteCount(returnByteCount)
+			}
+		} else if candidate.acquired {
+			byteCount = byteCount.addByteCount(candidate.carrierRoomLocked())
+		}
 	}
 	if self.carrierOf != nil && self.carrierOf.acquired {
 		byteCount = byteCount.addByteCount(max(0, self.carrierOf.carrierRoomLocked()-self.byteCount))

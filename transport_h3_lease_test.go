@@ -329,13 +329,23 @@ type leaseTestDevice struct {
 	network    *carrierTestNetwork
 	h1Front    *carrierTestH1Front
 	h3Front    *carrierTestFront
+	strategies []*ClientStrategy
+	dialLedger *TransferMemoryBudget
 	budget     *PlatformTransportBudget
 	transports []*PlatformTransport
 
 	tcpWorks      atomic.Bool
 	extenderWorks atomic.Bool
 	// tcp and the way to the extender fail at once, and not by silence
-	refused      atomic.Bool
+	refused atomic.Bool
+	// h3 is dead: nothing arrives at the platform's quic port
+	h3Blocked atomic.Bool
+	// how long a direct tcp dial takes that works, and how long after it the
+	// network cuts the connection, zero for never
+	directDialNanos atomic.Int64
+	directLifeNanos atomic.Int64
+	// the direct h1 dials of a transport that leaves its extender find nothing
+	movesFail    atomic.Bool
 	tcpDialCount atomic.Int64
 	// the sockets opened for the QUIC carriers of extenders that h1 dials
 	extenderDialCount atomic.Int64
@@ -358,6 +368,14 @@ type leaseTestDeviceOptions struct {
 	transportCount int
 	// how many of the transports have the extender that relays, the first ones
 	relayedCount int
+	// how many of those may use nothing else, the first ones
+	extenderOnlyCount int
+	// no transport has an extender
+	noExtender bool
+	// the claims of so many transports are withheld from the budget
+	withheldCount int
+	// the size of the dial ledger, zero for none
+	dialLedgerByteCount ByteCount
 }
 
 // Runs the test on such a phone.
@@ -375,6 +393,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		}
 		network.setShape(func(packet *simnet.Packet) []time.Duration {
 			if to, ok := packet.To.(*net.UDPAddr); ok && to.IP.Equal(leaseTestExtenderIp) && !device.extenderWorks.Load() {
+				return nil
+			}
+			if to, ok := carrierTestFrontAddr(packet.To); ok && to.Port == 443 && device.h3Blocked.Load() {
 				return nil
 			}
 			return []time.Duration{network.latency}
@@ -404,27 +425,41 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			extender.Serve(extenderSocket)
 		}()
 
-		newStrategy := func(extenderIp net.IP) *ClientStrategy {
+		newStrategy := func(extenderIp net.IP, extenderOnly bool) *ClientStrategy {
 			return newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{
 				configure: func(settings *ClientStrategySettings) {
-					settings.EnableNormal = true
+					settings.EnableNormal = !extenderOnly
 					settings.EnableResilient = false
 					settings.ConnectSettings.TlsConfig = &tls.Config{InsecureSkipVerify: true}
 					settings.ExtenderConfigs = []*ExtenderConfig{{
 						Profile: ExtenderProfile{ConnectMode: ExtenderConnectModeQuic, Port: 443},
 						Ip:      netip.MustParseAddr(extenderIp.String()),
 					}}
+					if options.noExtender {
+						settings.ExtenderConfigs = nil
+					}
 					settings.ConnectSettings.DialContextSettings = &DialContextSettings{
 						DialContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
 							device.tcpDialCount.Add(1)
 							if !device.tcpWorks.Load() && device.refused.Load() {
 								return nil, errLeaseTestRefused
 							}
-							if !device.tcpWorks.Load() {
+							if !device.tcpWorks.Load() || device.movesFail.Load() && isLeaseTestMove(ctx) {
 								<-ctx.Done()
 								return nil, ctx.Err()
 							}
-							return dialPlatform(), nil
+							if duration := time.Duration(device.directDialNanos.Load()); 0 < duration {
+								select {
+								case <-ctx.Done():
+									return nil, ctx.Err()
+								case <-time.After(duration):
+								}
+							}
+							conn := dialPlatform()
+							if duration := time.Duration(device.directLifeNanos.Load()); 0 < duration {
+								time.AfterFunc(duration, func() { conn.Close() })
+							}
+							return conn, nil
 						},
 						PacketConnFactory: func(ctx context.Context) (net.PacketConn, error) {
 							if h1ExtenderDialFrom(ctx) != nil {
@@ -439,12 +474,19 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 				},
 			})
 		}
-		relayed, silent := newStrategy(leaseTestExtenderIp), newStrategy(leaseTestSilentExtenderIp)
+		relayed, silent := newStrategy(leaseTestExtenderIp, false), newStrategy(leaseTestSilentExtenderIp, false)
+		relayedOnly := newStrategy(leaseTestExtenderIp, true)
+		device.strategies = []*ClientStrategy{relayed, silent, relayedOnly}
 
 		target := mib(32)
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
 		ApplyMobilePlatformTransportMemoryPolicy(settings, target)
 		settings.PlatformTransportBudget = device.budget
+		if 0 < options.dialLedgerByteCount {
+			device.dialLedger = NewTransferMemoryBudget(options.dialLedgerByteCount)
+			settings.DialMemoryBudget = device.dialLedger
+		}
+		device.budget.SetWithheld(ByteCount(options.withheldCount)*settings.H1MemoryReservationByteCount(), options.withheldCount)
 		settings.Log = NewNoopLogger()
 		settings.EnableH1Plus = false
 		settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2}
@@ -452,7 +494,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		settings.H3PacketConnFactory = func(context.Context) (net.PacketConn, error) { return network.dial(), nil }
 		for i := range options.transportCount {
 			strategy := silent
-			if i < options.relayedCount {
+			if i < options.extenderOnlyCount {
+				strategy = relayedOnly
+			} else if i < options.relayedCount {
 				strategy = relayed
 			}
 			transportSettings := *settings
@@ -541,6 +585,17 @@ func (self *leaseTestDevice) noteConnection(i int, connected bool) {
 	}
 }
 
+// The phone is on another network, as NetworkChanged tells its strategies and
+// then its transports.
+func (self *leaseTestDevice) changeNetwork() {
+	for _, strategy := range self.strategies {
+		strategy.networkChanged()
+	}
+	for _, transport := range self.transports {
+		transport.Kick()
+	}
+}
+
 // How many transports are connected, and per transport how often it lost its
 // last connection.
 func (self *leaseTestDevice) connections() (connectedCount int, lostCounts []int) {
@@ -578,14 +633,21 @@ func (self *leaseTestDevice) wait(t *testing.T, what string, duration time.Durat
 // asked for its memory.
 func (self *leaseTestDevice) checkKept(t *testing.T, except ...int) {
 	t.Helper()
+	self.checkConnectionsKept(t, except...)
+	if stats := self.budget.Stats(); stats.PreemptedH3Count != self.startPreemptedCount {
+		t.Errorf("h1 claims revoked %d h3 leases: %+v", stats.PreemptedH3Count-self.startPreemptedCount, stats)
+	}
+}
+
+// Fails when a transport other than except lost its connection, or the claims
+// were more than the budget.
+func (self *leaseTestDevice) checkConnectionsKept(t *testing.T, except ...int) {
+	t.Helper()
 	_, lostCounts := self.connections()
 	for i, lostCount := range lostCounts {
 		if 0 < lostCount && !slices.Contains(except, i) {
 			t.Errorf("transport %d lost its connection %d times", i, lostCount)
 		}
-	}
-	if stats := self.budget.Stats(); stats.PreemptedH3Count != self.startPreemptedCount {
-		t.Errorf("h1 claims revoked %d h3 leases: %+v", stats.PreemptedH3Count-self.startPreemptedCount, stats)
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -657,7 +719,9 @@ func TestAutoTransportsGoOverToH1WithoutAGapOnceTcpWorks(t *testing.T) {
 		device.wait(t, "every transport connects over h1", 10*time.Minute, func() bool {
 			return device.h1Count() == 12
 		})
-		device.checkKept(t)
+		// the lease of a transport that h1 connects may be revoked for the next
+		// one, and nothing else may
+		device.checkConnectionsKept(t)
 		if device.overlapCount < connectedCount {
 			t.Errorf("%d transports had h1 beside h3, want the %d that h3 carried", device.overlapCount, connectedCount)
 		}
@@ -732,4 +796,15 @@ func TestBlockedTcpIsNotDialedMoreOftenBesideH3(t *testing.T) {
 			t.Errorf("%d tcp dials and %d extender dials, want at most 810 of each", dialCount, device.extenderDialCount.Load())
 		}
 	})
+}
+
+// Whether the dial of ctx is the one of a transport that leaves its extender.
+func isLeaseTestMove(ctx context.Context) bool {
+	dial := h1ExtenderDialFrom(ctx)
+	if dial == nil || dial.claim == nil {
+		return false
+	}
+	dial.claim.budget.root.mutex.Lock()
+	defer dial.claim.budget.root.mutex.Unlock()
+	return dial.claim.move.trial || dial.claim.move.moving
 }

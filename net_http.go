@@ -2007,8 +2007,10 @@ type evalResult struct {
 	dialerInfo *DialerInfo
 	wsConn     *websocket.Conn
 	h1Conn     H1MessageConn
-	terminal   bool
-	err        error
+	// the connection of a dial that sends nothing on it (dialDirectProbe)
+	probeConn net.Conn
+	terminal  bool
+	err       error
 	// materialize is run only for the selected HTTP response. A canceled
 	// parallel HTTP response is released by its attempt context instead.
 	materialize func() error
@@ -2118,6 +2120,10 @@ func (self *evalResult) Selected() *evalResult {
 func (self *evalResult) Close() {
 	defer self.releaseHttpClient()
 	self.materialize = nil
+	if self.probeConn != nil {
+		self.probeConn.Close()
+		self.probeConn = nil
+	}
 	if self.h1Conn != nil {
 		self.h1Conn.Close()
 		self.h1Conn = nil
@@ -2177,6 +2183,10 @@ func closeCanceledHttpResponseBody(body io.ReadCloser) {
 func (self *evalResult) discardAfterContextCancellation() {
 	defer self.releaseHttpClient()
 	self.materialize = nil
+	if self.probeConn != nil {
+		self.probeConn.Close()
+		self.probeConn = nil
+	}
 	if self.h1Conn != nil {
 		self.h1Conn.Close()
 		self.h1Conn = nil
@@ -3220,9 +3230,10 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 			retirementRefreshed = true
 			continue
 		}
-		if 0 < h1ExtenderDialFrom(ctx).refused() {
+		if dial := h1ExtenderDialFrom(ctx); 0 < dial.refused() || dial.isPartial() {
 			// the transport gets the memory of its extender carrier before it
-			// dials again (transport_h1_carrier_claim.go)
+			// dials again (transport_h1_carrier_claim.go), or takes the routes
+			// that this dial left out (transport_h1_extender_move.go)
 			return nil
 		}
 		// a round with every extender tried, or none to try, and no winner
@@ -4254,6 +4265,10 @@ func (self *ClientStrategy) H1DialContextWithDialer(ctx context.Context, address
 		override := moveDialOverrideFromContext(handleCtx)
 		if override != nil && override.strict && dialer.relays() {
 			return causes.track(&evalResult{dialerInfo: info, err: errResidentMoveRelay})
+		}
+		if h1ExtenderDialFrom(handleCtx).leavesOut(dialer) {
+			// refused before the dial too
+			return causes.track(&evalResult{dialerInfo: info, err: errH1DialRouteLeftOut})
 		}
 		// the report rides one attempt, taken here
 		attemptHeader, platformAuthReport := platformAuth.attemptHeader(requestHeader)

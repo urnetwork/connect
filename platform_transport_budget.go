@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"time"
 )
 
 // platformTransportBudgetBytes keeps live claim sums exact even when they
@@ -101,6 +102,16 @@ type PlatformTransportBudget struct {
 	handoffAcquisitionCount uint64
 	reservations            map[*platformTransportBudgetReservation]bool
 	nextSequence            uint64
+	// how often a transport proved that tcp works without an extender, and
+	// whether a move off an extender failed on this network
+	// (platform_transport_budget_extender_move.go)
+	directProofCount uint64
+	movesStopped     bool
+	// the connection that proves it when no transport has the memory for one, and
+	// from when on, and after which delay, the next one is made
+	probe      *platformTransportBudgetProbe
+	probeTime  time.Time
+	probeDelay time.Duration
 	// the claims waiting to be admitted with no goroutine of their own
 	// (whenAdmitted), each given one pass at admission on every change. Kept
 	// on the root, guarded by its mutex.
@@ -198,6 +209,8 @@ type platformTransportBudgetReservation struct {
 	reconnecting         bool
 	leaseTurn            uint64
 	transportLease       *platformTransportBudgetReservation
+	transportH1Claim     *platformTransportBudgetReservation
+	move                 platformTransportBudgetExtenderMove
 }
 
 // PlatformTransportBudgetStats projects byte sums into the public signed

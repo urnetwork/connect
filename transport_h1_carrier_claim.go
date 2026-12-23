@@ -21,7 +21,7 @@ package connect
 // A transport that has connected keeps its place: its carrier's room stays its
 // own when the connection breaks, so its redial finds the memory. It gives the
 // place up, behind every waiter, when its dials go on failing for
-// h1CarrierPlaceTimeout while another transport waits, and one that has not
+// H1CarrierPlaceTimeout while another transport waits, and one that has not
 // connected yet does at its first failure. A transport that is held, or that a
 // better mode carries, keeps no room.
 //
@@ -37,15 +37,6 @@ import (
 	"time"
 )
 
-// How long a transport that was connected keeps the room of its extender
-// carrier while its redials fail and another transport waits for memory. A
-// minute rides out a break of the network that ends every connection at once.
-const h1CarrierPlaceTimeout = 60 * time.Second
-
-// The longest retry delay of a transport that waits for its carrier's room
-// while its strategy can also dial without one.
-const h1CarrierRetryMaxDelay = 60 * time.Second
-
 // One runner's waits for its h1 claim with its extender carrier's memory. Used
 // by the runner's goroutine alone.
 type h1CarrierWait struct {
@@ -55,6 +46,16 @@ type h1CarrierWait struct {
 	// the claim was admitted for a dial without an extender, whose carrier's
 	// room was not waited out
 	direct bool
+	// the transport left its extender for a dial without one, and is connected
+	// by it (transport_h1_extender_move.go)
+	moving, moved bool
+	// a direct connection was lost soon while the moves off an extender are
+	// stopped: the next dial that may go through an extender leaves the others
+	// out
+	returns bool
+	// until when a transport that had left its extender waits for that one's
+	// memory alone
+	returnEndTime time.Time
 	// until when a lost connection keeps its carrier's room, zero for a runner
 	// that has not connected
 	placeEndTime time.Time
@@ -66,6 +67,9 @@ type h1ExtenderDialContextKey struct{}
 // extender's dial finds it in its context.
 type h1ExtenderDial struct {
 	claim *platformTransportBudgetReservation
+	// the dial leaves the extenders out, or every other route
+	// (transport_h1_extender_move.go)
+	directOnly, extenderOnly bool
 
 	stateLock        sync.Mutex
 	refusedByteCount ByteCount
@@ -139,7 +143,7 @@ func (self *PlatformTransport) giveBackH1Claim(wait *h1CarrierWait, carrierByteC
 
 // After a failed dial, gives the claim and the carrier's room it has to the
 // next in the order, behind every other, unless the transport was connected
-// within h1CarrierPlaceTimeout or nobody waits.
+// within H1CarrierPlaceTimeout or nobody waits.
 func (self *PlatformTransport) yieldH1CarrierRoom(wait *h1CarrierWait) {
 	if wait.placeEndTime.After(time.Now()) || !wait.claim.othersWait() {
 		return
@@ -178,11 +182,25 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 	}
 	defer claim.stopWaiting()
 	var retry <-chan time.Time
-	direct := self.clientStrategy != nil && self.clientStrategy.dialsWithoutExtender()
+	var probe *h1DirectProbe
+	acquired := false
+	defer func() {
+		if acquired {
+			probe.leave()
+		} else {
+			probe.end()
+		}
+	}()
+	direct := self.dialsWithoutExtender()
 	if direct {
 		delay := self.dialRetryDelay(NewReconnect(self.settings.ReconnectTimeout), nil)
-		for range wait.waitCount - 1 {
-			delay = min(2*delay, h1CarrierRetryMaxDelay)
+		if maxDelay := self.settings.H1CarrierRetryMaxDelay; 0 < maxDelay {
+			for range wait.waitCount - 1 {
+				delay = min(2*delay, maxDelay)
+			}
+		}
+		if wait.returns && claim.areMovesStopped() {
+			delay = max(delay, time.Until(wait.returnEndTime))
 		}
 		retry = self.pacingAfter(delay)
 	}
@@ -201,18 +219,32 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 			return dialWaitHeld
 		}
 		kick := self.kickedSince(kickGeneration)
-		acquired, _, capacityNotify := claim.TryAcquireOrPreempt(false)
-		if acquired {
+		admitted, _, capacityNotify := claim.TryAcquireOrPreempt(false)
+		if admitted {
 			if self.h1DialParked() {
 				// a hold that began meanwhile parks the runner
 				return dialWaitHeld
 			}
+			acquired = true
+			wait.direct = wait.direct || claim.goesDirect()
 			return dialWaitElapsed
+		}
+		var probeDue <-chan time.Time
+		if wait.direct && probe == nil && 0 < self.settings.H1DirectProofTimeout {
+			proof, delay := claim.startProbe(self.settings.ReconnectTimeout, self.settings.H1CarrierRetryMaxDelay)
+			if proof != nil {
+				probe = self.startH1DirectProbe(ctx, claim, proof)
+			} else if 0 < delay {
+				probeDue = time.After(delay)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return dialWaitClosed
 		case <-capacityNotify:
+		case <-probeDue:
+		case <-probe.over():
+			probe = nil
 		case <-heldNotify:
 		case <-modeNotify:
 		case <-kick:
@@ -230,6 +262,16 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 func (self *ClientStrategy) dialsWithoutExtender() bool {
 	for dialer := range self.dialerWeights(true) {
 		if !dialer.IsExtender() {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether a websocket dial of this strategy can use an extender that it knows.
+func (self *ClientStrategy) dialsWithExtender() bool {
+	for dialer := range self.dialerWeights(true) {
+		if dialer.IsExtender() {
 			return true
 		}
 	}

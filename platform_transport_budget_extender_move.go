@@ -1,0 +1,481 @@
+package connect
+
+import (
+	"time"
+)
+
+// platform_transport_budget_extender_move.go -- which transport leaves its
+// extender for a direct connection, so that another one has the memory.
+//
+// h1 with an extender carrier takes more than twice the memory of h1 alone, for
+// as long as the connection lives. An extender goes on working where tcp works
+// too: after a network change the dials of a device race the two, and once tcp
+// is back on a network nothing ended the connections through an extender. So
+// some transports had more memory than they needed, and the h1 claims of others
+// waited for it without end.
+//
+// A device learns that tcp works from its own transports. One that has been
+// connected without an extender for a while proves it (proveDirect), as long as
+// that connection lives. Networks that let a connection open and then cut it
+// prove nothing. When the extenders' carriers leave no transport the memory to
+// dial without one, a connection that carries nothing proves it in the same way
+// (startProbe, transport_h1_direct_probe.go).
+//
+// With a proof, the h1 claims that wait for an extender carrier's room wait for
+// h1 alone (takeDirectProofLocked). They go before a lease that connects no
+// transport (isSpareLocked): one that h3 has not connected, and one whose
+// transport is connected directly, beside which h3 only drains, for up to a
+// minute. While a transport without any connection waits, that is so from the
+// moment of the direct connection, and otherwise once it proves tcp itself. Each
+// proof counts once for a claim: when its direct dial fails, it waits for its
+// carrier again, and the next proof is the next connection's.
+//
+// If such a claim still finds no memory, one transport that an extender carries
+// moves (startMove): it ends its connection, dials without extenders, and gives
+// its carrier's room to the claims that wait once it has connected. It moves
+// only while a transport without any connection waits, and when that admits one
+// of the claims: that transport's, or the one of a transport that h3 carries and
+// whose lease comes free next. There is no memory to dial first and end
+// the old connection after: the direct dial needs an h1 claim's bytes, and the
+// claims that wait found not even those. One transport moves at a time, the next
+// once the new connection has proven tcp too. The only connected transport of a
+// device never moves.
+//
+// A move that fails, or a proof whose connection is lost soon, shows that tcp
+// does not do for this device what the extender does. No transport moves again,
+// and no proof counts, until the network changes (stopMoves, resumeMoves). The
+// claims that waited for h1 alone wait for their carriers again. The budget keeps
+// the memory for h1 with its extender for the transport that had moved, until
+// that one is back or its direct connection has lasted (returnRoomLocked).
+//
+// All of it is guarded by the root's mutex, and kept on the claim of the
+// device's own budget (owner).
+
+// The state of one h1 claim's transport between its extender and h1 alone.
+type platformTransportBudgetExtenderMove struct {
+	// its strategy may connect without an extender
+	canDialDirect bool
+	// it is connected without one, and has been for long enough to prove tcp
+	provable, proven bool
+	// the count of the budget's proofs when it last dialed or went by one
+	seenProofCount uint64
+	// it waits for h1 alone because of a proof, and before that for a carrier of
+	// this size too
+	goesDirect           bool
+	leftCarrierByteCount ByteCount
+	// it left its extender: its direct dial is not over, and then the connection
+	// that dial made has not proven itself
+	moving, unproven bool
+	// it left its extender, and its direct connection has not lasted for
+	// H1MoveTrialTimeout, or was lost before that and it is not back yet
+	trial bool
+}
+
+// The claim's transport is about to dial h1, and may connect without an extender.
+func (self *platformTransportBudgetReservation) noteDial(canDialDirect bool) {
+	if self == nil {
+		return
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.move.canDialDirect = canDialDirect
+	self.move.seenProofCount = self.budget.directProofCount
+}
+
+// The transport has been connected without an extender for long enough: tcp
+// works. Nothing when that connection is over.
+func (self *platformTransportBudgetReservation) proveDirect() {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if self.closed || !self.move.provable {
+		return
+	}
+	self.move.proven, self.move.unproven = true, false
+	budget.noteDirectProofLocked()
+}
+
+func (self *PlatformTransportBudget) noteDirectProofLocked() {
+	self.directProofCount += 1
+	for candidate := range self.reservations {
+		candidate.takeDirectProofLocked()
+	}
+	self.notifyChangedLocked()
+}
+
+// The transport's connection ended, and with it what it proved.
+func (self *platformTransportBudgetReservation) endDirectProof() {
+	if self == nil {
+		return
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.move.provable, self.move.proven, self.move.unproven = false, false, false
+}
+
+// Whether a transport of this budget is connected without an extender, and has
+// been for long enough.
+func (self *PlatformTransportBudget) isDirectProvenLocked() bool {
+	if self.movesStopped {
+		return false
+	}
+	if self.probe != nil && self.probe.proven {
+		return true
+	}
+	for candidate := range self.reservations {
+		if candidate.move.proven {
+			return true
+		}
+	}
+	return false
+}
+
+// Makes an h1 claim that was given back for a carrier wait for h1 alone, once
+// for each proof that is newer than its last dial.
+func (self *platformTransportBudgetReservation) takeDirectProofLocked() {
+	budget := self.budget
+	if self.class != platformTransportBudgetH1 || self.acquired || !self.givenBack || !self.move.canDialDirect ||
+		self.move.seenProofCount == budget.directProofCount || !budget.isDirectProvenLocked() {
+		return
+	}
+	self.move.seenProofCount = budget.directProofCount
+	if !self.move.goesDirect {
+		self.move.goesDirect = true
+		self.move.leftCarrierByteCount = self.carrierByteCount
+	}
+	self.turnOver = false
+	for claim := self; claim != nil; claim = claim.parent {
+		claim.carrierByteCount = 0
+	}
+}
+
+// Whether this h3 lease connects no transport while tcp works.
+func (self *platformTransportBudgetReservation) isSpareLocked() bool {
+	if h1Claim := self.transportH1Claim; h1Claim != nil &&
+		(h1Claim.move.proven || h1Claim.move.provable && self.budget.isDirectProvenLocked() && self.budget.waitsWithoutConnectionLocked()) {
+		return true
+	}
+	return self.connectedModeCount == 0 && !self.reconnecting
+}
+
+// Whether a transport that neither h1 nor h3 connects waits for its h1 claim.
+func (self *PlatformTransportBudget) waitsWithoutConnectionLocked() bool {
+	for candidate := range self.reservations {
+		if candidate.class == platformTransportBudgetH1 && candidate.waiting && !candidate.isCarriedByH3Locked() {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether a proof is why the claim was admitted.
+func (self *platformTransportBudgetReservation) goesDirect() bool {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return self.move.goesDirect
+}
+
+// The transport dials now: whether it leaves the extenders out, for a move or
+// because of a proof, which counts for this one dial.
+func (self *platformTransportBudgetReservation) startDirectDial() (moving bool, direct bool) {
+	if self == nil {
+		return false, false
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	moving = self.move.moving
+	direct = moving || self.move.goesDirect
+	self.move.goesDirect = false
+	return
+}
+
+// Whether the transport of this h1 claim, which an extender carries, ends its
+// connection for a direct one now. The move is over with setConnected, endMove
+// or stopMoves, and the claim keeps its carrier's room until then.
+func (self *platformTransportBudgetReservation) startMove() bool {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if !budget.isDirectProvenLocked() || !self.canMoveLocked() || 0 < len(budget.root.closingClaims) {
+		return false
+	}
+	for candidate := range budget.reservations {
+		if candidate.move.moving || candidate.move.unproven {
+			// one at a time
+			return false
+		}
+		if candidate.acquired && candidate.preemptRequested {
+			// memory is about to come free
+			return false
+		}
+	}
+	if budget.admitsWaitingH1Locked() || !self.connectsWaitingH1Locked() {
+		return false
+	}
+	self.move.moving = true
+	// what it waits for if tcp does not hold
+	self.turnCarrierByteCount = max(self.turnCarrierByteCount, self.carrierUsedByteCount)
+	return true
+}
+
+// Whether an extender carries the transport of this h1 claim, it may dial without
+// one, and it is not the only connected transport.
+func (self *platformTransportBudgetReservation) canMoveLocked() bool {
+	if self.closed || !self.acquired || !self.connected || self.carrierUsedByteCount == 0 || !self.move.canDialDirect {
+		return false
+	}
+	for candidate := range self.budget.reservations {
+		switch candidate.class {
+		case platformTransportBudgetH1:
+			if candidate != self && candidate.connected {
+				return true
+			}
+		case platformTransportBudgetH3Auto:
+			if candidate.acquired && 0 < candidate.connectedModeCount && candidate.transportH1Claim != self {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Whether a transport without any connection waits, and the memory of this
+// claim's carrier admits a claim that waits.
+func (self *platformTransportBudgetReservation) connectsWaitingH1Locked() bool {
+	return self.budget.waitsWithoutConnectionLocked() && self.admitsWaitingH1WithoutCarrierLocked()
+}
+
+// A connection that carries nothing and shows whether tcp works
+// (transport_h1_direct_probe.go).
+type platformTransportBudgetProbe struct {
+	// it has been up for long enough to prove tcp
+	proven bool
+}
+
+// Whether the transport of this h1 claim, which waits for h1 alone and has no
+// connection, is to probe tcp now: a transport could leave its extender for it if
+// tcp were proven, and none dials h1 without an extender, which would show the
+// same. One probe at a time; the next after a delay that doubles from minDelay to
+// maxDelay until the network changes. Without a probe, returns how long to wait
+// before asking again, zero for until the budget changes.
+func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duration, maxDelay time.Duration) (*platformTransportBudgetProbe, time.Duration) {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if self.closed || !self.waiting || 0 < self.carrierByteCount || !self.move.canDialDirect || self.isCarriedByH3Locked() ||
+		budget.movesStopped || budget.probe != nil || budget.isDirectProvenLocked() {
+		return nil, 0
+	}
+	connects := false
+	for candidate := range budget.reservations {
+		if candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.move.canDialDirect {
+			return nil, 0
+		}
+		connects = connects || candidate.canMoveLocked() && candidate.connectsWaitingH1Locked()
+	}
+	if !connects {
+		return nil, 0
+	}
+	if delay := time.Until(budget.probeTime); 0 < delay {
+		return nil, delay
+	}
+	budget.probeDelay = max(minDelay, min(2*budget.probeDelay, maxDelay))
+	budget.probeTime = time.Now().Add(budget.probeDelay)
+	budget.probe = &platformTransportBudgetProbe{}
+	return budget.probe, 0
+}
+
+// The probe's connection has been up for long enough: tcp works. Nothing when it
+// is over.
+func (self *PlatformTransportBudget) proveByProbe(probe *platformTransportBudgetProbe) {
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	if self.probe == probe {
+		probe.proven = true
+		self.noteDirectProofLocked()
+	}
+}
+
+// The probe's connection ended, or there was none.
+func (self *PlatformTransportBudget) endProbe(probe *platformTransportBudgetProbe) {
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	if self.probe == probe {
+		self.probe = nil
+		self.notifyChangedLocked()
+	}
+}
+
+// The network ended the probe's connection soon. When it had proven tcp, that ends
+// the moves, as the loss of a transport's connection does.
+func (self *PlatformTransportBudget) loseProbe(probe *platformTransportBudgetProbe) {
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	if self.probe == probe && probe.proven {
+		self.stopMovesLocked()
+	}
+}
+
+func (self *PlatformTransportBudget) isProbeProven(probe *platformTransportBudgetProbe) bool {
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	return self.probe == probe && probe.proven
+}
+
+// Whether nothing depends on the probe any more: a transport's own connection
+// proves tcp, or the moves were stopped, or the network changed. Until then,
+// returns when to ask again.
+func (self *PlatformTransportBudget) isProbeOver(probe *platformTransportBudgetProbe) (over bool, notify <-chan struct{}) {
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	if self.probe != probe || self.movesStopped {
+		return true, nil
+	}
+	for candidate := range self.reservations {
+		if candidate.move.proven {
+			return true, nil
+		}
+	}
+	return false, self.root.notify
+}
+
+// Whether the budget has the memory for an h1 claim that waits. The one of a
+// transport that h3 carries may be the only one that the room for it admits.
+func (self *PlatformTransportBudget) admitsWaitingH1Locked() bool {
+	for candidate := range self.reservations {
+		if candidate.class == platformTransportBudgetH1 && candidate.waiting && candidate.canAcquireHierarchyLocked() {
+			return true
+		}
+	}
+	return false
+}
+
+// The same as if this claim's transport had no extender carrier.
+func (self *platformTransportBudgetReservation) admitsWaitingH1WithoutCarrierLocked() bool {
+	for claim := self; claim != nil; claim = claim.parent {
+		budget, usedByteCount := claim.budget, claim.budget.usedByteCount
+		carrierByteCount, carrierUsedByteCount := claim.carrierByteCount, claim.carrierUsedByteCount
+		defer func() {
+			budget.usedByteCount = usedByteCount
+			claim.carrierByteCount, claim.carrierUsedByteCount = carrierByteCount, carrierUsedByteCount
+		}()
+		budget.usedByteCount = usedByteCount.subtractByteCount(carrierUsedByteCount)
+		claim.carrierByteCount, claim.carrierUsedByteCount = 0, 0
+	}
+	return self.budget.admitsWaitingH1Locked()
+}
+
+// The bytes that the budget keeps for a transport to return to its extender,
+// once the moves are stopped. Zero for one that did not move.
+func (self *platformTransportBudgetReservation) returnRoomLocked() (byteCount ByteCount) {
+	if !self.move.trial || !self.budget.movesStopped {
+		return 0
+	}
+	byteCount = max(0, self.turnCarrierByteCount-self.carrierUsedByteCount)
+	if !self.acquired {
+		byteCount += self.byteCount
+	}
+	return
+}
+
+// Whether the transport of this h1 claim, whose direct connection was lost soon, is
+// to leave its memory to others: h3 carries it, or one that had moved lacks memory
+// to return to its extender.
+func (self *platformTransportBudgetReservation) leavesMemory() bool {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	if self.isCarriedByH3Locked() {
+		return true
+	}
+	for claim := self; claim != nil; claim = claim.parent {
+		returns, required := false, claim.budget.usedByteCount
+		for candidate := range claim.budget.reservations {
+			if byteCount := candidate.returnRoomLocked(); candidate != claim && 0 < byteCount {
+				returns, required = true, required.addByteCount(byteCount)
+			}
+		}
+		if returns && !required.fits(claim.budget.admissionByteCountLocked()) {
+			return true
+		}
+	}
+	return false
+}
+
+// The direct connection of a transport that had moved has lasted, or its owner
+// ended it, and it needs no way back.
+func (self *platformTransportBudgetReservation) endMoveTrial() {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if self.move.trial {
+		self.move.trial = false
+		budget.notifyChangedLocked()
+	}
+}
+
+// Ends the move without a verdict: the dial was canceled, or the platform
+// refused it.
+func (self *platformTransportBudgetReservation) endMove() {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.move.moving = false
+}
+
+// tcp did not hold: the direct dial of a move failed, or a connection that had
+// proven it was lost soon. No transport of the budget moves until resumeMoves,
+// and the claims that wait for h1 alone because of a proof wait for the carriers
+// they were given back for.
+func (self *platformTransportBudgetReservation) stopMoves() {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	self.move.moving = false
+	budget.stopMovesLocked()
+}
+
+func (self *PlatformTransportBudget) stopMovesLocked() {
+	self.movesStopped = true
+	for candidate := range self.reservations {
+		if !candidate.move.goesDirect || candidate.acquired {
+			continue
+		}
+		candidate.move.goesDirect = false
+		for claim := candidate; claim != nil; claim = claim.parent {
+			claim.carrierByteCount = candidate.move.leftCarrierByteCount
+		}
+	}
+	self.notifyChangedLocked()
+}
+
+func (self *platformTransportBudgetReservation) areMovesStopped() bool {
+	if self == nil {
+		return false
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return self.budget.movesStopped
+}
+
+// The network changed: what was proven and what failed was the old one's.
+func (self *platformTransportBudgetReservation) resumeMoves() {
+	if self == nil {
+		return
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.budget.movesStopped = false
+	if self.budget.probe != nil {
+		self.budget.probe = nil
+		self.budget.notifyChangedLocked()
+	}
+	self.budget.probeTime, self.budget.probeDelay = time.Time{}, 0
+	self.move.moving, self.move.goesDirect, self.move.trial = false, false, false
+	self.move.provable, self.move.proven, self.move.unproven = false, false, false
+}
+
+// The size of the carrier that this h1 claim was last given back for.
+func (self *platformTransportBudgetReservation) lastCarrierByteCount() ByteCount {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return self.turnCarrierByteCount
+}

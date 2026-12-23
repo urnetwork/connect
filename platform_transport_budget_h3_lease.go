@@ -58,6 +58,15 @@ func (self *platformTransportBudgetReservation) setTransportLease(lease *platfor
 	self.budget.root.mutex.Lock()
 	defer self.budget.root.mutex.Unlock()
 	self.transportLease = lease
+	if lease != nil {
+		lease.transportH1Claim = self
+	}
+}
+
+// Whether h1 connects the transport of this h3 lease, which stands down then.
+func (self *platformTransportBudgetReservation) isSupersededLocked() bool {
+	h1Claim := self.owner.transportH1Claim
+	return h1Claim != nil && h1Claim.connected
 }
 
 // Whether h3 connects the transport of this h1 claim, or did until its lease's
@@ -116,7 +125,8 @@ func (self *platformTransportBudgetReservation) endLeaseTurn(turn uint64) {
 
 // Whether this h1 claim may revoke the h3 lease.
 func (self *platformTransportBudgetReservation) canRevokeLeaseLocked(lease *platformTransportBudgetReservation) bool {
-	return !self.owner.givenBack || lease.owner.turnOver
+	return !self.owner.givenBack || lease.owner.turnOver ||
+		self.owner.move.goesDirect && lease.owner.isSpareLocked()
 }
 
 // The h1 claim whose room this claim leaves free for a transport that h3 carries
@@ -199,14 +209,14 @@ func (self *platformTransportBudgetReservation) isTurnTakenLocked() bool {
 }
 
 // Whether an h3 lease that waits is admitted before this h1 claim, which had
-// its turn.
+// its turn. A lease whose transport is connected over h1 has no use for it.
 func (self *platformTransportBudgetReservation) isBehindLeaseLocked() bool {
 	if !self.isTurnOverLocked() {
 		return false
 	}
 	for candidate := range self.budget.reservations {
 		if candidate.class == platformTransportBudgetH3Auto && candidate.waiting && !candidate.deferred &&
-			candidate.owner.canAcquireHierarchyLocked() {
+			!candidate.isSupersededLocked() && candidate.owner.canAcquireHierarchyLocked() {
 			return true
 		}
 	}

@@ -1,0 +1,627 @@
+package connect
+
+import (
+	"testing"
+	"time"
+)
+
+// The memory of a phone of 32 MiB whose 12 transports have an extender each. The
+// first of them are connected through theirs, the next ones without, and the
+// others wait for the memory of an extender's carrier. What is left over is less
+// than an h1 claim.
+type moveTestBudget struct {
+	budget *PlatformTransportBudget
+	// connected through an extender, without one, and not connected
+	extended, direct, waiting []*leaseTestTransport
+}
+
+func newMoveTestBudget(t *testing.T, extendedCount int, directCount int, waitingCount int) *moveTestBudget {
+	t.Helper()
+	budget := NewPlatformTransportBudget(
+		ByteCount(extendedCount)*leaseTestPlace+ByteCount(directCount+1)*carrierRoomTestH1ByteCount-1, 0)
+	transports := newLeaseTestTransports(t, budget, extendedCount+directCount+waitingCount)
+	for _, transport := range transports {
+		transport.claim.noteDial(true)
+		transport.refuseWithoutMemory(t)
+	}
+	self := &moveTestBudget{
+		budget:   budget,
+		extended: transports[:extendedCount],
+		direct:   transports[extendedCount : extendedCount+directCount],
+		waiting:  transports[extendedCount+directCount:],
+	}
+	for _, transport := range self.extended {
+		if !transport.ask() {
+			t.Fatalf("%s got no place: %+v", transport.name, budget.Stats())
+		}
+		transport.connect(t)
+	}
+	for _, transport := range self.direct {
+		transport.claim.dropCarrierRoom()
+		if !transport.ask() {
+			t.Fatalf("%s got no h1: %+v", transport.name, budget.Stats())
+		}
+		transport.claim.setConnected(false)
+	}
+	self.ask()
+	return self
+}
+
+// Every transport that waits asks. The ones that are admitted connect without an
+// extender.
+func (self *moveTestBudget) ask() {
+	waiting := []*leaseTestTransport{}
+	for _, transport := range self.waiting {
+		if transport.ask() {
+			transport.claim.setConnected(false)
+			self.direct = append(self.direct, transport)
+		} else {
+			waiting = append(waiting, transport)
+		}
+	}
+	self.waiting = waiting
+}
+
+// The transports that an extender carries and that leave it now.
+func (self *moveTestBudget) startMoves() (moving []*leaseTestTransport) {
+	for _, transport := range self.extended {
+		if transport.claim.startMove() {
+			moving = append(moving, transport)
+		}
+	}
+	return
+}
+
+// Memory that others gave back, or took.
+func (self *moveTestBudget) addMemory(byteCount ByteCount) {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.budget.totalByteCount += byteCount
+}
+
+// The transport has its h3 lease from before the h1 claims waited.
+func (self *leaseTestTransport) takeLease() {
+	self.lease.budget.root.mutex.Lock()
+	defer self.lease.budget.root.mutex.Unlock()
+	for lease := self.lease; lease != nil; lease = lease.parent {
+		lease.acquireLocked(false)
+	}
+}
+
+// The carrier of a transport that moves ends, and it is not connected.
+func (self *leaseTestTransport) leaveExtender() {
+	self.carrier.Release()
+	self.claim.setDisconnected()
+}
+
+// Four transports are connected through their extenders, two without, and six
+// wait. Once a direct connection has proven tcp, those that wait ask for h1
+// alone, and the transports with an extender leave it, one after another, until
+// all 12 are connected. The six used to wait for as long as the extenders'
+// connections lived.
+func TestTransportsLeaveTheirExtendersForThoseThatWait(t *testing.T) {
+	self := newMoveTestBudget(t, 4, 2, 6)
+	if moving := self.startMoves(); 0 < len(moving) || len(self.waiting) != 6 {
+		t.Fatalf("%d transports left their extenders before tcp was proven, and %d wait", len(moving), len(self.waiting))
+	}
+	self.direct[0].claim.proveDirect()
+	for range 4 {
+		self.ask()
+		if len(self.waiting) == 0 {
+			break
+		}
+		moving := self.startMoves()
+		if len(moving) != 1 {
+			t.Fatalf("%d transports left their extenders at once, want 1, for %d that wait: %+v", len(moving), len(self.waiting), self.budget.Stats())
+		}
+		moving[0].leaveExtender()
+		waitingCount := len(self.waiting)
+		if self.ask(); len(self.waiting) != waitingCount {
+			t.Fatal("the room of a transport that moves was given away before it was connected")
+		}
+		if moved, direct := moving[0].claim.startDirectDial(); !moved || !direct {
+			t.Fatal("the dial of a move does not leave the extenders out")
+		}
+		moving[0].claim.setConnected(false)
+		if self.ask(); 0 < len(self.startMoves()) {
+			t.Fatal("a transport left its extender before the direct connection of the one before it had proven tcp")
+		}
+		moving[0].claim.proveDirect()
+	}
+	self.ask()
+	if 0 < len(self.waiting) {
+		t.Fatalf("%d of 12 transports wait still: %+v", len(self.waiting), self.budget.Stats())
+	}
+	if stats := self.budget.Stats(); stats.TotalByteCount < stats.UsedByteCount+stats.CarrierRoomByteCount {
+		t.Fatalf("overdrawn: %+v", stats)
+	}
+}
+
+// A transport that an extender carries stays with it unless its memory connects
+// another: while tcp is not proven, when nobody waits, when the one that waits
+// has h3, when it has the memory already or would not have it after the move,
+// when an extender is all the transport may use, and when the connection that
+// proved tcp is over, which also leaves it the only connected one.
+func TestATransportStaysWithItsExtenderUnlessItsMemoryConnectsAnother(t *testing.T) {
+	for _, stays := range []struct {
+		why    string
+		change func(self *moveTestBudget)
+		// the same with the reason gone
+		undo func(self *moveTestBudget)
+	}{
+		{
+			why:    "tcp is not proven",
+			change: func(self *moveTestBudget) { self.direct[0].claim.endDirectProof() },
+		},
+		{
+			why: "the connection that proved tcp is over",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.direct[0].claim.endDirectProof()
+				self.direct[0].claim.setDisconnected()
+			},
+		},
+		{
+			why: "nobody waits",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.waiting[0].claim.stopWaiting()
+			},
+			undo: func(self *moveTestBudget) { self.waiting[0].ask() },
+		},
+		{
+			why: "h3 carries the one that waits",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.budget.root.mutex.Lock()
+				defer self.budget.root.mutex.Unlock()
+				lease := self.waiting[0].lease
+				lease.acquired, lease.connectedModeCount = true, 1
+			},
+			undo: func(self *moveTestBudget) {
+				self.budget.root.mutex.Lock()
+				defer self.budget.root.mutex.Unlock()
+				lease := self.waiting[0].lease
+				lease.acquired, lease.connectedModeCount = false, 0
+			},
+		},
+		{
+			why: "the one that waits has the memory",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.budget.root.mutex.Lock()
+				defer self.budget.root.mutex.Unlock()
+				self.budget.totalByteCount += 1
+			},
+			undo: func(self *moveTestBudget) {
+				self.budget.root.mutex.Lock()
+				defer self.budget.root.mutex.Unlock()
+				self.budget.totalByteCount -= 1
+			},
+		},
+		{
+			why: "it is a carrier slot that the one that waits lacks",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.budget.root.mutex.Lock()
+				defer self.budget.root.mutex.Unlock()
+				self.budget.maxTransportCount = self.budget.usedTransportCount
+			},
+			undo: func(self *moveTestBudget) {
+				self.budget.root.mutex.Lock()
+				defer self.budget.root.mutex.Unlock()
+				self.budget.maxTransportCount = 0
+			},
+		},
+		{
+			why: "an extender is all it may use",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.extended[0].claim.noteDial(false)
+			},
+			undo: func(self *moveTestBudget) { self.extended[0].claim.noteDial(true) },
+		},
+		{
+			why: "a move failed on this network",
+			change: func(self *moveTestBudget) {
+				self.direct[0].claim.proveDirect()
+				self.extended[0].claim.stopMoves()
+			},
+		},
+	} {
+		self := newMoveTestBudget(t, 1, 1, 1)
+		stays.change(self)
+		if moving := self.startMoves(); 0 < len(moving) {
+			t.Errorf("%s, and the transport left its extender", stays.why)
+		}
+		if stays.undo == nil {
+			continue
+		}
+		stays.undo(self)
+		if moving := self.startMoves(); len(moving) != 1 {
+			t.Errorf("no longer so: %s. The transport stayed with its extender: %+v", stays.why, self.budget.Stats())
+		}
+	}
+}
+
+// h3 carries one transport that waits for h1, and another has no connection. The
+// room for a change from h3 to h1 stays free for the first, so the memory of an
+// extender's carrier admits only that one. The transport with the extender leaves
+// it all the same: the other comes next, with the memory of the first one's h3.
+// It used to stay, and the other had no connection.
+func TestATransportLeavesItsExtenderForTheRoomToChangeOver(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 2)
+	carried, waiting := self.waiting[0], self.waiting[1]
+	// with the lease, the memory of a carrier is one h1 claim's and not two
+	self.addMemory(leaseTestH3ByteCount - 400)
+	carried.takeLease()
+	carried.setH3Connected(true)
+	self.direct[0].claim.proveDirect()
+	if self.ask(); len(self.waiting) != 2 {
+		t.Fatalf("there is memory: %+v", self.budget.Stats())
+	}
+	moving := self.startMoves()
+	if len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	moving[0].leaveExtender()
+	moving[0].claim.setConnected(false)
+	if waiting.ask() || !carried.ask() {
+		t.Fatalf("the transport that h3 carries does not change over first: %+v", self.budget.Stats())
+	}
+	carried.connectH1(false)
+	if !waiting.ask() {
+		t.Fatalf("the transport without a connection got no h1: %+v", self.budget.Stats())
+	}
+}
+
+// tcp was proven, a transport left its extender, and two others wait for h1
+// alone. Then a direct connection is lost soon. The memory of the extender stays
+// free from then on for the one that had left it, while its own direct connection
+// lives still, when that is lost, and until it asks. The two others wait for
+// their extenders' carriers again, except for one that had waited for its carrier
+// for its time and dials without it anyway.
+func TestAfterAMoveThatDidNotHoldTheExtendersMemoryIsKept(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 2)
+	moved, first, second := self.extended[0], self.waiting[0], self.waiting[1]
+	second.claim.dropCarrierRoom()
+	self.direct[0].claim.proveDirect()
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	moved.leaveExtender()
+	moved.claim.setConnected(false)
+	checkKept := func(what string) {
+		t.Helper()
+		if first.ask() || second.ask() || self.direct[0].askLease() {
+			t.Fatalf("%s, and another claim got the memory of its extender: %+v", what, self.budget.Stats())
+		}
+	}
+	self.direct[0].claim.stopMoves()
+	checkKept("the transport that had moved is connected")
+	moved.claim.setDisconnected()
+	checkKept("the transport that had moved lost its connection")
+	if !moved.claim.giveBackForCarrier(moved.claim.lastCarrierByteCount(), false) {
+		t.Fatal("the transport that had moved did not give its h1 claim back")
+	}
+	checkKept("the transport that had moved has not asked")
+	if !moved.ask() {
+		t.Fatalf("the transport that had moved has no memory for its extender: %+v", self.budget.Stats())
+	}
+	moved.connect(t)
+	if first.ask() || second.ask() {
+		t.Fatalf("there is memory: %+v", self.budget.Stats())
+	}
+	self.addMemory(carrierRoomTestH1ByteCount)
+	if first.ask() {
+		t.Fatal("a transport waits for h1 alone after the moves were stopped")
+	}
+	first.claim.stopWaiting()
+	if !second.ask() {
+		t.Fatalf("a transport that dials without its extender waits for the carrier: %+v", self.budget.Stats())
+	}
+}
+
+// Extenders carry two transports, and what is left is less than an h1 claim, so
+// no transport dials without one. A transport that waits for h1 alone probes tcp
+// then, one at a time and after a pause, and no other does: not one that waits for
+// its extender's carrier still, not while a transport dials h1, and not when no
+// transport can leave its extender, as the only connected one never does. A probe
+// that has proven tcp makes one transport leave its extender, and proves nothing
+// once it is over.
+func TestATransportThatWaitsProbesTcpWhenNoneHasTheMemoryToDial(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 0, 2)
+	extended, waiting := self.extended[0], self.waiting[0]
+	startProbe := func(transport *leaseTestTransport) *platformTransportBudgetProbe {
+		probe, _ := transport.claim.startProbe(0, 0)
+		return probe
+	}
+	if startProbe(waiting) != nil {
+		t.Fatal("a transport that waits for its extender's carrier probes tcp")
+	}
+	for _, transport := range self.waiting {
+		transport.claim.dropCarrierRoom()
+	}
+	if self.ask(); len(self.waiting) != 2 {
+		t.Fatalf("there is memory: %+v", self.budget.Stats())
+	}
+
+	extended.claim.setDisconnected()
+	if startProbe(waiting) != nil {
+		t.Fatal("a transport probes tcp while another dials h1")
+	}
+	extended.claim.noteDial(false)
+	if startProbe(waiting) != nil {
+		t.Fatal("a transport probes tcp for the only connected one to leave its extender")
+	}
+	extended.claim.noteDial(true)
+	extended.claim.setConnected(true)
+
+	probe := startProbe(waiting)
+	if probe == nil {
+		t.Fatalf("no transport probes tcp: %+v", self.budget.Stats())
+	}
+	if startProbe(self.waiting[1]) != nil {
+		t.Fatal("two transports probe tcp")
+	}
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Fatal("a transport left its extender before the probe had proven tcp")
+	}
+	self.budget.proveByProbe(probe)
+	moving := self.startMoves()
+	if len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	moving[0].claim.endMove()
+	self.budget.endProbe(probe)
+	self.budget.proveByProbe(probe)
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Fatal("a transport left its extender after the probe was over")
+	}
+
+	// what becomes of a probe does not start the pauses over
+	for i, wantDelay := range []time.Duration{time.Hour, 2 * time.Hour, 3 * time.Hour, 3 * time.Hour} {
+		probe, delay := waiting.claim.startProbe(time.Hour, 3*time.Hour)
+		if probe == nil {
+			t.Fatalf("no probe %d for %s: %+v", i, delay, self.budget.Stats())
+		}
+		self.budget.proveByProbe(probe)
+		self.budget.endProbe(probe)
+		if probe, delay := waiting.claim.startProbe(time.Hour, 3*time.Hour); probe != nil || delay <= wantDelay-time.Minute || wantDelay < delay {
+			t.Fatalf("the probe after probe %d is due in %s, want %s", i, delay, wantDelay)
+		}
+		self.budget.root.mutex.Lock()
+		self.budget.probeTime = time.Now()
+		self.budget.root.mutex.Unlock()
+	}
+	waiting.claim.resumeMoves()
+	probe = startProbe(waiting)
+	if probe == nil {
+		t.Fatal("no probe at once on the next network")
+	}
+
+	// a connection that is lost before it proved anything shows nothing
+	self.budget.loseProbe(probe)
+	self.budget.endProbe(probe)
+	if probe = startProbe(waiting); probe == nil {
+		t.Fatal("no probe after one that had proven nothing")
+	}
+	self.budget.proveByProbe(probe)
+	self.budget.loseProbe(probe)
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Fatal("a transport left its extender after the connection that had proven tcp was lost")
+	}
+	self.budget.endProbe(probe)
+	if startProbe(waiting) != nil {
+		t.Fatal("a transport probes tcp after a connection that had proven it was lost on the network")
+	}
+}
+
+// A probe has proven tcp, and the memory of an extender's carrier would connect
+// another transport. The one with the extender is the only connected one, and
+// stays. Once h3 connects one of the two others, it leaves.
+func TestTheOnlyConnectedTransportNeverLeavesItsExtender(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 0, 2)
+	probe := &platformTransportBudgetProbe{}
+	self.budget.root.mutex.Lock()
+	self.budget.probe = probe
+	self.budget.root.mutex.Unlock()
+	self.budget.proveByProbe(probe)
+	if self.ask(); len(self.waiting) != 2 {
+		t.Fatalf("there is memory: %+v", self.budget.Stats())
+	}
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Fatal("the only connected transport left its extender")
+	}
+	self.addMemory(leaseTestH3ByteCount)
+	carried := self.waiting[0]
+	carried.takeLease()
+	carried.setH3Connected(true)
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders beside one that h3 connects, want 1: %+v", len(moving), self.budget.Stats())
+	}
+}
+
+// Moves that failed go on once the network changed and tcp is proven on the new
+// one, and not before it is.
+func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 1, 2)
+	self.direct[0].claim.proveDirect()
+	moving := self.startMoves()
+	if len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders, want 1", len(moving))
+	}
+	moving[0].leaveExtender()
+	moving[0].claim.stopMoves()
+	moving[0].connect(t)
+	self.direct[0].claim.proveDirect()
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Fatal("a transport left its extender after a move had failed")
+	}
+
+	for _, transport := range append(append([]*leaseTestTransport{}, self.extended...), self.direct...) {
+		transport.claim.resumeMoves()
+	}
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Fatal("a transport left its extender for what tcp was on the network before")
+	}
+	self.direct[0].claim.setConnected(false)
+	self.direct[0].claim.proveDirect()
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders on the new network, want 1: %+v", len(moving), self.budget.Stats())
+	}
+}
+
+// A transport waits for h1 alone behind the lease of another, as its last dial
+// failed. That other one is connected over h1 and does not use the lease, so the
+// memory of an extender's carrier does connect the first one, and the transport
+// with the extender leaves it.
+func TestATransportLeavesItsExtenderThoughALeaseOfAConnectedOneWaits(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 1)
+	waiting := self.waiting[0]
+	self.addMemory(leaseTestPlace)
+	if !waiting.ask() {
+		t.Fatalf("no h1: %+v", self.budget.Stats())
+	}
+	waiting.failDial(t)
+	self.addMemory(-leaseTestPlace)
+	waiting.claim.dropCarrierRoom()
+	self.direct[0].claim.proveDirect()
+	waiting.claim.noteDial(true)
+	waiting.failTurn()
+	if waiting.ask() || self.direct[0].askLease() {
+		t.Fatalf("there is memory: %+v", self.budget.Stats())
+	}
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+}
+
+// A proof makes a transport that waits for its extender's carrier dial without it,
+// once. When that dial fails while the proof stands, the transport waits for the
+// carrier again, and the next proof is worth another dial.
+func TestAProofIsWorthOneDialOfATransportThatWaits(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 1)
+	waiting := self.waiting[0]
+	waitsForCarrier := func() bool {
+		self.budget.root.mutex.Lock()
+		defer self.budget.root.mutex.Unlock()
+		return waiting.claim.carrierByteCount == carrierRoomTestCarrierByteCount
+	}
+	if !waitsForCarrier() {
+		t.Fatal("the transport does not wait for its extender's carrier")
+	}
+	for range 2 {
+		self.direct[0].claim.proveDirect()
+		if waitsForCarrier() {
+			t.Fatal("tcp is proven, and the transport waits for its extender's carrier")
+		}
+		self.addMemory(carrierRoomTestH1ByteCount)
+		if !waiting.ask() {
+			t.Fatalf("no h1: %+v", self.budget.Stats())
+		}
+		waiting.claim.noteDial(true)
+		if _, direct := waiting.claim.startDirectDial(); !direct {
+			t.Fatal("the dial by a proof does not leave the extenders out")
+		}
+		waiting.failDial(t)
+		self.addMemory(-carrierRoomTestH1ByteCount)
+		if waiting.ask() || !waitsForCarrier() {
+			t.Fatal("the transport does not wait for its extender's carrier after the dial")
+		}
+		if _, direct := waiting.claim.startDirectDial(); direct {
+			t.Fatal("a proof is worth a second dial")
+		}
+	}
+}
+
+// The last dial of the claim that waits failed.
+func (self *leaseTestTransport) failTurn() {
+	self.claim.budget.root.mutex.Lock()
+	defer self.claim.budget.root.mutex.Unlock()
+	self.claim.turnOver = true
+}
+
+// tcp works, and the lease of another transport holds the memory of an h1 claim
+// that waits. Once tcp is proven the claim gets it when the lease connects
+// nobody: h3 has not connected, and the claim used to wait for the end of the
+// lease's turn, or the lease's transport is connected directly, and h3 used to
+// drain beside it for up to a minute. When h3 carries the transport that waits
+// too, the direct connection has to prove tcp itself first. A lease that h3
+// connected, or connects again, stays.
+func TestAProofGoesBeforeALeaseThatConnectsNobody(t *testing.T) {
+	carry := func(waiting *leaseTestTransport) {
+		waiting.claim.budget.root.mutex.Lock()
+		defer waiting.claim.budget.root.mutex.Unlock()
+		waiting.lease.acquired, waiting.lease.connectedModeCount = true, 1
+	}
+	for _, leaseCase := range []struct {
+		state   string
+		change  func(leased *leaseTestTransport)
+		overH1  bool
+		carried bool
+		revoked bool
+	}{
+		{state: "h3 has not connected", change: func(leased *leaseTestTransport) {}, revoked: true},
+		{state: "h3 is connected", change: func(leased *leaseTestTransport) { leased.setH3Connected(true) }},
+		{state: "h3 connects again", change: func(leased *leaseTestTransport) {
+			leased.setH3Connected(true)
+			leased.setH3Connected(false)
+		}},
+		{state: "h3 is connected, and h1 through an extender", overH1: true, change: func(leased *leaseTestTransport) {
+			leased.setH3Connected(true)
+			leased.claim.setConnected(true)
+		}},
+		{state: "h3 is connected, and h1 since a moment", overH1: true, change: func(leased *leaseTestTransport) {
+			leased.setH3Connected(true)
+			leased.claim.setConnected(false)
+		}, revoked: true},
+		{state: "h3 is connected, and h1 since a moment, and h3 carries the one that waits", overH1: true, carried: true, change: func(leased *leaseTestTransport) {
+			leased.setH3Connected(true)
+			leased.claim.setConnected(false)
+		}},
+		{state: "h3 is connected, and h1 proves tcp", overH1: true, carried: true, change: func(leased *leaseTestTransport) {
+			leased.setH3Connected(true)
+			leased.claim.setConnected(false)
+			leased.claim.proveDirect()
+		}, revoked: true},
+	} {
+		h1Count := ByteCount(2)
+		if leaseCase.overH1 {
+			h1Count += 1
+		}
+		budget := NewPlatformTransportBudget(h1Count*carrierRoomTestH1ByteCount+leaseTestH3ByteCount-1, 0)
+		transports := newLeaseTestTransports(t, budget, 3)
+		for _, transport := range transports {
+			transport.claim.noteDial(true)
+			transport.refuseWithoutMemory(t)
+		}
+		proving, waiting, leased := transports[0], transports[1], transports[2]
+		holding := []*leaseTestTransport{proving}
+		if leaseCase.overH1 {
+			holding = append(holding, leased)
+		}
+		for _, transport := range holding {
+			transport.claim.dropCarrierRoom()
+			if !transport.ask() {
+				t.Fatalf("%s: no h1: %+v", leaseCase.state, budget.Stats())
+			}
+		}
+		proving.claim.setConnected(false)
+		if !leased.askLease() {
+			t.Fatalf("%s: no h3 lease: %+v", leaseCase.state, budget.Stats())
+		}
+		leaseCase.change(leased)
+		if leaseCase.carried {
+			carry(waiting)
+		}
+		proving.claim.proveDirect()
+		if waiting.ask() {
+			t.Fatalf("%s: h1 has room beside the lease: %+v", leaseCase.state, budget.Stats())
+		}
+		want := map[bool]uint64{true: 1}[leaseCase.revoked]
+		if revokedCount := budget.Stats().PreemptedH3Count; uint64(revokedCount) != want {
+			t.Errorf("%s: %d leases were revoked for h1, want %d", leaseCase.state, revokedCount, want)
+		}
+	}
+}
