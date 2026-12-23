@@ -509,7 +509,17 @@ func newExtenderFixtureWithSetup(
 		fixture.serveDone <- fixture.server.ListenAndServe()
 	}()
 	t.Cleanup(func() {
-		fixture.server.CloseAndWait()
+		// a close that does not return fails its test, not the whole binary
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			fixture.server.CloseAndWait()
+		}()
+		select {
+		case <-closed:
+		case <-time.After(30 * time.Second):
+			t.Error("extender server did not close")
+		}
 		cancel()
 		select {
 		case err := <-fixture.serveDone:

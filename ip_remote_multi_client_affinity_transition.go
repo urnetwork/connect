@@ -174,6 +174,7 @@ func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiC
 	if update.pinAppId != "" {
 		paths = append(pathArray[:0], IpPath{ServerName: appAffinityName(update.pinAppId)})
 	}
+	self.countFlowGroupsWithLock(update, len(paths))
 	hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
 	for _, path := range paths {
 		switch update.ipPath.Version {

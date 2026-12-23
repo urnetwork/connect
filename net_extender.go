@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	mathrand "math/rand/v2"
@@ -1365,7 +1366,9 @@ func (self *streamConn) Close() error {
 }
 
 // finish ends the stream and waits for the extender to end its half. It returns
-// false when ctx ends or the connection fails first.
+// false when ctx ends or the connection fails first. The extender ends its half
+// with a reset where it cut a write: it closed the stream then, and reads no more
+// of what came before, so a close on the wire drops nothing.
 func (self *streamConn) finish(ctx context.Context) bool {
 	func() {
 		self.writeLock.Lock()
@@ -1382,7 +1385,9 @@ func (self *streamConn) finish(ctx context.Context) bool {
 	defer stop()
 	discard := make([]byte, 4096)
 	for {
-		if _, err := self.stream.Read(discard); err == io.EOF {
+		_, err := self.stream.Read(discard)
+		var http3Err *http3.Error
+		if err == io.EOF || errors.As(err, &http3Err) && http3Err.Remote && http3Err.ErrorCode == http3.ErrCodeRequestCanceled {
 			return true
 		} else if err != nil {
 			break

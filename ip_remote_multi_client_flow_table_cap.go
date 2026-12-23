@@ -9,11 +9,11 @@ import (
 // generation until it is retired, and MultiClientSettings.MaxFlowCount, lowered
 // to the device's tunnel nat's cap when one is set, a plain count, bounds how
 // many (ip_remote_multi_client_flow_memory.go counts each generation's
-// measured state, 3.5 KiB, in the owner's flows ledger, and never refuses
-// one: owner 2026-12-19, count all, limit the big). Before,
+// measured state, FlowGenerationByteCount, in the owner's flows ledger, and
+// never refuses one: owner 2026-12-19, count all, limit the big). Before,
 // only the shared reaper's idle timeouts (five minutes for UDP, ten for TCP)
 // bounded the table, so it followed the rate of new flows: every flow the
-// tunnel nat evicted or ended kept its generation, about 6 KB with its indexes,
+// tunnel nat evicted or ended kept its generation, then about 6 KB with its indexes,
 // and at 30 new flows a second a P2P or scanning app held about 9,000 of them,
 // over the iOS extension's memory limit on its own.
 //

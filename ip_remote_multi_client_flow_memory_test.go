@@ -379,6 +379,61 @@ func TestMultiClientFlowMemoryCountsARenewalUntilItsTransitionEnds(t *testing.T)
 	})
 }
 
+// A generation counts one FlowAffinityGroupByteCount for each affinity group
+// it joins past its first, a new flow's and a renewal's alike, and gives it
+// back with the generation. Root cause: the groups a flow joins, one a base
+// domain its address has, were counted as one.
+func TestMultiClientFlowMemoryCountsEachAffinityGroupPastTheFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, budget := flowMemoryTestParent(t.Context(), 4096, 1024*1024)
+		parent.settings.DestinationAffinity = true
+		charge := parent.settings.FlowGenerationByteCount
+		groupCharge := parent.settings.FlowAffinityGroupByteCount
+		for i, names := range [][]string{
+			{},
+			{"www.one.com", "api.one.com"},
+			{"www.one.com", "www.two.com", "cdn.two.com", "www.three.com"},
+		} {
+			groupCount := []ByteCount{1, 1, 3}[i]
+			want := charge + (groupCount-1)*groupCharge
+			parent.config.Store(&multiClientConfig{serverNameLookup: stubServerNameLookup{names: names}})
+			for _, version := range []int{4, 6} {
+				path := flowReaperTestPath(version, IpProtocolTcp, 46300+i)
+				flow, _, _ := parent.sendUpdate(path, flowPin{})
+				if flow == nil {
+					t.Fatalf("ip%d, names %q: the flow was refused", version, names)
+				}
+				if counted := budget.CountedByteCount(); counted != want {
+					t.Errorf("ip%d, names %q: the flow counts %d bytes, want %d for its %d groups", version, names, counted, want, groupCount)
+				}
+				transition := parent.reserveAffinityTransition(flow, path, flowPin{}, time.Now().Add(time.Minute))
+				if transition == nil {
+					t.Fatalf("ip%d, names %q: no renewal was reserved", version, names)
+				}
+				transition.admit()
+				if counted := budget.CountedByteCount(); counted != 2*want {
+					t.Errorf("ip%d, names %q: the flow and its admitted renewal count %d bytes, want %d", version, names, counted, 2*want)
+				}
+				transition.finish()
+				if counted := budget.CountedByteCount(); counted != want {
+					t.Errorf("ip%d, names %q: the renewal alone counts %d bytes, want %d", version, names, counted, want)
+				}
+				transition.next.Close()
+				if counted := budget.CountedByteCount(); counted != 0 {
+					t.Errorf("ip%d, names %q: the closed flows left %d bytes counted", version, names, counted)
+				}
+			}
+		}
+		// a generation that gave its count back counts no group after it
+		flow, _, _ := parent.sendUpdate(flowReaperTestPath(4, IpProtocolTcp, 46310), flowPin{})
+		flow.Close()
+		parent.countFlowGroupsWithLock(flow, 4)
+		if counted := budget.CountedByteCount(); counted != 0 {
+			t.Errorf("a closed flow's groups count %d bytes", counted)
+		}
+	})
+}
+
 // A renewal whose source admits it after the multi client's close has begun
 // (the close cancels before it takes the parent lock) is never published, so
 // no flow table holds it, and its offer can finish before the close reads the
