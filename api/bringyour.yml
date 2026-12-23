@@ -4046,7 +4046,9 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: Only an untagged member device may request a plan.
+          description: |
+            `credential_refused`: only an untagged member device, or a member
+            signed in on ur.io, may request a plan.
           content:
             application/json:
               schema:
@@ -4169,10 +4171,6 @@ paths:
         threshold must respect the limits returned by the network read.
         Send only `on: false` to turn billing off immediately. Unpaid
         usage remains due. Duplicate keys and query parameters are refused.
-
-        A caller who may not change billing is refused 403 with a
-        `ComputeApiRefusal`. So is a network without a sign-in method, with
-        `guest_sign_in_required`: add one before turning billing on.
       operationId: computeSetPaygo
       security:
         - BearerAuth: []
@@ -4226,7 +4224,20 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          $ref: "#/components/responses/ClientJwtRefused"
+          description: |
+            A client JWT, or a member whose role may not change billing, is
+            refused in plain text. Any other refusal is JSON with its code:
+            `credential_refused` for a caller who is not signed in on ur.io,
+            `role_required`, or `guest_sign_in_required`, where the network has
+            no sign-in method. Add one before turning billing on.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeApiRefusal"
+            text/plain:
+              schema:
+                type: string
+              example: A client token cannot administer the network. Use the network's root token or an API key.
         "409":
           description: The unpaid invoice must be resolved before setup (`invoice_unpaid`).
           content:
@@ -41888,7 +41899,7 @@ components:
                 Whether it renews: `off`, `stopping` while its store is
                 asked, or `on` where only its holder can turn it off.
               type: string
-              enum: [on, stopping, off]
+              enum: ["on", stopping, "off"]
             end_ms:
               description: When its paid time ends, or it renews.
               type: integer
