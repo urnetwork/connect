@@ -24,6 +24,8 @@ type natScriptedTcpSource struct {
 	budget *TransferMemoryBudget
 	nat    *LocalUserNat
 	source TransferPath
+	// a flow's two ends of its upstream, the nat's first
+	newPipe func() (net.Conn, net.Conn)
 
 	stateLock sync.Mutex
 	// by the flow's source port
@@ -46,7 +48,7 @@ type natScriptedTcpFlow struct {
 
 func newNatScriptedTcpSource(t *testing.T, ctx context.Context, budget *TransferMemoryBudget) *natScriptedTcpSource {
 	t.Helper()
-	self := &natScriptedTcpSource{t: t, ctx: ctx, budget: budget, source: SourceId(NewId()), flows: map[int]*natScriptedTcpFlow{}}
+	self := &natScriptedTcpSource{t: t, ctx: ctx, budget: budget, source: SourceId(NewId()), newPipe: net.Pipe, flows: map[int]*natScriptedTcpFlow{}}
 	settings := DefaultLocalUserNatSettings()
 	settings.MemoryBudget = budget
 	settings.Log = NewNoopLogger()
@@ -133,7 +135,7 @@ func (self *natScriptedTcpSource) send(packet []byte) bool {
 // Opens a flow to destinationIp and waits for its handshake.
 func (self *natScriptedTcpSource) open(destinationIp net.IP, sourcePort int) *natScriptedTcpFlow {
 	self.t.Helper()
-	local, origin := net.Pipe()
+	local, origin := self.newPipe()
 	flow := &natScriptedTcpFlow{
 		path: &IpPath{Version: 4, Protocol: IpProtocolTcp, SourceIp: net.IPv4(10, 0, 0, 1).To4(), SourcePort: sourcePort,
 			DestinationIp: destinationIp.To4(), DestinationPort: 443},

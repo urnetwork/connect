@@ -2,6 +2,7 @@ package connect
 
 import (
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -96,4 +97,93 @@ func TestNatAnswersTcpKeepAlives(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A source's last segment can be a single byte. The acknowledgements it sent
+// before that segment then end one sequence number behind it, as a keepalive
+// does, and they can arrive after it: they travel apart from data. The nat
+// answered each of them, and three duplicates read to the source as loss: it
+// retransmitted at once and slowed down. The nat's one acknowledgement of the
+// segment is all that such a source gets. The connection's keepalives are
+// still answered once it is idle.
+func TestNatLeavesLateAcknowledgementsUnansweredAfterOneByte(t *testing.T) {
+	testNatLeavesLateAcknowledgementsUnanswered(t, tcpFlagAck|tcpFlagPsh, []byte("d"))
+}
+
+// The same for a source that closes its direction: a bare FIN takes one
+// sequence number too, and the connection stays open for what it downloads.
+func TestNatLeavesLateAcknowledgementsUnansweredAfterFin(t *testing.T) {
+	testNatLeavesLateAcknowledgementsUnanswered(t, tcpFlagAck|tcpFlagFin, nil)
+}
+
+// lastFlags and lastPayload make the source's last segment, of one sequence
+// number.
+func testNatLeavesLateAcknowledgementsUnanswered(t *testing.T, lastFlags byte, lastPayload []byte) {
+	synctest.Test(t, func(t *testing.T) {
+		source := newNatScriptedTcpSource(t, t.Context(), nil)
+		source.newPipe = newHalfClosePipe
+		defer source.nat.Close()
+		var stateLock sync.Mutex
+		var returned []uint32
+		source.nat.AddReceivePacketCallback(func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, packet []byte) {
+			path, err := ParseIpPath(packet)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			returned = append(returned, path.AckSequenceNumber)
+		})
+		// the acknowledgement of each packet returned since the last call
+		takeReturned := func() []uint32 {
+			synctest.Wait()
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			acks := returned
+			returned = nil
+			return acks
+		}
+
+		flow := source.open(net.IPv4(198, 51, 100, 1), 41001)
+		defer flow.origin.Close()
+		go func() {
+			buffer := make([]byte, 64)
+			for {
+				if _, err := flow.origin.Read(buffer); err != nil {
+					return
+				}
+			}
+		}()
+		send := func(flags byte, seq uint32, payload []byte) {
+			if !source.send(flow.packet(flags, seq, source.receiveNext(flow), payload)) {
+				t.Fatalf("the nat refused the segment at %d", seq)
+			}
+		}
+
+		takeReturned()
+		// the source's first sequence number is 101
+		const next = uint32(102)
+		send(lastFlags, next-1, lastPayload)
+		// the nat has the segment before any late acknowledgement
+		synctest.Wait()
+		for range 8 {
+			send(tcpFlagAck, next-1, nil)
+		}
+		time.Sleep(100 * time.Millisecond)
+		for range 8 {
+			send(tcpFlagAck, next-1, nil)
+		}
+		if acks := takeReturned(); !slices.Equal(acks, []uint32{next}) {
+			t.Errorf("the nat acknowledged %v, want %d once", acks, next)
+		}
+
+		for i := range 3 {
+			time.Sleep(time.Second)
+			send(tcpFlagAck, next-1, nil)
+			if acks := takeReturned(); !slices.Equal(acks, []uint32{next}) {
+				t.Errorf("keepalive %d was answered with %v, want %d once", i, acks, next)
+			}
+		}
+	})
 }
