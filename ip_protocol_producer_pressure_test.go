@@ -15,13 +15,15 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// One actual reliable original owns the entire resized DATA leaf. Its wire
-// stays test-owned and unacknowledged until only that child is canceled.
+// One actual reliable original and an owner that keeps the rest fill the
+// entire DATA leaf, its nominal total included: a lowered total alone would let
+// the next message of an idle sequence pass. The original's wire stays
+// test-owned and unacknowledged until only that child is canceled.
 type protocolProducerPressure struct {
 	client            *Client
 	budget            *TransferMemoryBudget
 	total             ByteCount
-	used              ByteCount
+	kept              ByteCount // of total, beside the original
 	sequence          *SendSequence
 	parked            Route
 	liveRoute         Route
@@ -63,11 +65,14 @@ func newProtocolProducerPressure(t *testing.T, client *Client, liveRoute Route) 
 		}
 	}
 	client.sendBuffer.mutex.Unlock()
-	pressure.used = pressure.budget.UsedByteCount()
-	if pressure.sequence == nil || pressure.used == 0 || pressure.sequence.resendQueue.Len() != 1 || len(pressure.parked) != 1 || pressure.completion.calls.Load() != 0 {
+	used := pressure.budget.UsedByteCount()
+	if pressure.sequence == nil || used == 0 || pressure.sequence.resendQueue.Len() != 1 || len(pressure.parked) != 1 || pressure.completion.calls.Load() != 0 {
 		t.Fatal("DATA pressure lacks an actual serialized unacknowledged owner")
 	}
-	pressure.budget.SetTotalByteCount(pressure.used)
+	if !pressure.budget.TryReserve(pressure.total - used) {
+		t.Fatalf("the DATA leaf of %d refused the owner that fills it beside %d", pressure.total, used)
+	}
+	pressure.kept = pressure.total - used
 	routes := client.RouteManager()
 	routes.mutex.Lock()
 	var liveTransport Transport
@@ -114,7 +119,7 @@ func newProtocolProducerPressure(t *testing.T, client *Client, liveRoute Route) 
 // A protocol transition cannot release or borrow the retained DATA original.
 func (self *protocolProducerPressure) require(t *testing.T) {
 	t.Helper()
-	if self.budget.UsedByteCount() != self.used || self.budget.TotalByteCount() != self.used || self.completion.calls.Load() != 0 || self.sequence.resendQueue.Len() != 1 {
+	if self.budget.UsedByteCount() != self.total || self.budget.TotalByteCount() != self.total || self.completion.calls.Load() != 0 || self.sequence.resendQueue.Len() != 1 {
 		t.Fatal("protocol producer changed the pressure owner's DATA custody")
 	}
 }
@@ -132,7 +137,7 @@ func (self *protocolProducerPressure) release(t *testing.T) {
 			MessagePoolReturn(<-self.parked)
 		}
 		self.client.settings.SendBufferSettings.SendPackLifecycleObserver = self.lifecycleObserver
-		self.budget.SetTotalByteCount(self.total)
+		self.budget.Release(self.kept)
 		if self.transport != nil && self.client.ctx.Err() == nil {
 			self.client.RouteManager().UpdateTransport(self.transport, []Route{self.liveRoute})
 			synctest.Wait()
