@@ -386,7 +386,7 @@ func testExtenderErrorStages(t *testing.T) []string {
 func TestExtenderReportErrorKeepsAddressesFromEveryStage(t *testing.T) {
 	stages := testExtenderErrorStages(t)
 	for _, stage := range append(slices.Clone(testExtenderWholeErrorStages),
-		"dns query", "dns answer", "header length", "h3 serve", "outer TLS handshake", "relay",
+		"dns limit", "dns query", "dns answer", "header length", "h3 serve", "outer TLS handshake", "relay",
 		"probe", "proxy limit", "proxy upstream", "datagram relay read client", "lag write",
 	) {
 		if !slices.Contains(stages, stage) {
@@ -519,7 +519,7 @@ func TestExtenderDnsLimitsReportNoAddress(t *testing.T) {
 			}
 			// the same source, another port: refused for its query in flight
 			forwarder.handleQuery(queryBytes, &net.UDPAddr{IP: client.IP, Port: client.Port + 1})
-			reports := recorder.stageReports("dns query")
+			reports := recorder.stageReports(ExtenderErrorStageDnsLimit)
 			if len(reports) != 1 {
 				t.Fatalf("heard %v, expected the query refused", reports)
 			}
@@ -543,7 +543,7 @@ func TestExtenderDnsLimitsReportNoAddress(t *testing.T) {
 			}
 			rateForwarder.release(source)
 			rateForwarder.handleQuery(queryBytes, client)
-			rateReports := rateRecorder.stageReports("dns query")
+			rateReports := rateRecorder.stageReports(ExtenderErrorStageDnsLimit)
 			if len(rateReports) != 1 {
 				t.Fatalf("heard %v, expected the query over its rate", rateReports)
 			}
