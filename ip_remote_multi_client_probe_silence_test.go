@@ -81,6 +81,38 @@ func TestProbeSilenceResolvedCountsAsLife(t *testing.T) {
 	}
 }
 
+// The order of a silent pass and return traffic is the one they came in when the
+// wall clock is set back between them. The pass was stamped in unix nanos: traffic
+// after it left the exit warned until the clock had caught up, and traffic before
+// it cleared a silence that came later.
+func TestProbeSilenceKeepsItsOrderAfterTheWallClockIsSetBack(t *testing.T) {
+	client := &multiClientChannel{settings: DefaultMultiClientSettings()}
+	receive := func(at time.Time) {
+		client.stateLock.Lock()
+		defer client.stateLock.Unlock()
+		client.lastReceiveAckTime = at
+	}
+
+	client.recordProbeSilence()
+	client.recordProbeSilence()
+	hostClock := newTestHostClock(t)
+	hostClock.setBack(time.Hour)
+	hostClock.awake(time.Minute)
+	receive(hostClock.Now())
+	if got := client.probeSilentStreak(); got != 0 {
+		t.Errorf("streak after traffic that came after the silence = %d, want 0", got)
+	}
+
+	// received before the clock was set back to what time.Now reads
+	hostClock = newTestHostClock(t)
+	hostClock.setBack(-time.Hour)
+	receive(hostClock.Now())
+	client.recordProbeSilence()
+	if got := client.probeSilentStreak(); got != 1 {
+		t.Errorf("streak with traffic from before the silence = %d, want 1", got)
+	}
+}
+
 // Return traffic newer than the latest silent pass acquits the streak without
 // waiting for the prober to come back around; return traffic older than the
 // silence does not, because the silence is the newer evidence.

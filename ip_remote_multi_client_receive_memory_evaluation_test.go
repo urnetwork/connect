@@ -388,10 +388,46 @@ func TestEvaluationSessionErrorIsJudgedAsTheDeadline(t *testing.T) {
 			Destination:                    RequireMultiHopId(NewId()),
 			providerEvaluation:             &providerEvaluationAttempt{owner: &window.providerEvaluation},
 		}
-		args.providerEvaluation.receiveRefusedNanos.Store(now.Add(-c.refused).UnixNano())
+		args.providerEvaluation.receiveRefusedTime.Store(int64(monotonicTimeOf(now.Add(-c.refused))))
 		channel := &multiClientChannel{client: &Client{routeManager: routeManager}, args: args}
 		if got := window.recordEvaluationPingFailure(window.evalEpochContext(), args, channel, startedAt, c.err); got != c.want {
 			t.Errorf("%s: the provider's failure %t, want %t", c.name, got, c.want)
+		}
+	}
+}
+
+// An answer the device had no memory to open keeps its age when the wall clock
+// is set during the evaluation. Its stamp was unix nanos: with the clock set back,
+// an answer dropped at the start excused a provider that was silent ever since, and
+// with the clock set forward, one dropped just before the end counted against it.
+func TestReceiveRefusalKeepsItsAgeWhenTheWallClockIsSet(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// how long the evaluation ran before the answer was dropped, and after
+		before, after time.Duration
+		// how far the wall clock is set after the drop
+		step time.Duration
+		want string
+	}{
+		{name: "dropped at the start", before: time.Second, after: 29 * time.Second},
+		{name: "dropped at the start, set back", before: time.Second, after: 29 * time.Second, step: -time.Hour},
+		{name: "dropped near the end", before: 25 * time.Second, after: 5 * time.Second, want: "device had no memory to receive"},
+		{name: "dropped near the end, set forward", before: 25 * time.Second, after: 5 * time.Second, step: time.Hour, want: "device had no memory to receive"},
+	} {
+		window := outcomeTestWindow(t.Context(), newRecordingLogger())
+		window.generator = &lateCarrierTestWitness{mayHaveConnected: true}
+		hostClock := newTestHostClock(t)
+		startedAt := hostClock.Now().Add(-c.before)
+		routeManager := NewRouteManager(t.Context(), "receive-memory-clock-test")
+		routeManager.carrierUpSinceTime.Store(startedAt)
+		provider := NewId()
+		attempt := &providerEvaluationAttempt{owner: &window.providerEvaluation, destinationId: provider}
+		attempt.noteReceiveRefused(provider)
+		hostClock.setBack(-c.step)
+		hostClock.awake(c.after)
+		channel := &multiClientChannel{client: &Client{routeManager: routeManager}, args: &multiClientChannelArgs{providerEvaluation: attempt}}
+		if got := window.candidateDeadlineLocalReason(channel, startedAt, hostClock.Now()); got != c.want {
+			t.Errorf("%s: the reason is %q, want %q", c.name, got, c.want)
 		}
 	}
 }

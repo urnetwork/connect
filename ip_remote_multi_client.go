@@ -20604,8 +20604,8 @@ type multiClientChannel struct {
 	connectSynOpaqueSilentTime       time.Time
 	connectSynOpaqueDestinations     [verdictRemovalDestinationBucketCount]connectSynDestination
 	connectSynOpaqueDestinationCount int
-	// When the provider last signaled a dial failure on this exit (unix
-	// nanos), for the removal counters' signaled or silent.
+	// When the provider last signaled a dial failure on this exit, a
+	// monotonicTime, for the removal counters' signaled or silent.
 	dialFailureSignalTime atomic.Int64
 
 	// The health loop's wake while it is parked on an idle channel
@@ -20715,7 +20715,7 @@ type multiClientChannel struct {
 	// silentProbeStreak counts consecutive probe passes this channel answered
 	// with TOTAL silence: zero stage-B answers and zero dns resolutions, so
 	// zero evidence of life across the whole pass. silentProbeTime is when the
-	// latest such pass completed (unix nanos); any receive newer than it is
+	// latest such pass completed, a monotonicTime; any receive newer than it is
 	// proof of life and acquits the streak (see probeSilentStreak). Atomics
 	// because the writers are probe passes and the reader is the resize pass,
 	// and neither should contend on stateLock for a counter.
@@ -21849,7 +21849,7 @@ func (self *multiClientChannel) probeReceiveAge() int64 {
 // all came back. Called only by probeExit, which never runs two passes at
 // once against the same channel.
 func (self *multiClientChannel) recordProbeSilence() {
-	self.silentProbeTime.Store(time.Now().UnixNano())
+	self.silentProbeTime.Store(int64(monotonicTimeOf(time.Now())))
 	self.silentProbeStreak.Add(1)
 }
 
@@ -21876,7 +21876,7 @@ func (self *multiClientChannel) probeSilentStreak() int {
 	self.stateLock.Lock()
 	lastReceive := self.lastReceiveTimeWithLock()
 	self.stateLock.Unlock()
-	if !lastReceive.IsZero() && self.silentProbeTime.Load() < lastReceive.UnixNano() {
+	if !lastReceive.IsZero() && monotonicTime(self.silentProbeTime.Load()).time().Before(lastReceive) {
 		if self.silentProbeStreak.CompareAndSwap(streak, 0) {
 			return 0
 		}
@@ -24040,14 +24040,14 @@ func unhealthySilentDestinationCount(stats *clientWindowStats) int {
 
 // Whether the provider signaled a dial failure on this exit at since or later.
 func (self *multiClientChannel) dialFailureSignaledSince(since time.Time) bool {
-	signalTime := self.dialFailureSignalTime.Load()
-	return signalTime != 0 && !time.Unix(0, signalTime).Before(since)
+	signalTime := monotonicTime(self.dialFailureSignalTime.Load())
+	return !signalTime.IsZero() && !signalTime.time().Before(since)
 }
 
 // Notes a provider's dial-failure signal on this exit, for the removal
 // counters. Never per packet: only for a signal.
 func (self *multiClientChannel) noteDialFailureSignal() {
-	self.dialFailureSignalTime.Store(time.Now().UnixNano())
+	self.dialFailureSignalTime.Store(int64(monotonicTimeOf(time.Now())))
 }
 
 func (self *multiClientChannel) detectBlackhole() {
