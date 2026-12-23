@@ -32,9 +32,9 @@ import (
 // Whether this channel's carrier has gone silent at now, and its last sign of
 // life (RouteManager.carrierSilent). Never silent for a channel without a
 // client.
-func (self *multiClientChannel) carrierSilent(now time.Time) (bool, time.Time) {
+func (self *multiClientChannel) carrierSilent(now time.Time) (bool, hostTime) {
 	if self.client == nil {
-		return false, time.Time{}
+		return false, hostTime{}
 	}
 	return self.client.RouteManager().carrierSilent(now)
 }
@@ -44,7 +44,7 @@ func (self *multiClientChannel) carrierSilent(now time.Time) (bool, time.Time) {
 type carrierSilenceWatch struct {
 	// the last sign of life of the silence being watched; zero while the
 	// carrier is not silent
-	silentSince time.Time
+	silentSince hostTime
 	// the loop pass that first found this silence
 	observedAt time.Time
 	// whether the generator was asked to re-dial this silence
@@ -70,15 +70,15 @@ func (self *multiClientChannel) watchCarrierSilence(now time.Time, freshSince ti
 		if !watch.silentSince.IsZero() {
 			watch.endedAt = now
 		}
-		watch.silentSince = time.Time{}
+		watch.silentSince = hostTime{}
 		watch.redialed = false
 		return false
 	}
-	if !silentSince.Equal(watch.silentSince) {
+	if silentSince != watch.silentSince {
 		if !watch.silentSince.IsZero() {
 			// the last silence ended between two passes, and this one
 			// started at its last read
-			watch.endedAt = silentSince
+			watch.endedAt = silentSince.time()
 		}
 		watch.silentSince = silentSince
 		watch.observedAt = now
@@ -88,12 +88,13 @@ func (self *multiClientChannel) watchCarrierSilence(now time.Time, freshSince ti
 	if watch.redialed || timeout <= 0 || self.carrierRedial == nil {
 		return true
 	}
-	silenceStart := silentSince
-	if silenceStart.Before(freshSince) {
-		silenceStart = freshSince
+	silence := silentSince.elapsed(now)
+	countedSilence := silence
+	if silentSince.time().Before(freshSince) {
+		countedSilence = hostElapsed(freshSince, now)
 	}
 	watchTimeout := timeout - self.settings.CarrierReceiveRunBreak
-	if hostElapsed(silenceStart, now) < timeout || now.Sub(watch.observedAt) < watchTimeout {
+	if countedSilence < timeout || now.Sub(watch.observedAt) < watchTimeout {
 		return true
 	}
 	watch.redialed = true
@@ -102,7 +103,7 @@ func (self *multiClientChannel) watchCarrierSilence(now time.Time, freshSince ti
 		"carrier",
 		"exit", self.ClientId(),
 		"state", "silent",
-		"silence", hostElapsed(silentSince, now),
+		"silence", silence,
 		"redial", redialed,
 	))
 	return true

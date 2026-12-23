@@ -48,10 +48,10 @@ func (self *RouteManager) noteCarrierReceive() {
 
 func (self *RouteManager) noteCarrierReceiveAt(now time.Time) {
 	receivedAt := self.carrierReceivedTime.Load()
-	if !receivedAt.IsZero() && hostElapsed(receivedAt, now) < uplinkStampCoarseness {
+	if !receivedAt.IsZero() && receivedAt.elapsed(now) < uplinkStampCoarseness {
 		return
 	}
-	if receivedAt.IsZero() || self.carrierReceiveRunBreak < hostElapsed(receivedAt, now) {
+	if receivedAt.IsZero() || self.carrierReceiveRunBreak < receivedAt.elapsed(now) {
 		self.carrierReceivingSinceTime.Store(now)
 	}
 	self.carrierReceivedTime.Store(now)
@@ -71,10 +71,10 @@ func (self *RouteManager) carrierReceiving(now time.Time) (receiving bool, recei
 	if carrierUpSince.IsZero() || receivedAt.IsZero() {
 		return false, time.Time{}
 	}
-	if receivedAt.Before(carrierUpSince) || self.carrierReceiveRunBreak < hostElapsed(receivedAt, now) {
+	if receivedAt.time().Before(carrierUpSince) || self.carrierReceiveRunBreak < receivedAt.elapsed(now) {
 		return false, time.Time{}
 	}
-	receivingSince = self.carrierReceivingSinceTime.Load()
+	receivingSince = self.carrierReceivingSinceTime.Load().time()
 	if receivingSince.Before(carrierUpSince) {
 		receivingSince = carrierUpSince
 	}
@@ -87,20 +87,20 @@ func (self *RouteManager) carrierReceiving(now time.Time) (receiving bool, recei
 // later. silentSince is that later time, the carrier's last sign of life. A
 // carrier that never read, as one whose transport records no reads, is never
 // silent: it gives no evidence either way. Lock-free.
-func (self *RouteManager) carrierSilent(now time.Time) (silent bool, silentSince time.Time) {
+func (self *RouteManager) carrierSilent(now time.Time) (silent bool, silentSince hostTime) {
 	if self == nil || self.carrierReceiveRunBreak <= 0 {
-		return false, time.Time{}
+		return false, hostTime{}
 	}
-	carrierUpSince := self.CarrierUpSince()
+	carrierUpSince := self.carrierUpSinceTime.Load()
 	silentSince = self.carrierReceivedTime.Load()
 	if carrierUpSince.IsZero() || silentSince.IsZero() {
-		return false, time.Time{}
+		return false, hostTime{}
 	}
-	if silentSince.Before(carrierUpSince) {
+	if silentSince.time().Before(carrierUpSince.time()) {
 		silentSince = carrierUpSince
 	}
-	if hostElapsed(silentSince, now) <= self.carrierReceiveRunBreak {
-		return false, time.Time{}
+	if silentSince.elapsed(now) <= self.carrierReceiveRunBreak {
+		return false, hostTime{}
 	}
 	return true, silentSince
 }

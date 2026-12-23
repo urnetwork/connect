@@ -1355,7 +1355,7 @@ func (self *RouteManager) ActiveTransportNotify() (bool, <-chan struct{}) {
 // connection and its re-dial do, starts it again. A time.Now reading, which a
 // step of the wall clock does not move against another. Lock-free.
 func (self *RouteManager) CarrierUpSince() time.Time {
-	return self.carrierUpSinceTime.Load()
+	return self.carrierUpSinceTime.Load().time()
 }
 
 // HasActiveUnreliableSendTransport reports whether an active writer carrier

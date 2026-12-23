@@ -194,7 +194,7 @@ func recentExitTestWindow(
 	generator MultiClientGenerator,
 	performanceProfile *PerformanceProfile,
 	uplinkGateFunc func(now time.Time) (stale bool, freshSince time.Time),
-	uplinkLastIngressFunc func() time.Time,
+	uplinkLastIngressFunc func() hostTime,
 	configure ...func(settings *MultiClientSettings),
 ) *multiClientWindow {
 	t.Helper()
@@ -1057,7 +1057,7 @@ func TestRecentExitVerdictRemovalIsNotRemembered(t *testing.T) {
 		onlineClientIds:        map[Id]bool{client.Destination().Tail(): true},
 	}
 	fresh := func(now time.Time) (bool, time.Time) { return false, time.Time{} }
-	window := recentExitTestWindow(t, generator, unfixedTestProfile(WindowTypeSpeed), fresh, time.Now)
+	window := recentExitTestWindow(t, generator, unfixedTestProfile(WindowTypeSpeed), fresh, func() hostTime { return hostTimeOf(time.Now()) })
 	installStickyTestChannel(window, client)
 
 	waitRecentExitTestRemoved(t, window, client)

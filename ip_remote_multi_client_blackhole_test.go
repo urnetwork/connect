@@ -735,14 +735,14 @@ func TestBlackholeUplinkStampCoarsens(t *testing.T) {
 	mc := &RemoteUserNatMultiClient{}
 
 	mc.stampUplinkIngress()
-	first := mc.uplinkLastIngressTime.Load()
+	first := mc.uplinkLastIngressTime.Load().time()
 	if first.IsZero() {
 		t.Fatal("the first stamp did not store")
 	}
 
 	// immediately again: within the coarseness window, skipped
 	mc.stampUplinkIngress()
-	if got := mc.uplinkLastIngressTime.Load(); !got.Equal(first) {
+	if got := mc.uplinkLastIngressTime.Load().time(); !got.Equal(first) {
 		t.Errorf("a fresh stamp was rewritten: %s -> %s", first, got)
 	}
 
@@ -750,7 +750,7 @@ func TestBlackholeUplinkStampCoarsens(t *testing.T) {
 	aged := time.Now().Add(-1 * time.Second)
 	mc.uplinkLastIngressTime.Store(aged)
 	mc.stampUplinkIngress()
-	if got := mc.uplinkLastIngressTime.Load(); !aged.Before(got) {
+	if got := mc.uplinkLastIngressTime.Load().time(); !aged.Before(got) {
 		t.Errorf("a stale stamp was not refreshed: %s", got)
 	}
 }

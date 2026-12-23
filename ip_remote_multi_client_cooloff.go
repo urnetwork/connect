@@ -385,7 +385,7 @@ func (self *multiClientWindow) verdictSpansNetworkChange(evidenceSince time.Time
 	if !evidenceSince.Before(changeTime) || verdictTime.Before(changeTime) {
 		return false
 	}
-	return self.uplinkLastIngressFunc != nil && changeTime.Before(self.uplinkLastIngressFunc())
+	return self.uplinkLastIngressFunc != nil && changeTime.Before(self.uplinkLastIngressFunc().time())
 }
 
 // Whether the expansion refuses a candidate for destination that listing

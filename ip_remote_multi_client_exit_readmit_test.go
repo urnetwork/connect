@@ -27,7 +27,7 @@ func exitReadmitTestWindow(receiving *int, lastIngress *time.Time) (*multiClient
 	log := newRecordingLogger()
 	window.log = log
 	window.receivingSiblingsFunc = func(*multiClientChannel) int { return *receiving }
-	window.uplinkLastIngressFunc = func() time.Time { return *lastIngress }
+	window.uplinkLastIngressFunc = func() hostTime { return hostTimeOf(*lastIngress) }
 	return window, log
 }
 
@@ -260,7 +260,7 @@ func TestVerdictsRecordWhenTheirEvidenceBegan(t *testing.T) {
 		gapped.client = &Client{}
 		holeSince := time.Now()
 		gapped.client.receiveGaps.set(&ReceiveSequence{}, TransferPath{SourceId: NewId()}, holeSince)
-		gapped.uplinkLastIngressFunc = time.Now
+		gapped.uplinkLastIngressFunc = func() hostTime { return hostTimeOf(time.Now()) }
 		time.Sleep(15 * time.Second)
 		gapped.receiveGapTimedOut(TransferPath{SourceId: NewId()}, 15*time.Second)
 		evidenceSince, verdictTime := gapped.verdictEvidence()
@@ -272,7 +272,7 @@ func TestVerdictsRecordWhenTheirEvidenceBegan(t *testing.T) {
 		// the verdict names
 		expired := stickyTestPastLifetimeChannel()
 		expired.client = &Client{settings: &ClientSettings{ReceiveBufferSettings: &ReceiveBufferSettings{GapTimeout: time.Minute, WarmGapTimeout: 15 * time.Second}}}
-		expired.uplinkLastIngressFunc = time.Now
+		expired.uplinkLastIngressFunc = func() hostTime { return hostTimeOf(time.Now()) }
 		expired.receiveGapTimedOut(TransferPath{SourceId: NewId()}, 15*time.Second)
 		if evidenceSince, _ := expired.verdictEvidence(); !evidenceSince.Equal(time.Now().Add(-15 * time.Second)) {
 			t.Errorf("receive gap with no open gap: evidence since %s, want the timer ago", evidenceSince)

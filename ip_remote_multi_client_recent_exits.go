@@ -373,7 +373,7 @@ func (self *multiClientWindow) recentExitVerdictInTheDark(evidenceSince time.Tim
 	if self.uplinkGateFunc == nil || self.uplinkLastIngressFunc == nil {
 		return false
 	}
-	if !evidenceSinceLastIngress(evidenceSince, self.uplinkLastIngressFunc()) {
+	if !evidenceSinceLastIngress(evidenceSince, self.uplinkLastIngressFunc().time()) {
 		return false
 	}
 	holding, _ := self.uplinkGateFunc(now)

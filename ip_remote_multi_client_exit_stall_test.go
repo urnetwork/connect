@@ -1019,10 +1019,10 @@ func TestStalledExitIsNotRestoredAfterRestart(t *testing.T) {
 		window := familyTestWindow(ctx, fixture.generator, settings)
 		window.clients[stalledArgs.ClientId] = stalled
 		window.clients[healthyArgs.ClientId] = healthy
-		window.uplinkLastIngressFunc = func() time.Time {
+		window.uplinkLastIngressFunc = func() hostTime {
 			ingressLock.Lock()
 			defer ingressLock.Unlock()
-			return lastIngress
+			return hostTimeOf(lastIngress)
 		}
 		go window.watchSendStalls()
 

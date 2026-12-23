@@ -91,7 +91,7 @@ func receiveGapTimeoutErr(err error) bool {
 // freshness interval), so that one exit's silence is evidence about that exit.
 // A tunnel that has received nothing yet is cold, and so is one after the host
 // slept, until it receives again.
-func windowWarmAt(lastIngress time.Time, now time.Time, reliabilitySettings *ReliabilitySettings) bool {
+func windowWarmAt(lastIngress hostTime, now time.Time, reliabilitySettings *ReliabilitySettings) bool {
 	if lastIngress.IsZero() {
 		return false
 	}
@@ -99,7 +99,7 @@ func windowWarmAt(lastIngress time.Time, now time.Time, reliabilitySettings *Rel
 	if freshness <= 0 {
 		freshness = blackholeAckFreshnessInterval
 	}
-	return hostElapsed(lastIngress, now) < freshness
+	return lastIngress.elapsed(now) < freshness
 }
 
 // windowWarmAt over the parent's ingress stamp, for the placement reads that

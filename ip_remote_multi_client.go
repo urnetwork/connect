@@ -10308,10 +10308,10 @@ func (self *RemoteUserNatMultiClient) stampUplinkIngress() {
 
 func (self *RemoteUserNatMultiClient) stampUplinkIngressAt(now time.Time) {
 	lastIngress := self.uplinkLastIngressTime.Load()
-	if !lastIngress.IsZero() && hostElapsed(lastIngress, now) < uplinkStampCoarseness {
+	if !lastIngress.IsZero() && lastIngress.elapsed(now) < uplinkStampCoarseness {
 		return
 	}
-	if lastIngress.IsZero() || uplinkFreshnessBar(self.reliabilitySettings()) <= hostElapsed(lastIngress, now) {
+	if lastIngress.IsZero() || uplinkFreshnessBar(self.reliabilitySettings()) <= lastIngress.elapsed(now) {
 		self.uplinkWarmSinceTime.Store(now)
 	}
 	self.uplinkLastIngressTime.Store(now)
@@ -10385,7 +10385,7 @@ func (self *RemoteUserNatMultiClient) userSentSince(since time.Time) bool {
 // last arrived anywhere in the tunnel, at most uplinkStampCoarseness older than
 // the truth. Zero when nothing has arrived yet. A lock-free read, safe from any
 // goroutine; the windows read it through uplinkLastIngressFunc.
-func (self *RemoteUserNatMultiClient) uplinkLastIngress() time.Time {
+func (self *RemoteUserNatMultiClient) uplinkLastIngress() hostTime {
 	return self.uplinkLastIngressTime.Load()
 }
 
@@ -10500,7 +10500,7 @@ func (self *RemoteUserNatMultiClient) uplinkGate(now time.Time) (stale bool, fre
 		// so there is nothing for it to have stopped doing. a dead-on-arrival
 		// window is left to the ordinary verdicts rather than held for the cap
 		// first.
-		timeStale = !lastIngress.IsZero() && gate < hostElapsed(lastIngress, now)
+		timeStale = !lastIngress.IsZero() && gate < lastIngress.elapsed(now)
 
 		// the degenerate-case guard. checked only once the clock already says
 		// stale, so the channel sweep runs at most once per verdict pass.
@@ -14815,7 +14815,7 @@ type multiClientWindow struct {
 	// The recent-exit memory reads it with the gate to tell a verdict collected
 	// in the dark from one against the provider (classifyRecentExit). nil
 	// (bare fixtures) remembers no verdict.
-	uplinkLastIngressFunc func() time.Time
+	uplinkLastIngressFunc func() hostTime
 	// The parent's evidence about the device's link
 	// (RemoteUserNatMultiClient.linkEvidence), handed to the client of every
 	// channel the window builds for its exit timers. nil (bare fixtures)
@@ -15180,7 +15180,7 @@ func newMultiClientWindow(
 	settings *MultiClientSettings,
 	reliabilitySettingsFunc func() *ReliabilitySettings,
 	uplinkGateFunc func(now time.Time) (stale bool, freshSince time.Time),
-	uplinkLastIngressFunc func() time.Time,
+	uplinkLastIngressFunc func() hostTime,
 	// the parent's evidence about the device's link, for the exit timers of
 	// every client the window builds; nil in bare fixtures
 	linkEvidenceFunc linkEvidenceFunction,
@@ -20085,7 +20085,7 @@ type multiClientChannelArgs struct {
 	sendStallWake *outstandingSendWake
 	// The parent's tunnel-wide ingress stamp (uplinkLastIngressFunc on the
 	// channel). nil (directly constructed channels) reads as a cold window.
-	uplinkLastIngress func() time.Time
+	uplinkLastIngress func() hostTime
 	// The parent's evidence about the device's link, which the channel's
 	// client reads for its exit timers (transfer_link_evidence.go). nil
 	// (directly constructed channels) keeps them on wall time.
@@ -20366,7 +20366,7 @@ type multiClientChannel struct {
 	// that the window is warm (ip_remote_multi_client_exit_stall.go). Lock-free.
 	// nil on channels built directly by tests, which reads as cold: no exit is
 	// held out of placement or restore, as before.
-	uplinkLastIngressFunc func() time.Time
+	uplinkLastIngressFunc func() hostTime
 	// The restore safety last handed to the generator (noteIdentityRestore),
 	// so only a change writes the identity store.
 	restoreUnsafeNoted atomic.Bool
