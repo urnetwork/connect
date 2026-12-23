@@ -430,7 +430,8 @@ func (self windowState) String() string {
 
 // Classifies the end of a resize pass from the window's
 // selectable (live, unwarned) and installed client counts and the pass's
-// sizes, with the same minimum the monitor's readiness reads. A fixed
+// sizes, with the configured minimum. The monitor's readiness also counts a
+// window that holds all there is (ip_remote_multi_client_search.go). A fixed
 // destination offers its warned peers when it has nothing else
 // (orderedClients), so every installed peer of a fixed window is selectable.
 func windowStateOf(

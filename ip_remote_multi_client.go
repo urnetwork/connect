@@ -14932,6 +14932,9 @@ type multiClientWindow struct {
 	// nothing. Guarded by stateLock. See
 	// ip_remote_multi_client_discovery_retry.go.
 	discoveryRetry discoveryExpandRetry
+	// What the window's searches found. Guarded by stateLock. See
+	// ip_remote_multi_client_search.go.
+	search windowSearch
 	// Whether the payer's balance holds the refill. Guarded by stateLock. See
 	// ip_remote_multi_client_balance_hold.go.
 	balanceHold windowBalanceHold
@@ -15857,6 +15860,9 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 		retire = performanceProfileRetiresClients(self.performanceProfile, performanceProfile)
 		if retire {
 			self.profileGeneration += 1
+			// the new profile may ask for other providers
+			self.search.addedNone = false
+			self.beginSearchWithLock()
 		}
 		backupChange = stickyBackupChange(self.performanceProfile, performanceProfile)
 		self.performanceProfile = performanceProfile
@@ -15915,6 +15921,15 @@ func (self *multiClientWindow) SetPerformanceProfile(performanceProfile *Perform
 	if self.generatorMonitor != nil {
 		self.generatorMonitor.NotifyAll()
 	}
+}
+
+// Whether the profile in force chose the other window. The limited window is
+// never the one a profile chooses, nor inactive.
+func (self *multiClientWindow) profileInactive() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	windowType, _, ok := self.performanceProfile.FixedWindow()
+	return ok && self.windowType != WindowTypeLimited && self.windowType != windowType
 }
 
 // The window's profile generation (profileGeneration).
@@ -16122,6 +16137,9 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		// discovery request: a provider removed from here is refused to the
 		// round's candidates (ip_remote_multi_client_removed_providers.go).
 		removedProviderListing := self.removedProviders.listing()
+		// The pass this round searches for, read before its discovery request
+		// (ip_remote_multi_client_search.go).
+		searchPass := self.searchPass()
 		// Each destination carries the count of the exits the user named that
 		// it was listed under, read before its request, or as the round took
 		// the named exit it is (enumeratedDestination.stickyNamedGeneration).
@@ -16228,6 +16246,9 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		// mint succeeds.
 		if _, fixed := self.generator.FixedDestinationSize(); !fixed {
 			self.windowListingRetryReset()
+			if demandRead == nil && !probeOnly {
+				self.noteSearchAnswer(searchPass, !emptyListing)
+			}
 		}
 
 		// unconditional (V0): the platform answered with ZERO candidates. Only
@@ -17378,14 +17399,18 @@ func (self *multiClientWindow) resize() {
 			self.armOutcome()
 		}
 		minSatisfied := func(clientCount int) bool {
-			return windowMinSatisfied(
+			if windowMinSatisfied(
 				windowSizeMin,
 				clientCount,
 				len(warnedClients),
 				fixedDestination,
 				self.settings.StrictWindowSizeHardMax,
 				windowSize.WindowSizeHardMax,
-			)
+			) {
+				return true
+			}
+			// the window holds what there is (ip_remote_multi_client_search.go)
+			return !fixedDestination && 0 < clientCount && self.searchAddedNone()
 		}
 
 		addedCount := 0
@@ -17480,6 +17505,16 @@ func (self *multiClientWindow) resize() {
 				),
 				handover:     strictHandover,
 				udpShortfall: udpShortfall,
+				publish: func() {
+					self.monitor.addWindowExpandEvent(
+						minSatisfied(self.hardMinimumClientCount(fixedDestination)),
+						targetWindowSize+len(warnedClients),
+						self.ipv6Available(),
+						self.udpAvailable(),
+						// the user may have switched windows since the pass began
+						!fixedDestination && self.profileInactive(),
+					)
+				},
 			}
 			windowClientStats.addExpandPass(self.windowType, expandPass.state)
 			neededCount := min(targetWindowSize-len(clients), strictCapacity)
@@ -17666,6 +17701,10 @@ type windowExpandPassPlan struct {
 	// while positive and unfilled, an evaluated candidate that carries udp is
 	// admitted ahead of every other, as for the ipv6 shortfall. 0 for none.
 	udpShortfall int
+	// Publishes the window's state again ahead of the end of the pass, once
+	// its search added no exit (ip_remote_multi_client_search.go). Nil in bare
+	// fixtures.
+	publish func()
 }
 
 // multiClientExpandStepMax bounds every object-producing expansion pass, not
@@ -17794,6 +17833,10 @@ func (self *multiClientWindow) expand(
 	}
 
 	admitted := 0
+	// The candidates the pass received, counted by its own goroutine, and the
+	// ones that failed as their providers' own failures, guarded by mutex.
+	tried := 0
+	providerFailed := 0
 	pending := []*expandEvaluatedCandidate{}
 	type pendingPingFailure struct {
 		fail            func(bool, initialPingOutcome) bool
@@ -18215,6 +18258,23 @@ func (self *multiClientWindow) expand(
 		}
 	}()
 
+	// What the pass's search found (ip_remote_multi_client_search.go). A
+	// candidate still evaluated leaves it open. Must be called by the pass's own
+	// goroutine.
+	self.beginSearch()
+	settleSearch := func() bool {
+		if fixedDestination || passProfileRetired() {
+			return false
+		}
+		mutex.Lock()
+		defer mutex.Unlock()
+		return self.settleSearch(tried, providerFailed, admitted)
+	}
+	// registered before the cleanup below, so every candidate ended by then
+	defer func() {
+		settleSearch()
+	}()
+
 	// the surplus MUST be released on every terminal exit path -- including the
 	// pass safety deadline -- so the cleanup is a defer, not a tail.
 	// Registered after the returnPingSuccess defer above (LIFO), so an
@@ -18371,11 +18431,20 @@ requestCandidates:
 		if passProfileRetired() {
 			return
 		}
+	awaitSearch:
+		// where the platform has no more to offer, the pass waits out its time
+		// for a next candidate: what the window holds is reported now
+		searchChanged := self.searchNotify()
+		if settleSearch() && pass.publish != nil {
+			pass.publish()
+		}
 		select {
 		case <-self.ctx.Done():
 			return
 		case <-serviceSourceDone:
 			return
+		case <-searchChanged:
+			goto awaitSearch
 		case <-resizeChanged:
 			goto awaitCandidate
 		case <-self.finishExpandRequestsForTest:
@@ -18389,6 +18458,7 @@ requestCandidates:
 			if !ok {
 				return
 			}
+			tried += 1
 			if args.candidateName != nil {
 				passCandidateNames = append(passCandidateNames, args.candidateName)
 			}
@@ -18572,6 +18642,11 @@ requestCandidates:
 				if providerFailure {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateEvaluationFailed, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
+					func() {
+						mutex.Lock()
+						defer mutex.Unlock()
+						providerFailed += 1
+					}()
 				} else if setupFailed && evaluationCtx.Err() == nil {
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, ProviderStateNotAdded, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 				}
@@ -18651,6 +18726,7 @@ requestCandidates:
 					if providerFailure {
 						state = ProviderStateEvaluationFailed
 						self.noteFailedDestination(args.Destination, cooloffReasonEvaluation)
+						providerFailed += 1
 					}
 					self.monitor.AddProviderEventWithLocationMatch(args.ClientId, state, args.Destination.Tail(), args.Location, args.LocationMatch, args.IpFamily, nil)
 					if providerFailure && 0 < ipv6Shortfall && args.IpFamily.SupportsIpv6() {
