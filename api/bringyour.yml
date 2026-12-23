@@ -6343,10 +6343,11 @@ paths:
         Each card and each account gets one free trial. When either had one
         before, the trial does not start, nothing is charged, and the report
         answers `invalid` with `error.code` `trial_used` and `trial_question`.
-        A free trial needs a card: another payment method, Link as its own kind
-        or Amazon Pay, gets `trial_needs_card` the same way. Ask the customer,
-        and send the answer to /subscription/stripe/trial-answer. Once the
-        customer said yes, a report of the same trial answers for the paid plan.
+        A free trial needs a card: with another payment method, such as Amazon
+        Pay or Link's own, the report answers `trial_needs_card` in the same
+        way. Ask the customer, and send the answer to
+        /subscription/stripe/trial-answer. Once the customer said yes, a report
+        of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
@@ -22357,8 +22358,8 @@ components:
             report answers it, with status `invalid`, and with `trial_question`
             while the customer can still say yes.
             `trial_needs_card`: the trial did not start because the payment
-            method is not a card; the same otherwise. With a card the trial still
-            starts.
+            method is not a card; nothing was charged. It is answered like
+            `trial_used`. With a card the trial still starts.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
