@@ -49,8 +49,11 @@ func TestReceiveSequenceGapHandoffClosesAdmittedHole(t *testing.T) {
 		t.Cleanup(sequence.Close)
 		var delivered atomic.Int32
 		sequence.client.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
-			delivered.Add(int32(len(frames)))
-			sequence.Cancel()
+			// a cancel before the last item would end Run with the rest of the
+			// prefix still in its mailbox
+			if delivered.Add(int32(len(frames))) == int32(missing+1) {
+				sequence.Cancel()
+			}
 		})
 		addReceiveGapTestItem(t, sequence, missing, time.Now().Add(-time.Hour), true)
 		for number := uint64(0); number < missing; number++ {
