@@ -53,12 +53,11 @@ func runAllocationCountChild(t *testing.T, root string, foreign string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	bodyTimeout := time.Minute
-	if raceEnabled {
-		// the longest child takes about 30 s of processor time under race, which
-		// on a busy host has been more than a minute
-		bodyTimeout = 5 * time.Minute
-	}
+	// The longest child takes about 30 s of processor time under race, which on
+	// a busy host has been more than a minute. The limit is the same without
+	// race: a branch on it here would make every test that counts allocations a
+	// race-relaxed one (TestRaceRelaxedTestsRunWithoutRace).
+	bodyTimeout := 5 * time.Minute
 	if deadline, ok := t.Deadline(); ok {
 		bodyTimeout = min(bodyTimeout, time.Until(deadline)-10*time.Second)
 	}
