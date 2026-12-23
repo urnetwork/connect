@@ -17617,10 +17617,12 @@ type ReceiveBufferSettings struct {
 	// tentative original. A registered provider's exact promised raw TCP/UDP
 	// ToProvider head may also use it; actual TCP downstream custody is prepaid
 	// before acceptance. Ordinary proof and packet policy govern delivery.
-	// Every physical byte uses the same parent and root. The exact head of a
-	// sequence that holds later data may fill the root up to its nominal total
-	// past a lower live limit, so a cut below the hold cannot pin it, and so
-	// may the run just above it, within ReceiveHeadRunMaxByteCount.
+	// Every physical byte uses the same parent and root. The exact next message
+	// of a sequence, its first one included, may fill the root up to its nominal
+	// total past a lower live limit: it is delivered at once, and a cut below
+	// what the tree holds must not stop every sequence. Where the sequence holds
+	// later data, so may the run just above that message, within
+	// ReceiveHeadRunMaxByteCount.
 	ReceiveHeadRecoveryBudget *TransferMemoryBudget
 	// The most retained bytes the head run of one receive sequence may hold
 	// past a root cut. The head run is the consumer Packs just above the
