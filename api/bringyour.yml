@@ -23754,6 +23754,14 @@ components:
         stripe_version:
           type: string
           description: the Stripe API version the mobile SDK requires for its ephemeral key
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripePaymentSheetResult:
       type: object
@@ -23852,6 +23860,11 @@ components:
           description: |
             true once the account had its free trial, at any store. Say so on
             the plan card in place of the trial. Absent from older servers.
+        yearly_skip_trial:
+          type: boolean
+          description: |
+            True when Checkout and the payment sheet accept skip_trial. Absent
+            from older servers.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -31801,6 +31814,14 @@ components:
             the customer is on never navigates. Only valid with `ui_mode`
             "embedded". Empty means the embedded flow redirects to the
             configured return url, and hosted behaves as always.
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripeCreateCheckoutSessionResult:
       type: object
