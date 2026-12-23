@@ -725,7 +725,10 @@ type h3FailureFixture struct {
 	publishCount  atomic.Int64
 	withdrawCount atomic.Int64
 	// messages the carriers delivered to their routes
-	received      atomic.Int64
+	received atomic.Int64
+	// the client's route reader, and what holds it still (standStill)
+	reader        MultiRouteReader
+	still         atomic.Pointer[chan struct{}]
 	stateLock     sync.Mutex
 	publishTimes  []time.Time
 	withdrawTimes []time.Time
@@ -789,12 +792,18 @@ func newH3FailureFixtureWithMode(
 	fixture.settings = settings
 	fixture.routes = NewRouteManagerWithLogger(ctx, "h3-failure", NewNoopLogger())
 	// the client above the carriers, which reads what they deliver
-	reader := fixture.routes.OpenMultiRouteReader(DestinationId(NewId()))
+	fixture.reader = fixture.routes.OpenMultiRouteReader(DestinationId(NewId()))
 	go func() {
 		for {
-			message, err := reader.Read(ctx, time.Hour)
+			message, err := fixture.reader.Read(ctx, time.Hour)
 			if err != nil {
 				return
+			}
+			if still := fixture.still.Load(); still != nil {
+				select {
+				case <-ctx.Done():
+				case <-*still:
+				}
 			}
 			fixture.received.Add(1)
 			MessagePoolReturn(message)
@@ -873,6 +882,17 @@ func (self *h3FailureFixture) withdrawn() (count int, times []time.Time) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return len(self.withdrawTimes), append([]time.Time{}, self.withdrawTimes...)
+}
+
+// Holds the client above the carriers still: it keeps the next message it
+// reads and reads no other until release, once.
+func (self *h3FailureFixture) standStill() (release func()) {
+	still := make(chan struct{})
+	self.still.Store(&still)
+	return func() {
+		self.still.Store(nil)
+		close(still)
+	}
 }
 
 // Offers one message of the size to the live carrier, as Transfer would.

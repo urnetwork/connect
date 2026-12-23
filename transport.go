@@ -224,8 +224,12 @@ func normalizeTransportModePreferences(preferences map[TransportMode]int) map[Tr
 // PlatformTransportReceiveModeStatsSnapshot is one lock-free view of complete
 // Transfer-frame messages encountering a full platform receive route. Bytes
 // are the complete message bytes read from the carrier. QueueDrop is
-// application-level loss returned to Transfer recovery; QueueBackpressure is
-// reliable-carrier ownership retained while waiting for bounded route space.
+// application-level loss returned to Transfer recovery: a refused message, and
+// a DATAGRAM the full receive queue of the QUIC connection dropped, which
+// counts as one message with the bytes of its whole payload, its H3 DATAGRAM
+// header included. QueueBackpressure is ownership of an already-read message
+// retained while waiting for bounded route space, by the reader of a reliable
+// carrier or of the DATAGRAM lane of H3 (offerReceive).
 type PlatformTransportReceiveModeStatsSnapshot struct {
 	QueueDropMessageCount         uint64
 	QueueDropByteCount            uint64
@@ -2106,9 +2110,26 @@ func platformH3ReceiveRouteBufferSizes(
 // Client route. Dropping after a reliable WebSocket, QUIC-stream, or other
 // stream read manufactures a Transfer hole and defeats the carrier's own
 // backpressure. A reliable reader therefore retains exactly its already-read
-// message until route capacity or cancellation. Unreliable DATAGRAM lanes keep
-// zero-wait admission and Transfer recovery. False means the connection
+// message until route capacity or cancellation. False means the connection
 // generation ended and its reader should exit.
+//
+// The DATAGRAM reader of an H3 connection waits the same way, an argued
+// exception to the zero-wait rule for datagram lanes (CODESTYLE.md). quic-go's
+// packet loop is the carrier reader there: it offers each DATAGRAM to the
+// connection's receive queue without waiting and drops the newest when that is
+// full, so nothing in QUIC waits for this reader. That queue is bounded, at 32
+// DATAGRAMs of at most one packet, 46,464 bytes, for a memory target up to 32
+// MiB, and at 128 and 185,856 above and without one, and the connection's claim
+// holds it (platformH3Ledger). What it drops counts as this lane's queue drop
+// (runH3). This reader is the one worker behind it, for the one DATAGRAM lane of
+// one connection. What it reads, QUIC has already received and acknowledged, so
+// a drop here slows no sender and saves no memory the claim does not hold. It
+// only loses the message: a user's UDP packets are sent with no ack, so nothing
+// sends them again, and a burst was cut to the route's depth, 4 on a budgeted
+// client, while the queue behind it had room. The reader holds only the message
+// it has already read, and its wait ends with the connection. H3 over DNS, a
+// lane of unknown reliability and every other datagram lane keep the zero-wait
+// refusal.
 func (self *PlatformTransport) offerReceive(
 	done <-chan struct{},
 	mode TransportMode,
@@ -2125,7 +2146,8 @@ func (self *PlatformTransport) offerReceive(
 	case pooledReceiveOfferDelivered:
 		return true, true
 	case pooledReceiveOfferFull:
-		if reliability == CarrierReliabilityReliable {
+		if reliability == CarrierReliabilityReliable ||
+			mode == TransportModeH3 && reliability == CarrierReliabilityUnreliable {
 			self.receiveStats.recordQueueBackpressure(mode, len(message))
 			select {
 			case <-done:
@@ -4594,6 +4616,11 @@ func (self *PlatformTransport) runH3(
 			if besideTimeout := self.h3DialBesideTimeout(attemptCtx); 0 < besideTimeout {
 				quicConfig.HandshakeIdleTimeout = besideTimeout
 			}
+			// a DATAGRAM quic-go's full receive queue drops never reaches the
+			// reader, which counts its own refusals in offerReceive
+			quicConfig.DatagramReceiveDropped = func(byteCount int) {
+				self.receiveStats.recordQueueDrop(ptMode, byteCount)
+			}
 			var tlsConfig *tls.Config
 			if self.settings.QuicTlsConfig != nil {
 				// copy
@@ -5578,6 +5605,14 @@ func (self *PlatformTransport) runH3(
 			}
 
 			if connStream.useH3Datagrams {
+				// A DATAGRAM reader held on a full route is not in
+				// ReceiveDatagram, whose error otherwise says that the connection
+				// is over, and a stream reader held beside it doesn't hear it
+				// either. The connection's own end does it for both, whoever
+				// closed it.
+				stopConnectionEnd := context.AfterFunc(conn.Context(), handleCancel)
+				defer stopConnectionEnd()
+
 				// Authentication, liveness, and routed frames above the hybrid
 				// threshold share the reliable stream. The single stream reader
 				// remains independent from the DATAGRAM receive pump below. Clear
