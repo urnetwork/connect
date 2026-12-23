@@ -1,0 +1,344 @@
+// The open send sequences of a device's window clients share one transfer root
+// (transfer_send_lane_share.go): together they leave half of it to messages,
+// and idle data lanes close when the root is cut below that.
+//
+// Real signed clients: one phone client for each exit, all under one root. The
+// test carries the frames, and what is sent stays unacknowledged until it does.
+// Virtual time passes only where a test says so.
+package connect
+
+import (
+	"bytes"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
+)
+
+const (
+	laneShareEnvelopeByteCount = ByteCount(50 * 1024)
+	laneShareLaneCount         = 8
+)
+
+type laneShareFixture struct {
+	t    *testing.T
+	root *TransferMemoryBudget
+	// the phone's side of an exit is its receiver
+	exits []*windowRoundFixture
+	// a source port of a flow that each data lane carries
+	ports map[uint32]int
+	// the answers the phone delivered, and those whose exit has its
+	// acknowledgement; every lane counts on a loop of its own
+	deliveredCount    atomic.Int64
+	acknowledgedCount atomic.Int64
+}
+
+// Each exit answers a request with one full packet on the request's lane.
+// standingByteCount of the root belongs to owners that keep it, as a device's
+// key pins and nat flows do.
+func newLaneShareFixture(t *testing.T, exitCount int, rootByteCount ByteCount, standingByteCount ByteCount,
+	configure ...func(phone bool, settings *ClientSettings)) *laneShareFixture {
+	t.Helper()
+	self := &laneShareFixture{t: t, root: NewTransferMemoryBudget(rootByteCount), ports: map[uint32]int{}}
+	client := NewTransferMemoryBudgetWithParent(rootByteCount, self.root)
+	child := func(byteCount ByteCount) *TransferMemoryBudget {
+		return NewTransferMemoryBudgetWithParent(byteCount, client)
+	}
+	resend, rx, head, pack, standing := child(rootByteCount*3/7), child(rootByteCount), child(rootByteCount*2/7), child(rootByteCount*2/7), child(rootByteCount)
+	if !standing.TryReserve(standingByteCount) {
+		t.Fatal("the root refused the standing owners")
+	}
+	for port := 40000; len(self.ports) < laneShareLaneCount; port++ {
+		self.ports[ipSendSchedulingKey(self.path(port)).logicalLaneForCount(laneShareLaneCount)] = port
+	}
+	layout := consumerPaidPackByteLayout{label: "lane-share", leafBytes: rootByteCount, rootBytes: rootByteCount,
+		countLimit: 256, byteLimit: mib(1)}
+	for range exitCount {
+		exit, _, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil, func(phone bool, settings *ClientSettings) {
+			send := settings.SendBufferSettings
+			send.LogicalLaneOpenByteCount = 0
+			if phone {
+				send.ResendQueueBudget = resend
+				send.ResendQueueRetainedByteAccounting = true
+				send.LogicalDataLaneCount = laneShareLaneCount
+				send.SequenceMemoryByteCount = laneShareEnvelopeByteCount
+				receive := settings.ReceiveBufferSettings
+				receive.H1PackHandoffTimeout, receive.ReliablePackHandoffTimeout = 0, 0
+			}
+			for _, change := range configure {
+				change(phone, settings)
+			}
+		})
+		self.exits = append(self.exits, exit)
+		exit.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+			for _, frame := range frames {
+				if frame.MessageType == protocol.MessageType_IpIpPacketFromProvider {
+					self.deliveredCount.Add(1)
+				}
+			}
+		})
+		exit.sender.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, peer Peer) {
+			lane := peer.TransferKey.LogicalLane
+			for _, frame := range frames {
+				if frame.MessageType == protocol.MessageType_IpIpPacketToProvider {
+					go self.answer(exit, lane)
+				}
+			}
+		})
+	}
+	return self
+}
+
+func (self *laneShareFixture) path(port int) *IpPath {
+	path := *reliableDeliveryTestPath(4)
+	path.SourcePort = port
+	return &path
+}
+
+func (self *laneShareFixture) answer(exit *windowRoundFixture, lane uint32) {
+	packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, 1, bytes.Repeat([]byte{0x58}, 1240))
+	frame := &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider, Raw: true, MessageBytes: MessagePoolCopy(packet)}
+	if !exit.sender.SendMultiWithTimeout([]*protocol.Frame{frame}, exit.receiver.ClientId(), func(err error) {
+		if err == nil {
+			self.acknowledgedCount.Add(1)
+		}
+	}, time.Second, TransferKey{LogicalLane: lane}) {
+		MessagePoolReturn(frame.MessageBytes)
+	}
+}
+
+// Sends one small packet of the flow of a data lane, or of no flow for lane
+// zero. The phone never waits for it.
+func (self *laneShareFixture) request(exit int, lane uint32) {
+	self.t.Helper()
+	start := time.Now()
+	if !self.sendRequest(exit, lane, time.Second) {
+		self.t.Fatalf("exit %d refused a request on lane %d", exit, lane)
+	}
+	if waited := time.Since(start); waited != 0 {
+		self.t.Fatalf("a request on lane %d waited %v", lane, waited)
+	}
+	synctest.Wait()
+}
+
+func (self *laneShareFixture) sendRequest(exit int, lane uint32, timeout time.Duration) bool {
+	path := self.path(1)
+	opts := []any{}
+	if lane != 0 {
+		path = self.path(self.ports[lane])
+		opts = append(opts, scheduleIpFlow(path))
+	}
+	packet := ipOosTcpPacketSequence(path, tcpFlagAck, 1, bytes.Repeat([]byte{0x59}, 120))
+	frame := &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketToProvider, Raw: true, MessageBytes: MessagePoolCopy(packet)}
+	phone := self.exits[exit].receiver
+	if !phone.SendMultiWithTimeout([]*protocol.Frame{frame}, self.exits[exit].sender.ClientId(), func(error) {}, timeout, opts...) {
+		MessagePoolReturn(frame.MessageBytes)
+		return false
+	}
+	return true
+}
+
+// Carries every frame both ways until neither side writes more. No time passes.
+func (self *laneShareFixture) carry() {
+	for moved := true; moved; {
+		moved = false
+		synctest.Wait()
+		for _, exit := range self.exits {
+			for _, way := range [][2]Route{{exit.receiverOut, exit.senderIn}, {exit.senderOut, exit.receiverIn}} {
+				for len(way[0]) != 0 {
+					way[1] <- <-way[0]
+					moved = true
+				}
+			}
+		}
+	}
+}
+
+// The open data lanes of one exit's phone client, and whether its lane zero is
+// open.
+func (self *laneShareFixture) open(exit int) (lanes map[uint32]*SendSequence, laneZero *SendSequence) {
+	buffer := self.exits[exit].receiver.sendBuffer
+	buffer.mutex.Lock()
+	defer buffer.mutex.Unlock()
+	lanes = map[uint32]*SendSequence{}
+	for id, sequence := range buffer.sendSequences {
+		if id.Destination != self.exits[exit].sender.ClientId() {
+			continue
+		}
+		if id.LogicalLane == 0 {
+			laneZero = sequence
+		} else {
+			lanes[id.LogicalLane] = sequence
+		}
+	}
+	return lanes, laneZero
+}
+
+func (self *laneShareFixture) openCount() int {
+	count := 0
+	for exit := range self.exits {
+		lanes, laneZero := self.open(exit)
+		count += len(lanes)
+		if laneZero != nil {
+			count++
+		}
+	}
+	return count
+}
+
+// Every answer the phone acknowledged was delivered, once.
+func (self *laneShareFixture) requireDelivered(want int) {
+	self.t.Helper()
+	delivered, acknowledged := self.deliveredCount.Load(), self.acknowledgedCount.Load()
+	if delivered != int64(want) || acknowledged != int64(want) {
+		self.t.Fatalf("delivered %d answers and acknowledged %d, want %d; %d sequences hold %d of %d", delivered, acknowledged, want,
+			self.openCount(), self.root.UsedByteCount(), self.root.TotalByteCount())
+	}
+}
+
+// Three exits ask for nine sequences each on a root that has room for
+// twenty-four beside its standing owners. Bounded for each client alone, at
+// half the root, they filled it: the next request found no room for its bytes,
+// and its answer none on arrival. Together they now hold at most half of what
+// the standing owners leave, twelve, and the flows of the other lanes ride lane
+// zero at once.
+func TestDataLanesOfAllClientsLeaveRoomForMessages(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		self := newLaneShareFixture(t, 3, kib(400)+24*laneShareEnvelopeByteCount, kib(400))
+		sent := 0
+		for lane := range uint32(laneShareLaneCount + 1) {
+			for exit := range self.exits {
+				self.request(exit, lane)
+				sent++
+				self.carry()
+				if count := self.openCount(); 12 < count {
+					t.Fatalf("%d sequences are open after %d requests, and half of the room is twelve", count, sent)
+				}
+			}
+		}
+		if count := self.openCount(); count != 12 {
+			t.Fatalf("%d sequences are open, want the twelve that fit", count)
+		}
+		self.requireDelivered(sent)
+	})
+}
+
+// Opens lanes 1 to laneCount of every exit, one a second, in the order lane by
+// lane and exit by exit. Their lanes zero are older than all of them.
+func (self *laneShareFixture) openLanes(laneCount int) {
+	self.t.Helper()
+	for lane := range uint32(laneCount + 1) {
+		for exit := range self.exits {
+			self.request(exit, lane)
+			self.carry()
+			time.Sleep(time.Second)
+		}
+	}
+	if count, want := self.openCount(), len(self.exits)*(laneCount+1); count != want {
+		self.t.Fatalf("premise: %d sequences are open, want %d", count, want)
+	}
+}
+
+// Fifteen idle sequences of three exits are open when the root is cut below
+// what they and the standing owners hold. Nothing gave a byte back before an
+// idle timeout, up to two minutes, and the root stayed full. The nine lanes
+// used longest ago now close at once, whichever exit they belong to; the three
+// used last and every lane zero, though older than all of them, stay.
+func TestIdleDataLanesCloseWhenTheRootIsCut(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		self := newLaneShareFixture(t, 3, mib(4), kib(400))
+		self.openLanes(4)
+		// half of what the cut leaves is six sequences
+		self.root.SetTotalByteCount(kib(400) + 12*laneShareEnvelopeByteCount)
+		self.carry()
+		for exit := range self.exits {
+			lanes, laneZero := self.open(exit)
+			if laneZero == nil || laneZero.ctx.Err() != nil {
+				t.Errorf("lane zero of exit %d closed", exit)
+			}
+			if len(lanes) != 1 || lanes[4] == nil {
+				t.Errorf("exit %d keeps %d lanes, want lane 4 alone", exit, len(lanes))
+			}
+		}
+		if used, want := self.root.UsedByteCount(), kib(400)+6*laneShareEnvelopeByteCount; used != want {
+			t.Errorf("the root holds %d, want %d", used, want)
+		}
+	})
+}
+
+// Every lane of three exits has an unacknowledged request when the root is cut.
+// None closes: its request would be lost. As the exits acknowledge them the
+// lanes go idle, and close then until the rest fit.
+func TestBusyDataLanesCloseAsTheyGoIdleAfterARootCut(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		self := newLaneShareFixture(t, 3, mib(4), kib(400))
+		self.openLanes(4)
+		for lane := uint32(1); lane <= 4; lane++ {
+			for exit := range self.exits {
+				self.request(exit, lane)
+			}
+		}
+		self.root.SetTotalByteCount(kib(400) + 12*laneShareEnvelopeByteCount)
+		synctest.Wait()
+		if count := self.openCount(); count != 15 {
+			t.Fatalf("%d of 15 sequences are open, and all of them have a request in flight", count)
+		}
+		self.carry()
+		if count := self.openCount(); count != 6 {
+			t.Fatalf("%d sequences are open after their requests were acknowledged, want six", count)
+		}
+		for exit := range self.exits {
+			if _, laneZero := self.open(exit); laneZero == nil || laneZero.ctx.Err() != nil {
+				t.Fatalf("lane zero of exit %d closed", exit)
+			}
+		}
+	})
+}
+
+// A lane that closed for a root cut is not opened again while its peer still
+// keeps the old one: an older peer drops the first message of a sequence that
+// follows one too soon, and the phone sends it again after two seconds. Its
+// flow rides lane zero, without a wait, until the lane's idle timeout is over.
+func TestDataLaneClosedByARootCutStaysClosedWhileItsPeerKeepsIt(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		idleTimeout := time.Duration(0)
+		self := newLaneShareFixture(t, 1, mib(4), kib(400), func(phone bool, settings *ClientSettings) {
+			if phone {
+				idleTimeout = settings.SendBufferSettings.DataLaneIdleTimeout
+			} else {
+				settings.ReceiveBufferSettings.SuccessorPackMaxCount = 0
+			}
+		})
+		self.openLanes(1)
+		self.root.SetTotalByteCount(kib(400))
+		self.carry()
+		if count := self.openCount(); count != 1 {
+			t.Fatalf("premise: %d sequences are open after the cut", count)
+		}
+		self.root.SetTotalByteCount(mib(4))
+		self.request(0, 1)
+		self.carry()
+		self.requireDelivered(3)
+		if count := self.openCount(); count != 1 {
+			t.Fatalf("the lane opened again beside the one its peer keeps: %d sequences", count)
+		}
+		time.Sleep(idleTimeout)
+		self.request(0, 1)
+		self.carry()
+		self.requireDelivered(4)
+		if lanes, _ := self.open(0); lanes[1] == nil {
+			t.Fatal("the lane did not open again after its idle timeout")
+		}
+	})
+}

@@ -6283,6 +6283,13 @@ type SendBufferSettings struct {
 	// sequence idled out. One half keeps at least half of a single-client
 	// budget (a provider's) for its queues and leaves a window client's few
 	// sequences far below it. Non-positive or above one is one.
+	//
+	// Clients that share a budget tree, a device's window clients, could still
+	// fill it together, or be cut below what they hold. Their negotiated data
+	// lanes therefore also keep to this fraction of what the tree's live limit
+	// leaves beside its standing owners, counted over all the envelopes of the
+	// tree: a new lane past it is refused, and its flow rides lane zero, and
+	// idle lanes past it close (transfer_send_lane_share.go).
 	SequenceMemoryMaxFraction float64
 	// The most live send sequences one client keeps, the counterpart of
 	// ReceiveBufferSettings.MaxPeerSequenceCount. The envelope bounds a
@@ -6944,6 +6951,10 @@ type SendBuffer struct {
 	// and not yet created, and their envelope bytes. Guarded by mutex.
 	sequenceAdmissionCount     int
 	sequenceAdmissionByteCount ByteCount
+	// The data lanes that closed before their idle timeout, and when that would
+	// have been; none opens again before (dataLaneAvailableWithLock). Guarded
+	// by mutex.
+	dataLaneClosedUntil map[sendSequenceId]time.Time
 	// Closed and cleared under mutex when a counted sequence finishes, a
 	// reclaim is declined or admission closes; senders waiting for admission
 	// subscribe in the same locked scope as their check. Nil with no waiter.
@@ -7368,6 +7379,12 @@ func (self *SendBuffer) createAdmittedSendSequence(
 		sendSequence.admission = admission
 		admission = sendSequenceAdmission{}
 		sendSequence.idleReclaim = make(chan struct{}, 1)
+		if envelopes := sendSequence.sharedEnvelopes(); envelopes != nil {
+			envelopes.addLane(sendSequence)
+		} else if budget := sendSequence.admission.budget; budget != nil {
+			// it may have taken the envelopes past their share
+			budget.admissionRoot().sendSequences.retireIdleLanes()
+		}
 	}
 	// note we do not associate destination here
 	// the sequence will call `AssociateDestination` before it writes
@@ -7392,7 +7409,7 @@ func (self *SendBuffer) releaseSequenceAdmissionWithLock(admission sendSequenceA
 		return
 	}
 	self.sequenceAdmissionCount -= 1
-	self.sequenceAdmissionByteCount -= admission.byteCount
+	self.countSequenceEnvelopesWithLock(-admission.byteCount)
 	if admission.budget != nil && 0 < admission.byteCount {
 		admission.budget.Release(admission.byteCount)
 	}
@@ -7466,7 +7483,9 @@ func (self *SendBuffer) retireForWaiter(closeIdle func(checkpointId uint64) bool
 // other owners admit it too. Past the timeout, or with a zero timeout, it is
 // refused like a full queue: false and a nil error, with the sequence-capacity
 // admission boundary. A data lane does not wait: it is refused at once, and
-// Pack sends on lane zero.
+// Pack sends on lane zero. It is refused too past the share of all the clients
+// of the budget's tree, and while its peer still keeps the lane's last sequence
+// (dataLaneAvailableWithLock).
 //
 // Returns the sequence; or nil and true when admission refused it; or nil and
 // false when the buffer or the Pack is done or the lane's capability went.
@@ -7483,14 +7502,15 @@ func (self *SendBuffer) openSendSequence(
 	var deadline <-chan time.Time
 	// The client's transfer node, the parent of its resend leaf; nil when there
 	// is none or no envelope is set.
-	var budget *TransferMemoryBudget
-	if 0 < self.sendBufferSettings.SequenceMemoryByteCount && self.sendBufferSettings.ResendQueueBudget != nil {
-		budget = self.sendBufferSettings.ResendQueueBudget.Parent()
-	}
+	budget := self.sequenceBudget()
 	// Whether one more counted sequence fits this client's count and envelope
-	// share (SequenceMemoryMaxFraction). The budget's own capacity is checked
-	// when the envelope is reserved.
+	// share (SequenceMemoryMaxFraction), and a negotiated data lane the share
+	// of all the clients of the budget's tree. The budget's own capacity is
+	// checked when the envelope is reserved.
 	availableWithLock := func() bool {
+		if id.LogicalLane != 0 && !sendPack.logicalLaneExplicit && !self.dataLaneAvailableWithLock(id) {
+			return false
+		}
 		if maxCount := self.sendBufferSettings.MaxSequenceCount; 0 < maxCount && maxCount <= self.sequenceAdmissionCount {
 			return false
 		}
@@ -7529,12 +7549,8 @@ func (self *SendBuffer) openSendSequence(
 			if sendSequence.idleReclaim == nil {
 				continue
 			}
-			idleSince := sendSequence.reclaimIdleSince.Load()
+			idleSince := sendSequence.reclaimableSince()
 			if idleSince == 0 || (candidate != nil && candidateIdleSince <= idleSince) {
-				continue
-			}
-			if declined := sendSequence.reclaimDeclinedModId.Load(); declined != 0 &&
-				declined == sendSequence.idleCondition.Checkpoint()+1 {
 				continue
 			}
 			candidate = sendSequence
@@ -7621,7 +7637,7 @@ func (self *SendBuffer) openSendSequence(
 					default:
 						// a grant that raced the abandon is released by it
 						waiter.abandon()
-						self.sequenceAdmissionByteCount -= admission.byteCount
+						self.countSequenceEnvelopesWithLock(-admission.byteCount)
 						admission.budget = nil
 						admission.byteCount = 0
 					}
@@ -7652,7 +7668,7 @@ func (self *SendBuffer) openSendSequence(
 			}
 			admission = claim
 			self.sequenceAdmissionCount += 1
-			self.sequenceAdmissionByteCount += admission.byteCount
+			self.countSequenceEnvelopesWithLock(admission.byteCount)
 			admitted = waiter == nil
 		}()
 		if done {
@@ -7790,7 +7806,14 @@ func (self *SendBuffer) runSendSequence(id sendSequenceId, wireId sendSequenceWi
 		}
 		// on every exit path, after cleanup and before done, so a joined
 		// sequence's envelope is already back in its budget
-		self.releaseSequenceAdmissionWithLock(sendSequence.admission)
+		release := func() {
+			self.releaseSequenceAdmissionWithLock(sendSequence.admission)
+		}
+		if envelopes := sendSequence.sharedEnvelopes(); envelopes != nil {
+			envelopes.removeLane(sendSequence, release)
+		} else {
+			release()
+		}
 		sendSequence.admission = sendSequenceAdmission{}
 		close(sendSequence.done)
 		self.mutex.Unlock()
@@ -11540,6 +11563,7 @@ func (self *SendSequence) Run() {
 	// A counted sequence's idle reclaim (SendBuffer.openSendSequence)
 	// and the idle start it last published for it.
 	idleReclaim := self.idleReclaim
+	envelopes := self.sharedEnvelopes()
 	// Set while this idle sequence waits for its handshake to end before it is
 	// offered to a waiting sender.
 	var handshakeEstablished, handshakeCanceled <-chan struct{}
@@ -11622,6 +11646,9 @@ func (self *SendSequence) Run() {
 			self.idleCondition.Close(checkpointId)
 	}
 	reclaimed := func() {
+		if self.logicalLaneBaseSequence != nil {
+			self.sendBuffer.dataLaneClosedEarly(self.id(), idleSince)
+		}
 		self.recordSendSequenceExit("idle_reclaim", nil, time.Time{}, nil)
 		if self.log.V(1).Enabled() {
 			self.log.Infof("[s]%s->%s...%s s(%s) exit idle reclaim\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
@@ -12624,7 +12651,17 @@ sendSequenceLoop:
 			handshakeEstablished, handshakeCanceled = nil, nil
 			if reclaimIdleSince != publishedIdleSince {
 				self.reclaimIdleSince.Store(reclaimIdleSince)
+				wentIdle := publishedIdleSince == 0
 				publishedIdleSince = reclaimIdleSince
+				// A data lane in use when the envelopes went past their share
+				// (a root cut) closes as it goes idle.
+				if wentIdle && envelopes != nil && envelopes.closeForShare(self) {
+					if closeIdle(checkpointId) {
+						reclaimed()
+						return
+					}
+					envelopes.laneDeclined(self)
+				}
 			}
 			// A sender may wait for the next idle sequence. One between the
 			// messages of its handshake is offered when that ends: closed now,
@@ -12648,7 +12685,8 @@ sendSequenceLoop:
 			// A diagnostic request is not traffic and cannot renew idle life.
 			timerWake = true
 		case <-idleReclaim:
-			// A sender waiting for this client's sequence admission asked the
+			// A sender waiting for this client's sequence admission, or the
+			// share of the budget tree's envelopes (retireIdleLanes), asked the
 			// least recently active idle sequence to retire now. It closes as
 			// its idle timeout would, on the same conditions; the request is
 			// not traffic and cannot renew idle life.
@@ -12669,6 +12707,14 @@ sendSequenceLoop:
 			} else {
 				idleSince = time.Now()
 				self.reclaimDeclinedModId.Store(0)
+				if envelopes != nil {
+					// not idle until the next pass, which offers it again
+					self.reclaimIdleSince.Store(0)
+					publishedIdleSince = 0
+				}
+			}
+			if envelopes != nil {
+				envelopes.laneDeclined(self)
 			}
 			func() {
 				self.sendBuffer.mutex.Lock()

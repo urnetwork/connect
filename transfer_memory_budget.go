@@ -51,6 +51,8 @@ import (
 // just above it within ReceiveBufferSettings.ReceiveHeadRunMaxByteCount, reserve
 // up to the nominal total (tryReserveHeadRecoveryWithLock), so a cut below what
 // the tree holds cannot stop its sequences or pin their holds.
+// The envelopes of open send sequences keep to a share of the live limit, and
+// idle data lanes close when it falls (sendSequenceEnvelopes).
 //
 // All methods are safe for concurrent use. Parent relationships are immutable.
 type TransferMemoryBudget struct {
@@ -91,6 +93,11 @@ type TransferMemoryBudget struct {
 	// State retained against this budget that gives way to its small work
 	// (countGivingWay).
 	retainers memoryRetainers
+
+	// The open send sequences whose envelopes the tree holds, and the data
+	// lanes that close when they are past their share. Only the admission root
+	// keeps it.
+	sendSequences sendSequenceEnvelopes
 
 	notify atomic.Pointer[transferMemoryBudgetNotify]
 	// Closed by a change of any total in the tree, and only by that. Only the
@@ -288,7 +295,9 @@ func (self *TransferMemoryBudget) TotalByteCount() ByteCount {
 // not evict reserved bytes; the pool admits nothing new above the new total
 // until enough releases drain it. On a root it sets the live limit that the
 // children's promises follow (rootShareByteCount); a change of any total
-// closes the tree's TotalNotify.
+// closes the tree's TotalNotify. A lower limit of the root asks idle data lanes
+// to close when the open send sequences hold more than their share of it
+// (sendSequenceEnvelopes).
 func (self *TransferMemoryBudget) SetTotalByteCount(totalByteCount ByteCount) {
 	root := self.admissionRoot()
 	root.admissionLock.Lock()
@@ -300,6 +309,9 @@ func (self *TransferMemoryBudget) SetTotalByteCount(totalByteCount ByteCount) {
 		if notify := root.totalNotify.Swap(nil); notify != nil {
 			close(notify.channel)
 		}
+	}
+	if self == root && totalByteCount < previousByteCount {
+		root.sendSequences.retireIdleLanes()
 	}
 }
 
