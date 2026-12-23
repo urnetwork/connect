@@ -376,6 +376,8 @@ type leaseTestDeviceOptions struct {
 	withheldCount int
 	// the size of the dial ledger, zero for none
 	dialLedgerByteCount ByteCount
+	// PlatformTransportSettings.h1ClaimedForTest
+	h1Claimed func()
 }
 
 // Runs the test on such a phone.
@@ -488,6 +490,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		}
 		device.budget.SetWithheld(ByteCount(options.withheldCount)*settings.H1MemoryReservationByteCount(), options.withheldCount)
 		settings.Log = NewNoopLogger()
+		settings.h1ClaimedForTest = options.h1Claimed
 		settings.EnableH1Plus = false
 		settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2}
 		settings.QuicTlsConfig = &tls.Config{RootCAs: certificate.roots}

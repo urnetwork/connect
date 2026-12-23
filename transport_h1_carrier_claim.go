@@ -59,6 +59,8 @@ type h1CarrierWait struct {
 	// until when a lost connection keeps its carrier's room, zero for a runner
 	// that has not connected
 	placeEndTime time.Time
+	// the network change that the runner has dialed after
+	kickGeneration uint64
 }
 
 type h1ExtenderDialContextKey struct{}
@@ -171,6 +173,22 @@ func (self *PlatformTransport) keepH1CarrierRoom(wait *h1CarrierWait) bool {
 		!self.giveBackH1Claim(wait, carrierByteCount, false)
 }
 
+// The first dial after a network change is one with the h1 claim alone: whether
+// tcp works on the new network is unknown, and then every transport of the device
+// has the memory to try. Those that their extenders connected keep the carrier's
+// room, as far as that leaves the others their claims (keepsRoomOnNewNetwork).
+func (self *PlatformTransport) startOnNewNetwork(wait *h1CarrierWait, kickGeneration uint64) {
+	if wait.kickGeneration == kickGeneration {
+		return
+	}
+	wait.kickGeneration = kickGeneration
+	if wait.claim == nil || !self.dialsWithoutExtender() || wait.claim.keepsRoomOnNewNetwork() {
+		return
+	}
+	wait.direct = true
+	wait.claim.dropCarrierRoom()
+}
+
 // Waits for the h1 claim the runner gave back, at once when it did not. On
 // dialWaitElapsed the claim is acquired, with the room of its carrier unless
 // the dial is to go without. dialWaitHeld sends the runner back to admission.
@@ -191,9 +209,15 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 			probe.end()
 		}
 	}()
+	// the first of the growing delays is over
+	var first <-chan time.Time
+	firstOver := false
 	direct := self.dialsWithoutExtender()
 	if direct {
 		delay := self.dialRetryDelay(NewReconnect(self.settings.ReconnectTimeout), nil)
+		if 1 < wait.waitCount && !wait.returns {
+			first = self.pacingAfter(delay)
+		}
 		if maxDelay := self.settings.H1CarrierRetryMaxDelay; 0 < maxDelay {
 			for range wait.waitCount - 1 {
 				delay = min(2*delay, maxDelay)
@@ -211,6 +235,10 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 		}
 	}
 	kickGeneration := self.kickGeneration.Load()
+	if kickGeneration != wait.kickGeneration {
+		// the network changed before the wait, and the runner has not dialed since
+		dialDirect()
+	}
 	for {
 		held, heldNotify := self.heldNotify()
 		standDown, modeNotify := self.standDown(TransportModeH1)
@@ -228,6 +256,12 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 			acquired = true
 			wait.direct = wait.direct || claim.goesDirect()
 			return dialWaitElapsed
+		}
+		if firstOver && retry != nil && claim.leavesExtenderToOthers() {
+			// nothing carries the device's traffic meanwhile
+			retry = nil
+			dialDirect()
+			continue
 		}
 		var probeDue <-chan time.Time
 		if wait.direct && probe == nil && 0 < self.settings.H1DirectProofTimeout {
@@ -250,6 +284,8 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 		case <-kick:
 			kickGeneration = self.kickGeneration.Load()
 			dialDirect()
+		case <-first:
+			first, firstOver = nil, true
 		case <-retry:
 			retry = nil
 			dialDirect()

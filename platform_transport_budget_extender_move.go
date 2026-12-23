@@ -69,6 +69,10 @@ type platformTransportBudgetExtenderMove struct {
 	// it left its extender, and its direct connection has not lasted for
 	// H1MoveTrialTimeout, or was lost before that and it is not back yet
 	trial bool
+	// its extender connected it when the network changed, and it dials with the
+	// room of the carrier on the new one. Of an h3 lease, h3 was dialing, and does
+	// on the new network with a turn of its own (startOnNewNetworkLocked)
+	keepsRoom bool
 }
 
 // The claim's transport is about to dial h1, and may connect without an extender.
@@ -472,8 +476,91 @@ func (self *platformTransportBudgetReservation) resumeMoves() {
 		self.budget.notifyChangedLocked()
 	}
 	self.budget.probeTime, self.budget.probeDelay = time.Time{}, 0
+	self.startOnNewNetworkLocked()
 	self.move.moving, self.move.goesDirect, self.move.trial = false, false, false
 	self.move.provable, self.move.proven, self.move.unproven = false, false, false
+}
+
+// On a new network nobody knows what works, and every transport is to dial h1 at
+// once. For that the carriers' rooms and the h3 dials of the old network keep only
+// the memory that all h1 claims leave, and one of each has it in any case: where
+// tcp does not work, those two connect the device first. h3 that connected its
+// transport until now keeps its lease as after any break. No h1 dial of this
+// network has failed, so the claim is behind no lease. Without a carrier the claims
+// go before the leases as it is.
+func (self *platformTransportBudgetReservation) startOnNewNetworkLocked() {
+	if self.budget.carrierClaimCount == 0 {
+		return
+	}
+	self.turnOver = false
+	keepsRoom := self.move.keepsRoom || self.connected && 0 < self.carrierUsedByteCount
+	self.move.keepsRoom = false
+	self.move.keepsRoom = keepsRoom && self.leavesClaimsLocked()
+	lease := self.transportLease
+	if lease == nil || !lease.acquired || lease.isProtectedLeaseLocked() {
+		return
+	}
+	lease.move.keepsRoom = false
+	lease.move.keepsRoom = lease.leavesClaimsLocked()
+	if !lease.move.keepsRoom {
+		lease.turnOver = true
+		self.budget.notifyChangedLocked()
+	}
+}
+
+// Whether h3 connects the transport of this lease, or did until its present turn.
+func (self *platformTransportBudgetReservation) isProtectedLeaseLocked() bool {
+	return 0 < self.connectedModeCount || self.reconnecting
+}
+
+// Whether the budget has the room of this h1 claim's carrier, or the bytes of this
+// h3 lease, beside the h1 claims of all its transports and what the others keep on
+// the new network. The first of its kind has it in any case.
+func (self *platformTransportBudgetReservation) leavesClaimsLocked() bool {
+	first, required := true, platformTransportBudgetBytes{}
+	for candidate := range self.budget.reservations {
+		keeps := candidate != self && candidate.move.keepsRoom
+		switch candidate.class {
+		case platformTransportBudgetH1:
+			required = required.addByteCount(candidate.byteCount)
+			if keeps || candidate == self {
+				required = required.addByteCount(max(candidate.carrierByteCount, candidate.carrierUsedByteCount))
+			}
+		case platformTransportBudgetH3Auto:
+			keeps = candidate != self && candidate.acquired && (candidate.move.keepsRoom || candidate.isProtectedLeaseLocked())
+			if keeps || candidate == self {
+				required = required.addByteCount(candidate.byteCount)
+			}
+		default:
+			continue
+		}
+		if keeps && candidate.class == self.class {
+			first = false
+		}
+	}
+	return first || required.fits(self.budget.admissionByteCountLocked())
+}
+
+func (self *platformTransportBudgetReservation) keepsRoomOnNewNetwork() bool {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return self.move.keepsRoom
+}
+
+// Whether this h1 claim need not wait for its extender's carrier any longer than
+// the first delay: neither h1 nor h3 connects any transport of the budget, and
+// another transport dials its extender. Without such a dial this claim waits on,
+// and is the next one: the claims for h1 alone would take all memory that comes
+// free, and a working extender would not be found.
+func (self *platformTransportBudgetReservation) leavesExtenderToOthers() bool {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	for candidate := range self.budget.reservations {
+		if candidate.connected || 0 < candidate.connectedModeCount {
+			return false
+		}
+	}
+	return self.isTurnTakenLocked()
 }
 
 // The size of the carrier that this h1 claim was last given back for.

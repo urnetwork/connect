@@ -908,7 +908,9 @@ type PlatformTransportSettings struct {
 	// The longest retry delay of a transport that waits for its extender
 	// carrier's room while its strategy can also dial without one, and of the
 	// probes of a device that has no memory for such a dial. Default 60 s: how
-	// long tcp can work again on a network before the device tries it.
+	// long tcp can work again on a network before the device tries it. While
+	// nothing connects the device the delay does not grow, except for the
+	// transport that is to dial its extender next.
 	// Non-positive: the delay does not grow.
 	H1CarrierRetryMaxDelay time.Duration
 
@@ -1194,6 +1196,9 @@ type PlatformTransportSettings struct {
 	// a strictly better mode is active, right before it waits, with the
 	// runner's context.
 	h1StandDownForTest func(ctx context.Context)
+	// Nil outside package tests. Called each time the h1 runner has its claim,
+	// before it reads which network its dial is for.
+	h1ClaimedForTest func()
 	// Nil outside package tests. Called each time a mode runner waits for its
 	// dial's memory (waitDialMemory), right before it waits.
 	dialMemoryWaitForTest func()
@@ -3356,7 +3361,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 	// a compulsory move's replacement tries its target once per carrier
 	// (transport_move.go)
 	moveTargetAttempted := false
-	carrierWait := &h1CarrierWait{claim: h1Claim}
+	carrierWait := &h1CarrierWait{claim: h1Claim, kickGeneration: self.kickGeneration.Load()}
 
 	for {
 		// parked until the dial's pacing (transport_refusal_hold.go)
@@ -3407,6 +3412,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		if parked {
 			hadConnection = false
 		}
+		waitGeneration := self.kickGeneration.Load()
 		switch self.waitH1Claim(ctx, carrierWait) {
 		case dialWaitClosed:
 			return
@@ -3414,6 +3420,20 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			hadConnection = false
 			continue
 		}
+		if self.settings.h1ClaimedForTest != nil {
+			self.settings.h1ClaimedForTest()
+		}
+		// every kick after this point belongs to this iteration: it skips the
+		// pre-dial wait, cancels the dial, skips the retry wait, or closes the
+		// connection the dial produced (see kickedSince)
+		kickGeneration := self.kickGeneration.Load()
+		if kickGeneration != waitGeneration {
+			// the network changed while the runner waited for its claim
+			self.noteKick()
+			hadConnection = true
+			afterKick = true
+		}
+		self.startOnNewNetwork(carrierWait, kickGeneration)
 		h1Claim.noteDial(self.dialsWithoutExtender())
 		if !self.keepH1CarrierRoom(carrierWait) {
 			hadConnection = false
@@ -3425,10 +3445,6 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		clientId, _ := auth.ClientId()
 
 		reconnect := NewReconnect(self.settings.ReconnectTimeout)
-		// every kick after this point belongs to this iteration: it skips the
-		// pre-dial wait, cancels the dial, skips the retry wait, or closes the
-		// connection the dial produced (see kickedSince)
-		kickGeneration := self.kickGeneration.Load()
 		// the network the dial is made on, on which the connection shows the
 		// path hold that h1 carries (transport_h3_path_hold.go)
 		pathHoldGeneration := self.h3PathHold().generation()
@@ -3623,6 +3639,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.noteKick()
 			kickGeneration = self.kickGeneration.Load()
 		}
+		// also when the change came during the pacing
+		self.startOnNewNetwork(carrierWait, kickGeneration)
 
 		// The dial has its own context so that a kick can cancel it: it was
 		// started on the path that just changed, and would otherwise run to

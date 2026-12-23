@@ -182,7 +182,7 @@ func (self *platformTransportBudgetReservation) giveBackForCarrier(carrierByteCo
 		claim.carrierByteCount = carrierByteCount
 		claim.noteCarrierRoomLocked()
 	}
-	self.move.moving, self.move.goesDirect = false, false
+	self.move.moving, self.move.goesDirect, self.move.keepsRoom = false, false, false
 	// a dial through the extender failed since: it waits as every other
 	self.move.trial = self.move.trial && !last
 	self.takeDirectProofLocked()
@@ -274,7 +274,7 @@ func (self *platformTransportBudgetReservation) dropCarrierRoom() {
 	}
 	self.setCarrierRoom(func(claim *platformTransportBudgetReservation) {
 		claim.connected = false
-		claim.move.moving, claim.move.trial = false, false
+		claim.move.moving, claim.move.trial, claim.move.keepsRoom = false, false, false
 		claim.move.leftCarrierByteCount = 0
 		claim.carrierByteCount = 0
 	})
