@@ -5821,8 +5821,9 @@ paths:
         paid plan. A declined payment charges nothing (`card_declined`); the
         customer can try again or pay another way.
 
-        `subscribe` false charges nothing and removes the payment method.
-        `status` is `closed`, and the network stays on its plan.
+        `subscribe` false charges nothing and removes the payment method, unless
+        another plan is paid with it. `status` is `closed`, and the network stays
+        on its plan.
 
         Sending an answer again charges nothing more, also after a lost answer.
         The question can be answered until `answer_before`; after that, start a
