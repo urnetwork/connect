@@ -28,7 +28,9 @@ const allocationCountForeignEnv = "URNETWORK_TEST_ALLOCATION_COUNT_FOREIGN"
 // the process. So the count is the measured code's alone, exact as
 // AllocsPerRun reports it. The live heap, the goroutine stacks and the memory
 // profile are the process's too, so a test that reads them as its owners'
-// cost runs here for the same reason.
+// cost runs here for the same reason. It has one processor, as AllocsPerRun
+// sets for its runs: with many, the live heap reads now and then a few KiB more
+// than the test holds.
 func allocationsInFreshProcess(t *testing.T) bool {
 	t.Helper()
 	if root := os.Getenv(allocationCountRootEnv); root != "" {
@@ -72,11 +74,11 @@ func runAllocationCountChild(t *testing.T, root string, foreign string) ([]byte,
 		"-test.timeout="+bodyTimeout.String(),
 	)
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, allocationCountRootEnv+"=") && !strings.HasPrefix(entry, allocationCountForeignEnv+"=") {
+		if !strings.HasPrefix(entry, allocationCountRootEnv+"=") && !strings.HasPrefix(entry, allocationCountForeignEnv+"=") && !strings.HasPrefix(entry, "GOMAXPROCS=") {
 			command.Env = append(command.Env, entry)
 		}
 	}
-	command.Env = append(command.Env, allocationCountRootEnv+"="+root, allocationCountForeignEnv+"="+foreign)
+	command.Env = append(command.Env, allocationCountRootEnv+"="+root, allocationCountForeignEnv+"="+foreign, "GOMAXPROCS=1")
 	output, err := command.CombinedOutput()
 	return output, errors.Join(err, ctx.Err())
 }
