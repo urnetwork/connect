@@ -4059,7 +4059,8 @@ func reverseEntryByteCount(serverNames []string) ByteCount {
 //
 // Each record is charged to the owner's dns memory target while the index keeps it
 // (chargeLocked), and every record that goes gives its charge back (removeLocked),
-// so the target counts what the index holds. The records give way to the owner's
+// so the target counts what the index holds. The most recently active records stay
+// within keptByteCount whatever the target lacks, those past it give way to the owner's
 // in-flight work (reclaim), and the charges end with the owner (close). The target's
 // lock is taken under the index's, never the reverse.
 type reverseIndex struct {
@@ -4069,6 +4070,9 @@ type reverseIndex struct {
 	maxEntries func() int
 	// the target the records are charged to; nil bounds nothing
 	memoryTarget *MemoryTarget
+	// the bytes of records that stay, counted, whatever the target lacks
+	// (reverseKeptByteCount)
+	keptByteCount ByteCount
 
 	lock    sync.Mutex
 	entries map[netip.Addr]reverseEntry
@@ -4087,9 +4091,21 @@ func newReverseIndex(maxEntries func() int, memoryTarget *MemoryTarget) *reverse
 	return &reverseIndex{
 		maxEntries:       maxEntries,
 		memoryTarget:     memoryTarget,
+		keptByteCount:    reverseKeptByteCount(memoryTarget.Capacity()),
 		entries:          map[netip.Addr]reverseEntry{},
 		learnedCallbacks: NewCallbackList[ServerNamesLearnedFunction](),
 	}
+}
+
+// The bytes of affinity records that an owner's dns memory target keeps whatever its
+// questions in flight take: an eighth of its capacity, some 700 records of one name on
+// the packet tunnel's. While all of them made room for a page's questions, which count
+// 16 KiB and more each, a large page left the addresses of the pages before it without
+// their names, and an app that dials an address from its own dns cache never asks for
+// the name again. As for the cached answers (dohCacheKeptByteCount). Zero for a target
+// without a capacity, which refuses nothing.
+func reverseKeptByteCount(targetByteCount ByteCount) ByteCount {
+	return max(0, targetByteCount/8)
 }
 
 // record associates domain with each of addrs (a DoH resolution), refreshing their
@@ -4149,9 +4165,11 @@ func (self *reverseIndex) record(addrs []netip.Addr, domain string) {
 }
 
 // chargeLocked moves the charge of addr's record, e, to byteCount. What it gains is
-// taken from the memory target (reserveDnsTargetRetained), the least-recently-active
-// other records going while the target lacks the room. False, with e's charge as it
-// was, when letting all of them go would not make it: they then stay.
+// counted at once within the bytes the index keeps in any case (keptByteCount), and past
+// those taken from the memory target, the least-recently-active other records going
+// while it lacks the room. False, with e's charge as it was, when the gain is more than
+// the kept bytes and letting all the others go would not make the room
+// (reserveDnsTargetRetained): they then stay.
 func (self *reverseIndex) chargeLocked(addr netip.Addr, e *reverseEntry, byteCount ByteCount) bool {
 	if byteCount < e.chargeByteCount {
 		self.memoryTarget.Release(e.chargeByteCount - byteCount)
@@ -4159,8 +4177,24 @@ func (self *reverseIndex) chargeLocked(addr netip.Addr, e *reverseEntry, byteCou
 		evict := func() bool {
 			return self.evictOldestSampleLocked(addr)
 		}
-		if !reserveDnsTargetRetained(self.memoryTarget, gainByteCount, self.chargeByteCount-e.chargeByteCount, evict) {
-			return false
+		if self.keptByteCount < gainByteCount {
+			if !reserveDnsTargetRetained(self.memoryTarget, gainByteCount, self.chargeByteCount-e.chargeByteCount, evict) {
+				return false
+			}
+		} else {
+			keepByteCount := dohCacheTargetRequestByteCount(self.memoryTarget.Capacity())
+			for {
+				if self.chargeByteCount+gainByteCount <= self.keptByteCount {
+					self.memoryTarget.Count(gainByteCount)
+					break
+				}
+				if self.memoryTarget.TryReserveLeaving(gainByteCount, keepByteCount) {
+					break
+				}
+				if !evict() {
+					return false
+				}
+			}
 		}
 	}
 	self.chargeByteCount += byteCount - e.chargeByteCount
@@ -4192,15 +4226,16 @@ func (self *reverseIndex) compactLocked() {
 }
 
 // reclaim lets the least-recently-active records go (evictOldestSampleLocked) until
-// they give at least byteCount back to the memory target, or none are left, and returns
-// what they gave back: names are retained state, and in-flight dns work that lacks the
-// room goes before them (MemoryTarget.AddReclaimer). Called with no lock of the target
+// they give at least byteCount back to the memory target, or the index is down to what it
+// keeps in any case (keptByteCount), and returns what they gave back: past that, names are
+// retained state, and in-flight dns work that lacks the room goes before them
+// (MemoryTarget.AddReclaimer). Called with no lock of the target
 // held. A closed index holds no charge, and keeps its records for the adopt.
 func (self *reverseIndex) reclaim(byteCount ByteCount) ByteCount {
 	self.lock.Lock()
 	defer self.lock.Unlock()
 	heldByteCount := self.chargeByteCount
-	for 0 < self.chargeByteCount && heldByteCount-self.chargeByteCount < byteCount && self.evictOldestSampleLocked(netip.Addr{}) {
+	for self.keptByteCount < self.chargeByteCount && heldByteCount-self.chargeByteCount < byteCount && self.evictOldestSampleLocked(netip.Addr{}) {
 	}
 	self.compactLocked()
 	return heldByteCount - self.chargeByteCount

@@ -208,6 +208,26 @@ func dohCacheTargetRequestByteCount(targetByteCount ByteCount) ByteCount {
 	return max(dohQueryReserveByteCount, targetByteCount/4)
 }
 
+// The bytes of cached answers that a DoH cache keeps whatever its owner's dns
+// memory target lacks: three eighths of the most it holds
+// (DohSettings.CacheMaxByteCount), and a quarter of the target at most, for a
+// cache whose own cap was not sized inside it. On the packet tunnel the mux's
+// caches keep 384 KiB together, 256 of them the tunnel resolver's, some 500
+// answers, and they fit the target beside its pipelines and request slots all
+// taken.
+//
+// Answers are small, about half a KiB, and a page's questions count 16 KiB and
+// more each while they are in flight. While the answers made room for all of
+// that, a page of 200 names left none of the answers of the pages before it, and
+// each of those asked for its names again. Work in flight is never refused for
+// the target (owner 2026-12-19: count all, limit the big), so it needs no room
+// from these. They are counted as every other answer is, and a clear of the
+// cache drops them too. Zero without a byte cap, and for a target without a
+// capacity, which refuses nothing.
+func dohCacheKeptByteCount(cacheMaxByteCount ByteCount, targetByteCount ByteCount) ByteCount {
+	return max(0, min(3*cacheMaxByteCount/8, targetByteCount/4))
+}
+
 // the resolver tries the following sequence until there is a found record:
 // 1. if enable remote doh, remote doh
 // 2. if enable local doh, local doh (host-dialed, e.g. a sidecar resolver)
@@ -319,7 +339,9 @@ type DohSettings struct {
 	// count alone bounded nothing in bytes. Past it, the oldest answers go
 	// first, as past CacheMaxEntries. An owner with a dns memory target sizes
 	// it inside that target (NewUpgradeMux), which the answers are charged to
-	// (MemoryTarget). Non-positive: the count alone.
+	// (MemoryTarget), and keeps the newest answers in three eighths of it
+	// whatever that target lacks (dohCacheKeptByteCount). Non-positive: the
+	// count alone.
 	CacheMaxByteCount ByteCount
 	// MaxConcurrentResolutions bounds in-flight resolutions (DohCache.resolveSem) so a burst
 	// or flood of distinct names cannot fan out unbounded. 0 uses a sane default.
@@ -488,11 +510,12 @@ type DohSettings struct {
 	// owner's in-flight resolution memory tracks the target, its requests
 	// waiting (not failing) when it is exhausted. Each cached answer is
 	// charged its estimated bytes (dohCacheEntryByteCount) while the cache
-	// keeps it, or until work in flight needs its room, without waiting and
-	// never into the headroom kept for the requests
-	// (dohCacheTargetRequestByteCount), so the caches can not starve the
-	// requests: an answer the target has no room for evicts the cache's
-	// oldest answers, or is not kept (storeLocked). The owner shares one
+	// keeps it, without waiting. The newest answers, up to three eighths of
+	// CacheMaxByteCount, are counted and stay (dohCacheKeptByteCount). Those
+	// past it stay until work in flight needs their room, and never take the
+	// headroom kept for the requests (dohCacheTargetRequestByteCount): one
+	// the target has no room for evicts the cache's oldest answers
+	// (storeLocked). The owner shares one
 	// target across its caches (e.g. the mux's tunnel + fallback resolvers),
 	// each sized by CacheMaxByteCount inside it. nil disables the byte bound.
 	MemoryTarget *MemoryTarget
@@ -2200,12 +2223,13 @@ func (self *DohCache) oldestLocked(except *DohKey) (DohKey, bool) {
 // Keeps r as the newest answer of q, in place of the one q held, within the
 // cache's caps (pruneCacheLocked) and the owner's dns memory target
 // (DohSettings.MemoryTarget). Its estimated bytes (dohCacheEntryByteCount)
-// are charged without waiting, and only while the target keeps the requests'
-// headroom (dohCacheTargetRequestByteCount) beside them, so however full the
-// owner's caches are, its resolutions can reserve for their requests. While
-// the target lacks the room, the cache's oldest other answers are evicted;
-// with none left the answer is not kept. Caching never blocks or fails a
-// resolution. A closed cache keeps nothing.
+// are charged without waiting. Within the bytes the cache keeps in any case
+// (dohCacheKeptByteCount) they are counted, whatever the target has left.
+// Past those they are taken only while the target keeps the requests'
+// headroom (dohCacheTargetRequestByteCount) beside them, and while it lacks
+// the room, the cache's oldest other answers are evicted; with none left the
+// answer is not kept. Caching never blocks or fails a resolution. A closed
+// cache keeps nothing.
 func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
 	if self.cacheClosed {
 		return
@@ -2219,7 +2243,15 @@ func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
 	}
 	byteCount := dohCacheEntryByteCount(q, r)
 	keepByteCount := dohCacheTargetRequestByteCount(self.settings.MemoryTarget.Capacity())
-	for !self.settings.MemoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+	keptByteCount := dohCacheKeptByteCount(self.settings.CacheMaxByteCount, self.settings.MemoryTarget.Capacity())
+	for {
+		if self.cacheChargeByteCount+byteCount <= keptByteCount {
+			self.settings.MemoryTarget.Count(byteCount)
+			break
+		}
+		if self.settings.MemoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+			break
+		}
 		oldestKey, ok := self.oldestLocked(&q)
 		if !ok {
 			delete(self.queryResultExpiration, q)
@@ -2248,14 +2280,16 @@ func (self *DohCache) removeLocked(q DohKey) {
 }
 
 // Evicts the cache's oldest answers until they gave back at least byteCount
-// of their charge to the owner's dns memory target, or none is left, and
-// returns what they gave back: the target's work in flight comes before
-// answers that can be asked for again (MemoryTarget.AddReclaimer).
+// of their charge to the owner's dns memory target, or the cache is down to
+// what it keeps in any case (dohCacheKeptByteCount), and returns what they
+// gave back: past that, the target's work in flight comes before answers that
+// can be asked for again (MemoryTarget.AddReclaimer).
 func (self *DohCache) reclaim(byteCount ByteCount) ByteCount {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	heldByteCount := self.cacheChargeByteCount
-	for heldByteCount-self.cacheChargeByteCount < byteCount {
+	keptByteCount := dohCacheKeptByteCount(self.settings.CacheMaxByteCount, self.settings.MemoryTarget.Capacity())
+	for keptByteCount < self.cacheChargeByteCount && heldByteCount-self.cacheChargeByteCount < byteCount {
 		oldestKey, ok := self.oldestLocked(nil)
 		if !ok {
 			break
