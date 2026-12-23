@@ -39,6 +39,7 @@ var (
 )
 
 type ipv4FragmentKey struct {
+	mapping        *tunnelNatMapping
 	source         TransferPath
 	transferKey    TransferKey
 	provideMode    protocol.ProvideMode
@@ -111,6 +112,18 @@ func (self *ipFragmentGate) processOwned(
 	provideMode protocol.ProvideMode,
 	packet []byte,
 ) ipFragmentProcessResult {
+	return self.processMapped(nil, source, transferKey, provideMode, packet)
+}
+
+// Takes one fragment. Only fragments admitted under the same address
+// generation may complete a datagram. Unmapped users share the nil key.
+func (self *ipFragmentGate) processMapped(
+	mapping *tunnelNatMapping,
+	source TransferPath,
+	transferKey TransferKey,
+	provideMode protocol.ProvideMode,
+	packet []byte,
+) ipFragmentProcessResult {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	if 0 < len(packet) && packet[0]>>4 == 6 {
@@ -121,6 +134,7 @@ func (self *ipFragmentGate) processOwned(
 			}
 		}
 		return self.reassembler6.processResultAt(
+			mapping,
 			source,
 			transferKey,
 			provideMode,
@@ -136,6 +150,7 @@ func (self *ipFragmentGate) processOwned(
 		}
 	}
 	return self.reassembler4.processResultAt(
+		mapping,
 		source,
 		transferKey,
 		provideMode,
@@ -219,6 +234,7 @@ func (self *ipv4FragmentReassembler) processAt(
 	now time.Time,
 ) []byte {
 	return self.processResultAt(
+		nil,
 		source,
 		transferKey,
 		provideMode,
@@ -229,6 +245,7 @@ func (self *ipv4FragmentReassembler) processAt(
 }
 
 func (self *ipv4FragmentReassembler) processResultAt(
+	mapping *tunnelNatMapping,
 	source TransferPath,
 	transferKey TransferKey,
 	provideMode protocol.ProvideMode,
@@ -250,6 +267,7 @@ func (self *ipv4FragmentReassembler) processResultAt(
 	}
 
 	key := ipv4FragmentKey{
+		mapping:        mapping,
 		source:         source,
 		transferKey:    transferKey,
 		provideMode:    provideMode,

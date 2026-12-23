@@ -615,14 +615,21 @@ func NewRouteManager(ctx context.Context, clientTag string) *RouteManager {
 }
 
 func NewRouteManagerWithLogger(ctx context.Context, clientTag string, log Logger) *RouteManager {
+	return newRouteManager(ctx, clientTag, log, DefaultRouteRecoverySettings())
+}
+
+// Each receive selector creates independent budgets with this client's limits.
+func newRouteManager(ctx context.Context, clientTag string, log Logger, recoverySettings RouteRecoverySettings) *RouteManager {
 	log = loggerOrDefault(log)
+	readerMatchState := NewMatchState(ctx, clientTag, log, false, Transport.MatchesReceive)
+	readerMatchState.recoverySettings = recoverySettings
 	return &RouteManager{
 		ctx:              ctx,
 		clientTag:        clientTag,
 		log:              log,
 		writerMatchState: NewMatchState(ctx, clientTag, log, true, Transport.MatchesSend),
 		// `weightedRoutes=false` because unless there is a cpu limit this is not needed
-		readerMatchState:                      NewMatchState(ctx, clientTag, log, false, Transport.MatchesReceive),
+		readerMatchState:                      readerMatchState,
 		activeTransport:                       NewMonitorValue(false),
 		writerStreamAuthenticatedDestinations: map[Id]map[TransferPath]bool{},
 		writerStreamAliasScopes:               map[Id]*writerStreamAliasScope{},
@@ -1393,9 +1400,10 @@ func (self *RouteManager) getTransportStats(transport Transport) (writerStats *R
 }
 
 type MatchState struct {
-	ctx       context.Context
-	clientTag string
-	log       Logger
+	recoverySettings RouteRecoverySettings
+	ctx              context.Context
+	clientTag        string
+	log              Logger
 
 	weightedRoutes bool
 	matches        func(Transport, TransferPath) bool
@@ -1455,6 +1463,7 @@ func (self *MatchState) getTransportStats(transport Transport) *RouteStats {
 func (self *MatchState) openMultiRouteSelector(destination TransferPath) *MultiRouteSelector {
 	multiRouteSelector := NewMultiRouteSelector(self.ctx, self.clientTag, self.log, destination, self.weightedRoutes)
 	multiRouteSelector.directAffinity = self.directAffinity
+	multiRouteSelector.recoverySettings = self.recoverySettings
 
 	multiRouteSelectors, ok := self.destinationMultiRouteSelectors[destination]
 	if !ok {
@@ -1686,10 +1695,11 @@ func (self *MatchState) Downgrade(source TransferPath) {
 }
 
 type MultiRouteSelector struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	clientTag string
-	log       Logger
+	recoverySettings RouteRecoverySettings
+	ctx              context.Context
+	cancel           context.CancelFunc
+	clientTag        string
+	log              Logger
 
 	destination    TransferPath
 	weightedRoutes bool
@@ -2022,12 +2032,23 @@ func (self *routeSnapshot) shuffled() []Route {
 // returned for two or more are the buffer's, valid until its next use.
 func (self *routeSnapshot) shuffledInto(buffer *[]Route) []Route {
 	n := len(self.routes)
+	if buffer != nil && n < len(*buffer) {
+		// A single route uses the immutable slice too. The scratch array
+		// need not keep any channel alive in that case.
+		used := n
+		if n <= 1 {
+			used = 0
+		}
+		clear((*buffer)[used:])
+		*buffer = (*buffer)[:used]
+	}
 	if n <= 1 {
 		return self.routes
 	}
 	var routes []Route
 	if buffer != nil && n <= cap(*buffer) {
 		routes = (*buffer)[:n]
+		*buffer = routes
 	} else {
 		routes = make([]Route, n)
 		if buffer != nil {
@@ -2416,7 +2437,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 						properties.recoveryBudget = previousSnapshot.routeCarrierProperties[route].recoveryBudget
 					}
 					if properties.recoveryBudget == nil {
-						properties.recoveryBudget = &routeRecoveryBudget{}
+						properties.recoveryBudget = newRouteRecoveryBudget(self.recoverySettings)
 					}
 				}
 				routeCarrierProperties[route] = properties
@@ -4017,18 +4038,43 @@ func platformGatewayAttributesSource(transport Transport) bool {
 	}
 }
 
-// Bound failed-wrap recovery on the delivering physical lane before consulting
-// the session manager. The single Client receive worker owns this budget.
-type routeRecoveryBudget struct {
-	window time.Time
-	count  int
+// Bounds failed recovery work independently for each receive route.
+type RouteRecoverySettings struct {
+	// Failures permitted per window to absorb a short burst while bounding
+	// repeated work. Non-positive uses the default.
+	MaxAttempts int
+	// Time from the first failure until the allowance renews. Non-positive
+	// uses the default.
+	WindowDuration time.Duration
 }
 
-const routeRecoveryPerSecond = 32
+// A fresh policy for each client.
+func DefaultRouteRecoverySettings() RouteRecoverySettings {
+	return RouteRecoverySettings{MaxAttempts: 32, WindowDuration: time.Second}
+}
+
+// The single client receive worker owns each lane's budget.
+type routeRecoveryBudget struct {
+	settings RouteRecoverySettings
+	window   time.Time
+	count    int
+}
+
+// Copy the limits so a live route keeps its own policy across refreshes.
+func newRouteRecoveryBudget(settings RouteRecoverySettings) *routeRecoveryBudget {
+	defaults := DefaultRouteRecoverySettings()
+	if settings.MaxAttempts <= 0 {
+		settings.MaxAttempts = defaults.MaxAttempts
+	}
+	if settings.WindowDuration <= 0 {
+		settings.WindowDuration = defaults.WindowDuration
+	}
+	return &routeRecoveryBudget{settings: settings}
+}
 
 // Successful records do not spend the failure allowance.
 func (self *routeRecoveryBudget) canTry(now time.Time) bool {
-	return self != nil && (self.count < routeRecoveryPerSecond || now.Sub(self.window) >= time.Second)
+	return self != nil && (self.count < self.settings.MaxAttempts || now.Sub(self.window) >= self.settings.WindowDuration)
 }
 
 // The single receive worker charges one failed attempt.
@@ -4036,7 +4082,7 @@ func (self *routeRecoveryBudget) allow(now time.Time) bool {
 	if !self.canTry(now) {
 		return false
 	}
-	if self.window.IsZero() || now.Sub(self.window) >= time.Second {
+	if self.count == 0 || now.Sub(self.window) >= self.settings.WindowDuration {
 		self.window = now
 		self.count = 0
 	}

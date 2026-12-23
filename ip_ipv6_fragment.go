@@ -43,6 +43,7 @@ var (
 )
 
 type ipv6FragmentKey struct {
+	mapping       *tunnelNatMapping
 	source        TransferPath
 	transferKey   TransferKey
 	provideMode   protocol.ProvideMode
@@ -113,6 +114,7 @@ func (self *ipv6FragmentReassembler) processAt(
 	now time.Time,
 ) []byte {
 	return self.processResultAt(
+		nil,
 		source,
 		transferKey,
 		provideMode,
@@ -123,6 +125,7 @@ func (self *ipv6FragmentReassembler) processAt(
 }
 
 func (self *ipv6FragmentReassembler) processResultAt(
+	mapping *tunnelNatMapping,
 	source TransferPath,
 	transferKey TransferKey,
 	provideMode protocol.ProvideMode,
@@ -149,6 +152,7 @@ func (self *ipv6FragmentReassembler) processResultAt(
 	}
 
 	key := ipv6FragmentKey{
+		mapping:        mapping,
 		source:         source,
 		transferKey:    transferKey,
 		provideMode:    provideMode,

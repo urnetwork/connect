@@ -447,12 +447,33 @@ func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) Ht
 			return nil, err
 		}
 		retryInterval := self.settings.RetryInterval
+		var lastErr error
 		for {
+			// Waking only makes the retry runnable. Its key or caller may
+			// have expired before it actually gets to run.
+			remaining := self.deadline.Sub(self.now())
+			if 0 < self.settings.Timeout && remaining <= 0 {
+				if lastErr == nil {
+					lastErr = context.DeadlineExceeded
+				}
+				return nil, self.fail(lastErr)
+			}
+			callerErr := ctx.Err()
+			if deadline, ok := ctx.Deadline(); ok && callerErr == nil && time.Until(deadline) <= 0 {
+				callerErr = context.DeadlineExceeded
+			}
+			if callerErr != nil {
+				self.finish(false)
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, callerErr
+			}
 			attemptCtx := ctx
 			cancel := func() {}
 			if 0 < self.settings.Timeout {
 				// no request of the operation outlives its deadline
-				attemptCtx, cancel = context.WithTimeout(ctx, self.deadline.Sub(self.now()))
+				attemptCtx, cancel = context.WithTimeout(ctx, remaining)
 			}
 			bodyBytes, err := httpPostRaw(WithIdempotencyKey(attemptCtx, self.key), requestUrl, requestBodyBytes, byJwt)
 			cancel()
@@ -500,10 +521,9 @@ func (self *IdempotentOperation) HttpPostRaw(httpPostRaw HttpPostRawFunction) Ht
 			// the call holds none of its request's memory while it waits
 			// (net_http_api_memory.go)
 			pauseApiRequestScope(ctx)
+			lastErr = err
 			select {
 			case <-ctx.Done():
-				self.finish(false)
-				return nil, err
 			case <-self.after(wait):
 			}
 			if 0 < self.settings.RetryMaxInterval {

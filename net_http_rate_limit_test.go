@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"sync"
 	"testing"
@@ -516,4 +517,54 @@ func TestHttpRateLimitIdleLimitIsForgotten(t *testing.T) {
 	clock.Advance(4 * time.Second)
 	server.nextRequest(t)
 	rateLimitTestAwait(t, result)
+}
+
+// Two calls share a refusal generation. A later answer from that pair can
+// extend the delay without charging a second exponential backoff step.
+func TestHttpRateLimitLateRefusalSurvivesEarlierAdmission(t *testing.T) {
+	clock := newRateLimitTestClock()
+	settings := DefaultHttpRateLimitSettings()
+	settings.Now, settings.After = clock.Now, clock.After
+	settings.MaxWait = 5 * time.Second
+	limits := newHttpRateLimits()
+	credential := rateLimitTestJwt(t, "late")
+	admit := func(path string) (httpRateLimitTicket, error) {
+		return limits.admit(t.Context(), settings, credential, http.MethodPost, &url.URL{Host: "api.example", Path: path})
+	}
+	first, err := admit("/one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := admit("/one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits.record(first, settings, &HttpStatusError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Second})
+	clock.Advance(time.Second)
+	third, err := admit("/one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits.record(second, settings, &HttpStatusError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Minute})
+	limits.record(third, settings, nil)
+	_, err = admit("/one")
+	var limited *HttpRateLimitedError
+	if !errors.As(err, &limited) || limited.RetryAfter != time.Minute {
+		t.Fatalf("stale success cleared delay, got %v", err)
+	}
+	if count := limits.keyLimits[first.key()].refusalCount; count != 1 {
+		t.Fatalf("backoff advanced %d times", count)
+	}
+	if unrelated, err := admit("/two"); err != nil || unrelated.limited {
+		t.Fatalf("another route was limited, %v", err)
+	}
+	clock.Advance(time.Minute)
+	fresh, err := admit("/one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits.record(fresh, settings, nil)
+	if len(limits.keyLimits) != 0 {
+		t.Fatal("new admission failed to clear the limit")
+	}
 }
