@@ -139,10 +139,10 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		}
 		routeManager := NewRouteManager(t.Context(), "late-carrier-test")
 		if 0 <= c.carrierUp {
-			routeManager.carrierUpSinceNanos.Store(deadline.Add(-c.carrierUp).UnixNano())
+			routeManager.carrierUpSinceTime.Store(deadline.Add(-c.carrierUp))
 		}
 		if 0 < c.refused {
-			routeManager.carriersRefusedNanos.Store(deadline.Add(-c.refused).UnixNano())
+			routeManager.carriersRefusedTime.Store(int64(monotonicTimeOf(deadline.Add(-c.refused))))
 		}
 		channel := &multiClientChannel{client: &Client{routeManager: routeManager}}
 		if got := window.candidateLinkLate(channel, deadline.Add(-settings.PingTimeout), deadline); got != c.want {
