@@ -713,7 +713,8 @@ func laneContractHoldArms(
 }
 
 // A clean broadband link, the control for the slow ones: a 60 ms round trip
-// with little jitter, no loss, 20 Mbit/s up.
+// with little jitter, no loss, 20 Mbit/s up. Its stream has a congestion
+// window, as the comparison's bulk is larger than the link's queue.
 func laneContractBroadband() cellularLinkProfile {
 	return cellularLinkProfile{
 		name:              "broadband",
@@ -723,6 +724,7 @@ func laneContractBroadband() cellularLinkProfile {
 		upBitsPerSecond:   20 * 1000 * 1000,
 		mtu:               1500,
 		queue:             500 * time.Millisecond,
+		congestionWindow:  true,
 	}
 }
 
@@ -853,13 +855,12 @@ func TestLogicalLaneOpeningHoldKeepsLightFlowLatency(t *testing.T) {
 // The same comparison over the cellular suite's slow links (poor LTE and very
 // poor, cellular_link_model_test.go), carried as a hosted device's h1 stream:
 // the hold costs a page's flows and a transfer past the mark no time on a slow,
-// lossy cell link, and the page still opens one contract. The model puts every
-// segment on the air at once, with no congestion window, so a transfer far past
-// what its radio queue holds collapses into retransmission backoff in both arms
-// (4x128 KiB on poor LTE: ack lifetimes expire with the hold and without it);
-// 4x32 KiB crosses the mark and stays within what the model carries.
+// lossy cell link, and the page still opens one contract. The transfer crosses
+// the mark and is larger than what poor LTE's radio queue holds, so the stream
+// has a congestion window (cellularLinkProfile).
 func TestCellularLogicalLaneOpeningHoldKeepsThroughputAndLatency(t *testing.T) {
 	for _, profile := range cellularProfiles() {
+		profile.congestionWindow = true
 		pairSettings := laneContractPairSettings{cellular: &profile}
 		for _, c := range []struct {
 			name     string
