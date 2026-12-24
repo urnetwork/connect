@@ -254,6 +254,40 @@ func runTestDirectConnectionThatIsCut(t *testing.T, options leaseTestDeviceOptio
 	})
 }
 
+// The network cuts direct connections a while after they are made. Until the first cut
+// is seen each new one shows that tcp works, and several transports leave their
+// extender, one after the other. All of them return to it. Only the one for which the
+// memory came free last used to, and the phone had fewer connections for as long as it
+// was on the network.
+func TestTransportsReturnToTheirExtenderWhenSeveralHaveLeftIt(t *testing.T) {
+	for _, options := range []leaseTestDeviceOptions{
+		{transportCount: 12, relayedCount: 12},
+		{transportCount: 9, relayedCount: 9, withheldCount: 2},
+	} {
+		for _, lifeDuration := range []time.Duration{8 * time.Second, 12 * time.Second, 20 * time.Second, 40 * time.Second} {
+			runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+				what := fmt.Sprintf("%d transports, direct connections of %s: ", options.transportCount, lifeDuration)
+				device.h3Blocked.Store(true)
+				device.extenderWorks.Store(true)
+				device.directDialNanos.Store(int64(500 * time.Millisecond))
+				time.Sleep(3 * time.Minute)
+				extendedCount := device.extenderCarrierCount()
+				device.directLifeNanos.Store(int64(lifeDuration))
+				device.tcpWorks.Store(true)
+				device.wait(t, what+"several transports leave the extender", 2*time.Minute, func() bool {
+					return device.extenderCarrierCount() <= extendedCount-2
+				})
+				device.wait(t, what+"the first cut", lifeDuration, func() bool {
+					return device.transports[0].h1BudgetReservation.areMovesStopped()
+				})
+				device.wait(t, what+"the extender carries as many as before", 2*time.Minute, func() bool {
+					return device.extenderCarrierCount() == extendedCount
+				})
+			})
+		}
+	}
+}
+
 // The same network, with an extender that does not answer and without h3: direct
 // connections of 5 s are all that it lets the transports have. Each that loses its
 // connection dials again at once, and nearly all of them are connected all the

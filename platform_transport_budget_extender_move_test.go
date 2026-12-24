@@ -1,7 +1,6 @@
 package connect
 
 import (
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -593,14 +592,13 @@ func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
 	}
 }
 
-// Two transports have left their extenders, one after the other, and both lose their
-// direct connections soon. There is memory for one of them to return, and it does.
-// The other one follows once there is memory for it too. The budget keeps memory for
-// both, and each used to leave the other's free, so that none returned.
-func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T) {
-	self := newMoveTestBudget(t, 2, 1, 4)
+// Two transports have left their extenders, one after the other, and both lost their
+// direct connections soon. Each asks for the memory to return after closeCount of the
+// others have closed, and returned is how many have it.
+func newMoveTestReturns(t *testing.T) (self *moveTestBudget, moved []*leaseTestTransport, returned func(closeCount int) (count int)) {
+	t.Helper()
+	self = newMoveTestBudget(t, 2, 1, 4)
 	self.direct[0].claim.proveDirect()
-	moved := []*leaseTestTransport{}
 	for range 2 {
 		moving := self.startMoves()
 		if len(moving) != 1 {
@@ -622,7 +620,7 @@ func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T)
 			t.Fatalf("%s keeps its claim: %+v", transport.name, self.budget.Stats())
 		}
 	}
-	returned := func(closeCount int) (count int) {
+	returned = func(closeCount int) (count int) {
 		for range closeCount {
 			self.direct[0].claim.Release()
 			self.direct = self.direct[1:]
@@ -641,6 +639,14 @@ func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T)
 		}
 		return
 	}
+	return
+}
+
+// There is memory for one of two transports to return to its extender, and it does.
+// The other one follows once there is memory for it too. The budget keeps memory for
+// both, and each used to leave the other's free, so that none returned.
+func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T) {
+	self, moved, returned := newMoveTestReturns(t)
 	if count := returned(1); count != 1 {
 		t.Fatalf("%d transports return to their extenders, want 1: %+v", count, self.budget.Stats())
 	}
@@ -649,6 +655,25 @@ func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T)
 	}
 	for _, transport := range moved {
 		transport.connect(t)
+	}
+}
+
+// One of two transports has the memory to return to its extender, and the other one
+// waits for its own. The first one's extender connects it: its carrier is part of that
+// memory. The carrier used to leave the other's memory free, so the dial was refused
+// the memory that its transport had, and the transport lost its way back.
+func TestTheCarrierOfATransportThatReturnsDoesNotWaitForAnotherThatDoes(t *testing.T) {
+	self, moved, returned := newMoveTestReturns(t)
+	if count := returned(1); count != 1 {
+		t.Fatalf("%d transports return to their extenders, want 1: %+v", count, self.budget.Stats())
+	}
+	for _, transport := range moved {
+		if transport.claim.IsAcquired() {
+			transport.connect(t)
+		}
+	}
+	if count := returned(3); count != 2 {
+		t.Fatalf("%d transports have returned to their extenders, want both: %+v", count, self.budget.Stats())
 	}
 }
 

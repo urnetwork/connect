@@ -445,8 +445,12 @@ func (self *platformTransportBudgetReservation) keptCarrierRoomLocked() (byteCou
 		return
 	}
 	// one that is to return itself waits for none of the others, but for the room
-	// that one of them has by now
-	returns := 0 < self.returnRoomLocked()
+	// that one of them has by now, and neither does its carrier
+	returning := self
+	if self.carrierOf != nil {
+		returning = self.carrierOf
+	}
+	returns := 0 < returning.returnRoomLocked()
 	for candidate := range self.budget.reservations {
 		if candidate == self || candidate == self.carrierOf {
 			continue
