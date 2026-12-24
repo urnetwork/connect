@@ -28,10 +28,18 @@ type receiveRootCutFixture struct {
 // configure adjusts the receiver's settings before its client starts.
 func newReceiveRootCutFixture(t *testing.T, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
 	t.Helper()
-	self := &receiveRootCutFixture{root: NewTransferMemoryBudget(receiveRootCutByteCount)}
-	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
-	self.head = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
-	self.pack = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
+	root := NewTransferMemoryBudget(receiveRootCutByteCount)
+	return newReceiveRootCutFixtureUnder(t, root, root, configure...)
+}
+
+// As newReceiveRootCutFixture, with the receiver's budgets under parent: the
+// root, or a part of its tree.
+func newReceiveRootCutFixtureUnder(t *testing.T, root *TransferMemoryBudget, parent *TransferMemoryBudget, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
+	t.Helper()
+	self := &receiveRootCutFixture{root: root}
+	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
+	self.head = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
+	self.pack = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
 	layout := consumerPaidPackByteLayout{label: "receive-root-cut", leafBytes: receiveRootCutLeafByteCount,
 		rootBytes: receiveRootCutByteCount, countLimit: 64, byteLimit: 1024 * 1024}
 	self.windowRoundFixture, _, _, _ = newConsumerPaidPackByteFixture(t, layout, self.rx, self.head, self.pack, nil,
