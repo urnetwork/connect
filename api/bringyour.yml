@@ -20231,8 +20231,9 @@ paths:
         `endpoint_network_name`), whom it signs in (`edge_audience`) and
         whether its visitors pay for their own data (`visitor_pays`,
         `accept_charge_unavailable`). Its refusals the page names are
-        `not_invited` (403), `accept_charge_required` (403) and
-        `accept_charge_unavailable` (503), in the `OauthError` envelope.
+        `not_invited` (403), `accept_charge_required` (403),
+        `team_charges_off` (403) and `accept_charge_unavailable` (503), in the
+        `OauthError` envelope.
       operationId: oauthConsent
       security:
         - BearerAuth: []
@@ -20323,7 +20324,10 @@ paths:
         /64 or /32, the address this request comes from. The grant is sealed
         under the code itself until the code is redeemed, so the server
         stores no address it can read. Where no grant can be issued,
-        `accept_charge` is refused 503 `accept_charge_unavailable`.
+        `accept_charge` is refused 503 `accept_charge_unavailable`. Where the
+        visitor signs in with a team that doesn't pay at other networks'
+        sites, it is refused 403 `team_charges_off`, and so is every sign-in
+        to a site that requires it (`POST /network/team-charges`).
       operationId: oauthAuthorize
       security:
         - BearerAuth: []
@@ -23302,6 +23306,85 @@ paths:
           description: The intended network does not match the bearer credential.
         "503":
           description: Teams, authentication or storage are unavailable.
+
+  /network/team-charges:
+    get:
+      tags: [Network]
+      summary: Read whether a team pays at other networks' sites
+      description: |
+        Some published sites ask their visitors to pay for their own data.
+        When a member of a team agrees, the team's data balance pays.
+        `allowed` says whether members may do that at sites of other
+        networks: true until the team turns it off. `can_change` says whether
+        the caller may change it. The team's own sites aren't affected, since
+        the same balance pays there either way.
+
+        Every member of the team reads it, with a person's own sign-in. A
+        personal network has no such setting and is refused 403, `code`
+        `team_charges_no_team`. No plan is asked.
+      operationId: networkTeamCharges
+      security:
+        - NetworkJwtAuth: []
+      responses:
+        "200":
+          description: The setting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamChargesResult"
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams or storage are unavailable.
+    post:
+      tags: [Network]
+      summary: Say whether a team pays at other networks' sites
+      description: |
+        An Owner, an Admin or a Billing admin sets `allowed`, the value that
+        stands afterwards. The server reads the role from the membership. Any
+        other member is refused 403, `code` `team_charges_role`, and a body
+        without `allowed` 400, `team_charges_value`. A personal network is
+        refused 403, `team_charges_no_team`, and so is an API key or an admin
+        token, without a code. A team whose plan has lapsed can still turn it
+        off.
+
+        Turning it off ends every permission by which a member let the team
+        pay at a site of another network, and
+        `ended_charge_grant_count` counts them. Within about 10 minutes
+        nothing more is charged to the team for them; normally that takes
+        seconds. A site that asks its visitors to pay then opens for members
+        and pays itself, and one that requires it doesn't open for them.
+        Turning it on again brings no permission back: each site asks again.
+        The team's own sites aren't affected.
+
+        A change records a `team_charges.on` or `team_charges.off` admin
+        event. The same value again changes nothing.
+      operationId: networkTeamChargesSet
+      security:
+        - NetworkJwtAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamChargesArgs"
+      responses:
+        "200":
+          description: The setting as it stands now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamChargesSetResult"
+        "400":
+          description: No `allowed`.
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams or storage are unavailable.
 
   /network/member-invite:
     post:
@@ -47879,6 +47962,13 @@ components:
             visitor signs in without paying. Where the site requires it, the
             consent is refused instead with `accept_charge_unavailable`.
           type: boolean
+        team_charges_off:
+          description: |
+            An edge login's alone. The site asks visitors to pay or requires
+            it, and the visitor's team doesn't pay at other networks' sites.
+            Under `ask` the page shows no checkbox and the site pays. Under
+            `required` the visitor can't sign in.
+          type: boolean
         endpoint_name:
           description: An edge login's alone. The site's host, as the visitor's browser shows it.
           type: string
@@ -51110,6 +51200,39 @@ components:
         tier:
           type: string
           enum: [free, pro, team]
+
+    NetworkTeamChargesResult:
+      type: object
+      required:
+        - allowed
+        - can_change
+      properties:
+        allowed:
+          description: Members may let the team pay at other networks' sites.
+          type: boolean
+        can_change:
+          description: The caller's role may change it.
+          type: boolean
+
+    NetworkTeamChargesArgs:
+      type: object
+      required:
+        - allowed
+      properties:
+        allowed:
+          type: boolean
+
+    NetworkTeamChargesSetResult:
+      type: object
+      required:
+        - allowed
+        - ended_charge_grant_count
+      properties:
+        allowed:
+          type: boolean
+        ended_charge_grant_count:
+          description: The permissions it ended. 0 where it was turned on or did not change.
+          type: integer
 
     NetworkTeamSettingsResult:
       type: object
