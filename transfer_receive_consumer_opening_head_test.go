@@ -20,7 +20,7 @@ func testReceiveConsumerOpeningHead(t *testing.T, badMac bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes, tailBytes = ByteCount(5120), ByteCount(1536)
+		const foreignBytes, tailBytes = ByteCount(3072), ByteCount(1280)
 		const rxBytes = foreignBytes + tailBytes
 		root := NewTransferMemoryBudget(2 * rxBytes)
 		rx := NewTransferMemoryBudgetWithParent(rxBytes, root)

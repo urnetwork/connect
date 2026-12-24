@@ -110,7 +110,7 @@ func TestReceiveConsumerEstablishedPhysicalPermissionDoesNotExtendSignedExpiry(t
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		root := NewTransferMemoryBudget(2 * cost)
 		client := NewTransferMemoryBudgetWithParent(2*cost, root)
 		rx := NewTransferMemoryBudgetWithParent(cost, client)

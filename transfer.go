@@ -1251,7 +1251,7 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		// One bounded proof-only decode can restore contract authority for a
 		// retained original even after ordinary RX capacity is exhausted.
 		ReceiveHeadContractRepairByteCount: kib(16) + decodedPackOwnerQueueByteCount,
-		// eight full H1 Packs of an in-order gap past a root cut a round trip
+		// fourteen full H1 Packs of an in-order gap past a root cut a round trip
 		ReceiveHeadRunMaxByteCount: kib(256),
 		// above one complete H1 Pack, so a root limit cut to nothing
 		// still leaves every sender a message per round trip
@@ -1583,17 +1583,20 @@ type ReceivePack struct {
 	// Pack takes ownership, closing that lane never revokes accepted work.
 	carrier *receivePackCarrier
 	// Client-relative monotonic ingress; zero means no timing provenance.
-	receivedAtNanos    int64
-	Source             TransferPath
-	SequenceId         Id
-	Pack               *protocol.Pack
-	decodedOwner       *decodedPackOwner
-	ReceiveCallback    ReceiveFunction
-	MessageByteCount   ByteCount
+	receivedAtNanos  int64
+	Source           TransferPath
+	SequenceId       Id
+	Pack             *protocol.Pack
+	decodedOwner     *decodedPackOwner
+	ReceiveCallback  ReceiveFunction
+	MessageByteCount ByteCount
+	// The message the Pack came in, when a caller hands it over with the Pack:
+	// it stays, and is charged, as long as the Pack. The receive pump leaves it
+	// nil, as it returns the message once the Pack is decoded.
 	TransferFrameBytes []byte
-	// A proof-only ingress supplies its observed encoded length here after
-	// returning the carrier. Successful Pack admission makes it a logical
-	// queue reservation; dequeue clears it. The packed flag distinguishes the
+	// The receive pump supplies the encoded length of the message here, after
+	// returning it. Successful Pack admission makes it a logical queue
+	// reservation; dequeue clears it. The packed flag distinguishes the
 	// supplied length from capacity already reserved for the channel.
 	sequenceQueueByteCount ByteCount
 	// sequenceQueueBudgetByteCount is the independently selected aggregate
@@ -1654,8 +1657,9 @@ func addReceiveQueueByteCount(total ByteCount, value ByteCount) ByteCount {
 
 // receiveQueueByteCount is the retained allocation charge after a Pack moves
 // from the handoff channel into the reorder queue. MessageByteCount is only
-// payload/contract accounting: every queued Pack also holds the encrypted
-// carrier-frame root, one pooled root per decoded Frame, and its owner object.
+// payload/contract accounting: every queued Pack holds one pooled root per
+// decoded Frame, its owner object, and the message it came in if its caller
+// handed that over (TransferFrameBytes).
 func (self *ReceivePack) receiveQueueByteCount() ByteCount {
 	if self == nil {
 		return 0
@@ -2460,6 +2464,9 @@ type Client struct {
 	settings *ClientSettings
 	// Paid transient decode capacity; no buffer or owner is retained here.
 	receiveDecodeReservedByteCount atomic.Int64
+	// What the receive pump of a client without encryption counts instead: the
+	// one message it reads (prepareReceiveDecodeMemory). Only the pump uses it.
+	receiveDecodeCountedByteCount  ByteCount
 	receiveDecodeMemoryBudget      *TransferMemoryBudget
 	receiveDecodePressureDropCount atomic.Uint64
 	memoryOwnerLedger              *TransferMemoryOwnerLedger
@@ -5622,6 +5629,13 @@ func (self *Client) run() {
 					!pack.Nack && pack.ContractFrame != nil {
 					decodedOwner = inboundDecodedPackOwners.take()
 				}
+				// The decoder copied everything a Pack keeps, so the message it
+				// came in returns now. A Pack held behind a gap would keep it for
+				// seconds and hold about twice the memory it needs. Its length
+				// stays: the handoff queue admits by encoded bytes.
+				encodedByteCount := ByteCount(len(transferFrameBytes))
+				MessagePoolReturn(transferFrameBytes)
+				transferFrameBytes = nil
 				c := func() bool {
 					var receivePack *ReceivePack
 					if decodedOwner != nil {
@@ -5637,17 +5651,12 @@ func (self *Client) run() {
 							receivePack.EncryptionRole != receiveRole || receivePack.EncryptionCompanion != receiveCompanion ||
 							receivePack.Unwrapped != unwrapped) {
 						self.recordReceivePackHandoffDrop(messageByteCount)
-						receivePack.TransferFrameBytes = transferFrameBytes
 						receivePack.messagePoolReturn()
 						return false
 					}
 					repairCopy := receivePack.ingressSequence != nil && receivePack.ingressSequence.receiveHeldHeadRepairCopy(receivePack)
-					encodedByteCount := ByteCount(0)
 					if repairCopy {
 						messageByteCount = receivePack.MessageByteCount
-						encodedByteCount = ByteCount(len(transferFrameBytes))
-						MessagePoolReturn(transferFrameBytes)
-						transferFrameBytes = nil
 					}
 					var paidRoot *TransferMemoryBudget
 					if paid {
@@ -5669,7 +5678,6 @@ func (self *Client) run() {
 						receivePublishedReliable: !pack.Nack,
 						ReceiveCallback:          self.receiveCallback,
 						MessageByteCount:         messageByteCount,
-						TransferFrameBytes:       transferFrameBytes,
 						TransportType:            transportType,
 						Unwrapped:                unwrapped,
 						EncryptionRole:           receiveRole,
@@ -17615,8 +17623,8 @@ type ReceiveBufferSettings struct {
 	// cap; all other Packs retain both limits. Every physical owner stays charged
 	// until its actual return, independently of this handoff permission.
 	PackQueueBudget *TransferMemoryBudget
-	// PackQueueRetainedByteAccounting charges PackQueueBudget for pooled outer
-	// and decoded message roots plus the decoded-owner envelope. The per-flow
+	// PackQueueRetainedByteAccounting charges PackQueueBudget for the pooled
+	// decoded message roots plus the decoded-owner envelope. The per-flow
 	// SequenceBufferByteCount limits remain encoded logical bytes. This is an
 	// opt-in diagnostic; default mobile, desktop, and server paths avoid the
 	// extra scan.
@@ -17704,8 +17712,8 @@ type ReceiveBufferSettings struct {
 	// one binary.
 	EvictionNotice bool
 	// ReceiveQueueRetainedByteAccounting charges the shared queue budget for
-	// carrier/frame backing classes plus the decoded owner rather than payload
-	// bytes alone. Per-sequence ReceiveQueueMaxByteCount remains a logical
+	// frame backing classes plus the decoded owner rather than payload bytes
+	// alone. Per-sequence ReceiveQueueMaxByteCount remains a logical
 	// payload window. Constrained mobile profiles enable this; server/default
 	// paths retain their historical accounting and avoid the extra scan.
 	ReceiveQueueRetainedByteAccounting bool
@@ -17735,9 +17743,9 @@ type ReceiveBufferSettings struct {
 	// total, as the head does, until this sequence's run past the cut holds
 	// this many bytes; it never passes another budget's total, and the run
 	// stops 64 Packs past the delivery point. The bytes are transient: the run
-	// delivers as its head does. The default, 256 KiB, passes about eight full
-	// H1 Packs (eight 1280-byte packets each) or fifty single-packet Packs a
-	// round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
+	// delivers as its head does. The default, 256 KiB, passes about fourteen
+	// full H1 Packs (eight 1280-byte packets each) or all 64 single-packet
+	// Packs a round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
 	// head passes a root cut.
 	ReceiveHeadRunMaxByteCount ByteCount
 	// Positive caps the legacy encoded-byte permission advertised on ACKs,

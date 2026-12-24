@@ -10,7 +10,7 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-const receivePressureTestCost = ByteCount(5120)
+const receivePressureTestCost = ByteCount(3072)
 
 type receivePressureTestFixture struct {
 	*windowRoundFixture

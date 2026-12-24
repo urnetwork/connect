@@ -10,19 +10,9 @@ package connect
 // Failure is ordinary pressure, never an authentication error or resident close.
 func (self *Client) prepareReceiveDecodeMemory(carrier []byte, wireMaximum int) bool {
 	settings := self.settings.ReceiveBufferSettings
-	if !settings.ownsDecodedReceiveMemory() || self.settings.EncryptionSettings == nil ||
-		self.settings.EncryptionSettings.Mode == EncryptionModeOff {
+	if !settings.ownsDecodedReceiveMemory() {
 		return true
 	}
-	actualRootBytes := MessagePoolRootByteCount(carrier)
-	rootBytes := actualRootBytes
-	if wireMaximum > 0 {
-		rootBytes = max(rootBytes, receiveMemoryScanCopyRoot(wireMaximum))
-	}
-	// Each decrypt attempt returns its failed destination before trying another
-	// cipher. Two complete roots plus two rounded inline wrappers cover the
-	// only simultaneous outer/inner overlap; no queued owner borrows this slot.
-	required := addReceiveQueueByteCount(addReceiveQueueByteCount(rootBytes, rootBytes), 2048)
 	// Scratch is a separate parent-owned capacity reservation, not encoded
 	// Pack permission and not part of the RX item's configured leaf ceiling.
 	if self.receiveDecodeMemoryBudget == nil {
@@ -31,6 +21,24 @@ func (self *Client) prepareReceiveDecodeMemory(carrier []byte, wireMaximum int) 
 			self.receiveDecodeMemoryBudget = parent
 		}
 	}
+	actualRootBytes := MessagePoolRootByteCount(carrier)
+	if self.settings.EncryptionSettings == nil || self.settings.EncryptionSettings.Mode == EncryptionModeOff {
+		// Nothing is decrypted, so the pump holds one message, the carrier,
+		// until its Pack is decoded. It is counted at the largest so far.
+		if grown := actualRootBytes - self.receiveDecodeCountedByteCount; 0 < grown {
+			self.receiveDecodeMemoryBudget.Count(grown)
+			self.receiveDecodeCountedByteCount = actualRootBytes
+		}
+		return true
+	}
+	rootBytes := actualRootBytes
+	if wireMaximum > 0 {
+		rootBytes = max(rootBytes, receiveMemoryScanCopyRoot(wireMaximum))
+	}
+	// Each decrypt attempt returns its failed destination before trying another
+	// cipher. Two complete roots plus two rounded inline wrappers cover the
+	// only simultaneous outer/inner overlap; no queued owner borrows this slot.
+	required := addReceiveQueueByteCount(addReceiveQueueByteCount(rootBytes, rootBytes), 2048)
 	previous := self.receiveDecodeReservedByteCount.Load()
 	if required <= previous {
 		return true
@@ -72,4 +80,6 @@ func (self *Client) releaseReceiveDecodeMemory() {
 	if reserved := self.receiveDecodeReservedByteCount.Swap(0); reserved != 0 {
 		self.receiveDecodeMemoryBudget.Release(reserved)
 	}
+	self.receiveDecodeMemoryBudget.Uncount(self.receiveDecodeCountedByteCount)
+	self.receiveDecodeCountedByteCount = 0
 }

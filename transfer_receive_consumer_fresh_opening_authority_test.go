@@ -22,7 +22,7 @@ func testFreshConsumerOpeningRejectedAuthority(t *testing.T, expired, wrongSourc
 	exercised := false
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		rootCapacity := 2 * cost
 		if protocolMode {
 			rootCapacity = cost

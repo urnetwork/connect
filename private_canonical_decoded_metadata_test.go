@@ -19,7 +19,6 @@ type canonicalDecodedMetadataWitness struct {
 	pack             *ReceivePack
 	frames           SendPack
 	payloadWitnesses [][]byte
-	carrierWitness   []byte
 	want             ByteCount
 	handed           bool
 	returned         bool
@@ -73,18 +72,16 @@ func canonicalDecodeMetadataPacket(t *testing.T, source Id, destination Id, sequ
 		owner.receiveItem.memoryBudget.admissionRoot().admissionLock.Lock()
 	}
 	*pack = ReceivePack{Source: SourceId(source), SequenceId: sequence, Pack: &owner.pack, decodedOwner: owner,
-		TransferFrameBytes: wire, MessageByteCount: MessageByteCount(owner.pack.Frames), Unwrapped: true,
+		sequenceQueueByteCount: ByteCount(len(wire)), MessageByteCount: MessageByteCount(owner.pack.Frames), Unwrapped: true,
 		EncryptionRole: sequenceTlsRoleServer, TransportType: TransportTypeH1,
 		receiveMemoryOwned: paid, ingressSequence: ingress, ingressNext: next, ingressLoanByteCount: loan,
 		receivePublishedReliable: true, receiveConsumerData: receiveHeadRecoveryPack(&owner.pack)}
 	if paid {
 		owner.receiveItem.memoryBudget.admissionRoot().admissionLock.Unlock()
 	}
+	MessagePoolReturn(wire)
 	result := &canonicalDecodedMetadataWitness{owner: owner, pack: pack, frames: SendPack{Frames: owner.pack.Frames}}
-	if pooled, _ := MessagePoolCheck(wire); pooled {
-		result.carrierWitness = MessagePoolShareReadOnly(wire)
-	}
-	result.want = MessagePoolRootByteCount(wire) + decodedPackOwnerQueueByteCount
+	result.want = decodedPackOwnerQueueByteCount
 	for _, frame := range owner.pack.Frames {
 		result.want += MessagePoolRootByteCount(frame.MessageBytes)
 		result.payloadWitnesses = append(result.payloadWitnesses, MessagePoolShareReadOnly(frame.MessageBytes))
@@ -119,8 +116,8 @@ func (self *canonicalDecodedMetadataWitness) finish(t *testing.T) {
 		t.Error("joined receive worker retained the decoded metadata owner")
 		self.pack.messagePoolReturn()
 	}
-	if self.owner.receivePack.TransferFrameBytes != nil || self.owner.pack.Frames != nil {
-		t.Error("decoded carrier or pointer backing was not detached")
+	if self.owner.pack.Frames != nil {
+		t.Error("decoded pointer backing was not detached")
 	}
 	for _, frame := range self.frames.Frames {
 		if frame != nil && len(frame.MessageBytes) != 0 {
@@ -131,9 +128,6 @@ func (self *canonicalDecodedMetadataWitness) finish(t *testing.T) {
 		if !MessagePoolReturn(witness) {
 			t.Error("decoded payload witness was not the final owner")
 		}
-	}
-	if self.carrierWitness != nil && !MessagePoolReturn(self.carrierWitness) {
-		t.Error("decoded carrier witness was not the final owner")
 	}
 }
 

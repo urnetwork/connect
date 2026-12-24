@@ -129,7 +129,7 @@ func (self *establishedHeadGuardFixture) allocate(t *testing.T, budget *Transfer
 
 func (self *establishedHeadGuardFixture) decode(t *testing.T, owner *decodedPackOwner, wire []byte) {
 	t.Helper()
-	owner.receivePack.TransferFrameBytes = wire
+	defer MessagePoolReturn(wire)
 	decoded, ok := decodePackOwned(wire[self.scan.packOffset:self.scan.packOffset+self.scan.packByteCount], owner)
 	if !ok || decoded != owner {
 		t.Fatal("guard owner could not decode its actual funded wire")
@@ -137,7 +137,7 @@ func (self *establishedHeadGuardFixture) decode(t *testing.T, owner *decodedPack
 	owner.receivePack.Pack = &owner.pack
 	owner.receivePack.MessageByteCount = MessageByteCount(owner.pack.Frames)
 	owner.receiveItem.decodedOwner = owner
-	physical := MessagePoolRootByteCount(wire) + owner.metadataQueueByteCount()
+	physical := owner.metadataQueueByteCount()
 	if owner.pack.ContractFrame != nil {
 		physical += MessagePoolRootByteCount(owner.pack.ContractFrame.MessageBytes)
 	}

@@ -62,7 +62,7 @@ func TestReceiveRootCutAdmitsFirstMessageOfNewSequence(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		root := NewTransferMemoryBudget(8 * cost)
 		client := NewTransferMemoryBudgetWithParent(8*cost, root)
 		rx := NewTransferMemoryBudgetWithParent(4*cost, client)

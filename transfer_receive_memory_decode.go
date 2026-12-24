@@ -6,8 +6,9 @@ package connect
 import "github.com/urnetwork/connect/protocol"
 
 // Borrows carrier; a successful Pack decoder owns copied roots, while the
-// caller continues to own carrier until its normal ReceivePack handoff. The
-// pressure result distinguishes safe refusal from malformed/authenticated data.
+// caller continues to own carrier, and returns it before its ReceivePack
+// handoff. The pressure result distinguishes safe refusal from
+// malformed/authenticated data.
 func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decodedTransferFrame, decodePath bool,
 	expectedPath TransferPath, decrypted bool, role sequenceTlsRole, companion bool) (decodedOk bool, pressure bool) {
 	if !self.settings.ReceiveBufferSettings.ownsDecodedReceiveMemory() {

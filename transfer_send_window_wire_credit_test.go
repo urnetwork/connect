@@ -14,8 +14,9 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// The root pointer is identity only: it is never dereferenced after transfer.
-// Matching wire metadata alone cannot identify a distinct physical copy.
+// The receiver returns the wire once it is decoded, so a release names it by
+// what the Pack still says. One claim is pending at a time, and a later copy of
+// the same message leaves the carrier only once this one is released.
 type sendWindowWireIdentity struct {
 	path           TransferPath
 	sequenceId     Id
@@ -24,8 +25,6 @@ type sendWindowWireIdentity struct {
 	logicalLane    uint32
 	head           bool
 	nack           bool
-	root           *byte
-	byteCount      int
 }
 
 // One channel belongs to one physical publication and closes only on its real
@@ -131,14 +130,14 @@ func (self *sendWindowWireCredit) release(sequence *ReceiveSequence, identity se
 	return true
 }
 
-// Takes identity only from the exact root still owned by the real worker.
+// Takes identity only from the Pack still owned by the real worker.
 // Protocol and DATA share this hook; neither receives an artificial ACK.
 func sendWindowWireReleasedIdentity(sequence *ReceiveSequence, owner *decodedPackOwner) (sendWindowWireIdentity, bool) {
 	if sequence == nil || owner == nil {
 		return sendWindowWireIdentity{}, false
 	}
 	pack := &owner.receivePack
-	if pack.Pack == nil || len(pack.TransferFrameBytes) == 0 {
+	if pack.Pack == nil {
 		return sendWindowWireIdentity{}, false
 	}
 	messageId, err := IdFromBytes(pack.Pack.MessageId)
@@ -153,7 +152,6 @@ func sendWindowWireReleasedIdentity(sequence *ReceiveSequence, owner *decodedPac
 		path:       TransferPath{SourceId: pack.Source.SourceId, DestinationId: sequence.client.ClientId(), StreamId: pack.Source.StreamId},
 		sequenceId: sequenceId, messageId: messageId, sequenceNumber: pack.Pack.SequenceNumber,
 		logicalLane: pack.Pack.LogicalLane, head: pack.Pack.Head, nack: pack.Pack.Nack,
-		root: &pack.TransferFrameBytes[0], byteCount: len(pack.TransferFrameBytes),
 	}, true
 }
 
@@ -200,7 +198,6 @@ func (self *sendWindowWireCredit) run(ctx context.Context, from, to Route) {
 			identity := sendWindowWireIdentity{
 				path: scan.path, sequenceId: scan.sequenceId, messageId: scan.messageId,
 				sequenceNumber: scan.sequenceNumber, logicalLane: scan.logicalLane, head: scan.head, nack: scan.nack,
-				root: &wire[0], byteCount: len(wire),
 			}
 			claim = self.arm(identity)
 			if claim == nil {
@@ -240,7 +237,7 @@ func (self *sendWindowWireCredit) run(ctx context.Context, from, to Route) {
 
 // All deliberate pressure occurs at the actual receiver worker. One accepted
 // physical Pack is pending while later frames remain in the existing carrier;
-// wrong identities, physical copies and generations cannot open that credit.
+// wrong identities and generations cannot open that credit.
 func TestSendWindowLosslessCreditWaitsForExactReceiverRelease(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -315,7 +312,7 @@ func TestSendWindowLosslessCreditWaitsForExactReceiverRelease(t *testing.T) {
 			queued == nil || len(queued.packs) != 1 || queued.packQueueCount.Load() != 1 || delivered.Load() != 0 || len(acks) != 0 {
 			t.Fatalf("paused receiver did not retain exactly one physical credit: %+v", before)
 		}
-		for _, mutation := range []string{"source", "sequence", "message", "number", "physical-root"} {
+		for _, mutation := range []string{"source", "sequence", "message", "number", "lane"} {
 			wrong := before.identity
 			switch mutation {
 			case "source":
@@ -326,8 +323,8 @@ func TestSendWindowLosslessCreditWaitsForExactReceiverRelease(t *testing.T) {
 				wrong.messageId = NewId()
 			case "number":
 				wrong.sequenceNumber++
-			case "physical-root":
-				wrong.root = new(byte)
+			case "lane":
+				wrong.logicalLane++
 			}
 			if credit.release(queued, wrong) {
 				t.Fatalf("unrelated %s event released physical credit", mutation)
@@ -547,7 +544,7 @@ func TestSendWindowLosslessCreditBufferedDeliverySurvivesCancellation(t *testing
 		credit := harness.wireCredit
 		before := credit.snapshot()
 		if !bufferedValid || buffered == nil || buffered.ctx.Err() != nil || bufferedIdentity != releasedIdentity ||
-			bufferedIdentity.root == nil || before.pending || before.armed != 1 || before.transferred != 1 ||
+			bufferedIdentity == (sendWindowWireIdentity{}) || before.pending || before.armed != 1 || before.transferred != 1 ||
 			before.released != 1 || before.abandoned != 0 || delivered.Load() != 0 || succeeded.Load() != 0 {
 			t.Fatalf("buffered cancellation did not own the exact already-released head before dispatch: credit=%+v", before)
 		}

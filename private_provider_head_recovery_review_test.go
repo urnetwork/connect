@@ -121,8 +121,8 @@ func (self *privateProviderHeadRecoveryReviewFixture) release(budget *TransferMe
 	budget.Release(count)
 }
 
-// Decode roots are materialized only after C is paid. The actual carrier root
-// belongs to receiveItem and all payload roots belong to the same decoded owner.
+// Decode roots are materialized only after C is paid. The carrier returns once
+// decoded, and all payload roots belong to the decoded owner.
 func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	self.t.Helper()
 	if self.owner != nil {
@@ -135,7 +135,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	self.owner = owner
 	owner.receiveItem.decodedOwner = owner
 	carrier := MessagePoolCopy(self.wire)
-	owner.receiveItem.transferFrameBytes = carrier
+	defer MessagePoolReturn(carrier)
 	decoded, ok := decodePackOwned(carrier[self.scan.packOffset:self.scan.packOffset+self.scan.packByteCount], owner)
 	if !ok || decoded != owner {
 		self.t.Fatal("actual provider decode lost its paid owner")
@@ -146,7 +146,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	if !self.sequence.bindReceiveMemoryOwner(&owner.receivePack) {
 		self.t.Fatal("actual provider decode lost its generation binding")
 	}
-	physical := MessagePoolRootByteCount(carrier) + owner.metadataQueueByteCount()
+	physical := owner.metadataQueueByteCount()
 	for _, frame := range owner.pack.Frames {
 		physical += MessagePoolRootByteCount(frame.MessageBytes)
 	}
@@ -415,7 +415,7 @@ func TestPrivateProviderRecoveryDuplicateCannotOccupyChild(t *testing.T) {
 	duplicate.receiveItem.decodedOwner = duplicate
 	defer duplicate.receiveItem.messagePoolReturn()
 	carrier := MessagePoolCopy(f.wire)
-	duplicate.receiveItem.transferFrameBytes = carrier
+	defer MessagePoolReturn(carrier)
 	decoded, ok := decodePackOwned(carrier[f.scan.packOffset:f.scan.packOffset+f.scan.packByteCount], duplicate)
 	if !ok || decoded != duplicate {
 		t.Fatal("funded duplicate did not materialize its actual independent roots")
