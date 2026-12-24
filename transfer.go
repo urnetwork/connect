@@ -18512,7 +18512,9 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 	if budget == nil {
 		budget = settings.ReceiveQueueBudget
 	}
-	if !receivePack.receiveMemoryOwned && budget != nil && budget.Available() < byteCount {
+	// a protocol Pack counts itself (countReceiveMemory)
+	countsItself := receivePack.decodedOwner != nil && receivePack.decodedOwner.countedBudget != nil
+	if !receivePack.receiveMemoryOwned && !countsItself && budget != nil && budget.Available() < byteCount {
 		return false
 	}
 	if settings.SuccessorBudget == nil || !settings.SuccessorBudget.TryReserve(byteCount) {
@@ -18526,7 +18528,7 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 		budget.Release(byteCount)
 	}
 	countedByteCount := byteCount
-	if owner := receivePack.decodedOwner; owner != nil && owner.countedBudget != nil {
+	if countsItself {
 		countedByteCount = 0
 	}
 	budget.Count(countedByteCount)
