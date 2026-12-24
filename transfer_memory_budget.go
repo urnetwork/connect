@@ -457,6 +457,20 @@ func (self *TransferMemoryBudget) tryReserveLeaving(byteCount ByteCount, leaveBy
 	return self.tryReserveLeavingWithLock(byteCount, max(0, leaveByteCount))
 }
 
+// As tryReserveLeaving, and this budget itself keeps ownByteCount free besides,
+// which its parents need not have.
+func (self *TransferMemoryBudget) tryReserveLeavingOwn(byteCount ByteCount, leaveByteCount ByteCount, ownByteCount ByteCount) bool {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	leaveByteCount = max(0, leaveByteCount)
+	free := self.liveTotalByteCount() - self.usedByteCount.Load() - self.quotaByteCount.Load()
+	if free-leaveByteCount-max(0, ownByteCount) < byteCount {
+		return false
+	}
+	return self.tryReserveLeavingWithLock(byteCount, leaveByteCount)
+}
+
 func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount, leaveByteCount ByteCount) bool {
 	return self.tryReserveUnderWithLock(byteCount, leaveByteCount, false)
 }

@@ -158,10 +158,10 @@ func TestNatUdpFlowOnItsOwnReaderRefusedByTheLedgerEnds(t *testing.T) {
 	udp := nat.settings.UdpBufferSettings
 	packet := natUdpFlowClaimTestDatagram()
 	// room for the datagram and the nat's handling of it, the shared claim
-	// and the opener's, a byte short of the fallback's beside the progress
-	// room a flow's claim leaves free
+	// and the opener's, a byte short of the fallback's beside the room a
+	// flow's claim leaves free
 	fill := budget.Available() - natPacketMemoryByteCount(packet) -
-		natUdpFallbackFlowMemoryByteCount(udp) - natFlowProgressByteCount(udp.Mtu) + 1
+		natUdpFallbackFlowMemoryByteCount(udp) - udp.flowRoom().ledgerByteCount() + 1
 	if !budget.TryReserve(fill) {
 		t.Fatal("could not fill the ledger")
 	}

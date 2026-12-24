@@ -49,6 +49,9 @@ func newTcpReturnHoldNat(t *testing.T, flowCount int, configure func(*TcpBufferS
 	budget := NewTransferMemoryBudget(ByteCount(flowCount)*claimByteCount + natFlowProgressByteCount(sized.Mtu))
 	settings := tcpWorkingSetSettings(budget)
 	settings.Log = NewNoopLogger()
+	// as when the flows' data holds the room their claims leave for it
+	// (natFlowDataRoomBytes)
+	settings.flowDataRoomByteCount = 0
 	if configure != nil {
 		configure(settings)
 	}

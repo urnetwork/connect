@@ -64,10 +64,9 @@ func TestTcpAdaptiveColdConstructorKeepsCap2Claim(t *testing.T) {
 	if natTcpFlowMemoryByteCount(bounded)+natTcpReturnPacketsByteCount(&cold) != natTcpFundedFlowMemoryByteCount(&cold) || bounded.WriteBatchSize != 8 {
 		t.Fatal("cold constructor prepays optional cap8 owners")
 	}
-	// the claim and the room it leaves for flows' working sets
-	// (reserveNatFlowMemory)
+	// the claim and the room it leaves (reserveNatFlowMemory)
 	claim := natTcpFlowMemoryByteCount(bounded)
-	budget := NewTransferMemoryBudget(claim + natFlowProgressByteCount(bounded.Mtu))
+	budget := NewTransferMemoryBudget(claim + bounded.flowRoom().ledgerByteCount())
 	copySettings := *bounded
 	copySettings.MemoryBudget, copySettings.ReturnQueueBudget = budget, budget
 	sequence := newTcpSequenceWithTransferKey(context.Background(), nil, TransferPath{}, TransferKey{}, protocol.ProvideMode_Public,
