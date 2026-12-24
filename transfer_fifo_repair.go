@@ -181,6 +181,9 @@ func (self *SendSequence) observeFifoRepairWrite(item *sendItem, disposition tra
 	item.fifoRepairPending, item.fifoRepairAccepted = false, false
 	if item.fifoRepairMarks&fifoRepairExposed != 0 {
 		item.fifoRepairMarks = fifoRepairWritten
+		// An acknowledgement made this copy due. It says nothing about the copy,
+		// so it doesn't postpone the retry once more.
+		item.timeoutDeferAckTime = self.lastCumulativeAckTime
 	} else if item.fifoRepairMarks&fifoRepairWritten != 0 {
 		self.failFifoRepairRound()
 	}
