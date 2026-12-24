@@ -94,6 +94,18 @@ func newColdHoldTestHarness(
 ) (*reraceHarness, *coldHoldTestGenerator) {
 	t.Helper()
 	specs := []reraceExitSpec{{name: "a"}, {name: "b"}, {name: "c"}, {name: "d"}, {name: "e"}, {name: "f"}, {name: "g"}}
+	return newColdHoldTestHarnessOverExits(t, specs, host, link, configure...)
+}
+
+// The same device over the given providers.
+func newColdHoldTestHarnessOverExits(
+	t *testing.T,
+	specs []reraceExitSpec,
+	host *coldHoldTestHost,
+	link *reraceDeviceLink,
+	configure ...func(*MultiClientSettings),
+) (*reraceHarness, *coldHoldTestGenerator) {
+	t.Helper()
 	var generator *coldHoldTestGenerator
 	h := newReraceHarnessFormingExits(t, specs, func(settings *MultiClientSettings) {
 		settings.WindowSizes[WindowTypeQuality] = WindowSizeSettings{WindowSizeMin: 5, WindowSizeMax: 5, WindowSizeHardMax: 5, WindowSizeReconnectScale: 1}

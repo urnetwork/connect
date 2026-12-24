@@ -637,6 +637,7 @@ func (self *multiClientWindow) requestDiscoveryDemand(update *multiClientChannel
 // first read immediately. Both edges only request work from the enumerator.
 func (self *RemoteUserNatMultiClient) requestDiscoveryForSourceSyn(update *multiClientChannelUpdate, path *IpPath) {
 	if path.Protocol == IpProtocolTcp && path.Syn && !path.Ack {
+		self.noteColdStartSyn(update)
 		for _, window := range self.windows {
 			window.requestDiscoveryDemand(update, flowNeedOf(path), path, nil)
 		}

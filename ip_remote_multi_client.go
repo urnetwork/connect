@@ -488,7 +488,14 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// of its full window's candidates: a lead candidate that has not
 		// answered in a second is the slow tail the cold hold's hedge covers
 		// (UserTrafficCarried, which apps leave nil, turns the hold on)
-		ColdHoldHedgeTimeout:           time.Second,
+		ColdHoldHedgeTimeout: time.Second,
+		// after the first SYN's repeat at 3 s went unanswered for longer than
+		// a round trip through a distant exit takes
+		SilentExitHedgeTimeout: 4 * time.Second,
+		// an added exit that answers has done so by now
+		SilentExitSecondHedgeTimeout: 8 * time.Second,
+		// several candidates' evaluations
+		SilentExitHedgeBuildTimeout:    8 * time.Second,
 		DiscoveryDemandListingsPerPass: 3,
 		DiscoveryDemandListingInterval: time.Second,
 		// long enough for a slow-but-alive platform API round trip; a hung
@@ -1136,6 +1143,23 @@ type MultiClientSettings struct {
 	// request does not wait out one candidate's evaluation (see
 	// ip_remote_multi_client_cold_hold.go). Nonpositive builds no hedge.
 	ColdHoldHedgeTimeout time.Duration
+	// How long after its first TCP SYN a device the cold hold holds waits for
+	// an answer to any of its flows before its lead window adds one exit (see
+	// ip_remote_multi_client_silent_exit_hedge.go). Nonpositive adds none.
+	SilentExitHedgeTimeout time.Duration
+	// The same wait before the other normal window adds one too, counted from
+	// the same SYN. Nonpositive adds none.
+	SilentExitSecondHedgeTimeout time.Duration
+	// How long a window tries to find the exit its hedge adds; then it adds
+	// none for the device's life. Nonpositive adds none.
+	SilentExitHedgeBuildTimeout time.Duration
+	// What bounds the exits those hedges add over all of a host's devices. A
+	// host that runs many devices in one process sets one instance on all of
+	// them. Nil, as apps keep it, adds none.
+	SilentExitHedgeBudget *SilentExitHedgeBudget
+	// When set, counts how the devices that share it start (see
+	// ip_remote_multi_client_cold_start_stats.go). Nil counts nothing.
+	ColdStartStats *ColdStartStats
 	// When set, the process's counters of what the windows do with their
 	// window clients (see
 	// ip_remote_multi_client_window_client_stats.go). A host that runs many
@@ -2563,6 +2587,10 @@ type RemoteUserNatMultiClient struct {
 	// an exit labelled to carry them (server FP2-PROTOCOL.md §7.7); see
 	// replyUdpNoRoute.
 	udpNoRouteCount atomic.Uint64
+	// The device's first TCP SYN and its answer, for the silent exit hedge and
+	// the host's counters (ip_remote_multi_client_silent_exit_hedge.go). Set at
+	// construction; nil when the settings ask for neither.
+	coldStart *deviceColdStart
 	// The limited window's size fraction in force, as math.Float64bits:
 	// MultiClientSettings.LimitedWindowSizeFraction until
 	// SetLimitedWindowSizeFraction overrides it.
@@ -3810,6 +3838,8 @@ func NewRemoteUserNatMultiClient(
 		removalReceiveDone:           make(chan struct{}),
 		removalTeardownWake:          make(chan struct{}, 1),
 	}
+	_, fixedStart := generator.FixedDestinationSize()
+	multiClient.coldStart = newDeviceColdStart(settings, fixedStart)
 	if localUserNat == nil {
 		log.Warningf("[multi]local nat refused by its ledger; the local route drops until the ledger has room\n")
 		multiClient.localUserNatAdmission = newMultiClientLocalNatAdmission(
@@ -3998,7 +4028,10 @@ func NewRemoteUserNatMultiClient(
 	// the lead's (ip_remote_multi_client_cold_hold.go)
 	if settings.UserTrafficCarried != nil {
 		coldHoldHooks := &windowColdHoldHooks{
-			exitHeld: multiClient.coldHoldExitHeld,
+			exitHeld:            multiClient.coldHoldExitHeld,
+			coldStart:           multiClient.coldStart,
+			offerAddedExit:      multiClient.offerAddedExit,
+			siblingDestinations: multiClient.siblingDestinations,
 		}
 		for _, window := range multiClient.windows {
 			window.coldHoldHooks.Store(coldHoldHooks)
@@ -9777,9 +9810,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				}
 				update.commitSequenceGroupForClient(sendPacketGroup, client, committedSelection)
 				if connectSucceeded {
-					client.addConnectSuccess(update.ipPath.Version)
-					self.clearDestinationServiceFailure(client, update.ipPath)
-					self.logSmtpProviderOutcome(update.ipPath, client, "connected")
+					self.noteFlowConnected(client, update.ipPath)
 				}
 				self.bindClientFlow(update, client)
 				self.resetRaceLosers(update, abandonedClients)
@@ -10055,6 +10086,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				!sendPacketGroup.pin().pinned() && !update.receivedInbound.Load()
 			need := flowNeedOf(ipPath)
 			synRetry := sendPacketGroup.isSynRetry()
+			if synRetry {
+				if addedExitClients := self.addedExitField(update, sendPacketGroup.synRetry.addedClient); 0 < len(addedExitClients) {
+					return addedExitClients
+				}
+			}
 			var failedFallback, benchedFallback []*multiClientChannel
 			for _, windowType := range self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId) {
 				if window, ok := self.windows[windowType]; ok {
@@ -11512,9 +11548,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 			// first-answer resolve path below commits provider ownership under
 			// that same lock.
 			if update.markReceivedInbound(sourceClient, tcpControl) {
-				sourceClient.addConnectSuccess(update.ipPath.Version)
-				self.clearDestinationServiceFailure(sourceClient, update.ipPath)
-				self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
+				self.noteFlowConnected(sourceClient, update.ipPath)
 			}
 			if self.tunnelNatIngressFragment(ipPath, packet) {
 				batchPackets = append(batchPackets, packet)
@@ -11858,9 +11892,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 	// channel; it resets the dial-strike window (dialStarved requires zero
 	// successes). recorded outside every lock held above.
 	if connectSucceeded {
-		sourceClient.addConnectSuccess(connectPath.Version)
-		self.clearDestinationServiceFailure(sourceClient, connectPath)
-		self.logSmtpProviderOutcome(connectPath, sourceClient, "connected")
+		self.noteFlowConnected(sourceClient, connectPath)
 	}
 	// a race won from the receive path commits the flow without the send path
 	// ever noticing a change, so this is the only place the bookkeeping can be
@@ -12501,9 +12533,7 @@ func (self *RemoteUserNatMultiClient) completeRace(
 		}
 	})
 	if connectSucceeded {
-		connectClient.addConnectSuccess(connectPath.Version)
-		self.clearDestinationServiceFailure(connectClient, connectPath)
-		self.logSmtpProviderOutcome(connectPath, connectClient, "connected")
+		self.noteFlowConnected(connectClient, connectPath)
 	}
 	// the race completion commits the flow with no send-path transition to
 	// notice it, so this is the only place its bookkeeping can be recorded
@@ -12921,6 +12951,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 	}
 	self.probePasses().close()
 	self.blockActionCache.close()
+	self.coldStart.close()
 	self.cancel()
 	self.egressIpv4Fragments.close()
 
@@ -16048,7 +16079,8 @@ func (self *multiClientWindow) removeLateClientArgs(clientArgs *MultiClientGener
 }
 
 // The exclusions of one discovery round: the destinations of the exits the
-// window holds that take new flows or are reserved for a service refresh, the
+// window holds that take new flows or are reserved for a service refresh, those
+// a silent exit hedge must not repeat (hedgeSiblingDestinations), the
 // service refresh's refusals, and the providers cooling off unless the
 // starvation escape skips them (ip_remote_multi_client_cooloff.go). For the
 // escape the window holds a provider while one of its exits does
@@ -16069,6 +16101,9 @@ func (self *multiClientWindow) discoveryRoundExclusions(probeOnly bool, demandRe
 		}
 	}
 	self.stateLock.Unlock()
+	for _, destination := range self.hedgeSiblingDestinations() {
+		windowDestinations[destination] = true
+	}
 	self.addServiceRefreshExclusions(windowDestinations)
 	cooloffExcluded, cooloffListing := self.addCooloffExclusions(windowDestinations, heldCount, self.cooloffRoundAsksThePool(probeOnly, demandRead))
 	return windowDestinations, cooloffExcluded, cooloffListing
@@ -18155,6 +18190,7 @@ func (self *multiClientWindow) expand(
 		if self.clientAddCallback != nil {
 			self.clientAddCallback(client)
 		}
+		self.noteColdStartExit(client)
 		self.noteRecentExitAdmitted(args)
 		if strictHandover == nil {
 			windowClientStats.addCandidate(self.windowType, pass.state, windowCandidateAdmitted)
@@ -18605,6 +18641,7 @@ requestCandidates:
 			}
 			// the pass tries a provider (see expandPassOnlyRefusedMints)
 			self.expandCandidateCount.Add(1)
+			self.noteColdStartCandidate(fixedDestination)
 			// the candidate's carrier rides with its channel from here, as
 			// does its name
 			args.carrierRelease = pendingCarrierRelease
