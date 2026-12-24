@@ -258,11 +258,13 @@ func TestPrivateProviderRecoveryRetriesAfterRealCapacityRelease(t *testing.T) {
 
 // Refused migrations leave counters and all three accounting portions intact.
 // A later cap restoration can admit the same live owner without redecoding.
-// The root fences at its nominal total: a live limit cut below it does not
-// fence this exact promised head (TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx).
+// The root and the part below it fence at their nominal totals: a live limit cut
+// below them does not fence this exact promised head
+// (TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx,
+// TestPrivateProviderRecoveryPassesALoweredPart).
 func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	for _, fence := range []string{"child_shrink", "parent_shrink", "root_full", "child_above_rx", "later_number", "unregistered_provider", "committed", "foreign_pressure_identity"} {
+	for _, fence := range []string{"child_shrink", "parent_full", "root_full", "child_above_rx", "later_number", "unregistered_provider", "committed", "foreign_pressure_identity"} {
 		func() {
 			f := newPrivateProviderHeadRecoveryReviewFixture(t, true, true)
 			owner := f.take()
@@ -272,10 +274,10 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 				old := f.recovery.TotalByteCount()
 				f.recovery.SetTotalByteCount(f.full - 1)
 				restore = func() { f.recovery.SetTotalByteCount(old) }
-			case "parent_shrink":
-				old := f.parent.TotalByteCount()
-				f.parent.SetTotalByteCount(f.parent.UsedByteCount() + f.full - 1)
-				restore = func() { f.parent.SetTotalByteCount(old) }
+			case "parent_full":
+				occupied := f.parent.Available() - (f.full - 1)
+				f.reserve(f.parent, occupied)
+				restore = func() { f.release(f.parent, occupied) }
 			case "root_full":
 				occupied := f.root.Available() - (f.full - 1)
 				f.reserve(f.sibling, occupied)
@@ -310,6 +312,25 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 			f.returnOwner()
 		}()
 	}
+}
+
+// A part whose total is lowered below what it holds, as the client's is when a
+// device starts to provide, refuses other claims and takes the promised head of a
+// provider, as a cut root does.
+func TestPrivateProviderRecoveryPassesALoweredPart(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	f := newPrivateProviderHeadRecoveryReviewFixture(t, true, true)
+	owner := f.take()
+	old := f.parent.TotalByteCount()
+	f.parent.SetTotalByteCount(f.parent.UsedByteCount() + f.full - 1)
+	if f.parent.TryReserve(f.full) {
+		t.Fatal("premise: the lowered part has room for another owner")
+	}
+	if !f.sequence.prepareReceiveDeliveryCredit(&owner.receiveItem) || owner.receiveItem.memoryBudget != f.recovery {
+		t.Fatal("a lowered part refused the provider's promised head")
+	}
+	f.parent.SetTotalByteCount(old)
+	f.returnOwner()
 }
 
 // Closing the sequence revokes restoration authority while a previously
