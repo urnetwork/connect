@@ -13171,6 +13171,9 @@ paths:
         `error.message`, which names the epoch to sign and when it begins.
         `GET /sn/head` lists these epochs in `bind_from_epochs`. They are the
         contract's epochs (`epoch`), not the chain's own epoch numbers.
+        While the client has a binding on record that starts later than these,
+        every binding is refused, and `error.message` says to revoke the one
+        on record first.
       operationId: snHeadBinding
       security:
         - BearerAuth: []
