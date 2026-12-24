@@ -51552,7 +51552,10 @@ components:
             `billing_admin`, `auditor` and `member`.
           type: string
         pending:
-          description: A first IdP login that no admin device has admitted yet.
+          description: The member reaches nothing yet, as after a first IdP login that no admin device has admitted, or while `waiting_for_seat`.
+          type: boolean
+        waiting_for_seat:
+          description: The member joined while every paid seat was taken, and waits for one.
           type: boolean
         reauth_deadline:
           description: datetime. When the member's access ends unless its IdP signs it in again.
