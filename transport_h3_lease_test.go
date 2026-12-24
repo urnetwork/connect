@@ -62,6 +62,11 @@ func TestAutoTransportsKeepH3WhileH1DialsAnExtenderThatDoesNotAnswer(t *testing.
 	settings.FramerSettings = platform.framerSets
 	settings.QuicTlsConfig = &tls.Config{InsecureSkipVerify: true, NextProtos: []string{platform.nextProto}}
 	settings.ReconnectTimeout = 100 * time.Millisecond
+	// the platform is silent after the login, which would end every h3 connection
+	settings.ReadTimeout = never
+	// no dial of the extender ends either, and the transport that is next for its
+	// memory waits for that twice as long as this
+	settings.WsHandshakeTimeout = 500 * time.Millisecond
 	// each h3 has its lease from the start, before any h1 dial fails
 	settings.HoldAutoH3LeaseWhileStoodDown = true
 	connections := observeTestingTransportConnections(settings)
