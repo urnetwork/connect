@@ -93,6 +93,50 @@ func streamForwardingOneDelivery(t *testing.T, contract *sequenceContract, sourc
 	return offer.grant
 }
 
+// The platform can take the lease back while it waits. No proof outlives that.
+func TestStreamForwardingProofsEndWithTheWaitingLease(t *testing.T) {
+	for _, end := range []struct {
+		name string
+		run  func(*streamForwardingClockEndpoint, Id)
+	}{
+		{"closed", func(device *streamForwardingClockEndpoint, streamId Id) {
+			device.manager.retireStreamAuthorization(streamId, device.open.AuthorizationGeneration)
+		}},
+		{"left out of a reset", func(device *streamForwardingClockEndpoint, streamId Id) {
+			device.manager.retireAbsentAuthorizations(map[Id]bool{})
+		}},
+	} {
+		t.Run(end.name, func(t *testing.T) {
+			device, exit := newStreamForwardingClockEndpoint(t), newStreamForwardingClockEndpoint(t)
+			path := TransferPath{SourceId: device.client.ClientId(), DestinationId: exit.client.ClientId(), StreamId: NewId()}
+			device.prepareOpen(path.StreamId, path.DestinationId, NewId())
+			queueBootstrapClockOpen(t, device.manager, device.open)
+			deliver := func() streamForwardingGrant {
+				return streamForwardingOneDelivery(t, testStreamForwardingContractForPath(t, time.Now(), path), device.client, exit.client, false)
+			}
+			staged := func() streamForwardingGrant {
+				buffer := device.manager.streamBuffer
+				buffer.mutex.Lock()
+				defer buffer.mutex.Unlock()
+				return buffer.pendingForwardingEnrollments[path.StreamId].grant
+			}
+			grant := deliver()
+			device.manager.retireStreamAuthorization(path.StreamId, NewId().Bytes())
+			if staged() != grant {
+				t.Fatal("the waiting lease lost its proof, or lost it to another generation's end")
+			}
+			end.run(device, path.StreamId)
+			if late := deliver(); staged() == late {
+				t.Fatal("a retired lease took a proof")
+			}
+			device.manager.requestAuthorizationClock()
+			if device.sequence(path.StreamId) != nil {
+				t.Fatal("the clock opened a retired stream")
+			}
+		})
+	}
+}
+
 // Either endpoint, or both, can still wait for the clock when the proofs come.
 // The exit's data has to find the route between the stations afterwards,
 // since the platform route may be gone by then.
