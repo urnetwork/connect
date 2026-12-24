@@ -24166,6 +24166,100 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/member-invite-join:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Send an invited device's proof
+      description: |
+        An invited person's first device sends the proof that it holds the
+        invite's link: `mac`, the HMAC-SHA-256 of the join under the one-time
+        secret in the link's fragment, which no request carries. The bearer is
+        the device's own client credential, `sidecar_id` the sidecar that
+        client is bound to now, and its member a live member of the team; a
+        tagged device has no join. The server only carries the proof. It does
+        not check it, admits nothing for it, and writes it to no log.
+
+        A device has one join, which a later one replaces, and a person may
+        send 20 a day. It goes when the device is admitted, when the device or
+        its member is removed, with the network, and 30 days after the device
+        first sent it for that invite, the `expire_time` of the answer. A body
+        is at most 1 KiB.
+      operationId: networkMemberInviteJoin
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberInviteJoinArgs"
+      responses:
+        "200":
+          description: The join waits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberInviteJoinResult"
+        "400":
+          description: The body names no invite or device, or its `mac` is not 32 bytes.
+        "403":
+          description: The credential is not that device's own, or its member no longer stands.
+        "413":
+          description: The body is over 1 KiB.
+        "429":
+          description: The person sent 20 joins in the last 24 hours.
+        "503":
+          description: Teams are not available.
+
+  /network/member-invite-joins:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: List the devices that ask to join a team
+      description: |
+        The proofs invited devices sent, in `sidecar_id` order, at most 100 at
+        a time, with `more` when others follow the last one: read again with
+        `after`, its `sidecar_id`. They are unverified. The server cannot tell
+        whether an invite was the person's, so only the device that made the
+        invite, which holds its secret, says whether a proof is right.
+
+        The people who may invite read it, with their own sign-in: a member's
+        credential reaches the route only with the members permission
+        (`RolePermissionRefused`), and any other caller, an API key and a
+        client among them, is refused 403 "Only the team's Owners and Admins
+        may read who asks to join." A network outside the team tier is refused
+        402 with a `QuotaRefusal` whose `limit_key` is `team`.
+      operationId: networkMemberInviteJoins
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: udid. The `sidecar_id` of the last join the caller read.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The joins.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetNetworkMemberInviteJoinsResult"
+        "400":
+          description: '`after` is no id.'
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
   /network/config/projection:
     get:
       x-internal: true
@@ -50747,6 +50841,58 @@ components:
           properties:
             message:
               type: string
+    NetworkMemberInviteJoinArgs:
+      type: object
+      required:
+        - invite_id
+        - sidecar_id
+        - mac
+      properties:
+        invite_id:
+          description: udid. The invite the link names.
+          type: string
+        sidecar_id:
+          description: udid. The device, the sidecar the bearer's client is bound to.
+          type: string
+        mac:
+          description: The join's HMAC-SHA-256, 32 bytes, base64.
+          type: string
+          format: byte
+    NetworkMemberInviteJoinResult:
+      type: object
+      properties:
+        expire_time:
+          description: When the server drops the join if nobody admits the device before.
+          type: string
+          format: date-time
+    GetNetworkMemberInviteJoinsResult:
+      type: object
+      properties:
+        unverified_joins:
+          type: array
+          items:
+            type: object
+            properties:
+              sidecar_id:
+                description: udid. The device.
+                type: string
+              member_id:
+                description: udid. The member the device is one of, from its credential.
+                type: string
+              invite_id:
+                description: udid. The invite the device names, which the server cannot check.
+                type: string
+              mac:
+                description: The proof as the device sent it, 32 bytes, base64.
+                type: string
+                format: byte
+              create_time:
+                description: When the device first sent a proof for this invite.
+                type: string
+                format: date-time
+        more:
+          description: Others follow the last one.
+          type: boolean
     NetworkSwitchArgs:
       type: object
       required:
