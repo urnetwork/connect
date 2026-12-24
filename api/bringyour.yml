@@ -1510,7 +1510,7 @@ paths:
   /auth/apple/callback:
     post:
       tags: [Authentication]
-      summary: Sign in with Apple return for android, windows and linux
+      summary: Sign in with Apple return for android, windows, linux and ur.io
       operationId: authAppleCallback
       # a browser redirect from the identity provider; no bearer
       security: []
@@ -1540,6 +1540,15 @@ paths:
         picks the scheme (`android` → `ur://`, `windows` and `linux` →
         `urnetwork://`); without it the android scheme is used. `GET` with the
         same parameters as a query behaves the same way (manual testing).
+
+        `web` returns to ur.io's own page, in the fragment, which the browser
+        never sends to the web server. It carries the token or the error only,
+        never `code` or `user`:
+
+        ```
+        https://ur.io/auth/apple/callback#state=…&id_token=…
+        https://ur.io/auth/apple/callback#state=…&error=…
+        ```
       requestBody:
         required: true
         content:
@@ -1565,7 +1574,7 @@ paths:
                   description: Apple's error, e.g. `user_cancelled_authorize`.
       responses:
         '302':
-          description: Redirect to the app's `<scheme>://oauth/apple?…` return url.
+          description: Redirect to the app's `<scheme>://oauth/apple?…` return url, or to ur.io's callback page.
           headers:
             Location:
               schema:
