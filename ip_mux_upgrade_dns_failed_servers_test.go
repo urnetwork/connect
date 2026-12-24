@@ -6,6 +6,7 @@ package connect
 // time, so every time is exact.
 
 import (
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -38,7 +39,15 @@ func dnsFailedRcode(rcode dnsmessage.RCode) dnsFailedResponse {
 func newDnsFailedServersMux(t *testing.T, dohUrls []string) *dnsFailoverMux {
 	t.Helper()
 	servers := newDnsFailoverServers(t)
-	harness := newDnsFailoverMux(t, servers, dohUrls, nil, nil)
+	dohUrlsIpv4, dohUrlsIpv6 := []string{}, []string{}
+	for _, dohUrl := range dohUrls {
+		if dnsFailoverHostIs6(dnsFailoverHost(t, dohUrl)) {
+			dohUrlsIpv6 = append(dohUrlsIpv6, dohUrl)
+		} else {
+			dohUrlsIpv4 = append(dohUrlsIpv4, dohUrl)
+		}
+	}
+	harness := newDnsFailoverMux(t, servers, dohUrlsIpv4, dohUrlsIpv6, nil)
 	servers.answer("warm-000.example", dnsFailoverAnswer{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.10")}, ttl: 300})
 	servers.answer("warm-001.example", dnsFailoverAnswer{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.11")}, ttl: 300})
 	for i, id := range []uint16{0x2001, 0x2002} {
@@ -303,6 +312,68 @@ func TestDnsNameThatDoesNotExistAsksNoFurtherServer(t *testing.T) {
 		slices.Sort(want)
 		if !slices.Equal(hosts, want) {
 			t.Errorf("asked %v, want the first two servers once each: %v", hosts, want)
+		}
+	})
+}
+
+// An own list of servers with one of the other ip family, in the order of the
+// draw.
+func dnsFailedServersOwnList() []string {
+	return []string{
+		"https://192.0.2.21/dns-query",
+		"https://[2001:db8::21]/dns-query",
+		"https://192.0.2.22/dns-query",
+		"https://192.0.2.23/dns-query",
+		"https://192.0.2.24/dns-query",
+	}
+}
+
+// A name that only the last server of an own list can answer is answered by the
+// question's last try, 3s after the question: until then no server is asked
+// twice, the only one of its ip family included.
+func TestDnsNameThatOneServerOfAnOwnListAnswersIsAnswered(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		dohUrls := dnsFailedServersOwnList()
+		harness := newDnsFailedServersMux(t, dohUrls)
+		defer harness.close()
+		harness.servers.answer(dnsFailedName, dnsFailoverAnswer{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.20")}, ttl: 300})
+		harness.fail(dnsFailedName, dnsFailedRcode(dnsmessage.RCodeServerFailure), dohUrls[:4]...)
+		startTime := time.Now()
+		harness.send(dnsFailedName, dnsmessage.TypeA, 0x2010)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if elapsed, ok := harness.answeredAfter(0x2010, startTime); !ok || elapsed != 3*time.Second {
+			t.Errorf("answered %v after %v, want after 3s; asked %s", ok, elapsed, dnsFailoverAsked(harness.servers.requestsFor(dnsFailedName), startTime))
+		}
+	})
+}
+
+// The servers each try asks when all of an own list fail a name: those not
+// asked yet, and once a single one is left, beside it the server of the other
+// ip family, though it failed the name before.
+func TestDnsNameThatAnOwnListFailsAsksEachServerAndThenBothFamilies(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		dohUrls := dnsFailedServersOwnList()
+		harness := newDnsFailedServersMux(t, dohUrls)
+		defer harness.close()
+		harness.fail(dnsFailedName, dnsFailedRcode(dnsmessage.RCodeServerFailure), dohUrls...)
+		startTime := time.Now()
+		harness.send(dnsFailedName, dnsmessage.TypeA, 0x2010)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		asked := map[time.Duration][]string{}
+		for _, request := range harness.servers.requestsFor(dnsFailedName) {
+			askTime := request.startTime.Sub(startTime)
+			asked[askTime] = append(asked[askTime], request.host)
+			slices.Sort(asked[askTime])
+		}
+		want := map[time.Duration][]string{
+			0:               {"192.0.2.21", "2001:db8::21"},
+			time.Second:     {"192.0.2.22", "192.0.2.23"},
+			3 * time.Second: {"192.0.2.24", "2001:db8::21"},
+		}
+		if !maps.EqualFunc(asked, want, slices.Equal) {
+			t.Errorf("asked %v, want %v", asked, want)
 		}
 	})
 }

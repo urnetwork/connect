@@ -4075,6 +4075,27 @@ func (self *dohFailedServers) orderLast(ordered []string, operator func(dohUrl s
 	return ordered
 }
 
+// The servers an attempt at maxServers of them chooses from, given their order
+// from orderLast: without those that failed the question while the others are
+// enough. The choice that brings in the other ip family (fanOutServers) then
+// takes no failed server in the place of one the question has not tried. With
+// fewer others all of ordered, so that failed servers fill the attempt and both
+// families keep their part in it.
+func (self *dohFailedServers) candidates(ordered []string, maxServers int) []string {
+	if self == nil || maxServers <= 0 {
+		return ordered
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	otherCount := slices.IndexFunc(ordered, func(dohUrl string) bool {
+		return slices.Contains(self.dohUrls, dohUrl)
+	})
+	if otherCount < maxServers {
+		return ordered
+	}
+	return ordered[:otherCount]
+}
+
 // Whether a DoH server responded, given the error of its request: with a DNS
 // message, or with an HTTP status in its place.
 func dohServerResponded(err error) bool {
@@ -4568,8 +4589,9 @@ func (self *dohClient) queryResultPass(
 	// part when the order holds both (fanOutServers). The servers that failed this question's
 	// earlier attempts come last.
 	failedServers := dohFailedServersOf(ctx)
-	ordered := self.fanOutServers(
-		failedServers.orderLast(self.launchOrder(dohUrls), self.servers.operator),
+	ordered := failedServers.orderLast(self.launchOrder(dohUrls), self.servers.operator)
+	ordered = self.fanOutServers(
+		failedServers.candidates(ordered, settings.MaxServersPerQuery),
 		settings.MaxServersPerQuery,
 	)
 	// an operator's v4 and v6 endpoints race inside one wave
