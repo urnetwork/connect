@@ -1442,6 +1442,9 @@ type SendPack struct {
 	// what the Pack counts in its admission's ledger while it holds the slot
 	// (countQueued)
 	queuedByteCount ByteCount
+	// set while a packet of the tunnel waits at admission without a slot
+	// of it (enterBeyondPlaces): the bound it counts in
+	tunnelPackBound *tunnelPackBound
 }
 
 func (self *SendPack) ackRecord() sendAckRecord {
@@ -1512,6 +1515,12 @@ func (self *SendPack) releaseAdmission() {
 	self.admissionKey = sendSchedulingKey{}
 	admission.memoryBudget.Uncount(self.queuedByteCount)
 	self.queuedByteCount = 0
+	if bound := self.tunnelPackBound; bound != nil {
+		self.tunnelPackBound = nil
+		admission.leaveBeyond()
+		bound.release()
+		return
+	}
 	admission.release(admissionKey)
 }
 
@@ -8583,6 +8592,8 @@ type SendSequence struct {
 	// Protocol retains an independent count-only raw handoff, released when
 	// serialized or disposed, never when its reliable original is ACKed.
 	protocolAdmission *sendPackAdmission
+	// The tunnel's own packets that wait beside packs (transfer_tunnel_packs.go).
+	tunnelPacks tunnelPackQueue
 	// Retained admission and ordinary ACK-timeout retirement arbitrate on one
 	// word. Once this generation has accepted non-regenerable ownership, an
 	// unrelated timeout can retire only its own item, including while the
@@ -9375,6 +9386,9 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 	if closed {
 		return false, errors.New("Done.")
 	}
+	if !acquired && self.packAdmission != nil && sendPack.enterBeyondPlaces(admission) {
+		return true, nil
+	}
 	if !acquired {
 		if sendPack.NoBudget && timeout == 0 {
 			if group, ok := sendPack.ackTarget.(*parsedPacketGroup); ok {
@@ -9698,6 +9712,11 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		return false, errors.New("Done.")
 	}
 
+	if self.handOffTunnelPack(sendPack) {
+		queued = true
+		self.groupAdmitted(groupAdmissionTarget)
+		return true, nil
+	}
 	handoff := self.packs
 	if sendPack.NoBudget && self.protocolPacks != nil {
 		handoff = self.protocolPacks
@@ -11680,7 +11699,7 @@ func (self *SendSequence) Run() {
 	closeIdle := func(checkpointId uint64) bool {
 		return self.resendQueue.Len() == 0 && scheduler.Len() == 0 && len(self.packs) == 0 &&
 			(self.protocolPacks == nil || len(self.protocolPacks) == 0) &&
-			self.idleCondition.Close(checkpointId)
+			self.tunnelPacks.Len() == 0 && self.idleCondition.Close(checkpointId)
 	}
 	reclaimed := func() {
 		if self.logicalLaneBaseSequence != nil {
@@ -11769,6 +11788,14 @@ sendSequenceLoop:
 			self.groupDequeued(pendingIngress)
 			scheduler.Push(pendingIngress)
 			pendingIngress = nil
+		}
+		if 0 < self.tunnelPacks.Len() {
+			// they came after what the channel holds of their connections
+			drainPacks()
+			for _, tunnelPack := range self.tunnelPacks.take() {
+				self.groupDequeued(tunnelPack)
+				scheduler.Push(tunnelPack)
+			}
 		}
 		select {
 		case <-self.preparedHandoffWake:
@@ -17229,6 +17256,9 @@ func (self *SendSequence) Close() {
 		for pack := range self.protocolPacks {
 			pack.disposeUnsentGroup(errors.New("Send sequence closed."))
 		}
+	}
+	for _, tunnelPack := range self.tunnelPacks.take() {
+		tunnelPack.disposeUnsentGroup(errors.New("Send sequence closed."))
 	}
 
 	// drain the channel

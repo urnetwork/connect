@@ -2600,6 +2600,8 @@ type RemoteUserNatMultiClient struct {
 	// Native ready-only offers can refuse unavailable routes or admission
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
+	// the tunnel's own packets that wait beyond the places of the exits' lanes
+	tunnelPackBound tunnelPackBound
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64
@@ -8171,7 +8173,7 @@ func (self *RemoteUserNatMultiClient) SendPacket(
 	packet []byte,
 	timeout time.Duration,
 ) bool {
-	return self.sendPacketWithPolicy(source, provideMode, packet, timeout, false)
+	return self.sendPacketWithPolicy(source, provideMode, packet, timeout, false, 0)
 }
 
 // Takes on success; native input changes only remote admission, after local
@@ -8182,6 +8184,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 	packet []byte,
 	timeout time.Duration,
 	nativeIngress bool,
+	marks groupMarks,
 ) bool {
 	if isIpFragmentPacket(packet) {
 		// a fragment leaves with its datagram, from the datagram's flow
@@ -8364,7 +8367,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		success = self.sendNativeParsedPacketGroup(source, provideMode, &parsedPacketGroup{
 			packets: []parsedPacket{*parsed}, ipPath: parsed.ipPath,
 			pinAppId: parsed.pin.appId, pinSite: parsed.pin.site, byteCount: ByteCount(len(packet)),
-			transportAttribution: parsed.transportAttribution,
+			transportAttribution: parsed.transportAttribution, marks: marks,
 		})
 	} else {
 		success = self.sendPacket(source, provideMode, parsed, timeout)
@@ -8607,7 +8610,7 @@ func (self *RemoteUserNatMultiClient) sendPacketBatchWithPolicy(
 			continue
 		}
 		flushComplete(i)
-		if self.sendPacketWithPolicy(source, provideMode, packet, timeout, nativeIngress) {
+		if self.sendPacketWithPolicy(source, provideMode, packet, timeout, nativeIngress, 0) {
 			acceptedCount++
 			if accepted != nil {
 				accepted[i] = true
@@ -8684,7 +8687,7 @@ func (self *RemoteUserNatMultiClient) sendCompletePacketBatchWithPolicy(
 			// Preserve that per-packet result instead of applying the ordinary
 			// all-or-nothing flow-group transaction.
 			for packetIndex, packet := range group.packets {
-				if self.sendPacketWithPolicy(source, provideMode, packet, timeout, nativeIngress) {
+				if self.sendPacketWithPolicy(source, provideMode, packet, timeout, nativeIngress, 0) {
 					sentPacketCount += 1
 					if accepted != nil {
 						accepted[packetIndexes[group][packetIndex]] = true
@@ -9358,7 +9361,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 		defer update.releaseCollapseClaims()
 		sentUpdate = update
 		// a flow pinned to one exit is a measurement (see parsedPacketGroup)
-		sendPacketGroup.measurement = update.exitPinned
+		sendPacketGroup.setMeasurement(update.exitPinned)
 		var protocolEpoch uint64
 		if batchAdmission != nil && batchAdmission.partitionProtocol {
 			update.stateLock.Lock()
@@ -14495,12 +14498,7 @@ type parsedPacketGroup struct {
 	affinitySourceRegistration uint64
 	affinitySourceState        uint8
 	affinitySynReuse           bool
-	// measurement is a group of a flow pinned to one exit, a measurement
-	// like a provider probe (ip_remote_multi_client_exit_pin.go): its sends
-	// record no outstanding, SYN, destination or receive-ACK evidence, its
-	// failures record nothing, and a peer acknowledgement of it counts as
-	// delivery. Copied from the flow's exitPinned, which never changes.
-	measurement bool
+	marks                      groupMarks
 	// pinSite and pinAppId are the flow's pin (flowPin, pin), in two fields so
 	// the bool packs with the flags above: that keeps the group at 288 bytes,
 	// its allocation class, and one byte more costs every send 32.
@@ -14516,6 +14514,34 @@ type parsedPacketGroup struct {
 	nativeAckRetrySerial    uint64
 
 	receiveAckOffer receiveAckOffer
+}
+
+// What a group is besides its packets, in one byte, for the group's allocation
+// class (parsedPacketGroup.pinSite).
+type groupMarks uint8
+
+const (
+	// A group of a flow pinned to one exit, a measurement
+	// like a provider probe (ip_remote_multi_client_exit_pin.go): its sends
+	// record no outstanding, SYN, destination or receive-ACK evidence, its
+	// failures record nothing, and a peer acknowledgement of it counts as
+	// delivery. Copied from the flow's exitPinned, which never changes.
+	groupMarkMeasurement groupMarks = 1 << iota
+	// A packet of the mux's internal tun, which carries the tunnel's DNS
+	// connections (transfer_tunnel_packs.go).
+	groupMarkTunnel
+)
+
+// Reports whether the group is a measurement (groupMarkMeasurement).
+func (self *parsedPacketGroup) measurement() bool {
+	return self.marks&groupMarkMeasurement != 0
+}
+
+func (self *parsedPacketGroup) setMeasurement(measurement bool) {
+	self.marks &^= groupMarkMeasurement
+	if measurement {
+		self.marks |= groupMarkMeasurement
+	}
 }
 
 // flowPin is what a pin rule resolved to for one flow: the owning pinned
@@ -22739,7 +22765,7 @@ func sendMultiClientGroupRaceAttempt(
 		admissionObservations: sendPacketGroup.admissionObservations,
 		collapseAdmission:     sendPacketGroup.collapseAdmission,
 		synRetry:              sendPacketGroup.synRetry,
-		measurement:           sendPacketGroup.measurement,
+		marks:                 sendPacketGroup.marks,
 	}
 	sharedGroup.affinityTransition.Store(sendPacketGroup.affinityTransition.Load())
 	sharedGroup.affinitySynReuse = sendPacketGroup.affinitySynReuse
@@ -22832,7 +22858,7 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 					MessagePoolReturn(builtFrame.MessageBytes)
 				}
 			}
-			if !sendPacketGroup.measurement {
+			if !sendPacketGroup.measurement() {
 				self.addError(err)
 			}
 			sendPacketGroup.completionSelection = nil
@@ -23207,7 +23233,7 @@ func (self *multiClientChannel) observePacketGroupTransferCompletion(
 		self.addSendGroupCompletion(sendPacketGroup, ack)
 		return
 	}
-	if sendPacketGroup.measurement {
+	if sendPacketGroup.measurement() {
 		// a measurement's failure is no evidence against the provider
 		return
 	}
@@ -24724,7 +24750,7 @@ func (self *multiClientChannel) addSend(packetByteCount ByteCount, ipPath *IpPat
 // Records one offered group in the existing channel-lock section while
 // retaining packet-accurate health and event accounting.
 func (self *multiClientChannel) addSendGroup(sendPacketGroup *parsedPacketGroup) *connectSynOffer {
-	if sendPacketGroup.measurement {
+	if sendPacketGroup.measurement() {
 		// a measurement books nothing: no outstanding send for the stall and
 		// no-send-ack clocks, no SYN for no-receive-syn, no destination for
 		// the corroboration bars, no receive-ACK clock (as sendProbe)
@@ -24833,7 +24859,7 @@ func (self *multiClientChannel) addSendAbandoned(packetByteCount ByteCount, send
 
 // Retracts one refused logical group's exact packet and byte accounting.
 func (self *multiClientChannel) addSendAbandonedGroup(sendPacketGroup *parsedPacketGroup) {
-	if sendPacketGroup.measurement {
+	if sendPacketGroup.measurement() {
 		// addSendGroup booked nothing to retract
 		return
 	}
@@ -24923,7 +24949,7 @@ func (self *multiClientChannel) addSendGroupCompletion(sendPacketGroup *parsedPa
 	defer self.stateLock.Unlock()
 
 	packetCount := len(sendPacketGroup.packets)
-	if !sendPacketGroup.measurement {
+	if !sendPacketGroup.measurement() {
 		self.packetStats.sendNackCount -= packetCount
 		self.packetStats.sendNackByteCount -= sendPacketGroup.byteCount
 	}
@@ -24933,7 +24959,7 @@ func (self *multiClientChannel) addSendGroupCompletion(sendPacketGroup *parsedPa
 		self.lastSendAckTime = time.Now()
 		// a measurement was never outstanding: its acknowledgement restarts
 		// the stall clock only of sends still outstanding
-		if !sendPacketGroup.measurement || 0 < self.packetStats.sendNackCount {
+		if !sendPacketGroup.measurement() || 0 < self.packetStats.sendNackCount {
 			self.pendingSendTime = self.lastSendAckTime
 			self.pendingSendGeneration++
 		}

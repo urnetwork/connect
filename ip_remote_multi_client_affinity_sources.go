@@ -185,7 +185,7 @@ func (self *multiClientChannelUpdate) sendAffinityControlGroup(client *multiClie
 	self.stateLock.Lock()
 	group.collapseAdmission = tcpCollapseAdmission{update: self, epoch: self.sequenceAdmissionEpoch}
 	self.stateLock.Unlock()
-	group.measurement = self.exitPinned
+	group.setMeasurement(self.exitPinned)
 	return client.sendControlGroup(group, packet, timeout)
 }
 

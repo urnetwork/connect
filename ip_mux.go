@@ -533,7 +533,8 @@ func ipPacketSourceDestinationAddrs(packet []byte) (netip.Addr, netip.Addr, bool
 // NOTE: this is correct while the only stack-originated traffic is upstream-bound
 // (DNS resolution in step 3 via the Tun's DohCache/DialContext). Step 4 (HTTP), which
 // terminates client TCP on the stack, will also emit client-bound replies here and
-// will need to route stack output by destination.
+// will need to route stack output by destination. Its uploads must not be sent as
+// the tunnel's own either: those pass a full lane's places (transfer_tunnel_packs.go).
 func (self *IpMux) pump() {
 	defer close(self.pumpDone)
 	for {
