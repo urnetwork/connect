@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -104,6 +105,10 @@ type TransferMemoryBudget struct {
 	// their turn (transfer_send_next_message.go). Only the admission root keeps
 	// it, under its admissionLock.
 	nextMessages nextMessageTurns
+
+	// The messages receive sequences refused and still miss
+	// (transfer_receive_refused.go). Only the admission root keeps it.
+	refusedMessages refusedMessageLists
 
 	notify atomic.Pointer[transferMemoryBudgetNotify]
 	// Closed by a change of any total in the tree, and only by that. Only the
@@ -401,11 +406,22 @@ func (self *TransferMemoryBudget) LendableByteCount(ownFloorByteCount ByteCount)
 
 // Available is the unreserved remainder of the budget
 func (self *TransferMemoryBudget) Available() ByteCount {
-	available := max(0, self.liveTotalByteCount()-self.usedByteCount.Load()-self.quotaByteCount.Load())
-	for parent := self.parent; parent != nil; parent = parent.parent {
-		available = min(available, max(0, parent.liveTotalByteCount()-parent.usedByteCount.Load()-parent.quotaByteCount.Load()))
+	return max(0, self.roomByteCount(false))
+}
+
+// The largest reservation tryReserveUnderWithLock admits now: the least that is
+// left in the budget and each of its ancestors, negative where one holds more
+// than its total. With headRecovery as tryReserveHeadRecoveryWithLock admits it.
+func (self *TransferMemoryBudget) roomByteCount(headRecovery bool) ByteCount {
+	room := ByteCount(math.MaxInt64)
+	for budget := self; budget != nil; budget = budget.parent {
+		total := budget.liveTotalByteCount()
+		if headRecovery {
+			total = budget.headRecoveryTotalByteCount()
+		}
+		room = min(room, total-budget.usedByteCount.Load()-budget.quotaByteCount.Load())
 	}
-	return available
+	return room
 }
 
 func (self *TransferMemoryBudget) UsedByteCount() ByteCount {
@@ -492,18 +508,8 @@ func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
 }
 
 func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
-	if byteCount < 0 {
+	if byteCount < 0 || self.roomByteCount(headRecovery)-leaveByteCount < byteCount {
 		return false
-	}
-	for budget := self; budget != nil; budget = budget.parent {
-		total := budget.liveTotalByteCount()
-		if headRecovery {
-			total = budget.headRecoveryTotalByteCount()
-		}
-		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load() + leaveByteCount
-		if total < byteCount || total-byteCount < used {
-			return false
-		}
 	}
 	for budget := self; budget != nil; budget = budget.parent {
 		budget.usedByteCount.Add(byteCount)

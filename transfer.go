@@ -2301,6 +2301,12 @@ func updateAtomicMaximum(target *atomic.Uint64, value uint64) {
 // An immutable view of Transfer recovery writes and unreliable-carrier flight
 // behavior. Counters are monotonic for one Client.
 type ClientSendRecoveryStatsSnapshot struct {
+	// The peers that acknowledged a message: those that showed that they may be
+	// asked for messages this client had no room for
+	// (transfer_receive_refused.go), and those that have not.
+	PeerAskableCount    uint64
+	PeerNotAskableCount uint64
+
 	InitialWriteCount            uint64
 	InitialFrameCount            uint64
 	InitialMessageByteCount      uint64
@@ -2552,6 +2558,8 @@ type Client struct {
 	receiveImmediateInOrderCount        atomic.Uint64
 	receiveGapTimeoutCount              atomic.Uint64
 	sendEvictionResendCount             atomic.Uint64
+	peerAnsweredCount                   atomic.Uint64
+	peerAskableCount                    atomic.Uint64
 	receiveAckHandoffDropCount          atomic.Uint64
 	receiveAckHandoffQueueFullCount     atomic.Uint64
 	receiveAckHandoffMissCount          atomic.Uint64
@@ -3058,7 +3066,11 @@ func (self *Client) ReceiveStats() ClientReceiveStatsSnapshot {
 
 // Reads recovery-write counters without stopping send processing.
 func (self *Client) SendRecoveryStats() ClientSendRecoveryStatsSnapshot {
+	// in this order, so that the difference is never negative
+	peerAskableCount := self.peerAskableCount.Load()
 	return ClientSendRecoveryStatsSnapshot{
+		PeerAskableCount:                       peerAskableCount,
+		PeerNotAskableCount:                    self.peerAnsweredCount.Load() - peerAskableCount,
 		InitialWriteCount:                      self.initialSendWriteCount.Load(),
 		InitialFrameCount:                      self.initialSendFrameCount.Load(),
 		InitialMessageByteCount:                self.initialSendMessageByteCount.Load(),
@@ -6935,11 +6947,13 @@ type SendBuffer struct {
 
 	sendBufferSettings *SendBufferSettings
 
-	mutex                      sync.Mutex
-	closed                     bool
-	sendSequences              map[sendSequenceId]*SendSequence
-	wireSendSequences          map[sendSequenceWireId]*SendSequence
-	sendSequencesBySequenceId  map[Id]*SendSequence
+	mutex                     sync.Mutex
+	closed                    bool
+	sendSequences             map[sendSequenceId]*SendSequence
+	wireSendSequences         map[sendSequenceWireId]*SendSequence
+	sendSequencesBySequenceId map[Id]*SendSequence
+	// one for each destination with an open sequence (transfer_receive_refused.go)
+	peers                      map[Id]*sendPeer
 	sendSequencesByDestination map[Id]map[*SendSequence]bool
 	sendSequenceDestinations   map[*SendSequence]map[Id]bool
 	// activeSendSequences retains every lifecycle worker through its final
@@ -7398,6 +7412,7 @@ func (self *SendBuffer) createAdmittedSendSequence(
 	self.sendSequences[id] = sendSequence
 	self.wireSendSequences[wireId] = sendSequence
 	self.sendSequencesBySequenceId[sendSequence.sequenceId] = sendSequence
+	self.retainPeerWithLock(sendSequence)
 	self.activeSendSequences[sendSequence] = true
 	if opened := self.sequenceOpenedNotify[id]; opened != nil {
 		close(opened.notify)
@@ -7779,6 +7794,7 @@ func (self *SendBuffer) closeSendSequence(
 	if sendSequence == self.sendSequencesBySequenceId[sendSequence.sequenceId] {
 		delete(self.sendSequencesBySequenceId, sendSequence.sequenceId)
 	}
+	self.releasePeerWithLock(sendSequence)
 	if destinations, ok := self.sendSequenceDestinations[sendSequence]; ok {
 		for destination := range destinations {
 			if sendSequences, ok := self.sendSequencesByDestination[destination]; ok {
@@ -8821,6 +8837,9 @@ type SendSequence struct {
 	// smaller window must not be allowed to drag the larger window back down
 	// (THROUGHPUTFIX §37.21).
 	receiveWindowSetAtNanos atomic.Int64
+	// What the destination's acknowledgements told, on any sequence to it; nil
+	// for the platform, and for a sequence no SendBuffer opened.
+	peer *sendPeer
 	// Encodes the latest advertised microseconds plus one, so immediate
 	// acknowledgements and a legacy receiver remain distinct. Sequence scoped.
 	receiveAckCompressMicros atomic.Uint64
@@ -10068,6 +10087,7 @@ func (self *SendSequence) coalesceReceivedAck(
 		)
 	}
 	self.observeReceiveWindowAdvertisement(ack)
+	self.peer.observe(self.client, ack, time.Now())
 	if ack.compactContractRecoverySupported && self.client != nil {
 		self.client.compactRecoveryAckCount.Add(1)
 	}
@@ -18792,6 +18812,11 @@ type ReceiveSequence struct {
 	// writer, so it takes its own leaf lock.
 	evictedMutex           sync.Mutex
 	evictedSequenceNumbers []uint64
+	// The messages refused or let go of that are still missing
+	// (transfer_receive_refused.go); nil without any. The root budget's
+	// refusedMessages.stateLock guards it and refusedClosed.
+	refused       atomic.Pointer[refusedMessages]
+	refusedClosed bool
 	// the largest message the hold has taken, the conservative estimate of
 	// what a missing item below the boundary would cost
 	maxHeldByteCount ByteCount
@@ -19694,6 +19719,7 @@ func (self *ReceiveSequence) Run() {
 		self.ackWindow.close()
 		// and what the hold reserved for the predecessors it promised
 		self.releaseHoldPromise()
+		self.closeRefused()
 
 		self.peerAudit.Complete()
 
@@ -20024,6 +20050,13 @@ func (self *ReceiveSequence) Run() {
 		defer ackCompressTimer.stop()
 		ackQuietTimer := newCensusSequenceDeadlineTimer(TimerCensusSiteAckCompressTimer)
 		defer ackQuietTimer.stop()
+		// the next look at the refused messages, armed only while there are any
+		var refusedTimer *sequenceDeadlineTimer
+		defer func() {
+			if refusedTimer != nil {
+				refusedTimer.stop()
+			}
+		}()
 		armAckCompressTimer := func(timer *sequenceDeadlineTimer, deadline time.Time) <-chan time.Time {
 			if timer.armBy(deadline) && self.receiveBufferSettings.afterAckCompressTimerArmForTest != nil {
 				self.receiveBufferSettings.afterAckCompressTimerArmForTest(self.id())
@@ -20120,6 +20153,25 @@ func (self *ReceiveSequence) Run() {
 			for writePending(false) {
 			}
 		}
+		// Asks for refused messages that are due, each in an acknowledgement of
+		// its own beside the pending ones.
+		writeRefusedAsks := func() {
+			var room [refusedAskWriteCount]refusedMessage
+			for {
+				now := time.Now()
+				if at := self.refusedLookTime(); at.IsZero() || now.Before(at) {
+					return
+				}
+				asks, unwrapped := self.takeRefusedAsks(room[:0], now)
+				for _, ask := range asks {
+					if writeAck(refusedAsk(ask, unwrapped, lastAck.transportType), []uint64{ask.sequenceNumber}) != nil {
+						// no carrier took it in all of the write's timeout: each
+						// is overdue by now, and asked for again
+						return
+					}
+				}
+			}
+		}
 		// ctxDone is disabled after its first edge. Cancellation may drain the
 		// ACKs already visible at that instant, but only ackWorkerStop may end
 		// this worker: Run cleanup can publish more ACKs while flushing its final
@@ -20202,6 +20254,14 @@ func (self *ReceiveSequence) Run() {
 						}
 					}
 				}
+				var refusedLook <-chan time.Time
+				if at := self.refusedLookTime(); !at.IsZero() && ctxDone != nil {
+					if refusedTimer == nil {
+						refusedTimer = newSequenceDeadlineTimer()
+					}
+					refusedTimer.armBy(at)
+					refusedLook = refusedTimer.wake
+				}
 				// wait for one ack
 				select {
 				case <-ctxDone:
@@ -20210,6 +20270,8 @@ func (self *ReceiveSequence) Run() {
 					drainAndStop()
 					return
 				case <-self.ackWindow.Notify():
+				case <-refusedLook:
+					refusedTimer.woke()
 				case <-resized:
 					continue
 				}
@@ -20288,7 +20350,12 @@ func (self *ReceiveSequence) Run() {
 				continue
 			}
 
-			writePending(keepBurstCredit)
+			if writePending(keepBurstCredit) {
+				self.lookAtRefusedSoon(time.Now())
+			}
+			if ctxDone != nil {
+				writeRefusedAsks()
+			}
 		}
 	}, self.cancel)
 
@@ -21059,6 +21126,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 				self.log.Infof("[r]drop past sequence number %d <> %d ack=%t %s<-%s s(%s)\n", sequenceNumber, self.nextSequenceNumber, item.ack, self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 			}
 			// this item is a resend of a previous item
+			self.noteCopyAgain(sequenceNumber, time.Now())
 			if item.ack {
 				self.sendDeliveredDuplicateAck(
 					sequenceNumber,
@@ -21182,6 +21250,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 					self.client.receiveQueueTentativeEvictionCount.Add(1)
 					self.client.receiveQueueTentativeEvictionByteCount.Add(
 						uint64(max(lastItem.MessageByteCount(), 0)))
+					self.noteRefusedItem(lastItem)
 				}
 				lastItem.messagePoolReturn()
 			}

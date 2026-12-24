@@ -296,6 +296,7 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 		self.receiveQueue.RemoveByMessageId(item.messageId)
 		self.client.receiveQueueTentativeEvictionCount.Add(1)
 		self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+		self.noteRefusedItem(item)
 		root.admissionLock.Lock()
 		state.reclaimOwner = item.decodedOwner
 		root.admissionLock.Unlock()
