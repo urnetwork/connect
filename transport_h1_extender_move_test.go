@@ -3,6 +3,7 @@ package connect
 import (
 	"fmt"
 	mathrand "math/rand/v2"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -172,6 +173,65 @@ func TestEveryTransportConnectsOnceExtendersAreNotAllThatItMayUse(t *testing.T) 
 				if extendedCount := device.extenderCarrierCount(); device.tcpDialCount.Load() != dialCount || extendedCount != 4 || device.h1Count() != 4 {
 					t.Errorf("%d transports, h3 blocked: %t, extenders alone: %d direct dials, %d connected, %d of them by the extender, want 4", count, h3Blocked, device.tcpDialCount.Load()-dialCount, device.h1Count(), extendedCount)
 				}
+			})
+		}
+	}
+}
+
+// Every second transport has an extender over tcp, and the others one over quic, whose
+// carrier takes four times the memory. Extenders of both kinds carry transports when tcp
+// works again on the same network, and every transport connects as with one kind. None
+// leaves its extender while one with a larger carrier could: that one alone may be
+// enough. A transport that connected directly has no carrier any more, also not of a
+// dial through its extender that was slower, or the others would wait for it to leave.
+func TestEveryTransportConnectsBesideExtendersOfBothKinds(t *testing.T) {
+	for _, count := range []int{9, 12} {
+		for _, h3Blocked := range []bool{true, false} {
+			options := leaseTestDeviceOptions{transportCount: count, relayedCount: count, mixedExtenders: true}
+			if count == 9 {
+				options.withheldCount = 2
+			}
+			runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+				what := fmt.Sprintf("%d transports, h3 blocked %t", count, h3Blocked)
+				device.h3Blocked.Store(h3Blocked)
+				device.extenderWorks.Store(true)
+				device.directDialNanos.Store(int64(500 * time.Millisecond))
+				time.Sleep(5 * time.Minute)
+				// per transport, the memory of its extender's carrier, and whether it may leave
+				carriers := func() (byteCounts []ByteCount, canMoves []bool) {
+					device.budget.root.mutex.Lock()
+					defer device.budget.root.mutex.Unlock()
+					for i, transport := range device.transports {
+						claim := transport.h1BudgetReservation
+						if claim.connected && claim.move.provable && 0 < claim.carrierUsedByteCount {
+							t.Errorf("%s: transport %d is connected directly, and has an extender's carrier of %d", what, i, claim.carrierUsedByteCount)
+						}
+						byteCounts, canMoves = append(byteCounts, claim.carrierUsedByteCount), append(canMoves, claim.canMoveLocked())
+					}
+					return
+				}
+				byteCounts, canMoves := carriers()
+				largest := slices.Max(byteCounts)
+				if !slices.ContainsFunc(byteCounts, func(byteCount ByteCount) bool { return 0 < byteCount && byteCount < largest }) {
+					t.Fatalf("%s: the extenders of one kind carry none: %v", what, byteCounts)
+				}
+				device.tcpWorks.Store(true)
+				for range 90 * time.Second / (100 * time.Millisecond) {
+					time.Sleep(100 * time.Millisecond)
+					lastByteCounts, lastCanMoves := byteCounts, canMoves
+					byteCounts, canMoves = carriers()
+					for i, lastByteCount := range lastByteCounts {
+						if !lastCanMoves[i] || 0 < byteCounts[i] {
+							continue
+						}
+						for j, other := range byteCounts {
+							if lastCanMoves[j] && lastByteCount < other {
+								t.Errorf("%s: transport %d left a carrier of %d, and transport %d has one of %d", what, i, lastByteCount, j, other)
+							}
+						}
+					}
+				}
+				device.checkAllConnect(t, what+", tcp works again", time.Second)
 			})
 		}
 	}

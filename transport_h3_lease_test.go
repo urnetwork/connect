@@ -391,6 +391,8 @@ type leaseTestDeviceOptions struct {
 	noExtender bool
 	// the extenders are reached over tcp and tls in place of quic
 	tcpExtender bool
+	// those of every second transport are, and the others over quic
+	mixedExtenders bool
 	// the claims of so many transports are withheld from the budget
 	withheldCount int
 	// PlatformTransportSettings.H1MoveTrialTimeout, zero for the default
@@ -453,7 +455,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			extender.Serve(extenderSocket)
 		}()
 
-		newStrategy := func(extenderIp net.IP, extenderOnly bool) *ClientStrategy {
+		newStrategy := func(extenderIp net.IP, extenderOnly bool, tcpExtender bool) *ClientStrategy {
 			return newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{
 				configure: func(settings *ClientStrategySettings) {
 					settings.EnableNormal = !extenderOnly
@@ -463,7 +465,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 						Profile: ExtenderProfile{ConnectMode: ExtenderConnectModeQuic, Port: 443},
 						Ip:      netip.MustParseAddr(extenderIp.String()),
 					}}
-					if options.tcpExtender {
+					if tcpExtender {
 						settings.ExtenderConfigs[0].Profile.ConnectMode = ExtenderConnectModeTcpTls
 					}
 					if options.noExtender {
@@ -471,7 +473,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 					}
 					settings.ConnectSettings.DialContextSettings = &DialContextSettings{
 						DialContext: func(ctx context.Context, _ string, address string) (net.Conn, error) {
-							if options.tcpExtender && address == net.JoinHostPort(extenderIp.String(), "443") {
+							if tcpExtender && address == net.JoinHostPort(extenderIp.String(), "443") {
 								device.extenderDialCount.Add(1)
 								if device.refused.Load() {
 									return nil, errLeaseTestRefused
@@ -516,9 +518,11 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 				},
 			})
 		}
-		relayed, silent := newStrategy(leaseTestExtenderIp, false), newStrategy(leaseTestSilentExtenderIp, false)
-		relayedOnly, silentOnly := newStrategy(leaseTestExtenderIp, true), newStrategy(leaseTestSilentExtenderIp, true)
-		device.strategies = []*ClientStrategy{relayed, silent, relayedOnly, silentOnly}
+		overTcp := options.tcpExtender
+		relayed, silent := newStrategy(leaseTestExtenderIp, false, overTcp), newStrategy(leaseTestSilentExtenderIp, false, overTcp)
+		relayedOnly, silentOnly := newStrategy(leaseTestExtenderIp, true, overTcp), newStrategy(leaseTestSilentExtenderIp, true, overTcp)
+		relayedOverTcp := newStrategy(leaseTestExtenderIp, false, true)
+		device.strategies = []*ClientStrategy{relayed, silent, relayedOnly, silentOnly, relayedOverTcp}
 
 		target := mib(32)
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
@@ -550,6 +554,8 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			strategy := silent
 			if relays := i < options.relayedCount; relays && extenderOnly {
 				strategy = relayedOnly
+			} else if relays && options.mixedExtenders && i%2 == 0 {
+				strategy = relayedOverTcp
 			} else if relays {
 				strategy = relayed
 			} else if extenderOnly {
