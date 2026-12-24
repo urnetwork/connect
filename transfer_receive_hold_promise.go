@@ -14,6 +14,7 @@ package connect
 
 import (
 	"math"
+	"slices"
 )
 
 // receiveHoldPromise is what the committed prefix owes its missing
@@ -253,8 +254,9 @@ func (self *ReceiveSequence) withdrawHeldCommitments() {
 // and in between one Pack per probe. Those items can only be delivered after
 // the gap, and the sender resends them with it, so the hold evicts all of them
 // anyway: commitHeldPrefix returns their bytes to the cut root, and the gap is
-// admitted as ordinary data. Returns how many of tail's newest items it
-// evicted. Worker only.
+// admitted as ordinary data. A protocol item in tail frees nothing and stays.
+// Returns how many items it evicted; the others are the first ones of tail then.
+// Worker only.
 func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveItem, requiredByteCount ByteCount, credit *ByteCount) int {
 	budget := self.receiveQueue.budget
 	if budget == nil || !self.receiveQueue.lifetimeBudget || len(tail) == 0 {
@@ -285,7 +287,13 @@ func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveI
 	need -= addReceiveQueueByteCount(*credit, budget.Available())
 	count := 0
 	total := ByteCount(0)
-	for index := len(tail) - 1; total < need && 0 <= index && reclaimable(tail[index]); index-- {
+	for index := len(tail) - 1; total < need && 0 <= index; index-- {
+		if tail[index].staysUnderDataPressure() {
+			continue
+		}
+		if !reclaimable(tail[index]) {
+			break
+		}
 		total = addReceiveQueueByteCount(total, tail[index].QueueByteCount())
 		count++
 	}
@@ -305,8 +313,15 @@ func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveI
 	if need <= 0 || closed || total < need && (count == 0 || !pinned) {
 		return 0
 	}
-	for evicted := 0; evicted < count; evicted++ {
-		held := tail[len(tail)-1-evicted]
+	index := len(tail) - 1
+	for range count {
+		for tail[index].staysUnderDataPressure() {
+			index--
+		}
+		held := tail[index]
+		// those that stay above it move down
+		tail = slices.Delete(tail, index, index+1)
+		index--
 		self.receiveQueue.RemoveByMessageId(held.messageId)
 		self.client.receiveQueueTentativeEvictionCount.Add(1)
 		self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(held.MessageByteCount(), 0)))
