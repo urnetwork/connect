@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 // These finite controls exercise observation availability and lock independence
 // through the counter readers a provider accounting capture uses:
 // Client.ReceiveStats, Client.SendRecoveryStats and
