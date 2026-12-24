@@ -20575,8 +20575,17 @@ paths:
         stay as they are. A call that could not set every mark answers 503,
         and calling again finishes it. Calling again is always safe.
 
+        The call is refused with 409 while the endpoint still asks visitors to
+        pay, whoever calls: ending the charges moves them to the network's own
+        balance, so the change to off has to come first. Right after that
+        change the answer can still be 409 for a moment, until URnetwork's
+        copy of the network's settings has it. Call again.
+
         Only the network's own credential ends its endpoint's charges: a
-        client token is refused 403. 400 for a host or port that is no site's.
+        client token is refused 403. In a team whose settings are kept by a
+        store of its own, not by URnetwork, only an Owner, an Admin or a
+        Billing admin ends them, and everybody else is refused 403. 400 for a
+        host or port that is no site's.
       operationId: oauthEndpointChargesEnd
       security:
         - BearerAuth: []
@@ -20599,8 +20608,10 @@ paths:
           description: No signed-in URnetwork session.
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The endpoint still asks visitors to pay. Turn that off first, then call again.
         "503":
-          description: A revocation mark could not be set yet, or charge grants are not available. Call again.
+          description: The endpoint's settings could not be read, a revocation mark could not be set yet, or charge grants are not available. Call again.
 
   # The sidecar's routes (sidecar DESIGN.md §7, §8, §11). Each is planned until a
   # service serves it: `x-status: planned` keeps the server's conformance test and
