@@ -570,8 +570,11 @@ func TestSilentExitHedgeNeedsAHostsColdDevice(t *testing.T) {
 		h.sleep(2 * time.Second)
 		h.syn(reraceFlow(4, 0, 42106))
 		h.sleep(12 * time.Second)
-		AssertEqual(t, coldHoldTestExits(h, WindowTypeQuality), 5)
-		AssertEqual(t, coldHoldTestExits(h, WindowTypeSpeed), 1)
+		// a silent exit may be warned by now
+		for windowType, want := range map[WindowType]int{WindowTypeQuality: 5, WindowTypeSpeed: 1} {
+			installedCount, _ := strictHandoverTestCounts(h.multiClient.windows[windowType])
+			AssertEqual(t, installedCount, want)
+		}
 		_, _, mints, _ := generator.counts()
 		AssertEqual(t, mints, 6)
 	})
