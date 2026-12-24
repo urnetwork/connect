@@ -22366,23 +22366,31 @@ paths:
       summary: Buy a team network its plan
       description: |
         Creates a Stripe Checkout Session for the caller's team network, one
-        `POST /network/team-create` made. The session sells one subscription:
-        the monthly base, which covers the included seats, each active seat
-        above them, and transfer overage; storage overage joins it once it is
-        priced. The amounts are the server's, and a Stripe price whose amount
-        differs is never sold.
+        `POST /network/team-create` made. The session sells one subscription
+        by `term`: the first seats, which have one price together, and each
+        further seat up to `seats`, all paid up front. Where a store bills the
+        first seats it sells the further ones alone. By the month, transfer
+        past the seats' pool is billed as overage; by the year transfer stops
+        at the pool. The amounts are the server's, and a Stripe price whose
+        amount differs is never sold. `seats` counts every seat the team is to
+        have, and is never fewer than its members take.
 
-        The session expires an hour after it is made. The billing cycle is
-        anchored at the first 00:00:00 UTC after that, so the first period runs
-        from the payment to the anchor and every later one starts at 00:00:00
-        UTC. The plan is granted by the `invoice.paid` webhook, never by the
-        client: the network's Team routes answer a `QuotaRefusal` until then.
+        The session expires an hour after it is made, and a request for
+        another term or other seats closes the one before. By the month the
+        billing cycle is anchored at the first 00:00:00 UTC after the expiry,
+        so the first period runs from the payment to the anchor and every
+        later one starts at 00:00:00 UTC. The plan is granted by the
+        `invoice.paid` webhook, never by the client: the network's Team routes
+        answer a `QuotaRefusal` until then.
 
         A network converted into a team while Stripe still bills its Pro
         subscription is sold the Team beside it: the Team's first paid invoice
         ends the Pro subscription, and Stripe credits the time it has left to
         the customer's balance, which the Team's next invoice takes. A Pro
-        bought in another store keeps the `already_subscribed` refusal.
+        that another market bills is credited the same way: Google's is ended,
+        and Apple's goes on until the person ends it. `pro` in the answer
+        names each. A Pro that Gamma renews from the network's deposit keeps
+        the `already_subscribed` refusal.
 
         `ui_mode` and `redirect_on_completion` are as
         `POST /stripe/create-checkout-session` takes them: "hosted" (the
@@ -22392,10 +22400,15 @@ paths:
         The team's Owner or a Billing admin buys its plan: any other member is
         refused by the role gate (`RolePermissionRefused`). Each other refusal
         is a 200 with `error` and its `code`: `not_team` for a network that is
-        not a team, `already_subscribed`, `plan_unavailable` while no team
-        price is configured or one differs, `checkout_unavailable` while team
-        checkout is not open, `invalid_request` or `start_failed`. 503 while
-        teams are not available.
+        not a team, `already_subscribed`, `seats_too_few` with `min_seats`,
+        `seats_too_many`, `plan_unavailable` while that term has no price or
+        one differs, `checkout_unavailable` while team checkout is not open,
+        `invalid_request` or `start_failed`. 503 while teams are not
+        available.
+
+        A one-command admin token with the `all` scope opens a checkout once
+        (`ur admin team buy`): the same token again answers the first answer,
+        or 409 where the first has none.
       operationId: networkTeamCheckout
       security:
         - BearerAuth: []
@@ -22414,6 +22427,137 @@ paths:
                 $ref: "#/components/schemas/NetworkTeamCheckoutResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The admin token was used, and its command has no answer.
+        "503":
+          description: Teams are not available.
+
+  /network/team-billing:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: Read a team's plan, its seats and what is for sale
+      description: |
+        What bills the caller's team now, its seats and who waits for one, and
+        what can be bought. A network that is no team yet reads the offer
+        alone. A term, or a store's product, that is not in `offer` is not for
+        sale. The prices are Stripe's, for ur.io, the desktop apps and ur; an
+        app from a store shows the store's own.
+
+        The team's Owner or a Billing admin reads it: any other member is
+        refused by the role gate (`RolePermissionRefused`). 503 while teams
+        are not available.
+
+        A one-command admin token with the `all` scope reads it once
+        (`ur admin team`): the same token again answers the first answer, or 409 where
+        the first has none.
+      operationId: networkTeamBilling
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamBillingResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The admin token was used, and its command has no answer.
+        "503":
+          description: Teams are not available.
+
+  /network/team-seats-quote:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Price a change of a team's seats
+      description: |
+        What it costs to have `seats` seats in all, those a store bills among
+        them. A seat added is charged at once for the rest of the period; a
+        seat removed stays to the period's end and costs nothing now. Nothing
+        changes until `POST /network/team-seats` sends the quote back.
+
+        The team's Owner or a Billing admin asks: any other member is refused
+        by the role gate (`RolePermissionRefused`). Each other refusal is a
+        200 with `error` and its `code`: `not_team`, `checkout_required` where
+        Stripe bills no seats yet, `seats_too_few` with `min_seats`,
+        `seats_too_many`, `seats_in_use` with `min_seats` for seats that
+        members hold, `seats_fixed` for a plan from before seats were sold,
+        `payment_due` while a payment is open, or `start_failed`. 503 while
+        teams are not available.
+
+        A one-command admin token with the `all` scope asks once
+        (`ur admin team seats`): the same token again answers the first answer, or 409 where
+        the first has none.
+      operationId: networkTeamSeatsQuote
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamSeatsQuoteArgs"
+      responses:
+        "200":
+          description: The quote, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSeatsQuoteResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The admin token was used, and its command has no answer.
+        "503":
+          description: Teams are not available.
+
+  /network/team-seats:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Add or remove a team's seats
+      description: |
+        Makes the change a quote described, with the quote's own values. More
+        seats are charged at once at `amount_now`, or not added; who waited
+        longest gets a new seat. Fewer hold from the next renewal, with no
+        refund. The change is refused when the seats or the price moved since
+        the quote, so nobody pays an amount they weren't shown.
+
+        The team's Owner or a Billing admin makes it: any other member is
+        refused by the role gate (`RolePermissionRefused`). Each other refusal
+        is a 200 with `error` and its `code`: those of
+        `POST /network/team-seats-quote`, `seats_changed`, `quote_expired`,
+        `seats_busy` while another change runs, or `payment_failed`, which
+        changed nothing. After a lost answer, read
+        `GET /network/team-billing` before asking again. 503 while teams are
+        not available.
+
+        A one-command admin token with the `all` scope makes it once
+        (`ur admin team seats`): the same token again answers the first answer, or 409 where
+        the first has none.
+      operationId: networkTeamSeats
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamSeatsArgs"
+      responses:
+        "200":
+          description: The seats now, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSeatsResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The admin token was used, and its command has no answer.
         "503":
           description: Teams are not available.
 
@@ -24386,7 +24530,10 @@ paths:
         The invited person joins the team with its own sign-in: a network
         credential of any network it holds, never a client's, an API key or
         an admin token. One of the person's verified sign-in emails must be
-        the invite's. The membership starts with the member role, whatever
+        the invite's. Where every seat the team pays for is taken, the person
+        joins and waits, with no access until a seat is free or added
+        (`waiting_for_seat`); an Auditor or Billing admin takes no seat and
+        never waits. The membership starts with the member role, whatever
         the invite names: the device that admits the person's first device
         signs the invite's role in the team's config repo, and the server
         mirrors it from there. The answer names the team, the new `member_id`
@@ -42371,6 +42518,14 @@ components:
           description: For `team`, the price a month of each further seat.
           type: integer
           format: int64
+        seat_year_nano_usd:
+          description: For `team`, the price a year of each further seat.
+          type: integer
+          format: int64
+        transfer_tib_nano_usd:
+          description: For `team` paid by the month, a TiB of transfer past its pool. Absent where it has no price.
+          type: integer
+          format: int64
         tier:
           type: string
         compute_credits:
@@ -51037,6 +51192,13 @@ components:
     NetworkTeamCheckoutArgs:
       type: object
       properties:
+        term:
+          description: "`month` (the default) or `year`."
+          type: string
+        seats:
+          description: The seats the team is to have in all. The first price's when absent, or one more than a store bills.
+          type: integer
+          format: int64
         ui_mode:
           description: "`hosted` (the default) or `embedded`."
           type: string
@@ -51062,17 +51224,302 @@ components:
         session_id:
           description: The Checkout Session's id.
           type: string
+        offer:
+          $ref: "#/components/schemas/NetworkTeamOffer"
+        pro:
+          description: Each Pro that runs, to be told before the person pays.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamPro"
         error:
+          $ref: "#/components/schemas/NetworkTeamPaymentError"
+
+    NetworkTeamPaymentError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          description: Why nothing was bought or changed, as each route lists its own.
+          type: string
+        message:
+          type: string
+        min_seats:
+          description: The fewest seats it takes, with `seats_too_few` and `seats_in_use`.
+          type: integer
+          format: int64
+
+    NetworkTeamOffer:
+      type: object
+      required:
+        - first_seats
+      properties:
+        first_seats:
+          description: The seats the first price buys together.
+          type: integer
+          format: int64
+        web:
+          description: What Stripe sells, one entry a term, before tax. A term that is not here is not for sale.
+          type: array
+          items:
+            type: object
+            required:
+              - term
+              - first_seats_usd
+              - seat_usd
+            properties:
+              term:
+                description: "`month` or `year`."
+                type: string
+              first_seats_usd:
+                description: The first seats together.
+                type: number
+              seat_usd:
+                description: Each further seat.
+                type: number
+              transfer_overage_usd_per_tib:
+                description: A TiB past the pool. Absent where transfer stops at the pool.
+                type: number
+        store_products:
+          description: The stores' products, whose prices the store names.
+          type: array
+          items:
+            type: object
+            required:
+              - product_id
+              - term
+              - seats
+            properties:
+              product_id:
+                type: string
+              term:
+                description: "`month` or `year`."
+                type: string
+              seats:
+                type: integer
+                format: int64
+
+    NetworkTeamPro:
+      type: object
+      required:
+        - market
+      properties:
+        market:
+          description: What bills it, such as `stripe`, `apple` or `google`.
+          type: string
+        credit_usd:
+          description: What its unused time takes off the Team's next invoice, when the Team is bought on ur.io. Absent where Stripe counts it.
+          type: number
+        person_ends:
+          description: It goes on until the person ends it in the store's own settings.
+          type: boolean
+
+    NetworkTeamBillingResult:
+      type: object
+      required:
+        - team
+        - subscriptions
+      properties:
+        team:
+          description: The network is a team.
+          type: boolean
+        subscriptions:
+          description: What bills it now, oldest first.
+          type: array
+          items:
+            type: object
+            required:
+              - market
+              - term
+              - seats
+              - next_seats
+              - renews
+              - period_end_time
+            properties:
+              market:
+                description: "`stripe`, `apple`, `google` or `x402`."
+                type: string
+              term:
+                description: "`month` or `year`."
+                type: string
+              seats:
+                type: integer
+                format: int64
+              next_seats:
+                description: The seats of the next period, 0 where it doesn't renew.
+                type: integer
+                format: int64
+              renews:
+                type: boolean
+              period_end_time:
+                type: string
+                format: date-time
+              metered:
+                description: Transfer past the pool is billed rather than stopped.
+                type: boolean
+        seats:
+          description: Absent for a network that is no team.
           type: object
           required:
-            - code
-            - message
+            - paid
+            - used
+            - waiting
+            - next
+            - least
+            - most
           properties:
-            code:
-              description: "`not_team`, `already_subscribed`, `plan_unavailable`, `checkout_unavailable`, `invalid_request` or `start_failed`."
+            paid:
+              type: integer
+              format: int64
+            used:
+              type: integer
+              format: int64
+            waiting:
+              description: How many joined and wait for a seat.
+              type: integer
+              format: int64
+            next:
+              description: The seats of the next period.
+              type: integer
+              format: int64
+            least:
+              description: The fewest seats a removal can leave.
+              type: integer
+              format: int64
+            most:
+              description: The most a team can buy itself.
+              type: integer
+              format: int64
+            fixed:
+              description: The plan is from before seats were sold, and its seats follow its members.
+              type: boolean
+            waiting_members:
+              description: Who waits, the longest first.
+              type: array
+              items:
+                type: object
+                required:
+                  - member_id
+                  - wait_time
+                properties:
+                  member_id:
+                    description: udid
+                    type: string
+                  email:
+                    type: string
+                  wait_time:
+                    type: string
+                    format: date-time
+        payment_due:
+          description: The last payment failed, and nothing is added until it is made.
+          type: boolean
+        offer:
+          $ref: "#/components/schemas/NetworkTeamOffer"
+        pro:
+          description: Each Pro that runs, while nothing bills the team's first seats.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamPro"
+
+    NetworkTeamSeatsQuoteArgs:
+      type: object
+      required:
+        - seats
+      properties:
+        seats:
+          description: The seats the team is to have in all, those a store bills among them.
+          type: integer
+          format: int64
+
+    NetworkTeamSeatsQuoteResult:
+      type: object
+      properties:
+        quote:
+          type: object
+          required:
+            - from_seats
+            - from_next_seats
+            - seats
+            - amount_now
+            - currency
+            - renew_time
+            - term
+          properties:
+            from_seats:
+              description: The seats now, as the quote was made from.
+              type: integer
+              format: int64
+            from_next_seats:
+              description: Those of the next period, as the quote was made from.
+              type: integer
+              format: int64
+            seats:
+              type: integer
+              format: int64
+            amount_now:
+              description: What is charged now, tax included, in the currency's minor unit.
+              type: integer
+              format: int64
+            currency:
               type: string
-            message:
+            proration_time:
+              description: The unix second the charge is worked out from.
+              type: integer
+              format: int64
+            renew_time:
+              description: When the next period begins.
               type: string
+              format: date-time
+            term:
+              description: "`month` or `year`."
+              type: string
+        error:
+          $ref: "#/components/schemas/NetworkTeamPaymentError"
+
+    NetworkTeamSeatsArgs:
+      type: object
+      required:
+        - seats
+        - from_seats
+        - from_next_seats
+        - amount_now
+        - currency
+      properties:
+        seats:
+          type: integer
+          format: int64
+        from_seats:
+          type: integer
+          format: int64
+        from_next_seats:
+          type: integer
+          format: int64
+        amount_now:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        proration_time:
+          type: integer
+          format: int64
+
+    NetworkTeamSeatsResult:
+      type: object
+      properties:
+        seats:
+          description: The seats paid for now.
+          type: integer
+          format: int64
+        next_seats:
+          description: Those of the next period.
+          type: integer
+          format: int64
+        admitted_count:
+          description: How many who waited have a seat now.
+          type: integer
+        error:
+          $ref: "#/components/schemas/NetworkTeamPaymentError"
 
     NetworkMember:
       type: object
@@ -51373,8 +51820,11 @@ components:
         invited_role:
           description: The role the invite names, which the admitting device signs; the membership holds member until then.
           type: string
+        waiting_for_seat:
+          description: Every paid seat is taken. The person is a member with no access, and gets no `auth_key`, until a seat is free or added. The same command run again then answers with a key.
+          type: boolean
         auth_key:
-          description: The key the person's own device enrolls with, in the first answer to a one-command admin token alone.
+          description: The key the person's own device enrolls with, in the first answer to a one-command admin token alone. Absent while `waiting_for_seat`.
           type: string
         error:
           type: object
