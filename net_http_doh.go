@@ -759,9 +759,11 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// (DohTlsServerName), unless the caller's tls config names one itself.
 	// The config is cloned at each dial, after ConfigureTransports put h2 in
 	// its offer, and the transport takes h2 from the negotiated protocol of
-	// the *tls.Conn returned. The handshake is bounded by TlsTimeout, as the
-	// transport bounds its own (TLSHandshakeTimeout, which a DialTLSContext
-	// replaces); zero or negative leaves it to the dial's context.
+	// the *tls.Conn returned. The handshake is bounded by TlsTimeout from the
+	// end of the connect, as the transport bounds its own (TLSHandshakeTimeout,
+	// which a DialTLSContext replaces), so a connect that waited for the path
+	// leaves it all of its time; zero or negative leaves it to the dial's
+	// context.
 	//
 	// An address that a known operator serves is dialed under the operator's
 	// name first, for NamedTlsTimeout of TlsTimeout. When that handshake ends
@@ -784,11 +786,12 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		if err != nil {
 			host = address
 		}
-		handshakeCtx := ctx
-		if 0 < tlsTimeout {
-			var handshakeCancel context.CancelFunc
-			handshakeCtx, handshakeCancel = context.WithTimeout(ctx, tlsTimeout)
-			defer handshakeCancel()
+		// called once connected: the connect has the dial's own bound
+		handshakeContext := func() (context.Context, context.CancelFunc) {
+			if 0 < tlsTimeout {
+				return context.WithTimeout(ctx, tlsTimeout)
+			}
+			return context.WithCancel(ctx)
 		}
 		// one handshake over conn under serverName, and whether the server's
 		// first record was a ServerHello
@@ -832,6 +835,8 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			if err != nil {
 				return nil, err
 			}
+			handshakeCtx, handshakeCancel := handshakeContext()
+			defer handshakeCancel()
 			tlsConn, _, err := handshake(handshakeCtx, conn, serverName)
 			if err != nil {
 				return nil, err
@@ -839,15 +844,17 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			return tlsConn, nil
 		}
 
+		conn, err := dialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		handshakeCtx, handshakeCancel := handshakeContext()
+		defer handshakeCancel()
 		namedCtx := handshakeCtx
 		if 0 < namedTlsTimeout && (tlsTimeout <= 0 || namedTlsTimeout < tlsTimeout) {
 			var namedCancel context.CancelFunc
 			namedCtx, namedCancel = context.WithTimeout(handshakeCtx, namedTlsTimeout)
 			defer namedCancel()
-		}
-		conn, err := dialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
 		}
 		tlsConn, serverHello, namedErr := handshake(namedCtx, conn, tlsServerName)
 		if namedErr == nil {
