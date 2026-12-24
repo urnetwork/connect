@@ -714,6 +714,32 @@ func TestATransportLooksForTcpOnlyWhenOthersCanLeaveTheirExtenders(t *testing.T)
 	}
 }
 
+// A transport has its h1 claim and dials, and that shows whether tcp works, so one that
+// waits does not look for tcp itself. Then the first one is held by its owner and keeps
+// its claim. It shows nothing any more, and the one that waits looks for tcp. It never
+// did for as long as the other was held.
+func TestATransportThatIsHeldDoesNotKeepOthersFromLookingForTcp(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 1, 1)
+	holder, waiting := self.direct[0], self.waiting[0]
+	holder.claim.setDisconnected()
+	holder.claim.noteDial(true)
+	waiting.claim.dropCarrierRoom()
+	if waiting.ask() {
+		t.Fatalf("memory for every transport: %+v", self.budget.Stats())
+	}
+	if probe, _ := waiting.claim.startProbe(time.Second, time.Minute); probe != nil {
+		t.Fatal("a transport dials without an extender, and another one looks for tcp too")
+	}
+	notify := self.budget.CapacityNotify()
+	holder.claim.park()
+	if !isWoken(notify) {
+		t.Error("the only transport that was dialing is held, and nobody is woken")
+	}
+	if probe, delay := waiting.claim.startProbe(time.Second, time.Minute); probe == nil {
+		t.Fatalf("a transport is held, and the one that waits does not look for tcp, and asks again after %s: %+v", delay, self.budget.Stats())
+	}
+}
+
 // Whether the budget woke those that watch it since they took notify.
 func isWoken(notify <-chan struct{}) bool {
 	select {

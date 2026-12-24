@@ -308,9 +308,10 @@ type platformTransportBudgetProbe struct {
 // Whether the transport of this h1 claim, which waits for h1 alone and has no
 // connection, is to probe tcp now: a transport could leave its extender for it if
 // tcp were proven, and none dials h1 without an extender, which would show the
-// same. One probe at a time; the next after a delay that doubles from minDelay to
-// maxDelay until the network changes. Without a probe, returns how long to wait
-// before asking again, zero for until the budget changes.
+// same. One that is held has its claim too, and does not dial. One probe at a
+// time; the next after a delay that doubles from minDelay to maxDelay until the
+// network changes. Without a probe, returns how long to wait before asking again,
+// zero for until the budget changes.
 func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duration, maxDelay time.Duration) (*platformTransportBudgetProbe, time.Duration) {
 	budget := self.budget
 	budget.root.mutex.Lock()
@@ -320,7 +321,7 @@ func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duratio
 		return nil, 0
 	}
 	for candidate := range budget.reservations {
-		if candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.move.canDialDirect {
+		if candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.dialing && candidate.move.canDialDirect {
 			return nil, 0
 		}
 	}

@@ -243,6 +243,8 @@ type lastTransportStart int
 const (
 	// it never started
 	lastTransportIsNew lastTransportStart = iota
+	// it was held when it had its first h1 claim, and keeps that
+	lastTransportHasClaim
 	// it was held while it waited for its claim
 	lastTransportWaited
 )
@@ -258,6 +260,9 @@ func runLastTransportOnAQuietPhone(t *testing.T, start lastTransportStart, phone
 		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 			what := fmt.Sprintf("%d transports, extender over tcp: %t", options.transportCount, options.tcpExtender)
 			last := device.transports[options.transportCount-1]
+			if start == lastTransportHasClaim {
+				last.SetEnabled(false)
+			}
 			device.h3Blocked.Store(true)
 			device.extenderWorks.Store(true)
 			device.directDialNanos.Store(int64(500 * time.Millisecond))
@@ -277,10 +282,10 @@ func runLastTransportOnAQuietPhone(t *testing.T, start lastTransportStart, phone
 			time.Sleep(6 * time.Hour)
 			connectedCount, _ := device.connections()
 			stats := device.budget.Stats()
-			if connectedCount != options.transportCount-1 || last.h1BudgetReservation.IsAcquired() {
-				t.Fatalf("%s: %d are connected, want all but one, and that one without its h1 claim: %+v", what, connectedCount, stats)
+			if connectedCount != options.transportCount-1 || last.h1BudgetReservation.IsAcquired() != (start == lastTransportHasClaim) {
+				t.Fatalf("%s: %d are connected, want all but one, and that one has its h1 claim or not as when it was held: %+v", what, connectedCount, stats)
 			}
-			if last.settings.H1MemoryReservationByteCount() <= stats.TotalByteCount-stats.WithheldByteCount-stats.UsedByteCount {
+			if start != lastTransportHasClaim && last.settings.H1MemoryReservationByteCount() <= stats.TotalByteCount-stats.WithheldByteCount-stats.UsedByteCount {
 				t.Fatalf("%s: there is memory for it as it is: %+v", what, stats)
 			}
 			last.SetEnabled(true)
@@ -303,6 +308,17 @@ func TestANewTransportConnectsOnAQuietPhone(t *testing.T) {
 // The same for one that was held while it waited, and begins to wait again.
 func TestATransportThatWasHeldWhileItWaitedConnectsOnAQuietPhone(t *testing.T) {
 	runLastTransportOnAQuietPhone(t, lastTransportWaited,
+		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12},
+		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true},
+		leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true},
+	)
+}
+
+// A transport that is held has its h1 claim. The others used to wait for that one to
+// show whether tcp works, which it does not for as long as it is held, and those
+// without memory had no connection.
+func TestATransportThatIsHeldKeepsNobodyFromConnecting(t *testing.T) {
+	runLastTransportOnAQuietPhone(t, lastTransportHasClaim,
 		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12},
 		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true},
 		leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true},
