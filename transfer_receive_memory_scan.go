@@ -468,7 +468,7 @@ func receiveMemoryScanPackBody(body []byte, base int, scan *receiveMemoryPackSca
 				if protocolOnlyWireFrame(field.bytes) {
 					scan.protocolFrameCount++
 				}
-				if kind == int32(protocol.MessageType_IpIpPacketFromProvider) && size > 0 {
+				if receiveConsumerFrame(protocol.MessageType(kind), size) {
 					scan.consumerFrameCount++
 				}
 				if kind == int32(protocol.MessageType_IpIpPacketToProvider) && size > 0 {

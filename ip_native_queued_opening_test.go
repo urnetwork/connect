@@ -3,7 +3,9 @@ package connect
 
 import (
 	"bytes"
+	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/urnetwork/connect/protocol"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -157,4 +159,46 @@ func TestQueuedOpeningAckRetryKeepsOnlyItsOwnHead(t *testing.T) {
 	if restored.queuedOpeningCancellation() != result || restored.connectedRaceReset != 1<<16|1 {
 		t.Fatal("unwritten response lost its exact reset identities")
 	}
+}
+
+// An exit's report of an opening packet travels with the packets that are ready
+// with it, and costs no message of its own.
+func TestQueuedOpeningReportJoinsReadyPackets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		ready := make(chan struct{})
+		f := &receiveRootCutFixture{windowRoundFixture: newWindowRoundFixture(t, func(send *SendBufferSettings) {
+			send.SequenceBufferSize = 8
+			send.beforeRunSendSequenceForTest = func(sendSequenceId) { <-ready }
+		}, nil, TransportTypeH1)}
+		sendPacket := func(number int) {
+			if frame := f.packetFrame(number); !f.sender.SendWithTimeout(frame, f.receiver.ClientId(), func(error) {}, 0) {
+				MessagePoolReturn(frame.MessageBytes)
+				t.Error("the sender refused a packet inside its window")
+			}
+		}
+		sendPacket(1)
+		const ordinal = 7
+		opening := &providerRaceOpening{source: f.ctx.Done(), ordinal: ordinal, generation: NewId()}
+		receipt := &receiveDeliveryReceipt{required: true, connectRace: true, queuedOpeningFeedback: true,
+			queue: &receiveDeliveryQueue{sequence: &ReceiveSequence{ctx: f.ctx, sequenceId: NewId()}}}
+		receipt.ack.sequenceNumber = ordinal
+		owner := &providerReliablePacket{
+			provider: &RemoteUserNatProvider{ctx: f.ctx, client: f.sender}, source: SourceId(f.receiver.ClientId()),
+			peer:      Peer{ProvideMode: protocol.ProvideMode_Network},
+			operation: &receiveDeliveryOperation{claim: &receiveDeliveryClaim{receipt: receipt}},
+		}
+		owner.publishQueuedOpeningOwned(&TcpSequence{ctx: f.ctx, connectedRace: opening})
+		sendPacket(2)
+		close(ready)
+
+		kinds := []protocol.MessageType{}
+		for _, frame := range f.take(f.senderOut).pack.Frames {
+			kinds = append(kinds, frame.MessageType)
+		}
+		if !slices.Equal(kinds, []protocol.MessageType{protocol.MessageType_IpIpPacketFromProvider,
+			protocol.MessageType_TransferQueuedOpeningOwned, protocol.MessageType_IpIpPacketFromProvider}) {
+			t.Fatalf("the first message of the lane carries %v, want the report between the two packets", kinds)
+		}
+	})
 }
