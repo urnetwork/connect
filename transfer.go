@@ -14340,6 +14340,12 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			// ordered delivery. Decide before deriving the wire identity.
 			item.deliverImmediately = false
 		}
+		if item.deliverImmediately && self.sendContractFrameDue && aheadContract == nil {
+			// This Pack brings the contract the stream changes to, and keeps
+			// its place in it. A receiver that takes it out of its place can
+			// go on counting the data behind it on the last contract.
+			item.deliverImmediately = false
+		}
 		if item.deliverImmediately {
 			messageId = immediateMessageId(self.client.ClientId(), self.sequenceId, sequenceNumber)
 		}

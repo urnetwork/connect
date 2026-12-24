@@ -4,10 +4,12 @@ package connect
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -239,4 +241,51 @@ func TestContractBroughtByAnEarlyPackBecomesCurrentBehindAGap(t *testing.T) {
 		}
 		self.stop()
 	})
+}
+
+// The first Pack a sender puts on an announced contract brings it to the
+// receiver. It keeps its place in the stream, also when it is an acknowledgement
+// that would be delivered early, and the ones after it are delivered early.
+func TestFirstPackOnAContractKeepsItsPlaceInTheStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client, sequence, destinationId, _ := newSendNoContractHarness(t, ctx)
+	sequence.sendBuffer = client.sendBuffer
+	route := make(chan []byte, 4)
+	client.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(destinationId)), []Route{route})
+	ahead := newContractAheadTestContract(t, client, destinationId)
+	ahead.acknowledgedAhead = true
+	sequence.openSendContracts[ahead.contractId] = ahead
+	sequence.aheadSendContract = ahead
+	sequence.aheadSendContractMetadataGeneration = sequence.contractMetadata().generation
+	// a Pack is under way, so the next one does not head the stream
+	sequence.sendItems = append(sequence.sendItems, newContractSendItem(nil, 0, 16))
+	sequence.nextSequenceNumber = 1
+	if !sequence.setAheadContract(64) {
+		t.Fatal("the sender did not change to the announced contract")
+	}
+	for index := range 2 {
+		packet := MessagePoolCopy(ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, uint32(index), nil))
+		frame, err := ipPacketFromProviderFrame(packet, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var acks sendAckSet
+		acks.add(sendAckRecord{noBudget: true, deliverImmediately: true, callback: func(error) {}})
+		sequence.sendWithSetContractRecords([]*protocol.Frame{frame}, acks, noAckSendSet{}, true, false, false, sendSchedulingKey{}, nil)
+		select {
+		case wire := <-route:
+			pack := decodeCompactContractTestPack(t, wire)
+			MessagePoolReturn(wire)
+			if pack.GetHead() {
+				t.Fatalf("Pack %d heads the stream", index)
+			}
+			if brings, early := pack.GetContractFrame() != nil, pack.GetDeliverImmediately(); brings != (index == 0) || early != (index != 0) {
+				t.Errorf("Pack %d on the new contract brings it=%t and is delivered early=%t, want %t and %t", index, brings, early, index == 0, index != 0)
+			}
+		case <-ctx.Done():
+			t.Fatalf("Pack %d was never written", index)
+		}
+	}
+	sequence.sendItems = sequence.sendItems[1:]
 }
