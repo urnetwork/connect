@@ -354,7 +354,7 @@ func TestReplacedReceiveSequenceGivesItsShareBackOnClose(t *testing.T) {
 }
 
 // Other messages may use the whole receive memory while some are kept, and
-// with none free nothing more is kept.
+// with none free no more is kept of those that need room.
 func TestReplacedReceiveSequenceTakesNoRoomFromOtherMessages(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
 		budget := NewTransferMemoryBudget(mib(1))
@@ -508,6 +508,144 @@ func TestReplacedReceiveSequenceCountsAKeptProtocolMessageOnce(t *testing.T) {
 			t.Fatalf("%d bytes counted and %d used, want none", counted, used)
 		}
 	})
+}
+
+// A peer that starts again while its older sequence ends and no receive memory
+// is free: its news and the close behind it are kept for that moment, delivered
+// in order, and wait for no resend.
+func TestReplacedReceiveSequenceKeepsProtocolMessagesWhenMemoryIsShort(t *testing.T) {
+	restartWithNoMemoryFree(t, nil, func(p *tlsWirePair, release func()) {
+		var kinds []protocol.MessageType
+		p.clients[1].AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+			p.stateLock.Lock()
+			defer p.stateLock.Unlock()
+			for _, frame := range frames {
+				kinds = append(kinds, frame.MessageType)
+			}
+		})
+		news := p.sendProtocol(&protocol.NetworkPeersUpdate{Peers: []*protocol.NetworkPeer{{ClientId: NewId().Bytes()}}})
+		closed := p.sendProtocol(&protocol.CloseSequences{PeerIds: [][]byte{NewId().Bytes()}})
+		if count, _ := keptSuccessorPacks(p.clients[1].receiveBuffer, Id{}); count != 2 {
+			t.Errorf("%d messages kept with no memory free, want 2", count)
+		}
+		release()
+		// no time passes until then, so nothing is sent again
+		synctest.Wait()
+		p.stateLock.Lock()
+		delivered := slices.Clone(kinds)
+		p.stateLock.Unlock()
+		want := []protocol.MessageType{protocol.MessageType_TransferNetworkPeersUpdate, protocol.MessageType_TransferCloseSequences}
+		if !slices.Equal(delivered, want) {
+			t.Errorf("delivered at once %v, want %v", delivered, want)
+		}
+		for _, acknowledged := range []<-chan error{news, closed} {
+			if err := p.waitResult("a kept message", acknowledged); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+// As above, a sequence still keeps at most SuccessorPackMaxCount messages.
+func TestReplacedReceiveSequenceKeepsProtocolMessagesWithinItsCount(t *testing.T) {
+	sent := DefaultReceiveBufferSettings().SuccessorPackMaxCount + 1
+	sendNewsWithNoMemoryFree(t, sent, nil, func(settings *ReceiveBufferSettings, count int, byteCount ByteCount) {
+		if count != settings.SuccessorPackMaxCount {
+			t.Errorf("%d messages kept, want %d", count, settings.SuccessorPackMaxCount)
+		}
+	})
+}
+
+// As above, a peer still keeps at most SuccessorPeerMaxByteCount.
+func TestReplacedReceiveSequenceKeepsProtocolMessagesWithinThePeersBytes(t *testing.T) {
+	const sent = 20
+	sendNewsWithNoMemoryFree(t, sent, func(settings *ReceiveBufferSettings) {
+		settings.SuccessorPackMaxCount = sent
+	}, func(settings *ReceiveBufferSettings, count int, byteCount ByteCount) {
+		most := settings.SuccessorPeerMaxByteCount
+		if count == 0 || most < byteCount || byteCount+byteCount/ByteCount(count) <= most {
+			t.Errorf("%d messages of %d bytes kept, want as many as fit in %d", count, byteCount, most)
+		}
+	})
+}
+
+// Sends as many lists of peers with restartWithNoMemoryFree, all of one size,
+// and hands requireKept what is kept of them. The others are dropped, sent again
+// and arrive.
+func sendNewsWithNoMemoryFree(t *testing.T, sent int, configure func(*ReceiveBufferSettings),
+	requireKept func(settings *ReceiveBufferSettings, count int, byteCount ByteCount)) {
+	t.Helper()
+	restartWithNoMemoryFree(t, configure, func(p *tlsWirePair, release func()) {
+		receiver := p.clients[1]
+		dropped := receiver.ReceiveStats().PackHandoffDropCount
+		news := &protocol.NetworkPeersUpdate{}
+		for range 40 {
+			news.Peers = append(news.Peers, &protocol.NetworkPeer{ClientId: NewId().Bytes()})
+		}
+		var acknowledged []<-chan error
+		for range sent {
+			acknowledged = append(acknowledged, p.sendProtocol(news))
+		}
+		count, byteCount := keptSuccessorPacks(receiver.receiveBuffer, Id{})
+		requireKept(receiver.settings.ReceiveBufferSettings, count, byteCount)
+		if dropped = receiver.ReceiveStats().PackHandoffDropCount - dropped; int(dropped) != sent-count {
+			t.Errorf("%d messages dropped of %d with %d kept", dropped, sent, count)
+		}
+		release()
+		for _, acknowledged := range acknowledged {
+			if err := p.waitResult("the news", acknowledged); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+// Side 1's application holds side 0's sequence when side 0 starts again, and
+// side 1's receive memory is lowered to nothing. Everything counted and every
+// pooled message is given back at the end.
+func restartWithNoMemoryFree(t *testing.T, configure func(*ReceiveBufferSettings), run func(p *tlsWirePair, release func())) {
+	t.Helper()
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		before := MessagePoolOutstandingCount()
+		budget := NewTransferMemoryBudget(mib(1))
+		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			settings.EncryptionSettings.Mode = EncryptionModeOff
+			if side == 1 {
+				settings.ReceiveBufferSettings.ReceiveQueueBudget = budget
+				settings.ReceiveBufferSettings.ReceiveQueueRetainedByteAccounting = true
+				if configure != nil {
+					configure(settings.ReceiveBufferSettings)
+				}
+			}
+		})
+		release := p.holdReceiver()
+		func() {
+			defer p.close()
+			defer release()
+			p.send("held")
+			synctest.Wait()
+			p.restartSender()
+			budget.SetTotalByteCount(0)
+			run(p, release)
+		}()
+		if counted, used := budget.CountedByteCount(), budget.UsedByteCount(); counted != 0 || used != 0 {
+			t.Fatalf("%d bytes counted and %d used, want none", counted, used)
+		}
+		if after := MessagePoolOutstandingCount(); after != before {
+			t.Fatalf("%d pooled messages out, want %d", after, before)
+		}
+	})
+}
+
+// Side 0 sends one protocol message, which arrives before it returns.
+func (self *tlsWirePair) sendProtocol(message proto.Message) (acknowledged <-chan error) {
+	self.t.Helper()
+	result := make(chan error, 1)
+	if !self.clients[0].SendWithTimeout(RequireToFrameWithDefaultProtocolVersion(message), self.ids[1], func(err error) { result <- err; self.signal() }, -1) {
+		self.t.Fatal("the message was refused")
+	}
+	synctest.Wait()
+	return result
 }
 
 // The older sequence ends and nothing follows it: every message kept goes back
