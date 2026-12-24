@@ -92,49 +92,113 @@ func TestEveryTransportConnectsOnceTcpWorksAgain(t *testing.T) {
 	})
 }
 
-// The network lets a direct connection open and cuts it 5 s later, for half an
-// hour, and the extender works. Of 12 transports some dial without an extender,
-// and of 9 none has the memory for that, and a connection that carries nothing
-// shows the same. One transport leaves its extender for a direct
-// connection, loses that, and is back with the extender. No other follows, and
-// as many are connected through the extender as before. On the next network tcp
-// works, and every transport connects.
-func TestADirectConnectionThatIsCutEndsTheMovesOffTheExtender(t *testing.T) {
-	runTestDirectConnectionThatIsCut(t, leaseTestDeviceOptions{transportCount: 12, relayedCount: 12})
-	runTestDirectConnectionThatIsCut(t, leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2})
+// tcp works again, and the network cuts direct connections 5 s after they are made:
+// the first one, as when the platform restarts, or every one for two minutes. Then
+// tcp works for good, and nothing tells the phone. A cut stops the moves off the
+// extender, and the stop ends by itself, so every transport is connected in the end.
+// It used to last until the network changed: with a working extender for 4 of 9
+// transports the 5 others had no connection for hours.
+func TestEveryTransportConnectsAfterDirectConnectionsWereCut(t *testing.T) {
+	for _, cut := range []struct {
+		what     string
+		duration time.Duration
+		// until every transport is connected, from the last cut on
+		want time.Duration
+	}{
+		{what: "the first one", want: 2 * time.Minute},
+		{what: "every one for two minutes", duration: 2 * time.Minute, want: 5 * time.Minute},
+	} {
+		runEachTestExtenderMoveNetwork(t, func(t *testing.T, what string, device *leaseTestDevice) {
+			proofCount := func() uint64 {
+				device.budget.root.mutex.Lock()
+				defer device.budget.root.mutex.Unlock()
+				return device.budget.directProofCount
+			}
+			startCount := proofCount()
+			device.directLifeNanos.Store(int64(5 * time.Second))
+			device.tcpWorks.Store(true)
+			if 0 < cut.duration {
+				time.Sleep(cut.duration)
+			} else {
+				device.wait(t, what+": a direct connection proves tcp", 2*time.Minute, func() bool { return startCount < proofCount() })
+			}
+			device.directLifeNanos.Store(0)
+			device.checkAllConnect(t, what+", and "+cut.what+" was cut", cut.want)
+		})
+	}
 }
 
-func runTestDirectConnectionThatIsCut(t *testing.T, options leaseTestDeviceOptions) {
+// How many stops of the moves begin within the duration, when each begins as soon as
+// the last one is over.
+func maxMoveStopCount(settings *PlatformTransportSettings, duration time.Duration) (count int) {
+	for delay := settings.H1MoveStopTimeout; 0 < duration; delay = min(2*delay, settings.H1MoveStopMaxTimeout) {
+		count += 1
+		duration -= delay
+	}
+	return
+}
+
+// The network lets a direct connection open and cuts it 5 s later, for an hour, and
+// the extender works. Of 12 transports some dial without an extender, and of 9 none
+// has the memory for that, and a connection that carries nothing shows the same. One
+// transport leaves its extender for a direct connection, loses that, and is back
+// with the extender. A second one may follow before the first cut is seen: the
+// connection that carried nothing ends as soon as a transport's own shows that tcp
+// works, before the network cuts it. Then no other follows until a stop ends, and
+// the stops grow, so this happens a few times in the hour. As many are connected
+// through the extender as before. On the next network tcp works, and every transport
+// connects.
+func TestADirectConnectionThatIsCutStopsTheMovesOffTheExtender(t *testing.T) {
+	runTestDirectConnectionThatIsCut(t, leaseTestDeviceOptions{transportCount: 12, relayedCount: 12}, 5*time.Second)
+	runTestDirectConnectionThatIsCut(t, leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2}, 5*time.Second)
+}
+
+func runTestDirectConnectionThatIsCut(t *testing.T, options leaseTestDeviceOptions, lifeDuration time.Duration) {
 	runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 		device.h3Blocked.Store(true)
 		device.extenderWorks.Store(true)
-		device.directDialNanos.Store(int64(500 * time.Millisecond))
+		dialDuration := 500 * time.Millisecond
+		device.directDialNanos.Store(int64(dialDuration))
 		time.Sleep(3 * time.Minute)
-		extended := map[int]bool{}
-		for i := range device.transports {
-			if device.hasExtenderCarrier(i) {
-				extended[i] = true
+		extendedCount := device.extenderCarrierCount()
+		if extendedCount != 4 {
+			t.Fatalf("an extender carries %d transports, want 4: %+v", extendedCount, device.budget.Stats())
+		}
+
+		device.directLifeNanos.Store(int64(lifeDuration))
+		device.tcpWorks.Store(true)
+		extended := make([]bool, len(device.transports))
+		leftTimes := []time.Duration{}
+		for second := range 3600 {
+			time.Sleep(time.Second)
+			for i := range device.transports {
+				before := extended[i]
+				extended[i] = device.hasExtenderCarrier(i)
+				if before && !extended[i] {
+					leftTimes = append(leftTimes, time.Duration(second)*time.Second)
+				}
 			}
 		}
-		if len(extended) != 4 {
-			t.Fatalf("an extender carries %d transports, want 4: %+v", len(extended), device.budget.Stats())
+		if len(leftTimes) == 0 {
+			t.Errorf("%d transports: none left the extender in an hour", options.transportCount)
 		}
-		_, startCounts := device.connections()
-
-		device.directLifeNanos.Store(int64(5 * time.Second))
-		device.tcpWorks.Store(true)
-		time.Sleep(30 * time.Minute)
-		_, lostCounts := device.connections()
-		lostCount := 0
-		for i := range extended {
-			lostCount += lostCounts[i] - startCounts[i]
+		settings := device.transports[0].settings
+		stopDelay := settings.H1MoveStopTimeout
+		// before the first cut is seen each follows the last one once that has proven tcp
+		firstCount := 1 + int(lifeDuration/(settings.H1DirectProofTimeout+dialDuration))
+		for i := 1; i < len(leftTimes); i++ {
+			// each was noted up to a second late
+			delay := leftTimes[i] - leftTimes[i-1] + time.Second
+			if i < firstCount && leftTimes[i]-leftTimes[0] <= lifeDuration+time.Second {
+				continue
+			}
+			if delay < stopDelay {
+				t.Errorf("%d transports: one left the extender %s after the last one, want a stop of %s between them: %v", options.transportCount, delay, stopDelay, leftTimes)
+			}
+			stopDelay = min(2*stopDelay, settings.H1MoveStopMaxTimeout)
 		}
-		// its extender's connection, and the direct one it left it for
-		if 2 < lostCount {
-			t.Errorf("%d transports: those that an extender carried lost %d connections in half an hour, want at most 2", options.transportCount, lostCount)
-		}
-		if count := device.extenderCarrierCount(); count != 4 {
-			t.Errorf("an extender carries %d transports, and carried 4: %+v", count, device.budget.Stats())
+		if count := device.extenderCarrierCount(); count != extendedCount {
+			t.Errorf("an extender carries %d transports, and carried %d: %+v", count, extendedCount, device.budget.Stats())
 		}
 
 		device.directLifeNanos.Store(0)
@@ -172,7 +236,8 @@ func TestTransportsWithoutAnotherWayDialAgainWhenTheirConnectionsAreCut(t *testi
 
 // tcp works, but not for a transport that leaves its extender. When another's
 // direct connection has proven tcp, one leaves, finds no direct connection, and is
-// back with the extender in the room it kept. No other follows for half an hour.
+// back with the extender in the room it kept. No other follows until the stop of the
+// moves ends, a few times in half an hour.
 func TestAMoveWhoseDirectDialFailsGoesBackToTheExtender(t *testing.T) {
 	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 12, relayedCount: 12}, func(t *testing.T, device *leaseTestDevice) {
 		device.h3Blocked.Store(true)
@@ -185,20 +250,26 @@ func TestAMoveWhoseDirectDialFailsGoesBackToTheExtender(t *testing.T) {
 		device.wait(t, "a direct connection", 2*time.Minute, func() bool {
 			return extendedCount < device.h1Count()
 		})
-		time.Sleep(time.Minute)
-		check := func(when string) {
+		lostCount := func() (count int) {
 			_, lostCounts := device.connections()
-			lostCount := 0
 			for i := range lostCounts {
-				lostCount += lostCounts[i] - startCounts[i]
+				count += lostCounts[i] - startCounts[i]
 			}
-			if count := device.extenderCarrierCount(); lostCount != 1 || count != extendedCount {
-				t.Errorf("%s: %d connections ended, want 1, and an extender carries %d transports, want %d: %+v", when, lostCount, count, extendedCount, device.budget.Stats())
-			}
+			return
 		}
-		check("a minute later")
+		// before that connection has lasted
+		time.Sleep(device.transports[0].settings.H1MoveTrialTimeout - 10*time.Second)
+		if count := device.extenderCarrierCount(); lostCount() != 1 || count != extendedCount {
+			t.Errorf("%d connections ended, want 1, and an extender carries %d transports, want %d: %+v", lostCount(), count, extendedCount, device.budget.Stats())
+		}
 		time.Sleep(30 * time.Minute)
-		check("half an hour later")
+		// and the stop that ended when a direct connection had lasted
+		if count, most := lostCount(), 1+maxMoveStopCount(device.transports[0].settings, 32*time.Minute); most < count {
+			t.Errorf("half an hour later %d connections have ended, want at most %d: %+v", count, most, device.budget.Stats())
+		}
+		device.wait(t, "the extender carries as many as before", 10*time.Second, func() bool {
+			return device.extenderCarrierCount() == extendedCount
+		})
 	})
 }
 

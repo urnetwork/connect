@@ -41,12 +41,14 @@ import (
 // once the new connection has proven tcp too. The only connected transport of a
 // device never moves.
 //
-// A move that fails, or a proof whose connection is lost soon, shows that tcp
-// does not do for this device what the extender does. No transport moves again,
-// and no proof counts, until the network changes (stopMoves, resumeMoves). The
-// claims that waited for h1 alone wait for their carriers again. The budget keeps
-// the memory for h1 with its extender for the transport that had moved, until
-// that one is back or its direct connection has lasted (returnRoomLocked).
+// A move that fails, or a proof whose connection is lost soon, may show that tcp
+// does not do for this device what the extender does. No transport moves, and no
+// proof counts, for a delay that grows from one such loss to the next (stopMoves),
+// or until a direct connection has lasted or the network changes (noteDirectLasted,
+// resumeMoves). The claims that waited for h1 alone wait for their carriers again.
+// The budget keeps the memory for h1 with its extender for the transport that had
+// moved, until that one is back, its direct connection has lasted, or the moves go
+// on (returnRoomLocked).
 //
 // All of it is guarded by the root's mutex, and kept on the claim of the
 // device's own budget (owner).
@@ -208,8 +210,10 @@ func (self *platformTransportBudgetReservation) startMove() bool {
 		return false
 	}
 	for candidate := range budget.reservations {
-		if candidate.move.moving || candidate.move.unproven {
-			// one at a time
+		if candidate.move.moving || candidate.move.unproven ||
+			0 < budget.moveStopDelay && candidate.connected && candidate.move.trial {
+			// one at a time, and after a stop the next one once a direct
+			// connection has lasted
 			return false
 		}
 		if candidate.acquired && candidate.preemptRequested {
@@ -314,13 +318,13 @@ func (self *PlatformTransportBudget) endProbe(probe *platformTransportBudgetProb
 	}
 }
 
-// The network ended the probe's connection soon. When it had proven tcp, that ends
+// The network ended the probe's connection soon. When it had proven tcp, that stops
 // the moves, as the loss of a transport's connection does.
-func (self *PlatformTransportBudget) loseProbe(probe *platformTransportBudgetProbe) {
+func (self *PlatformTransportBudget) loseProbe(probe *platformTransportBudgetProbe, minStopDelay time.Duration, maxStopDelay time.Duration) {
 	self.root.mutex.Lock()
 	defer self.root.mutex.Unlock()
 	if self.probe == probe && probe.proven {
-		self.stopMovesLocked()
+		self.stopMovesLocked(minStopDelay, maxStopDelay)
 	}
 }
 
@@ -429,19 +433,58 @@ func (self *platformTransportBudgetReservation) endMove() {
 	self.move.moving = false
 }
 
+// A direct connection has lasted for H1MoveTrialTimeout: tcp works for good. A
+// transport that had moved needs no way back, and the moves go on if they were
+// stopped. Nothing when that connection is over.
+func (self *platformTransportBudgetReservation) noteDirectLasted() {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if self.closed || !self.move.provable {
+		return
+	}
+	if self.move.trial {
+		self.move.trial = false
+		budget.notifyChangedLocked()
+	}
+	budget.moveStopDelay = 0
+	budget.endMoveStopLocked()
+}
+
 // tcp did not hold: the direct dial of a move failed, or a connection that had
-// proven it was lost soon. No transport of the budget moves until resumeMoves,
-// and the claims that wait for h1 alone because of a proof wait for the carriers
-// they were given back for.
-func (self *platformTransportBudgetReservation) stopMoves() {
+// proven it was lost soon. No transport of the budget moves for a delay, which
+// doubles from minDelay to maxDelay from stop to stop, and the claims that wait for
+// h1 alone because of a proof wait for the carriers they were given back for. The
+// stop also ends with the network (resumeMoves), or once a direct connection has
+// lasted, which ends the growth of the delay too (noteDirectLasted).
+//
+// One network cuts every direct connection, and on it each stop that ends costs a
+// transport the connection of its extender. On another one connection was lost by
+// chance, as when the platform restarts, and there the transports without memory
+// have no connection until the stop ends.
+func (self *platformTransportBudgetReservation) stopMoves(minDelay time.Duration, maxDelay time.Duration) {
 	budget := self.budget
 	budget.root.mutex.Lock()
 	defer budget.root.mutex.Unlock()
 	self.move.moving = false
-	budget.stopMovesLocked()
+	budget.stopMovesLocked(minDelay, maxDelay)
 }
 
-func (self *PlatformTransportBudget) stopMovesLocked() {
+func (self *PlatformTransportBudget) stopMovesLocked(minDelay time.Duration, maxDelay time.Duration) {
+	// connections that are lost during a stop, as with the one that began it, do
+	// not make it longer
+	if !self.movesStopped && 0 < minDelay {
+		self.moveStopDelay = max(minDelay, min(2*self.moveStopDelay, maxDelay))
+		var timer *time.Timer
+		timer = time.AfterFunc(self.moveStopDelay, func() {
+			self.root.mutex.Lock()
+			defer self.root.mutex.Unlock()
+			if self.moveStopTimer == timer {
+				self.endMoveStopLocked()
+			}
+		})
+		self.moveStopTimer = timer
+	}
 	self.movesStopped = true
 	for candidate := range self.reservations {
 		if !candidate.move.goesDirect || candidate.acquired {
@@ -455,6 +498,29 @@ func (self *PlatformTransportBudget) stopMovesLocked() {
 	self.notifyChangedLocked()
 }
 
+// On the same network transports may leave their extenders again. One that is
+// connected without an extender proves tcp anew.
+func (self *PlatformTransportBudget) endMoveStopLocked() {
+	if !self.clearMoveStopLocked() {
+		return
+	}
+	if self.isDirectProvenLocked() {
+		self.noteDirectProofLocked()
+	}
+	self.notifyChangedLocked()
+}
+
+// Returns whether the moves were stopped.
+func (self *PlatformTransportBudget) clearMoveStopLocked() bool {
+	if self.moveStopTimer != nil {
+		self.moveStopTimer.Stop()
+		self.moveStopTimer = nil
+	}
+	stopped := self.movesStopped
+	self.movesStopped = false
+	return stopped
+}
+
 func (self *platformTransportBudgetReservation) areMovesStopped() bool {
 	if self == nil {
 		return false
@@ -464,15 +530,16 @@ func (self *platformTransportBudgetReservation) areMovesStopped() bool {
 	return self.budget.movesStopped
 }
 
-// The network changed: what was proven and what failed was the old one's.
+// The network changed: what was proven and what failed was the old one's. The next
+// stop is longer than the last one all the same, until a direct connection lasts: the
+// owner of a single transport redials it by the same call.
 func (self *platformTransportBudgetReservation) resumeMoves() {
 	if self == nil {
 		return
 	}
 	self.budget.root.mutex.Lock()
 	defer self.budget.root.mutex.Unlock()
-	self.budget.movesStopped = false
-	if self.budget.probe != nil {
+	if stopped := self.budget.clearMoveStopLocked(); stopped || self.budget.probe != nil {
 		self.budget.probe = nil
 		self.budget.notifyChangedLocked()
 	}

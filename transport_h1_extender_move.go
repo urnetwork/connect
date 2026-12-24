@@ -44,23 +44,18 @@ func (self *PlatformTransport) dialsWithoutExtender() bool {
 }
 
 // Starts what a new h1 connection proves: one without an extender proves tcp once
-// it has been up for H1DirectProofTimeout, and one that a move made has lasted
-// after H1MoveTrialTimeout. The end is called when the connection is over.
+// it has been up for H1DirectProofTimeout, and has lasted after H1MoveTrialTimeout.
+// The end is called when the connection is over.
 func (self *PlatformTransport) startH1DirectProof(wait *h1CarrierWait, extender bool) (end func()) {
 	claim := wait.claim
 	if claim == nil || extender || self.settings.H1DirectProofTimeout <= 0 {
 		return func() {}
 	}
 	proof := time.AfterFunc(self.settings.H1DirectProofTimeout, claim.proveDirect)
-	trial := &time.Timer{}
-	if wait.moved {
-		trial = time.AfterFunc(max(0, self.settings.H1MoveTrialTimeout), claim.endMoveTrial)
-	}
+	trial := time.AfterFunc(max(0, self.settings.H1MoveTrialTimeout), claim.noteDirectLasted)
 	return func() {
 		proof.Stop()
-		if wait.moved {
-			trial.Stop()
-		}
+		trial.Stop()
 		claim.endDirectProof()
 	}
 }
@@ -94,13 +89,13 @@ func (self *PlatformTransport) failH1Move(wait *h1CarrierWait, canceled bool) bo
 		return false
 	}
 	self.log.Infof("[t]no direct connection in place of the extender's: back to the extender\n")
-	wait.claim.stopMoves()
+	wait.claim.stopMoves(self.settings.H1MoveStopTimeout, self.settings.H1MoveStopMaxTimeout)
 	wait.returns = true
 	return true
 }
 
 // A direct connection ended after duration. One that had proven tcp and is lost
-// within H1MoveTrialTimeout ends the moves, and so does one that a move made.
+// within H1MoveTrialTimeout stops the moves, and so does one that a move made.
 // The transport that had moved waits for its extender again, and for
 // H1MoveTrialTimeout for nothing else. The budget keeps the memory for it
 // (returnRoomLocked), and the direct connections that have some of it do not last
@@ -120,8 +115,8 @@ func (self *PlatformTransport) endH1DirectConnection(wait *h1CarrierWait, durati
 		return
 	}
 	if moved || 0 < self.settings.H1DirectProofTimeout && self.settings.H1DirectProofTimeout <= duration {
-		self.log.Infof("[t]a direct connection lasted %s: no transport leaves its extender on this network\n", duration)
-		wait.claim.stopMoves()
+		self.log.Infof("[t]a direct connection lasted %s: no transport leaves its extender for now\n", duration)
+		wait.claim.stopMoves(self.settings.H1MoveStopTimeout, self.settings.H1MoveStopMaxTimeout)
 	}
 	if !wait.claim.areMovesStopped() {
 		return

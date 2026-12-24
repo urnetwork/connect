@@ -1,7 +1,9 @@
 package connect
 
 import (
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -225,7 +227,7 @@ func TestATransportStaysWithItsExtenderUnlessItsMemoryConnectsAnother(t *testing
 			why: "a move failed on this network",
 			change: func(self *moveTestBudget) {
 				self.direct[0].claim.proveDirect()
-				self.extended[0].claim.stopMoves()
+				self.extended[0].claim.stopMoves(time.Minute, 10*time.Minute)
 			},
 		},
 	} {
@@ -297,7 +299,7 @@ func TestAfterAMoveThatDidNotHoldTheExtendersMemoryIsKept(t *testing.T) {
 			t.Fatalf("%s, and another claim got the memory of its extender: %+v", what, self.budget.Stats())
 		}
 	}
-	self.direct[0].claim.stopMoves()
+	self.direct[0].claim.stopMoves(time.Minute, 10*time.Minute)
 	checkKept("the transport that had moved is connected")
 	moved.claim.setDisconnected()
 	checkKept("the transport that had moved lost its connection")
@@ -401,13 +403,13 @@ func TestATransportThatWaitsProbesTcpWhenNoneHasTheMemoryToDial(t *testing.T) {
 	}
 
 	// a connection that is lost before it proved anything shows nothing
-	self.budget.loseProbe(probe)
+	self.budget.loseProbe(probe, time.Minute, 10*time.Minute)
 	self.budget.endProbe(probe)
 	if probe = startProbe(waiting); probe == nil {
 		t.Fatal("no probe after one that had proven nothing")
 	}
 	self.budget.proveByProbe(probe)
-	self.budget.loseProbe(probe)
+	self.budget.loseProbe(probe, time.Minute, 10*time.Minute)
 	if moving := self.startMoves(); 0 < len(moving) {
 		t.Fatal("a transport left its extender after the connection that had proven tcp was lost")
 	}
@@ -442,6 +444,117 @@ func TestTheOnlyConnectedTransportNeverLeavesItsExtender(t *testing.T) {
 	}
 }
 
+// tcp is proven, and a transport may leave its extender. Then a direct connection is
+// lost soon, and none may until the stop ends, after 1 minute. The next stop lasts 2
+// minutes, then 4 and 8, and no stop longer than 10. Connections that are lost
+// during a stop do not make it longer. The stop is over at once when a direct
+// connection has lasted, and the next one lasts 1 minute again. The redial of a
+// transport ends the stop as a network change does, and the next one is no shorter
+// for it. A stop used to last until the network changed. When the transports are
+// closed no timer is left.
+func TestAStopOfTheMovesEndsAndTheNextOneIsLonger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		self := newMoveTestBudget(t, 2, 1, 2)
+		direct := self.direct[0].claim
+		stop := func() { direct.stopMoves(time.Minute, 10*time.Minute) }
+		// how long until a transport may leave its extender
+		stopDuration := func() time.Duration {
+			startTime := time.Now()
+			for ; time.Since(startTime) < time.Hour; time.Sleep(time.Second) {
+				synctest.Wait()
+				if self.extended[0].claim.startMove() {
+					self.extended[0].claim.endMove()
+					break
+				}
+			}
+			return time.Since(startTime)
+		}
+		direct.proveDirect()
+		if duration := stopDuration(); 0 < duration {
+			t.Fatalf("tcp is proven, and a transport may leave its extender after %s", duration)
+		}
+		for i, want := range []time.Duration{1, 2, 4, 8, 10, 10} {
+			want *= time.Minute
+			stop()
+			time.Sleep(want / 2)
+			stop()
+			if duration := want/2 + stopDuration(); duration != want {
+				t.Errorf("stop %d lasts %s, want %s", i, duration, want)
+			}
+		}
+
+		stop()
+		direct.noteDirectLasted()
+		if duration := stopDuration(); 0 < duration {
+			t.Errorf("a direct connection has lasted, and the stop still lasts %s", duration)
+		}
+		for _, want := range []time.Duration{time.Minute, 2 * time.Minute} {
+			stop()
+			if duration := stopDuration(); duration != want {
+				t.Errorf("a stop after a direct connection had lasted takes %s, want %s", duration, want)
+			}
+		}
+
+		stop()
+		notify := self.budget.CapacityNotify()
+		self.waiting[0].claim.resumeMoves()
+		select {
+		case <-notify:
+		default:
+			t.Error("a transport redials, and those that wait do not learn that the stop is over")
+		}
+		if duration := stopDuration(); 0 < duration {
+			t.Errorf("a transport redials, and the stop still lasts %s", duration)
+		}
+		stop()
+		if duration := stopDuration(); duration != 8*time.Minute {
+			t.Errorf("the stop after a redial takes %s, want 8m", duration)
+		}
+
+		stop()
+		for _, transport := range slices.Concat(self.extended, self.direct, self.waiting) {
+			transport.lease.Release()
+			transport.claim.Release()
+			if transport.carrier != nil {
+				transport.carrier.Release()
+			}
+		}
+		if self.budget.moveStopTimer != nil {
+			t.Error("the transports are closed, and the stop's timer runs")
+		}
+	})
+}
+
+// A direct connection was lost soon, and the stop of the moves is over. One transport
+// leaves its extender. The next one follows only when a direct connection has
+// lasted: otherwise a network that cuts them all after a while would end one more
+// extender's connection every few seconds until the first cut.
+func TestAfterAStopOneTransportLeavesItsExtenderUntilADirectConnectionLasts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		self := newMoveTestBudget(t, 3, 1, 3)
+		self.direct[0].claim.proveDirect()
+		self.direct[0].claim.stopMoves(time.Minute, 10*time.Minute)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		moving := self.startMoves()
+		if len(moving) != 1 {
+			t.Fatalf("%d transports leave their extenders after the stop, want 1", len(moving))
+		}
+		moving[0].leaveExtender()
+		moving[0].claim.setConnected(false)
+		moving[0].claim.proveDirect()
+		self.ask()
+		self.extended = slices.DeleteFunc(self.extended, func(transport *leaseTestTransport) bool { return transport == moving[0] })
+		if moving := self.startMoves(); len(self.waiting) == 0 || 0 < len(moving) {
+			t.Fatalf("%d transports wait, and %d leave their extenders beside one whose direct connection has not lasted", len(self.waiting), len(moving))
+		}
+		moving[0].claim.noteDirectLasted()
+		if moving := self.startMoves(); len(moving) != 1 {
+			t.Fatalf("a direct connection has lasted, and %d transports leave their extenders, want 1", len(moving))
+		}
+	})
+}
+
 // Moves that failed go on once the network changed and tcp is proven on the new
 // one, and not before it is.
 func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
@@ -452,7 +565,7 @@ func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
 		t.Fatalf("%d transports left their extenders, want 1", len(moving))
 	}
 	moving[0].leaveExtender()
-	moving[0].claim.stopMoves()
+	moving[0].claim.stopMoves(time.Minute, 10*time.Minute)
 	moving[0].connect(t)
 	self.direct[0].claim.proveDirect()
 	if moving := self.startMoves(); 0 < len(moving) {
@@ -494,7 +607,7 @@ func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T)
 	if len(self.waiting) != 0 {
 		t.Fatalf("no memory for the one that waited: %+v", self.budget.Stats())
 	}
-	moved[0].claim.stopMoves()
+	moved[0].claim.stopMoves(time.Minute, 10*time.Minute)
 	for _, transport := range moved {
 		transport.claim.setDisconnected()
 		if !transport.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
@@ -543,7 +656,7 @@ func TestATransportThatClosesGivesBackTheMemoryForItsWayBack(t *testing.T) {
 	moved.leaveExtender()
 	moved.claim.setConnected(false)
 	moved.claim.setDisconnected()
-	moved.claim.stopMoves()
+	moved.claim.stopMoves(time.Minute, 10*time.Minute)
 	if !moved.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
 		t.Fatalf("the transport that is to return keeps its claim: %+v", self.budget.Stats())
 	}
@@ -588,7 +701,7 @@ func TestTheWayBackToAnExtenderGoesBeforeTheQueue(t *testing.T) {
 	moved.leaveExtender()
 	moved.claim.setConnected(false)
 	moved.claim.setDisconnected()
-	moved.claim.stopMoves()
+	moved.claim.stopMoves(time.Minute, 10*time.Minute)
 	if !moved.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
 		t.Fatalf("the transport that is to return keeps its claim: %+v", self.budget.Stats())
 	}

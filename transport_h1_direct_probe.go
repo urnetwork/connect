@@ -119,7 +119,7 @@ func (self *PlatformTransport) runH1DirectProbe(ctx context.Context, claim *plat
 	// the platform may end a connection on which nothing is asked, and a hold
 	// says nothing about the network
 	if ctx.Err() == nil && !errors.Is(err, io.EOF) && !self.h1DialParked() && time.Since(connectTime) < self.settings.H1MoveTrialTimeout {
-		claim.budget.loseProbe(proof)
+		claim.budget.loseProbe(proof, self.settings.H1MoveStopTimeout, self.settings.H1MoveStopMaxTimeout)
 	}
 }
 

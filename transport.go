@@ -889,11 +889,22 @@ type PlatformTransportSettings struct {
 	H1DirectProofTimeout time.Duration
 	// How long an h1 connection that proved tcp has to last, and one that a
 	// transport left its extender for. If it is lost sooner, no transport of the
-	// device leaves its extender until the network changes. Default 60 s, the time
+	// device leaves its extender for a time (H1MoveStopTimeout). Default 60 s, the time
 	// a lost connection keeps its place in the budget (H1CarrierPlaceTimeout), so
 	// on a network that cuts every connection later than this a transport moves at
 	// most once a minute. Non-positive: no loss ends the moves.
 	H1MoveTrialTimeout time.Duration
+	// How long no transport leaves its extender after a direct connection was lost
+	// sooner than H1MoveTrialTimeout. Each further stop is twice as long as the last,
+	// up to H1MoveStopMaxTimeout, until a direct connection lasts. Default 1 minute: a
+	// platform that restarts ends the connections once, and the transports without
+	// memory have none until the stop ends. Non-positive: a stop lasts until the
+	// network changes.
+	H1MoveStopTimeout time.Duration
+	// The longest stop. Default 10 minutes: on a network that ends every direct
+	// connection soon, one transport loses its extender's connection for each stop.
+	// Below H1MoveStopTimeout the stops do not grow.
+	H1MoveStopMaxTimeout time.Duration
 	// What a direct connection that only shows whether tcp works counts in the
 	// dial ledger once its dial is over (transport_h1_direct_probe.go): a tls
 	// connection's buffers, its goroutine and its socket. Default 48 KiB, what an
@@ -1321,6 +1332,8 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		AutoH3LeaseTurnTimeout:        15 * time.Second,
 		H1DirectProofTimeout:          3 * time.Second,
 		H1MoveTrialTimeout:            60 * time.Second,
+		H1MoveStopTimeout:             1 * time.Minute,
+		H1MoveStopMaxTimeout:          10 * time.Minute,
 		H1DirectProbeMemoryByteCount:  48 * 1024,
 		H1CarrierPlaceTimeout:         60 * time.Second,
 		H1CarrierRetryMaxDelay:        60 * time.Second,

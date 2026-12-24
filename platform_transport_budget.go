@@ -106,10 +106,14 @@ type PlatformTransportBudget struct {
 	carrierClaimCount int
 	nextSequence      uint64
 	// how often a transport proved that tcp works without an extender, and
-	// whether a move off an extender failed on this network
-	// (platform_transport_budget_extender_move.go)
+	// whether no transport leaves its extender now, since a direct connection was
+	// lost soon (platform_transport_budget_extender_move.go). The stop ends with
+	// the timer, after a delay that is zero while no stop was needed since a
+	// direct connection last held.
 	directProofCount uint64
 	movesStopped     bool
+	moveStopTimer    *time.Timer
+	moveStopDelay    time.Duration
 	// the connection that proves it when no transport has the memory for one, and
 	// from when on, and after which delay, the next one is made
 	probe      *platformTransportBudgetProbe
@@ -1510,4 +1514,8 @@ func (self *platformTransportBudgetReservation) releaseLocked() {
 	}
 	delete(budget.reservations, self)
 	delete(budget.root.closingClaims, self)
+	if len(budget.reservations) == 0 {
+		// no timer outlives the transports
+		budget.clearMoveStopLocked()
+	}
 }
