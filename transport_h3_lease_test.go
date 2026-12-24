@@ -651,7 +651,7 @@ func (self *leaseTestDevice) changeNetwork() {
 		strategy.networkChanged()
 	}
 	for _, transport := range self.transports {
-		transport.Kick()
+		transport.networkChanged()
 	}
 }
 
@@ -918,7 +918,7 @@ func TestAutoTransportsGoOverToH1AfterANetworkChange(t *testing.T) {
 		})
 		device.tcpWorks.Store(true)
 		for _, transport := range device.transports {
-			transport.Kick()
+			transport.networkChanged()
 		}
 		// each waits for h1 alone by then, and h3 is not back
 		time.Sleep(10 * time.Millisecond)

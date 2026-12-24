@@ -1790,13 +1790,27 @@ func newPlatformQuicConfig(
 // transport's no-route hold ends too: the refusals were the old path's. Safe
 // to call at any time.
 func (self *PlatformTransport) Kick() {
+	self.kick((*platformTransportBudgetReservation).startAnew)
+}
+
+// networkChanged is Kick for a change of the host's network. What the transports of
+// the device learned of tcp on the old one says nothing of the new one, while the
+// redial of a single transport leaves that to the others as it is.
+func (self *PlatformTransport) networkChanged() {
+	self.kick((*platformTransportBudgetReservation).startOnNewNetwork)
+}
+
+func (self *PlatformTransport) kick(noteH1Claim func(h1Claim *platformTransportBudgetReservation)) {
 	// before the notify, so the hold watcher's refresh reads the new path's
 	// evidence
 	self.routeHold.reset()
 	// h1 dials the new path at once, and the lower modes wait on its progress
 	// there (waitH1DialProgress) or hold for their tier (holdAfterKick)
 	self.noteH1NetworkChange()
-	self.h1BudgetReservation.resumeMoves()
+	noteH1Claim(self.h1BudgetReservation)
+	if fallbackClaim, engaged := self.h3BudgetFallback.h1ClaimIfEngaged(); engaged {
+		noteH1Claim(fallbackClaim)
+	}
 	// generation before notify: a runner that fetched the notify channel
 	// first sees it close, and one that fetches it later sees the generation
 	self.lastKickNanos.Store(time.Now().UnixNano())
@@ -2543,7 +2557,7 @@ func NewPlatformTransportWithTargetMode(
 	// happens now instead of after a ping/write timeout notices the dead path.
 	// unsubscribe rides the run loop exit (ctx cancel), not just Close — most
 	// owners tear transports down by canceling the client ctx.
-	transport.unsubNetworkChange = AddNetworkChangeListener(transport.Kick)
+	transport.unsubNetworkChange = AddNetworkChangeListener(transport.networkChanged)
 	// turning always use extenders on re-dials the live connection now, so a
 	// direct one does not outlive the change (E9); it rides the run loop exit
 	// and Close, as the network change does

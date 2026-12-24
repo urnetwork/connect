@@ -45,7 +45,7 @@ import (
 // does not do for this device what the extender does. No transport moves, and no
 // proof counts, for a delay that grows from one such loss to the next (stopMoves),
 // or until a direct connection has lasted or the network changes (noteDirectLasted,
-// resumeMoves). The claims that waited for h1 alone wait for their carriers again.
+// startOnNewNetwork). The claims that waited for h1 alone wait for their carriers again.
 // The budget keeps the memory for h1 with its extender for the transport that had
 // moved, until that one is back, its direct connection has lasted, or the moves go
 // on (returnRoomLocked).
@@ -73,7 +73,7 @@ type platformTransportBudgetExtenderMove struct {
 	trial bool
 	// its extender connected it when the network changed, and it dials with the
 	// room of the carrier on the new one. Of an h3 lease, h3 was dialing, and does
-	// on the new network with a turn of its own (startOnNewNetworkLocked)
+	// on the new network with a turn of its own (keepRoomsLocked)
 	keepsRoom bool
 }
 
@@ -468,7 +468,7 @@ func (self *platformTransportBudgetReservation) noteDirectLasted() {
 // proven it was lost soon. No transport of the budget moves for a delay, which
 // doubles from minDelay to maxDelay from stop to stop, and the claims that wait for
 // h1 alone because of a proof wait for the carriers they were given back for. The
-// stop also ends with the network (resumeMoves), or once a direct connection has
+// stop also ends with the network (startOnNewNetwork), or once a direct connection has
 // lasted, which ends the growth of the delay too (noteDirectLasted).
 //
 // One network cuts every direct connection, and on it each stop that ends costs a
@@ -546,21 +546,34 @@ func (self *platformTransportBudgetReservation) areMovesStopped() bool {
 	return self.budget.movesStopped
 }
 
-// The network changed: what was proven and what failed was the old one's. The next
-// stop is longer than the last one all the same, until a direct connection lasts: the
-// owner of a single transport redials it by the same call.
-func (self *platformTransportBudgetReservation) resumeMoves() {
+// The network changed: what was proven and what failed was the old one's.
+func (self *platformTransportBudgetReservation) startOnNewNetwork() {
 	if self == nil {
 		return
 	}
 	self.budget.root.mutex.Lock()
 	defer self.budget.root.mutex.Unlock()
+	self.budget.moveStopDelay = 0
 	if stopped := self.budget.clearMoveStopLocked(); stopped || self.budget.probe != nil {
 		self.budget.probe = nil
 		self.budget.notifyChangedLocked()
 	}
 	self.budget.probeTime, self.budget.probeDelay = time.Time{}, 0
-	self.startOnNewNetworkLocked()
+	self.startAnewLocked()
+}
+
+// The transport dials anew on the same network, as after a network change.
+func (self *platformTransportBudgetReservation) startAnew() {
+	if self == nil {
+		return
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.startAnewLocked()
+}
+
+func (self *platformTransportBudgetReservation) startAnewLocked() {
+	self.keepRoomsLocked()
 	self.move.moving, self.move.goesDirect, self.move.trial = false, false, false
 	self.move.provable, self.move.proven, self.move.unproven = false, false, false
 }
@@ -572,7 +585,7 @@ func (self *platformTransportBudgetReservation) resumeMoves() {
 // transport until now keeps its lease as after any break. No h1 dial of this
 // network has failed, so the claim is behind no lease. Without a carrier the claims
 // go before the leases as it is.
-func (self *platformTransportBudgetReservation) startOnNewNetworkLocked() {
+func (self *platformTransportBudgetReservation) keepRoomsLocked() {
 	if self.budget.carrierClaimCount == 0 {
 		return
 	}

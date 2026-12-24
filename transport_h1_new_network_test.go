@@ -5,6 +5,7 @@ package connect
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -267,6 +268,51 @@ func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A transport is to use h3, for which the budget has no memory, and h1 carries it
+// instead. A network change reaches the claim of that h1 as every other: the stop of
+// the moves was the old network's. The redial of the transport on the same network
+// leaves the stop as it is.
+func TestANetworkChangeReachesTheH1ThatCarriesInPlaceOfH3(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		strategySettings := DefaultClientStrategySettings()
+		strategySettings.ConnectSettings.DialContextSettings = &DialContextSettings{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errLeaseTestRefused
+			},
+			PacketConnFactory: func(context.Context) (net.PacketConn, error) {
+				return nil, errLeaseTestRefused
+			},
+		}
+		strategy := NewClientStrategy(t.Context(), strategySettings)
+		defer strategy.Close()
+		settings := testingDefaultPlatformTransportSettings()
+		settings.Log = NewNoopLogger()
+		settings.h1RetainedByteAccounting = false
+		settings.H1BudgetByteCount = carrierRoomTestH1ByteCount
+		settings.H3BudgetByteCount = 5 * carrierRoomTestCarrierByteCount
+		settings.PlatformTransportBudget = NewPlatformTransportBudget(3*carrierRoomTestCarrierByteCount, 0)
+		transport := NewPlatformTransportWithTargetMode(t.Context(), strategy, NewRouteManager(t.Context(), "h3"), "ws://192.0.2.1:1",
+			&ClientAuth{ByJwt: "testing", InstanceId: NewId()}, TransportModeH3, settings)
+		defer transport.Close()
+		time.Sleep(2 * settings.H3BudgetFallbackTimeout)
+		claim, engaged := transport.h3BudgetFallback.h1ClaimIfEngaged()
+		if !engaged {
+			t.Fatalf("h1 does not carry in place of h3: %+v", settings.PlatformTransportBudget.Stats())
+		}
+		claim.stopMoves(time.Hour, time.Hour)
+		transport.Kick()
+		synctest.Wait()
+		if !claim.areMovesStopped() {
+			t.Error("the transport redials, and the stop is over")
+		}
+		transport.networkChanged()
+		synctest.Wait()
+		if claim.areMovesStopped() {
+			t.Error("the network changed, and the stop of the old one goes on")
+		}
+	})
 }
 
 // A transport may only use extenders, since the user wants no other way or named

@@ -396,7 +396,7 @@ func TestATransportThatWaitsProbesTcpWhenNoneHasTheMemoryToDial(t *testing.T) {
 		self.budget.probeTime = time.Now()
 		self.budget.root.mutex.Unlock()
 	}
-	waiting.claim.resumeMoves()
+	waiting.claim.startOnNewNetwork()
 	probe = startProbe(waiting)
 	if probe == nil {
 		t.Fatal("no probe at once on the next network")
@@ -448,10 +448,10 @@ func TestTheOnlyConnectedTransportNeverLeavesItsExtender(t *testing.T) {
 // lost soon, and none may until the stop ends, after 1 minute. The next stop lasts 2
 // minutes, then 4 and 8, and no stop longer than 10. Connections that are lost
 // during a stop do not make it longer. The stop is over at once when a direct
-// connection has lasted, and the next one lasts 1 minute again. The redial of a
-// transport ends the stop as a network change does, and the next one is no shorter
-// for it. A stop used to last until the network changed. When the transports are
-// closed no timer is left.
+// connection has lasted, or the network changes, and the next one lasts 1 minute again.
+// The redial of a single transport leaves the stop as it is: it used to end it, and the
+// others left their extenders. A stop used to last until the network changed. When the
+// transports are closed no timer is left.
 func TestAStopOfTheMovesEndsAndTheNextOneIsLonger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		self := newMoveTestBudget(t, 2, 1, 2)
@@ -496,19 +496,27 @@ func TestAStopOfTheMovesEndsAndTheNextOneIsLonger(t *testing.T) {
 		}
 
 		stop()
+		self.waiting[0].claim.startAnew()
+		if duration := stopDuration(); duration != 4*time.Minute {
+			t.Errorf("a transport redials during a stop, which lasts %s, want 4m", duration)
+		}
+		stop()
 		notify := self.budget.CapacityNotify()
-		self.waiting[0].claim.resumeMoves()
+		direct.startOnNewNetwork()
 		select {
 		case <-notify:
 		default:
-			t.Error("a transport redials, and those that wait do not learn that the stop is over")
+			t.Error("the network changes, and those that wait do not learn that the stop is over")
 		}
+		// it is connected on the new one, and shows that tcp works there
+		direct.setConnected(false)
+		direct.proveDirect()
 		if duration := stopDuration(); 0 < duration {
-			t.Errorf("a transport redials, and the stop still lasts %s", duration)
+			t.Errorf("the network changed, and the stop still lasts %s", duration)
 		}
 		stop()
-		if duration := stopDuration(); duration != 8*time.Minute {
-			t.Errorf("the stop after a redial takes %s, want 8m", duration)
+		if duration := stopDuration(); duration != time.Minute {
+			t.Errorf("the first stop on a new network takes %s, want 1m", duration)
 		}
 
 		stop()
@@ -573,7 +581,7 @@ func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
 	}
 
 	for _, transport := range append(append([]*leaseTestTransport{}, self.extended...), self.direct...) {
-		transport.claim.resumeMoves()
+		transport.claim.startOnNewNetwork()
 	}
 	if moving := self.startMoves(); 0 < len(moving) {
 		t.Fatal("a transport left its extender for what tcp was on the network before")
