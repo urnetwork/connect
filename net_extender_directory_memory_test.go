@@ -69,6 +69,15 @@ func checkTestHeldByteCount(t *testing.T, directory *ExtenderDirectory, step str
 	if directory.held.keyRecordsByteCount != keyRecordsByteCount {
 		t.Errorf("%s: the records are counted at %d bytes and hold %d", step, directory.held.keyRecordsByteCount, keyRecordsByteCount)
 	}
+	addressTextsByteCount := ByteCount(0)
+	for _, address := range directory.ipAddresses {
+		if address.text != nil {
+			addressTextsByteCount += address.text.byteCount()
+		}
+	}
+	if directory.held.addressTextsByteCount != addressTextsByteCount {
+		t.Errorf("%s: the texts are counted at %d bytes and hold %d", step, directory.held.addressTextsByteCount, addressTextsByteCount)
+	}
 	directory.settleHeldWithLock()
 	if settledByteCount := directory.HeldByteCount(); heldByteCount != settledByteCount {
 		t.Errorf("%s: %d bytes were published, and the directory holds %d", step, heldByteCount, settledByteCount)
@@ -280,7 +289,8 @@ func TestPutHeldEntryBoundsAChurnedMap(t *testing.T) {
 // Every way the directory changes keeps the count what it holds: records
 // applied, replaced, revoked, evicted and expired, a save that replaces their
 // messages' bytes with its encodings, addresses added and removed, keys kept
-// and vouched for, a root key change, a release forgotten, a reset, and a load.
+// and vouched for, a root key change, a release forgotten, a reset, and a load,
+// each before a snapshot and after it, whose texts the directory keeps.
 func TestExtenderDirectoryHeldByteCountIsWhatARecountFinds(t *testing.T) {
 	clock := newTestClock()
 	store := newTestExtenderDirectoryStore()
@@ -290,11 +300,14 @@ func TestExtenderDirectoryHeldByteCountIsWhatARecountFinds(t *testing.T) {
 		settings.MaxAddressCount = 24
 		settings.MaxRevokedRecordCount = 4
 		settings.SaveTimeout = time.Hour
+		newTestSnapshotTexts().configure(settings)
 	}
 	directory, rootPrivateKey := newTestExtenderDirectory(t, clock, configure)
 	check := func(step string) {
 		t.Helper()
 		checkTestHeldByteCount(t, directory, step)
+		directory.Snapshot()
+		checkTestHeldByteCount(t, directory, step+", and a snapshot")
 	}
 	check("made")
 	emptyByteCount := directory.HeldByteCount()
