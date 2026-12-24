@@ -270,10 +270,10 @@ func TestExtenderCommandAppliesTheAdmissionLimits(t *testing.T) {
 		apiUrl:   fmt.Sprintf("http://%s:%s", testExtenderApiHost, operatorPort),
 		stateDir: t.TempDir(),
 		// the udp carriers are configured apart, as a carrier must be, and
-		// never bind here
+		// never bind here; the v4 and v6 ports can be the same number
 		tcpPort:                            v4Port,
-		udpPort:                            v6Port,
-		dnsPort:                            v4Port,
+		udpPort:                            v4Port,
+		dnsPort:                            connect.ExtenderDnsPort,
 		admissionSubnetsPerMinute:          1000,
 		admissionActionsPerSubnetPerMinute: 1,
 		admissionUnlimitedSources:          []netip.Prefix{netip.MustParsePrefix("::1/128")},
