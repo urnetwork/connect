@@ -4806,7 +4806,7 @@ func extenderElapsed(now time.Time, t time.Time) time.Duration {
 // a hold or a limit, has lapsed once either clock reaches it, for the reasons
 // of extenderElapsed. A zero `t`, nothing set, is never in force.
 func extenderBefore(now time.Time, t time.Time) bool {
-	return now.Before(t) && now.Round(0).Before(t.Round(0))
+	return hostBefore(now, t)
 }
 
 func extenderTimeMs(t time.Time) int64 {
