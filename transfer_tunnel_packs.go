@@ -16,15 +16,23 @@
 // one, and a sequence has only as many of them on their way as it has places
 // (immediateSendLimit), so a row of 60 would hold the places of connects and
 // of the apps' acknowledgements for seconds.
+//
+// The close of an app's connection waits beyond the places too, under a bound of
+// its own (closePackBound). It is offered without a wait as well, and a refused one
+// kept the connection half open until the app's tcp sent it again, 0.2 s later and
+// then twice as long each time. A tcp sends its reset only once: a refused one left
+// the server's end open until the server gave it up.
 package connect
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 )
 
 // The most of the tunnel's packets that wait beyond the places of their lanes,
-// over all lanes of all exits. Past it one is refused as before. A full packet
+// over all lanes of all exits, and of the apps' closes, counted apart so that
+// neither takes the other's room. Past it one is refused as before. A full packet
 // counts as one too: a page's questions gather in packets of up to the tun's
 // mtu while its tcp waits. Nothing but the DNS client dials on that tun, so no
 // upload takes the room from the questions (IpMux.pump).
@@ -48,21 +56,28 @@ func (self *tunnelPackBound) release() {
 	self.count.Add(-1)
 }
 
-// The Packs of the tunnel that wait for their sequence beside its channel,
-// which has room for the places only. Once one waits here the tunnel's next
-// ones follow it, whether or not they have a place, so none passes an earlier
-// one of its connection. The zero value is ready. Safe for concurrent use.
+// The Packs that wait for their sequence beside its channel, which has room for
+// the places only. Once one waits here the next ones of its connection follow it,
+// whether or not they have a place, so none passes an earlier one: also a new
+// connect from the same port, which the last connection's reset would end. The zero
+// value is ready. Safe for concurrent use.
 type tunnelPackQueue struct {
 	stateLock sync.Mutex
 	packs     []*SendPack
 	count     atomic.Int32
 }
 
-// Takes sendPack when it entered beyond the places or when others wait here.
+// Takes sendPack when it entered beyond the places or when an earlier one of its
+// connection waits here.
 func (self *tunnelPackQueue) push(sendPack *SendPack) bool {
+	if sendPack.tunnelPackBound == nil && self.Len() == 0 {
+		return false
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if sendPack.tunnelPackBound == nil && len(self.packs) == 0 {
+	if sendPack.tunnelPackBound == nil && !slices.ContainsFunc(self.packs, func(pack *SendPack) bool {
+		return pack.schedulingKey == sendPack.schedulingKey
+	}) {
 		return false
 	}
 	self.packs = append(self.packs, sendPack)
@@ -84,23 +99,80 @@ func (self *tunnelPackQueue) Len() int {
 	return int(self.count.Load())
 }
 
-// The bound that a refused packet of the tunnel may enter under; nil for a
-// packet of an app, a bare acknowledgement, and a connect, which another exit
-// may take.
+// The bound that a refused packet of the tunnel or close of an app may enter
+// under; nil for an app's other packets, a bare acknowledgement, and a connect,
+// which another exit may take.
 func (self *parsedPacketGroup) beyondPlacesBound() *tunnelPackBound {
-	if self.marks&groupMarkTunnel == 0 || self.ipPath.Syn || self.onlyPureTcpAcks() ||
-		self.collapseAdmission.update == nil {
+	update := self.collapseAdmission.update
+	if update == nil || self.ipPath.Syn || self.onlyPureTcpAcks() {
 		return nil
 	}
-	parent := self.collapseAdmission.update.sequenceParentSnapshot()
+	parent := update.sequenceParentSnapshot()
 	if parent == nil {
 		return nil
 	}
-	return &parent.tunnelPackBound
+	if self.marks&groupMarkTunnel != 0 {
+		return &parent.tunnelPackBound
+	}
+	if !self.closesTcp() || !update.mayCloseBeyondPlaces(self) {
+		return nil
+	}
+	return &parent.closePackBound
+}
+
+// Reports whether the group ends its connection and carries nothing else: a fin or
+// a reset, and at most acknowledgements before it.
+func (self *parsedPacketGroup) closesTcp() bool {
+	closes := false
+	for index := range self.packets {
+		path := self.packets[index].ipPath
+		if path.Protocol != IpProtocolTcp || path.Syn || path.TcpPayloadByteCount != 0 {
+			return false
+		}
+		closes = closes || path.Fin || path.Rst
+	}
+	return closes
+}
+
+// Reports whether a close or a reset of the connection may wait beyond the places.
+// The server has answered the connection, and closing goes to the exit that
+// carries it: a reset of one that is still being opened, or at an exit that lost
+// the race for it, is refused as before and has a way of its own (synRetry,
+// loserReset). A close also needs that lanes took every byte between what the
+// server has acknowledged and the close: what was written (sequenceCovered), and
+// what still waits (sequenceClaims, where only admitted packets are). Otherwise it
+// would pass data that a lane refused, which the app's tcp sends again, and the
+// close after it. A reset gives the bytes up.
+func (self *multiClientChannelUpdate) mayCloseBeyondPlaces(closing *parsedPacketGroup) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.ingressAckSeen || self.client.Load() != closing.completionClient {
+		return false
+	}
+	path := closing.packets[len(closing.packets)-1].ipPath
+	if path.Rst {
+		return true
+	}
+	took := self.ingressAckSequence
+	extend := func(from uint32, to uint32) {
+		if tcpSequenceAtOrAfter(took, from) && tcpSequenceAtOrAfter(to, took) {
+			took = to
+		}
+	}
+	if self.sequenceCovered {
+		extend(self.sequenceCoveredFrom, self.sequenceCoveredTo)
+	}
+	for group := self.sequenceClaims; group != nil; group = group.collapseNext {
+		for index := range group.packets {
+			sent := group.packets[index].ipPath
+			extend(sent.SequenceNumber, tcpPacketNextSequenceNumberWithPayloadByteCount(sent, sent.TcpPayloadByteCount))
+		}
+	}
+	return tcpSequenceAtOrAfter(took, path.SequenceNumber)
 }
 
 // Has a refused Pack wait beyond the places of admission when it is one of the
-// tunnel's. Its place in the bound ends with releaseAdmission.
+// tunnel's or an app's close. Its place in the bound ends with releaseAdmission.
 func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission) bool {
 	group, ok := self.ackTarget.(*parsedPacketGroup)
 	if !ok {
@@ -119,11 +191,10 @@ func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission) bool {
 	return true
 }
 
-// Hands an admitted Pack of the tunnel over beside the channel when it must
-// wait there. The caller holds packMutex, so Close sees every Pack.
+// Hands an admitted Pack over beside the channel when it must wait there. The
+// caller holds packMutex, so Close sees every Pack.
 func (self *SendSequence) handOffTunnelPack(sendPack *SendPack) bool {
-	group, ok := sendPack.ackTarget.(*parsedPacketGroup)
-	if !ok || group.marks&groupMarkTunnel == 0 || !self.tunnelPacks.push(sendPack) {
+	if !self.tunnelPacks.push(sendPack) {
 		return false
 	}
 	select {

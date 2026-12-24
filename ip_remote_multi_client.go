@@ -2600,8 +2600,10 @@ type RemoteUserNatMultiClient struct {
 	// Native ready-only offers can refuse unavailable routes or admission
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
-	// the tunnel's own packets that wait beyond the places of the exits' lanes
+	// the tunnel's own packets that wait beyond the places of the exits' lanes,
+	// and the apps' closes that do
 	tunnelPackBound tunnelPackBound
+	closePackBound  tunnelPackBound
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64
