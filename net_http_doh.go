@@ -3560,6 +3560,8 @@ type dohServerUrl struct {
 	logUrl string
 	// dohEndpointBuiltIn
 	builtIn bool
+	// dohUrlOperator
+	operator string
 }
 
 func newDohServerLists(settings *DohSettings) *dohServerLists {
@@ -3584,9 +3586,10 @@ func newDohServerLists(settings *DohSettings) *dohServerLists {
 			continue
 		}
 		lists.urls[dohUrl] = dohServerUrl{
-			family:  dohUrlFamily(dohUrl),
-			logUrl:  DohUrlForLog(dohUrl),
-			builtIn: dohEndpointBuiltIn(dohUrl),
+			family:   dohUrlFamily(dohUrl),
+			logUrl:   DohUrlForLog(dohUrl),
+			builtIn:  dohEndpointBuiltIn(dohUrl),
+			operator: dohUrlOperator(dohUrl),
 		}
 	}
 	return lists
@@ -3628,6 +3631,14 @@ func (self *dohServerLists) family(dohUrl string) int {
 		return server.family
 	}
 	return dohUrlFamily(dohUrl)
+}
+
+// dohUrlOperator of the url.
+func (self *dohServerLists) operator(dohUrl string) string {
+	if server, ok := self.server(dohUrl); ok {
+		return server.operator
+	}
+	return dohUrlOperator(dohUrl)
 }
 
 // DohUrlForLog of the url.
@@ -3975,6 +3986,100 @@ func dohUrlFamily(dohUrl string) int {
 		return 4
 	}
 	return 6
+}
+
+// Who runs a DoH url's server, as far as its host tells: the name its operator
+// serves DoH under (DohTlsServerName), the same for each of its addresses, or
+// the host itself.
+func dohUrlOperator(dohUrl string) string {
+	u, err := url.Parse(strings.TrimSpace(dohUrl))
+	if err != nil {
+		return dohUrl
+	}
+	operator, _ := DohTlsServerName(strings.ToLower(u.Hostname()))
+	return operator
+}
+
+// The servers that failed one question while its owner keeps asking it
+// (UpgradeMux.resolveTunnelDoh), so that each attempt asks the others first. A
+// server fails a question with a response that is no answer: an rcode other
+// than NOERROR and NXDOMAIN, a policy-filtered response the guard rejects
+// (dohGuardedResult), a DNS message that does not parse, or an HTTP status
+// other than 200. That depends on the name, so it says nothing of the server's
+// other answers and leaves its score alone, and the draw by score
+// (serverStats.order) gave every attempt to the servers that had just failed it.
+// A server that sends no response is no failure of the question: a stall
+// demotes it for every question (serverStats.recordStall). Every method takes a
+// nil *dohFailedServers, which holds none. Safe for concurrent use.
+type dohFailedServers struct {
+	stateLock sync.Mutex
+	// each once, the one that failed last at the end
+	dohUrls []string
+}
+
+type dohFailedServersKey struct{}
+
+// ctx, for the attempts at one question, with the servers that failed it.
+func withDohFailedServers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dohFailedServersKey{}, &dohFailedServers{})
+}
+
+// The servers that failed the question ctx is for, nil when nothing keeps them.
+func dohFailedServersOf(ctx context.Context) *dohFailedServers {
+	failedServers, _ := ctx.Value(dohFailedServersKey{}).(*dohFailedServers)
+	return failedServers
+}
+
+func (self *dohFailedServers) add(dohUrl string) {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.dohUrls = slices.DeleteFunc(self.dohUrls, func(failedUrl string) bool {
+		return failedUrl == dohUrl
+	})
+	self.dohUrls = append(self.dohUrls, dohUrl)
+}
+
+// The order of an attempt's servers with those that failed the question at the
+// end, the one that failed first ahead, and before them the servers of an
+// operator (operator) that failed it at another address, which mostly gives the
+// same answer there. The servers of each part keep their order.
+func (self *dohFailedServers) orderLast(ordered []string, operator func(dohUrl string) string) []string {
+	if self == nil {
+		return ordered
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if len(self.dohUrls) == 0 {
+		return ordered
+	}
+	// 0 for a server of an operator that has not failed it, 1 for one at
+	// another address, and from 2 the failed servers in the order they failed
+	rank := func(dohUrl string) int {
+		if i := slices.Index(self.dohUrls, dohUrl); 0 <= i {
+			return 2 + i
+		}
+		if slices.ContainsFunc(self.dohUrls, func(failedUrl string) bool {
+			return operator(failedUrl) == operator(dohUrl)
+		}) {
+			return 1
+		}
+		return 0
+	}
+	ordered = slices.Clone(ordered)
+	slices.SortStableFunc(ordered, func(a string, b string) int {
+		return rank(a) - rank(b)
+	})
+	return ordered
+}
+
+// Whether a DoH server responded, given the error of its request: with a DNS
+// message, or with an HTTP status in its place.
+func dohServerResponded(err error) bool {
+	var statusErr *dohStatusError
+	return err == nil || errors.As(err, &statusErr)
 }
 
 // The servers one fan-out launches: the first maxServers of ordered (see
@@ -4460,8 +4565,13 @@ func (self *dohClient) queryResultPass(
 
 	// the lead servers first, then weighted-random order: the best recent performers tend to
 	// fire first (and the rest are skipped when an early server wins). Both ip families take
-	// part when the order holds both (fanOutServers).
-	ordered := self.fanOutServers(self.launchOrder(dohUrls), settings.MaxServersPerQuery)
+	// part when the order holds both (fanOutServers). The servers that failed this question's
+	// earlier attempts come last.
+	failedServers := dohFailedServersOf(ctx)
+	ordered := self.fanOutServers(
+		failedServers.orderLast(self.launchOrder(dohUrls), self.servers.operator),
+		settings.MaxServersPerQuery,
+	)
 	// an operator's v4 and v6 endpoints race inside one wave
 	waves := dohLaunchWaves(ordered, self.siblings)
 
@@ -4518,6 +4628,11 @@ func (self *dohClient) queryResultPass(
 							// a dial or handshake through a stalled exit: the next
 							// fan-outs take the other servers first
 							self.stats.recordStall(dohUrl)
+						}
+						if !answered && dohServerResponded(err) {
+							// before the collector has the result, so the
+							// question's next attempt sees it
+							failedServers.add(dohUrl)
 						}
 						select {
 						case receiveResults <- result:
@@ -4845,13 +4960,23 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	defer releaseHttpResponseBody(ctx, response)
 	if response.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("request %s: HTTP status %s", logUrl, response.Status)
+		return nil, nil, &dohStatusError{logUrl: logUrl, status: response.Status}
 	}
 	data, err := readDohResponseBody(response.Body, response.ContentLength)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
 	return data, route.Load(), nil
+}
+
+// A DoH server's response that is not HTTP 200.
+type dohStatusError struct {
+	logUrl string
+	status string
+}
+
+func (self *dohStatusError) Error() string {
+	return fmt.Sprintf("request %s: HTTP status %s", self.logUrl, self.status)
 }
 
 // The response httpClient.Do gives request, from its transport directly when
