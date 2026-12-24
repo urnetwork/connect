@@ -52,6 +52,8 @@ type MemoryTarget struct {
 	stateLock sync.Mutex
 	capacity  ByteCount
 	used      ByteCount
+	// counted beside the target, in no one's room (CountBeside)
+	besideByteCount ByteCount
 	// allocated only while an acquirer is waiting; closed and cleared whenever
 	// headroom may have grown
 	notify chan struct{}
@@ -257,6 +259,35 @@ func (self *MemoryTarget) Count(byteCount ByteCount) {
 	self.used += byteCount
 }
 
+// Counts `byteCount` in Used alone: no admission finds less room for it and no
+// retained state gives way to it. For memory the owner no longer uses and
+// cannot free, which goes by itself: a closed connection's socket, until the
+// stack lets go of it. The caller must ReleaseBeside exactly these bytes.
+func (self *MemoryTarget) CountBeside(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.besideByteCount += byteCount
+}
+
+// Takes bytes counted by CountBeside out of the count again.
+func (self *MemoryTarget) ReleaseBeside(byteCount ByteCount) {
+	if self == nil || byteCount <= 0 {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.besideByteCount -= byteCount
+	if self.besideByteCount < 0 {
+		// accounting bug: more released than counted.
+		// log unconditionally so production sees it
+		DefaultLogger().Errorf("[mt]release beside below zero (%d)", self.besideByteCount)
+		self.besideByteCount = 0
+	}
+}
+
 // Has the retained state give back what the target holds past its capacity,
 // or all it holds when that is less (Reclaim). No admission can take the room
 // a holder gives back while the target is past its capacity, so one pass is
@@ -343,6 +374,8 @@ func (self *MemoryTarget) Capacity() ByteCount {
 	return self.capacity
 }
 
+// Used is every byte the target counts: those that take its room, and those
+// counted beside it (CountBeside).
 func (self *MemoryTarget) Used() ByteCount {
 	if self == nil {
 		return 0
@@ -350,7 +383,7 @@ func (self *MemoryTarget) Used() ByteCount {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
-	return self.used
+	return self.used + self.besideByteCount
 }
 
 // Available is the unacquired remainder. MaxInt64 when the target is nil or

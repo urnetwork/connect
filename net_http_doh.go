@@ -68,6 +68,11 @@ const (
 	// becomes holds the same charge while it stays open, for its HTTP/2, tls and net/http state,
 	// about 32 KB, and its read loop (TestMemoryBoundIosDnsPooledConnectionsFitTheDnsLedger).
 	dohConnReserveByteCount = 48 * 1024
+	// dohClosedConnByteCount is what a closed DoH connection counts beside the dns memory target
+	// (MemoryTarget.CountBeside) while the tun's stack still holds its socket
+	// (TunTcpConn.AfterRelease): the endpoint, its port and its unacknowledged segments, 11.0 KB
+	// each at 525 of them on a tunnel that carried nothing.
+	dohClosedConnByteCount = 12 * 1024
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)
 	dnsLookupReserveByteCount = 4 * 1024
@@ -1347,7 +1352,10 @@ func (self *dohCacheLifecycle) withdrawnSlots() int {
 // owner, the http client's pool, closes it through Close when it retires it:
 // an HTTP/2 connection is no longer handed to a request by then. It holds its
 // dial's charge to the owner's dns memory target until its first Close
-// (dohConnReserveByteCount).
+// (dohConnReserveByteCount). From then on its socket is counted beside the
+// target until the tun's stack has let go of it (dohClosedConnByteCount): it
+// takes no room from the cached answers, which a network change, closing every
+// connection at once, would otherwise cost some of them.
 type dohPathConn struct {
 	net.Conn
 	lifecycle *dohCacheLifecycle
@@ -1382,11 +1390,22 @@ func (self *dohPathConn) Close() error {
 		defer self.lifecycle.stateLock.Unlock()
 		delete(self.lifecycle.pathConns, self)
 	}()
+	first := false
 	self.ownerCloseOnce.Do(func() {
+		first = true
 		close(self.ownerClosed)
-		self.lifecycle.memoryTarget.Release(dohConnReserveByteCount)
 	})
-	return self.closeConn()
+	err := self.closeConn()
+	if first {
+		// the target alone: the socket must not keep its closed cache
+		memoryTarget := self.lifecycle.memoryTarget
+		memoryTarget.CountBeside(dohClosedConnByteCount)
+		memoryTarget.Release(dohConnReserveByteCount)
+		afterConnRelease(self.Conn, func() {
+			memoryTarget.ReleaseBeside(dohClosedConnByteCount)
+		})
+	}
+	return err
 }
 
 // Closes the dialed connection: by a reset until it is opened.

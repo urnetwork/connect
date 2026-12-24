@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // The longest a test waits for an event that always comes.
@@ -33,7 +34,14 @@ type testDohSilentPeer struct {
 
 func newTestDohSilentPeer(t *testing.T, tlsTimeout time.Duration) *testDohSilentPeer {
 	t.Helper()
+	return newTestDohSilentPeerWithClock(t, tlsTimeout, nil)
+}
+
+// The peer of a tun whose stack runs on clock, nil for the host's.
+func newTestDohSilentPeerWithClock(t *testing.T, tlsTimeout time.Duration, clock tcpip.Clock) *testDohSilentPeer {
+	t.Helper()
 	settings := DefaultTunSettings()
+	settings.testingClock = clock
 	settings.Log = NewNoopLogger()
 	settings.DisableIpv6 = true
 	settings.DohTlsTimeout = tlsTimeout
