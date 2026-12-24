@@ -20080,13 +20080,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/OauthUserInfo"
         "401":
-          description: invalid_token -- no bearer token, or it is invalid or expired.
+          description: invalid_token -- no bearer token, or it is invalid or expired, or its application was disconnected.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OauthError"
         "403":
           description: insufficient_scope -- the token does not carry `openid`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthError"
+        "503":
+          description: temporarily_unavailable -- whether the application was disconnected could not be read. Try again.
           content:
             application/json:
               schema:
@@ -20445,6 +20451,105 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: The revocation mark could not be set yet, or charge grants are not available. Call again.
+
+  /oauth/applications:
+    get:
+      tags: [Other]
+      summary: List the applications connected to the network
+      description: |
+        Account › Connected apps. The applications the caller approved with
+        "Sign in with URnetwork" in the network it is signed in to, the last
+        approved first. In a team, an Owner or Admin gets every member's,
+        `all_members` is true, and each application names who approved it.
+        Everybody else gets their own.
+
+        `client_name` is the name the application gave itself. Only one with
+        `verified` true is URnetwork's own. `client_uri` and `redirect_host`
+        follow the consent page's rules, so another application's site is
+        named only where it is also where approving it sent the person.
+        `renew_time` is when the application last renewed its access. It is
+        absent where the application holds nothing to renew with, so it gets
+        back in only while the person is there.
+
+        Only a person's own sign-in reads this list: a client token is
+        refused by the router, and an API key, a token an API key made and
+        an admin token are refused 403. Published sites are not here: see
+        `GET /oauth/charge-grants`.
+      operationId: oauthApplications
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthApplicationsResult"
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /oauth/application-revoke:
+    post:
+      tags: [Other]
+      summary: Disconnect an application from the network
+      description: |
+        Ends one application's access to the caller's network: the approval
+        is forgotten, and its unused codes and refresh tokens are ended.
+        Then the access tokens it already has are refused, at URnetwork's
+        MCP server and at `GET /oauth/userinfo`. The answer comes only once
+        both are done. An end that could not reach the access tokens yet
+        answers 503, and the same call again finishes it. Calling again is
+        always safe.
+
+        The application gets `invalid_grant` when it renews and 401 when it
+        calls. To come back it has to ask the person again.
+
+        A person can always disconnect what they connected, whatever their
+        role is by now. In a team, an Owner or Admin can disconnect another
+        member's by naming that member's `user_id`, which records an
+        `application.end` admin event.
+
+        `remains` names what the end does not reach, and is absent where
+        nothing is left. `resources` are the other places that take a token
+        the application already has, such as the network's own MCP enclave,
+        each until `until_time`. With `mcp_enclave`, the application could
+        start the network's MCP enclave: one that runs keeps running, and is
+        billed, until it is stopped. A client_id that nobody registered, and
+        that nothing was approved for or issued to here, answers `error.code`
+        `unknown_application`.
+
+        Removing a member from a team ends every application the member
+        approved for it, in the same way.
+
+        Only a person's own sign-in calls this: an API key, a token an API
+        key made and an admin token are refused 403, and so is a member that
+        names somebody else and is no Owner or Admin.
+      operationId: oauthApplicationRevoke
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OauthApplicationRevokeArgs"
+      responses:
+        "200":
+          description: The end, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthApplicationRevokeResult"
+        "400":
+          description: No `client_id`.
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: The approval is ended and the access tokens are not refused yet. Call again.
 
   /oauth/endpoint-charges-end:
     post:
@@ -23286,6 +23391,15 @@ paths:
         keys alone. Each count is left out when it is zero. A `MemberRevoke`
         that lands in the log with no denial before it ends the member's auth
         keys and API keys the same way.
+
+        Every application the member approved for the team on the consent
+        page is ended in the same write, and the access tokens it still has
+        are refused once that is done: `ended_application_count` counts them.
+        The charges the member let the team pay for at sites it signed in to
+        end with them: `ended_charge_grant_count` counts them. Within
+        about 10 minutes nothing more is charged to the team for them;
+        normally that takes seconds. What the member pays with its own
+        network, or lets another team pay for, stays.
 
         A person whose own network became this team has no other network. If
         the removal leaves the person with none, it gives the person a new,
@@ -47886,6 +48000,121 @@ components:
             message:
               type: string
 
+    OauthApplicationsResult:
+      type: object
+      required:
+        - applications
+        - all_members
+      properties:
+        applications:
+          type: array
+          items:
+            $ref: "#/components/schemas/OauthApplication"
+        all_members:
+          description: The list holds every member's applications, since the caller is a team's Owner or Admin.
+          type: boolean
+
+    OauthApplication:
+      type: object
+      required:
+        - client_id
+        - verified
+        - scopes
+        - approve_time
+        - user_id
+        - own
+      properties:
+        client_id:
+          type: string
+        client_name:
+          description: The name the application gave itself.
+          type: string
+        client_uri:
+          description: The application's site, only where it may be named.
+          type: string
+        verified:
+          description: URnetwork registered the application itself.
+          type: boolean
+        redirect_host:
+          description: Where approving sent the person, as the consent page names it. Absent where the application registered more than one.
+          type: string
+        redirect_type:
+          description: "`web`, `loopback` or `app`."
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        approve_time:
+          description: The last approval.
+          type: string
+          format: date-time
+        renew_time:
+          description: When the application last renewed its access. Absent where it holds nothing to renew with.
+          type: string
+          format: date-time
+        user_id:
+          description: Who approved it.
+          type: string
+        member_id:
+          description: The approver's membership, in a team.
+          type: string
+        email:
+          description: The approver's email, in a team, where the membership has one.
+          type: string
+        own:
+          description: The caller approved it.
+          type: boolean
+
+    OauthApplicationRevokeArgs:
+      type: object
+      required:
+        - client_id
+      properties:
+        client_id:
+          type: string
+        user_id:
+          description: Who approved the application, where that is not the caller.
+          type: string
+
+    OauthApplicationRevokeResult:
+      type: object
+      required:
+        - ended
+      properties:
+        ended:
+          description: This call ended something. False where an earlier one had, or nothing was connected.
+          type: boolean
+        remains:
+          description: What the end does not reach. Absent where nothing is left.
+          type: object
+          properties:
+            resources:
+              description: The other places that take a token the application already has, each until it expires.
+              type: array
+              items:
+                type: object
+                required:
+                  - resource
+                  - until_time
+                properties:
+                  resource:
+                    type: string
+                  until_time:
+                    type: string
+                    format: date-time
+            mcp_enclave:
+              description: The application could start the network's MCP enclave. One that runs keeps running, and is billed, until it is stopped.
+              type: boolean
+        error:
+          type: object
+          properties:
+            code:
+              description: "`unknown_application`: nobody registered the client_id, and nothing was approved for or issued to it here."
+              type: string
+            message:
+              type: string
+
     OauthEndpointChargesEndArgs:
       type: object
       required:
@@ -50521,6 +50750,12 @@ components:
           type: integer
         deleted_api_key_count:
           description: The API keys the member's user made in the team, which the denial deleted with their auth codes.
+          type: integer
+        ended_application_count:
+          description: The applications the member's user approved for the team, which the denial ended.
+          type: integer
+        ended_charge_grant_count:
+          description: The sites that charged the team for the member's own traffic with its consent, which the denial ended.
           type: integer
         bundle_still_admits:
           description: A revoked auth key was pre-approved, so a copy of its bundle still admits devices until its Delegation ends.
