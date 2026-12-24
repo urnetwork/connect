@@ -62,6 +62,12 @@ const memoryBoundIosDnsPathShareByteCount ByteCount = 1398101
 // allowance that scales with the queries.
 const memoryBoundIosDnsPathAllowanceByteCount = 32 * 1024
 
+// The unit the runtime takes and gives back goroutine stacks in, and the
+// stacks metric counts them in: a span of 32 KiB (runtime _StackCacheSize),
+// shared by the stacks of one size. A 2-KiB stack in a span of its own reads
+// as 32 KiB.
+const memoryBoundIosDnsPathStackSegmentByteCount = 32 * 1024
+
 // One reading of the process's memory after two collections: the live heap,
 // the stack spans in use, and the heap allocated since the process started.
 type memoryBoundIosDnsPathSample struct {
@@ -167,6 +173,22 @@ func (self memoryBoundIosDnsPathSample) judgedByteCount() int64 {
 		return self.heapLiveByteCount
 	}
 	return self.retainedByteCount()
+}
+
+// Why two readings with nothing between them differ by more than the reading's
+// noise, or "". The heap is exact: a quarter of the allowance. The stacks are
+// read in whole segments, and the runtime may take one or give one back for a
+// stack of its own between any two readings, whatever the round holds: one
+// segment is noise, two are not. Under -race the heap alone is judged
+// (judgedByteCount).
+func (self memoryBoundIosDnsPathSample) controlNoise() string {
+	if heapByteCount := max(self.heapLiveByteCount, -self.heapLiveByteCount); memoryBoundIosDnsPathAllowanceByteCount/4 < heapByteCount {
+		return fmt.Sprintf("heaps differ by %d bytes, past a quarter of the %d allowance", heapByteCount, memoryBoundIosDnsPathAllowanceByteCount)
+	}
+	if stackByteCount := max(self.stackByteCount, -self.stackByteCount); !raceEnabled && memoryBoundIosDnsPathStackSegmentByteCount < stackByteCount {
+		return fmt.Sprintf("stacks differ by %d bytes, past one segment of %d", stackByteCount, memoryBoundIosDnsPathStackSegmentByteCount)
+	}
+	return ""
 }
 
 // How a bound's message names the stacks: judged, or not under -race.
@@ -441,9 +463,21 @@ type memoryBoundIosDnsHeldRound struct {
 // stale and waiter workers and its fan-out's launcher) and two a request slot
 // (the request and the http client's dial).
 //
-// The control round measures the reading's noise. Per-site retention, from
-// the memory profile, names what holds the bytes.
+// The control round measures the reading's noise, the heap's and the stacks'
+// apart (controlNoise). Per-site retention, from the memory profile, names
+// what holds the bytes.
+//
+// Runs in a process of its own with one processor (allocationsInFreshProcess).
+// The runtime has a collection worker for each processor, whose stack moves
+// between 2 and 4 KiB from one collection to the next, and a cache of free
+// stacks for each. With 3 to 12 processors the control's readings came out a
+// segment apart in 12 of 480 runs, for 2 KiB of a worker's stack or less, and
+// the 10 goroutines of 2 held questions, 112 KiB of stacks each time, read as
+// anything from 3 to 7 segments, past the bound in 4.
 func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	rounds := []memoryBoundIosDnsHeldRound{}
 	withMemoryBoundIosProcessMemoryBudget(t, func() {
 		withMemoryBoundIosDnsPathProfile(func() {
@@ -518,7 +552,10 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 					}
 					round.goroutineCount = memoryBoundIosDnsPathGoroutineCount(round.creators)
 					round.fixtureGoroutines = memoryBoundIosDnsPathFixtureGoroutineCount(round.creators)
-					round.retained = round.retained.withStackFloor(round.goroutineCount - round.fixtureGoroutines)
+					if 0 < questionCount {
+						// the control's difference is judged as read
+						round.retained = round.retained.withStackFloor(round.goroutineCount - round.fixtureGoroutines)
+					}
 					round.ledgerByteCount = int64(target.Used())
 					round.maxFlightCount = mux.settings.Load().Dns.MaxInflightQueries
 					round.maxHttpCount = cap(harness.cache.remoteClient.httpSem)
@@ -574,8 +611,8 @@ func TestMemoryBoundIosDnsHeldQueriesFitTheDnsLedger(t *testing.T) {
 			t.Errorf("%d flights for %d questions under a cap of %d", round.flightCount, round.questionCount, round.maxFlightCount)
 		}
 		if round.questionCount == 0 {
-			if noise := max(round.retained.judgedByteCount(), -round.retained.judgedByteCount()); memoryBoundIosDnsPathAllowanceByteCount/4 < noise {
-				t.Errorf("the control round's readings differ by %d bytes, past a quarter of the %d allowance", noise, memoryBoundIosDnsPathAllowanceByteCount)
+			if noise := round.retained.controlNoise(); noise != "" {
+				t.Errorf("the control round's %s", noise)
 			}
 			continue
 		}
