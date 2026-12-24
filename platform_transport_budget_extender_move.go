@@ -84,6 +84,7 @@ func (self *platformTransportBudgetReservation) noteDial(canDialDirect bool) {
 	defer self.budget.root.mutex.Unlock()
 	self.move.canDialDirect = canDialDirect
 	self.move.seenProofCount = self.budget.directProofCount
+	self.setDialingLocked(true)
 }
 
 // The transport has been connected without an extender for long enough: tcp

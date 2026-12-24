@@ -51,7 +51,10 @@ package connect
 // claims of a hundred devices, each of which asks at every change.
 //
 // All of it is guarded by the root's mutex. The room of a claim is tracked on
-// each level of the budget's hierarchy, as the claim is.
+// each level of the budget's hierarchy, as the claim is. The order of the claims is
+// made for the budget of one device without a parent, as every one outside of tests
+// is. It does not cover budgets under a common parent: there a claim that waits for
+// memory of its own budget would also hold up those of the others.
 
 import (
 	"math"
@@ -289,6 +292,24 @@ func (self *platformTransportBudgetReservation) setDisconnected() bool {
 		claim.connected = false
 	})
 	return connected
+}
+
+// The claim's transport does not dial until something outside of the budget changes:
+// it is held, or refused by the platform, or a better mode carries it.
+func (self *platformTransportBudgetReservation) park() {
+	if self == nil {
+		return
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.setDialingLocked(false)
+}
+
+func (self *platformTransportBudgetReservation) setDialingLocked(dialing bool) {
+	if self.dialing != dialing {
+		self.dialing = dialing
+		self.budget.notifyCarrierRulesLocked()
+	}
 }
 
 // Ends the room this h1 claim keeps or waits for, for a transport that is not
@@ -536,8 +557,10 @@ func (self *platformTransportBudgetReservation) precedesLocked(other *platformTr
 	return earlier
 }
 
-// What the connected transports have, by budget, as far as it was looked at under
-// one hold of the lock.
+// What of each budget is taken for longer than a dial lasts, as far as it was looked
+// at under one hold of the lock: the memory of the connected transports, of those
+// that hold their claims and do not dial, as while the network has no address of
+// their family, and of the extender carriers that are no transport's.
 type platformTransportBudgetConnected map[*PlatformTransportBudget]*platformTransportBudgetConnectedUse
 
 type platformTransportBudgetConnectedUse struct {
@@ -557,7 +580,7 @@ func (self platformTransportBudgetConnected) useLocked(budget *PlatformTransport
 	for candidate := range budget.reservations {
 		switch candidate.class {
 		case platformTransportBudgetH1:
-			if !candidate.connected {
+			if parked := candidate.acquired && !candidate.owner.dialing; !candidate.connected && !parked {
 				if candidate.owner.givenBack && candidate.isCarriedByH3Locked() && (use.takeover == nil || use.takeover.byteCount < candidate.byteCount) {
 					use.takeover = candidate
 				}
@@ -574,8 +597,11 @@ func (self platformTransportBudgetConnected) useLocked(budget *PlatformTransport
 				continue
 			}
 		default:
-			// a carrier is in the room of its transport
-			continue
+			// a transport's carrier is in the room of that one, and a closed one ends
+			// for whoever asks
+			if _, closing := budget.root.closingClaims[candidate.owner]; !candidate.acquired || candidate.carrierOf != nil || closing {
+				continue
+			}
 		}
 		use.byteCount = use.byteCount.addByteCount(candidate.byteCount)
 		if candidate.usesSlot {
@@ -586,7 +612,7 @@ func (self platformTransportBudgetConnected) useLocked(budget *PlatformTransport
 }
 
 // Whether the budget can admit this h1 claim beside a carrier of carrierByteCount
-// without the end of a connection: when the dials that others make now are over, or
+// without the end of what lasts (platformTransportBudgetConnected): when the dials that others make now are over, or
 // at once. The first claim of a new transport takes the memory of h3 connections.
 func (self *platformTransportBudgetReservation) canHaveRoomLocked(carrierByteCount ByteCount, connected platformTransportBudgetConnected) bool {
 	for claim := self.owner; claim != nil; claim = claim.parent {

@@ -202,6 +202,9 @@ type platformTransportBudgetReservation struct {
 	// for it now. One that has not asked yet, as a held transport's, is behind
 	// nobody and ahead of nobody.
 	waiting bool
+	// the transport of this h1 claim dials with it, or is about to, so its memory
+	// goes to a connection or comes free soon. On the claim of owner.
+	dialing bool
 	// the h1 claim whose room this extender carrier's claim uses
 	carrierOf *platformTransportBudgetReservation
 	// The turns that h1 claims and h3 leases take

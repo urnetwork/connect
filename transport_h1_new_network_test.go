@@ -4,6 +4,7 @@ package connect
 // for an extender carrier's memory or behind an h3 dial when it comes.
 
 import (
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -121,6 +122,7 @@ func newClaimWaitTestTransport(t *testing.T, otherHasRoom bool) (transport *Plat
 	if !claim.TryAcquire() || !claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
 		t.Fatalf("the claim is not given back: %+v", budget.Stats())
 	}
+	other.noteDial(true)
 	return transport, &h1CarrierWait{claim: claim, waitCount: 1}, other
 }
 
@@ -210,17 +212,22 @@ func TestAClaimWaitAfterANetworkChangeDialsDirect(t *testing.T) {
 // is as short as the first one only while nothing connects the device and another
 // transport dials its extender: then the direct dial is all the device has when
 // tcp works again and nothing tells it. It used to be a minute then too. The next one
-// for the memory waits longer, but not for ever when what has the memory never ends.
+// for the memory waits longer, but not for ever when the dial that has the memory
+// never ends, with an extender or without, and no longer when what has the memory
+// does not dial.
 func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 	for _, other := range []struct {
 		name               string
 		hasRoom, connected bool
+		parked             bool
 		short, next        bool
 	}{
 		{name: "dials its extender", hasRoom: true, short: true},
 		{name: "is connected by its extender", hasRoom: true, connected: true},
 		{name: "is connected without one", connected: true},
-		{name: "has the memory for h1 and does not dial", next: true},
+		{name: "dials without an extender for ever", next: true},
+		{name: "dials its extender for ever", hasRoom: true, short: true, next: true},
+		{name: "has the memory for h1 and does not dial", parked: true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			transport, wait, claim := newClaimWaitTestTransport(t, other.hasRoom)
@@ -229,8 +236,11 @@ func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 			} else if other.connected {
 				claim.setConnected(false)
 			}
+			if other.parked {
+				claim.park()
+			}
 			wait.waitCount = 20
-			if !other.next {
+			if !other.next && !other.parked {
 				before := &carrierRoomTestTransport{name: "one that is before it", claim: claim.budget.register(platformTransportBudgetH1, carrierRoomTestH1ByteCount, true)}
 				before.refuse(t)
 				if before.ask() {
@@ -244,12 +254,134 @@ func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 			}
 			delay, maxDelay := time.Since(startTime), transport.settings.H1CarrierRetryMaxDelay
 			if other.next {
-				maxDelay += 2 * transport.settings.WsHandshakeTimeout
+				delay -= 2 * transport.settings.WsHandshakeTimeout
 			}
-			if other.short && transport.settings.ReconnectTimeout < delay || !other.short && delay != maxDelay {
-				t.Errorf("another transport %s, and the direct dial comes after %s", other.name, delay)
+			if delay < 0 || other.short && transport.settings.ReconnectTimeout < delay || !other.short && delay != maxDelay {
+				t.Errorf("another transport %s, and the direct dial comes after %s", other.name, time.Since(startTime))
 			}
 		})
+	}
+}
+
+// Whether the transport has its h1 claim, and whether the budget counts it as one
+// that dials.
+func (self *leaseTestDevice) h1ClaimState(i int) (acquired bool, dialing bool) {
+	synctest.Wait()
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	claim := self.transports[i].h1BudgetReservation
+	return claim.acquired, claim.dialing
+}
+
+// A transport is closed while it dials h1, and its client still has a message that
+// came over an earlier connection. The transport keeps its claim until the client has
+// let go of that, and the budget knows that it does not dial any more. It used to
+// count as one that dials, and the next one for an extender's memory waited for it.
+func TestATransportThatIsClosedKeepsItsClaimAndDoesNotDial(t *testing.T) {
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 1}, func(t *testing.T, device *leaseTestDevice) {
+		device.h3Blocked.Store(true)
+		transport := device.transports[0]
+		device.wait(t, "the transport dials", time.Minute, func() bool {
+			acquired, dialing := device.h1ClaimState(0)
+			return acquired && dialing
+		})
+		if transport.h1RetainedBudget == nil || !transport.h1RetainedBudget.receive.tryReserve(1) {
+			t.Fatal("the transport does not count what its client has")
+		}
+		transport.Close()
+		if acquired, dialing := device.h1ClaimState(0); !acquired || dialing {
+			t.Errorf("the closed transport has its claim: %t, and dials: %t", acquired, dialing)
+		}
+		transport.h1RetainedBudget.receive.release(1)
+		if acquired, _ := device.h1ClaimState(0); acquired {
+			t.Error("the client has let go of the message, and the closed transport keeps its claim")
+		}
+	})
+}
+
+// A transport dials h1, and is then held by its owner, over the client limit, or
+// with a refused credential. It keeps its claim meanwhile, and the budget knows that
+// it does not dial, until it does again (platformTransportBudgetConnected).
+func TestTheBudgetKnowsWhetherATransportDials(t *testing.T) {
+	for _, hold := range []struct {
+		name       string
+		start, end func(transport *PlatformTransport)
+	}{
+		{
+			name:  "held by its owner",
+			start: func(transport *PlatformTransport) { transport.SetEnabled(false) },
+			end:   func(transport *PlatformTransport) { transport.SetEnabled(true) },
+		},
+		{
+			name: "over the client limit",
+			start: func(transport *PlatformTransport) {
+				transport.noteClientLimitClose(TransportModeH1, transport.authSnapshot().ProvideIntent, transport.clientLimitResetGeneration())
+			},
+		},
+		{
+			name: "with a refused credential",
+			start: func(transport *PlatformTransport) {
+				transport.noteCredentialRefusal(TransportModeH1, transport.authSnapshot().ByJwt, AuthorizationCloseRevoked)
+			},
+		},
+	} {
+		runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 1}, func(t *testing.T, device *leaseTestDevice) {
+			device.h3Blocked.Store(true)
+			transport := device.transports[0]
+			device.wait(t, "the transport dials", time.Minute, func() bool {
+				acquired, dialing := device.h1ClaimState(0)
+				return acquired && dialing
+			})
+			hold.start(transport)
+			// the longest that a dial which began before the hold can take
+			time.Sleep(transport.settings.WsHandshakeTimeout)
+			if acquired, dialing := device.h1ClaimState(0); !acquired || dialing {
+				t.Errorf("%s: the transport has its claim: %t, and dials: %t", hold.name, acquired, dialing)
+			}
+			if hold.end != nil {
+				hold.end(transport)
+			}
+			device.wait(t, "the transport dials again", time.Hour, func() bool {
+				acquired, dialing := device.h1ClaimState(0)
+				return acquired && dialing
+			})
+		})
+	}
+}
+
+// A transport dials h1 and is then held by its owner. The memory for the extender of
+// another one, which waits, is all but 1 B free beside it, so the next one for that
+// memory waited for the dial to end and kept a third back, for whose h1 there is
+// memory. Nobody knows when the hold ends, so the third is woken and has its turn. It
+// may have no delay left that would make it ask again.
+func TestATransportThatStopsDialingWakesThoseThatWait(t *testing.T) {
+	budget := NewPlatformTransportBudget(leaseTestPlace+carrierRoomTestH1ByteCount-1, 0)
+	holder, next, direct := newCarrierRoomTestTransport(budget, "holder", 0), newCarrierRoomTestTransport(budget, "next", 0), newCarrierRoomTestTransport(budget, "direct", 0)
+	for _, transport := range []*carrierRoomTestTransport{next, direct} {
+		if !transport.ask() || !transport.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+			t.Fatalf("%s got no h1, or kept it: %+v", transport.name, budget.Stats())
+		}
+	}
+	direct.claim.dropCarrierRoom()
+	if !holder.ask() {
+		t.Fatalf("no memory for h1: %+v", budget.Stats())
+	}
+	if next.ask() || !next.claim.isNextForRoom() {
+		t.Fatalf("the next one has the memory, or does not wait for it: %+v", budget.Stats())
+	}
+	acquired, _, notify := direct.claim.TryAcquireOrPreempt(false)
+	if acquired {
+		t.Fatalf("the next one for the extender's memory keeps nobody back: %+v", budget.Stats())
+	}
+
+	holder.claim.park()
+	select {
+	case <-notify:
+	default:
+		t.Error("the transport stops dialing, and nobody that waits is woken")
+	}
+	if admitted := carrierRoomTestPasses([]*carrierRoomTestTransport{next, direct}); !slices.Equal(admitted, []string{"direct"}) {
+		t.Errorf("admitted beside the transport that is held %v, want the one that needs no extender: %+v", admitted, budget.Stats())
 	}
 }
 

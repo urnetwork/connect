@@ -3332,6 +3332,9 @@ func (self *PlatformTransport) logAuthError(clientId Id, mode TransportMode, err
 // (transport_h1_carrier_claim.go).
 func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Duration, h1Claim *platformTransportBudgetReservation) {
 	// connect and update route manager for this transport
+	// the claim may stay for a while after the runner, until the client has let go
+	// of what it received
+	defer h1Claim.park()
 	defer func() {
 		if ctx.Err() == nil {
 			self.cancel()
@@ -3379,6 +3382,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				if !standDown {
 					return
 				}
+				h1Claim.park()
 				if self.settings.h1StandDownForTest != nil {
 					self.settings.h1StandDownForTest(ctx)
 				}
@@ -3405,7 +3409,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				continue
 			}
 		}
-		admitted, parked := self.waitDialAdmissionParked(ctx, runner)
+		admitted, parked := self.waitDialAdmissionParked(ctx, runner, h1Claim)
 		if !admitted {
 			return
 		}
@@ -4691,7 +4695,7 @@ func (self *PlatformTransport) runH3(
 				continue
 			}
 		}
-		admitted, parked := self.waitDialAdmissionParked(ctx, runner)
+		admitted, parked := self.waitDialAdmissionParked(ctx, runner, nil)
 		if !admitted {
 			return
 		}

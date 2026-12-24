@@ -32,7 +32,17 @@ func newCarrierRoomTestTransport(budget *PlatformTransportBudget, name string, p
 // One pass at admission.
 func (self *carrierRoomTestTransport) ask() bool {
 	acquired, _, _ := self.claim.TryAcquireOrPreempt(false)
+	if acquired {
+		self.startDialing()
+	}
 	return acquired
+}
+
+// Its runner dials once it has the claim.
+func (self *carrierRoomTestTransport) startDialing() {
+	self.claim.budget.root.mutex.Lock()
+	defer self.claim.budget.root.mutex.Unlock()
+	self.claim.setDialingLocked(true)
 }
 
 // Dials an extender: whether its carrier got its memory.
@@ -210,6 +220,69 @@ func TestTheNextForAnExtendersMemoryWaitsForDialsAlone(t *testing.T) {
 			}
 			if waits := next.claim.isNextForRoom(); waits == connected {
 				t.Errorf("another transport over h3: %t, connected: %t, and the next one waits for the memory: %t", overH3, connected, waits)
+			}
+		}
+	}
+}
+
+// All the memory but an h1 claim's is held by a transport that does not dial, as
+// while the network has no address of its family, or by the carrier of an API request
+// to an extender. Nobody knows when it comes free, so the first of those that wait for
+// an extender does not wait for it: one that can also connect without an extender
+// dials so, and one that cannot keeps nobody else back. Both used to wait as for a
+// dial that ends soon, the first of them for 30 s from dial to dial, the second for
+// good. As soon as the memory comes free, or its transport dials, the first is
+// next again.
+func TestTheNextForAnExtendersMemoryWaitsForNothingThatLasts(t *testing.T) {
+	for _, holder := range []string{"a transport that does not dial", "the carrier of a request"} {
+		for _, mayDialDirect := range []bool{false, true} {
+			budget := NewPlatformTransportBudget(leaseTestPlace+carrierRoomTestH1ByteCount, 0)
+			parked := newCarrierRoomTestTransport(budget, "parked", 0)
+			carrier := budget.registerExtenderCarrier(carrierRoomTestH1ByteCount, false, nil)
+			first, direct := newCarrierRoomTestTransport(budget, "first", 0), newCarrierRoomTestTransport(budget, "direct", 0)
+			for _, transport := range []*carrierRoomTestTransport{first, direct} {
+				if !transport.ask() || !transport.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+					t.Fatalf("%s got no h1, or kept it: %+v", transport.name, budget.Stats())
+				}
+			}
+			held, end := carrier, carrier.Release
+			if holder == "a transport that does not dial" {
+				held, end = parked.claim, parked.startDialing
+			}
+			if !held.TryAcquire() {
+				t.Fatalf("no memory for %s: %+v", holder, budget.Stats())
+			}
+			// 1 B less than h1 and a carrier is free beside it
+			budget.SetWithheld(1, 0)
+			direct.claim.dropCarrierRoom()
+			if first.ask() {
+				t.Fatalf("the first has the memory: %+v", budget.Stats())
+			}
+			if first.claim.isNextForRoom() {
+				t.Errorf("the first waits for the memory of %s", holder)
+			}
+			want := []string{"direct"}
+			if mayDialDirect {
+				// there is memory for the h1 of both
+				first.claim.acceptDirect()
+				want = []string{"first", "direct"}
+			}
+			if admitted := carrierRoomTestPasses([]*carrierRoomTestTransport{first, direct}); !slices.Equal(admitted, want) {
+				t.Errorf("admitted beside %s %v, want %v: %+v", holder, admitted, want, budget.Stats())
+				continue
+			}
+			if mayDialDirect {
+				continue
+			}
+
+			// that dial fails, and the memory comes free, or is about to
+			if !direct.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, true) {
+				t.Fatalf("the claim is not given back: %+v", budget.Stats())
+			}
+			end()
+			first.ask()
+			if !first.claim.IsAcquired() && !first.claim.isNextForRoom() {
+				t.Errorf("the memory of %s comes free, and the first neither has it nor is next: %+v", holder, budget.Stats())
 			}
 		}
 	}
