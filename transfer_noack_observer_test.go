@@ -302,7 +302,12 @@ func testNoAckSendObserverRawAckTargetDisposition(
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	observer, events := noAckObserverTestEvents()
-	client, destinationId := newNoAckObserverTestClient(t, ctx, observer)
+	client, destinationId := newNoAckObserverTestClient(t, ctx, observer, func(settings *ClientSettings, _ Id) {
+		// before the client starts: its own messages are sent under it at once
+		if routeError {
+			settings.SendBufferSettings.WriteTimeout = 10 * time.Millisecond
+		}
+	})
 	defer client.Cancel()
 	if queuedClose {
 		target := &recordingNoAckSendTarget{results: make(chan error, 1)}
@@ -366,12 +371,9 @@ func testNoAckSendObserverRawAckTargetDisposition(
 		}
 		return
 	}
-	var route chan []byte
+	route := make(chan []byte, 1)
 	if routeError {
-		client.settings.SendBufferSettings.WriteTimeout = 10 * time.Millisecond
 		route = make(chan []byte)
-	} else {
-		route = make(chan []byte, 1)
 	}
 	client.RouteManager().UpdateTransport(
 		NewSendClientTransport(DestinationId(destinationId)),
