@@ -8,6 +8,7 @@ package connect
 import (
 	"bytes"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -269,6 +270,103 @@ func TestFifoRepairBringsARefusedFlightBackInGrowingRounds(t *testing.T) {
 		f.refusedFlightBehindProgress(16)
 		f.requireRounds(f.numbers(1, 1), f.numbers(2, 2), f.numbers(4, 4), f.numbers(8, 8))
 		f.requireComplete(2 + 16)
+	})
+}
+
+// Carries the rest of a flight of count refused messages. The first copy that
+// the sender writes again of each of the last lostCount messages is lost, and
+// nothing follows them. The sender has then written the message twice, so it is
+// to write it once more within two of its intervals.
+func (self *fifoRepairRoundFixture) loseCopiesOfTheLast(count int, lostCount int, writes *fifoRepairWrites) {
+	self.t.Helper()
+	self.refusedFlightBehindProgress(count)
+	from := self.first + uint64(count-lostCount)
+	intervals := map[uint64]time.Duration{}
+	for trips := 0; self.ackedCount != 3+2+count; trips++ {
+		if trips == 100 {
+			self.t.Fatalf("%d of %d messages acknowledged after 100 round trips", self.ackedCount-3, 2+count)
+		}
+		self.carry(func(number uint64) bool {
+			if _, lost := intervals[number]; lost || number < from {
+				return false
+			}
+			intervals[number] = self.sequence().rttWindow.ScaledRtt()
+			if postponed := self.sender.timeoutResendDeferCount.Load(); postponed < uint64(2*(count-1)) {
+				self.t.Fatalf("premise: the timers of the %d messages that waited were postponed %d times, less than twice each", count-1, postponed)
+			}
+			return true
+		})
+		if lost := len(intervals); lost != 0 && lost != lostCount {
+			self.t.Fatalf("premise: the round brought %d of the last %d messages", lost, lostCount)
+		}
+	}
+	self.requireComplete(2 + count)
+	for index := range lostCount {
+		number := from + uint64(index)
+		at := writes.of(number)
+		if len(at) != 3 {
+			self.t.Fatalf("message %d was written %d times; want the original, the lost copy and one more", number, len(at))
+		}
+		if waited := at[2].Sub(at[1]); 2*intervals[number] < waited {
+			self.t.Errorf("the sender wrote lost message %d of %d again after %s; two intervals are %s", index+1, lostCount, waited, 2*intervals[number])
+		}
+	}
+}
+
+// When the sender wrote each message, by its number.
+type fifoRepairWrites struct {
+	stateLock sync.Mutex
+	times     map[uint64][]time.Time
+}
+
+func (self *fifoRepairWrites) observe(receiver bool, settings *ClientSettings) {
+	if receiver {
+		return
+	}
+	settings.SendBufferSettings.TransferWireMessageObserver = func(event TransferWireMessageObservation) {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.times == nil {
+			self.times = map[uint64][]time.Time{}
+		}
+		self.times[event.SequenceNumber] = append(self.times[event.SequenceNumber], time.Now())
+	}
+}
+
+func (self *fifoRepairWrites) of(number uint64) []time.Time {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return slices.Clone(self.times[number])
+}
+
+// The rest of a refused flight comes back, and the copy of its last message is
+// lost. While that message waited for its turn, its timer was due again and
+// again. The sender saw progress each time, took the message to be on its way,
+// and waited twice as long as before. It wrote the copy at the last
+// acknowledgement there is, which says nothing about the copy. Before the fix
+// the sender took that acknowledgement for progress once more and wrote the
+// message again only after the doubled wait, up to eight seconds: a download or
+// a page stood still for that long on a connection that worked.
+func TestFifoRepairWritesALostCopyAgainAfterItsOrdinaryInterval(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		writes := &fifoRepairWrites{}
+		f := newFifoRepairRoundFixture(t, writes.observe)
+		f.loseCopiesOfTheLast(5, 1, writes)
+	})
+}
+
+// Two messages of one round are lost, and nothing follows them. No
+// acknowledgement came since either was written, so both are written again
+// after their own interval: the second doesn't wait for the first.
+func TestFifoRepairWritesEveryLostCopyOfARoundAgainAfterItsOrdinaryInterval(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		writes := &fifoRepairWrites{}
+		f := newFifoRepairRoundFixture(t, writes.observe)
+		f.loseCopiesOfTheLast(6, 2, writes)
 	})
 }
 
