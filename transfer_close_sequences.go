@@ -338,19 +338,19 @@ func (self *ReceiveSequence) requestCloseContract(contractId Id) bool {
 // Ends the sequence with finals for all of its contracts, the current one
 // included, because the other party has finished with them. Does not wait.
 func (self *ReceiveSequence) closeContractsAndCancel() {
-	var reportedContractId *Id
+	var reportedContractIds []Id
 	func() {
 		self.closeStateLock.Lock()
 		defer self.closeStateLock.Unlock()
 
 		self.closeCurrentContract = true
-		if self.closeRequestsTaken && self.receiveContract != nil {
-			contractId := self.receiveContract.contractId
-			reportedContractId = &contractId
+		self.closeAllContracts = true
+		if self.closeRequestsTaken {
+			reportedContractIds = self.unfinishedContractIds()
 		}
 	}()
-	if reportedContractId != nil {
-		self.client.ContractManager().requestContractClose(*reportedContractId)
+	for _, contractId := range reportedContractIds {
+		self.client.ContractManager().requestContractClose(contractId)
 	}
 	self.Cancel()
 }
@@ -407,12 +407,26 @@ func (self *ReceiveSequence) takeCloseRequests() bool {
 	if self.receiveContract != nil && self.closeContractIds[self.receiveContract.contractId] {
 		closeCurrentContract = true
 	}
-	if self.closeContractIds[self.earlyContractId] {
-		// finished with, so the exit reports it like the others
-		self.earlyContractId = Id{}
+	for contractId, receiveContract := range self.openReceiveContracts {
+		if self.closeAllContracts || self.closeContractIds[contractId] {
+			// finished with, so the exit reports it like the others
+			receiveContract.announced = false
+		}
 	}
 	self.closeContractIds = nil
 	return closeCurrentContract
+}
+
+// The contracts the exit reports without a final: the current one, and one that
+// is announced. With closeStateLock, on Run's goroutine or after its reports.
+func (self *ReceiveSequence) unfinishedContractIds() []Id {
+	contractIds := []Id{}
+	for contractId, receiveContract := range self.openReceiveContracts {
+		if receiveContract == self.receiveContract || receiveContract.announced {
+			contractIds = append(contractIds, contractId)
+		}
+	}
+	return contractIds
 }
 
 // Hands requests racing report creation to the manager before releasing the
@@ -425,10 +439,14 @@ func (self *ReceiveSequence) finishCloseRequests() {
 		self.closeRequestsTaken = true
 		contractIdKVs = self.closeContractIds
 		self.closeContractIds = nil
-		if self.closeCurrentContract && self.receiveContract != nil {
-			if contractIdKVs == nil {
-				contractIdKVs = map[Id]bool{}
+		if contractIdKVs == nil {
+			contractIdKVs = map[Id]bool{}
+		}
+		if self.closeAllContracts {
+			for _, contractId := range self.unfinishedContractIds() {
+				contractIdKVs[contractId] = true
 			}
+		} else if self.closeCurrentContract && self.receiveContract != nil {
 			contractIdKVs[self.receiveContract.contractId] = true
 		}
 	}()

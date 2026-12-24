@@ -40,16 +40,19 @@ func (self *ReceiveSequence) earlyContractWaits() bool {
 	return self.earlyContractId != (Id{}) && self.nextSequenceNumber <= self.earlyContractNumber
 }
 
-// Reports a contract at the sequence's exit whose announcement had no turn, and
-// returns whether it was one. Its sender may already send on it, and goes on
-// with it in this client's next sequence. So its use is a checkpoint, like the
-// current contract's: a final would end the contract for both. A contract
-// without use has nothing to report, as if it had not been read.
-func (self *ReceiveSequence) exitBeforeAnnouncement(contract *sequenceContract) bool {
-	if !self.earlyContractWaits() || self.earlyContractId != contract.contractId {
+// Reports an announced contract at the sequence's exit, and returns whether it
+// did. Its sender may already send on it, and goes on with it in this client's
+// next sequence. So its use is a checkpoint, like the current contract's: a
+// final would end the contract for both. A contract that was read early and has
+// no use has nothing to report, as if it had not been read.
+func (self *ReceiveSequence) exitAnnouncedContract(contract *sequenceContract) bool {
+	if !contract.announced {
 		return false
 	}
 	if contract.ackedByteCount == 0 && contract.unackedByteCount == 0 {
+		if !self.earlyContractWaits() || self.earlyContractId != contract.contractId {
+			return false
+		}
 		self.client.ContractManager().closeContractStats(contract.contractId)
 		return true
 	}

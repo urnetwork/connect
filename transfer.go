@@ -18775,6 +18775,8 @@ type ReceiveSequence struct {
 	// whether the exit reports a final rather than a checkpoint for the
 	// current contract
 	closeCurrentContract bool
+	// whether the exit reports finals alone, because the other party is gone
+	closeAllContracts bool
 	// set once the manager owns every exit report; a later request uses that
 	// manager's pending report order to finalize the contract
 	closeRequestsTaken bool
@@ -19570,7 +19572,7 @@ func (self *ReceiveSequence) Run() {
 		closeCurrentContract := self.takeCloseRequests()
 		for _, receiveContract := range self.openReceiveContracts {
 			if self.receiveContract != receiveContract {
-				if self.exitBeforeAnnouncement(receiveContract) {
+				if self.exitAnnouncedContract(receiveContract) {
 					continue
 				}
 				if receiveContract.unackedByteCount != 0 {
@@ -21903,6 +21905,7 @@ func (self *ReceiveSequence) registerContractAhead(
 		// read ahead of this turn, and finished with since then
 		return nil
 	}
+	aheadReceiveContract.announced = true
 	self.openReceiveContracts[aheadReceiveContract.contractId] = aheadReceiveContract
 	self.contractHolders.hold(aheadReceiveContract.contractId, self)
 	aheadReceiveContract.statsEntry = self.client.ContractManager().registerContractStats(
@@ -21933,6 +21936,7 @@ func (self *ReceiveSequence) setContract(nextReceiveContract *sequenceContract) 
 		}
 		// switch to the current contract
 		superseded := self.receiveContract
+		receiveContract.announced = false
 		self.receiveContract = receiveContract
 		self.updateContractWriterAlias()
 		// A contract announced ahead reaches this path rather than the one
@@ -22307,6 +22311,9 @@ type sequenceContract struct {
 
 	ackedByteCount   ByteCount
 	unackedByteCount ByteCount
+	// Receive side only: the sender announced the contract and has not made it
+	// current here. Whatever ends this sequence, the sender can go on with it.
+	announced bool
 	// Timed-out sends remain unacknowledged for reporting, but no longer
 	// own a retransmission that could keep an obsolete contract open.
 	abandonedByteCount ByteCount

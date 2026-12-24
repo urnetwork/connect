@@ -401,3 +401,129 @@ func TestAnnouncedContractIsReadEarlyOnlyWhenTheSessionAdmitsIt(t *testing.T) {
 		self.finishSequence()
 	}
 }
+
+// The announcement had its turn, and the first data on the new contract is
+// missing. Acknowledgements on the new contract are delivered meanwhile. The
+// sequence ends when the gap times out, and the sender goes on with the new
+// contract in the next one, so its use is a checkpoint and not a final.
+func TestAnnouncedContractInUseIsCheckpointedWhenTheGapTimesOut(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		self := newAnnouncedContractFixture(t)
+		next := self.keep(self.newFrame())
+		self.run()
+		self.admit(self.announcement(1, next), self.pack(3, next, true, false))
+		self.requireDeliveredOnce(3, 3)
+		start := time.Now()
+		<-self.sequence.exit
+		if elapsed, want := time.Since(start), self.sequence.receiveBufferSettings.GapTimeout; elapsed != want {
+			t.Errorf("the sequence ended after %s, want the gap timeout of %s", elapsed, want)
+		}
+		self.stop()
+		if got, want := self.post(next), (receiveContractBoundClose{count: 1, acked: announcedContractPackByteCount, checkpoint: true}); got != want {
+			t.Errorf("the contract the sender goes on with was reported as %+v, want %+v", got, want)
+		}
+
+		self.runNext()
+		head := self.pack(2, next, false, true)
+		head.Pack.Head = true
+		self.admit(head, self.pack(3, next, true, false), self.pack(4, next, true, false))
+		self.requireDeliveredOnce(2, 4)
+		self.stop()
+		if got, want := self.post(next), (receiveContractBoundClose{count: 2, acked: 2 * announcedContractPackByteCount, checkpoint: true}); got != want {
+			t.Errorf("the next sequence reported the contract as %+v, want %+v", got, want)
+		}
+	})
+}
+
+// A peer that was removed goes on with nothing, so each of its contracts gets a
+// final: the current one, and one that is announced, whether its announcement
+// still waits or had its turn.
+func TestAnnouncedContractOfARemovedPeerGetsAFinal(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, number := range []uint64{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			self := newAnnouncedContractFixture(t)
+			current, next := self.ids[0], self.keep(self.newFrame())
+			self.run()
+			self.admit(self.announcement(number, next), self.pack(4, next, true, false))
+			self.sequence.closeContractsAndCancel()
+			<-self.sequence.exit
+			self.sequence.Close()
+			if got, want := self.post(next), (receiveContractBoundClose{count: 1, acked: announcedContractPackByteCount}); got != want {
+				t.Errorf("announcement %d: the announced contract was reported as %+v, want %+v", number, got, want)
+			}
+			if got := self.post(current); got.count == 0 || got.checkpoint {
+				t.Errorf("announcement %d: the current contract was reported as %+v, want a final", number, got)
+			}
+		})
+	}
+}
+
+// The peer is removed when the sequence has just reported its contracts as
+// unfinished. Each of them still gets a final, after its count.
+func TestAnnouncedContractOfAPeerRemovedAtTheExitGetsAFinal(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		self := newAnnouncedContractFixture(t)
+		current, next := self.ids[0], self.keep(self.newFrame())
+		self.run()
+		self.admit(self.announcement(1, next), self.pack(3, next, true, false))
+		self.stop()
+		if got, want := self.post(next), (receiveContractBoundClose{count: 1, acked: announcedContractPackByteCount, checkpoint: true}); got != want {
+			t.Fatalf("the exit reported the announced contract as %+v, want %+v", got, want)
+		}
+		self.sequence.closeContractsAndCancel()
+		if got, want := self.post(next), (receiveContractBoundClose{count: 2}); got != want {
+			t.Errorf("after its count the announced contract was reported as %+v, want an empty final %+v", got, want)
+		}
+		if got := self.post(current); got.count != 2 || got.checkpoint {
+			t.Errorf("the current contract was reported as %+v, want a final after its checkpoint", got)
+		}
+	})
+}
+
+// The sender has finished with the last contract and goes on with the announced
+// one. The sequence ends with a final for the last contract alone.
+func TestAnnouncedContractStaysOpenWhenTheLastOneIsFinished(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		self := newAnnouncedContractFixture(t)
+		current, next := self.ids[0], self.keep(self.newFrame())
+		self.run()
+		self.admit(self.announcement(1, next), self.pack(3, next, true, false))
+		if !self.sequence.requestCloseContract(current) {
+			t.Fatal("the running sequence refused the close request")
+		}
+		<-self.sequence.exit
+		self.stop()
+		if got := self.post(current); got.count == 0 || got.checkpoint {
+			t.Errorf("the finished contract was reported as %+v, want a final", got)
+		}
+		if got, want := self.post(next), (receiveContractBoundClose{count: 1, acked: announcedContractPackByteCount, checkpoint: true}); got != want {
+			t.Errorf("the contract the sender goes on with was reported as %+v, want %+v", got, want)
+		}
+	})
+}
+
+// A request to close the announced contract can arrive as the sequence ends. The
+// exit takes it and reports a final.
+func TestAnnouncedContractFinishedAtTheExitGetsAFinal(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		self := newAnnouncedContractFixture(t)
+		next := self.keep(self.newFrame())
+		self.run()
+		self.admit(self.announcement(1, next), self.pack(3, next, true, false))
+		func() {
+			// the request without its wake, so that the exit finds it
+			self.sequence.closeStateLock.Lock()
+			defer self.sequence.closeStateLock.Unlock()
+			self.sequence.closeContractIds = map[Id]bool{next: true}
+		}()
+		self.stop()
+		if got, want := self.post(next), (receiveContractBoundClose{count: 1, acked: announcedContractPackByteCount}); got != want {
+			t.Errorf("the finished contract was reported as %+v, want %+v", got, want)
+		}
+	})
+}
