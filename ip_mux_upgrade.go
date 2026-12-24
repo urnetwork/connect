@@ -3867,7 +3867,8 @@ type tunnelDohResult struct {
 // DnsUpgradeSettings.WarmAttemptTimeout) waited on a stalled exit or connection: it is retried
 // at once, and its stalled servers are demoted, so the retry goes through the others. An
 // attempt that failed before any deadline is retried after DnsUpgradeSettings.RetryBackoffs,
-// one retry per entry. An answer only stale is no fresh answer: it is returned when nothing
+// one retry per entry, and asks the servers that have not failed the question first
+// (dohFailedServers). An answer only stale is no fresh answer: it is returned when nothing
 // fresher comes, and the attempts go on to refresh the cache meanwhile.
 //
 // An attempt that went to the resolver is health evidence as soon as it ends
@@ -3889,12 +3890,13 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 	retryCount := 0
 	var result tunnelDohResult
 	var staleResult tunnelDohResult
+	attemptCtx := withDohFailedServers(ctx)
 	for {
 		// paces the capped retries: an attempt shorter than this cannot spin
 		reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
 		doh, primary := self.activeTunnelDohCache()
 		result = tunnelDohResult{
-			dohLookupResult: doh.lookup(ctx, recordType, domain),
+			dohLookupResult: doh.lookup(attemptCtx, recordType, domain),
 			primary:         primary,
 		}
 		if result.primary {
