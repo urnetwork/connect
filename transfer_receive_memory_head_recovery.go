@@ -418,11 +418,28 @@ func receiveHeadRecoveryPack(pack *protocol.Pack) bool {
 		return false
 	}
 	for _, frame := range pack.Frames {
-		if frame == nil || frame.MessageType != protocol.MessageType_IpIpPacketFromProvider || len(frame.MessageBytes) == 0 {
+		if frame == nil || !receiveConsumerFrame(frame.MessageType, len(frame.MessageBytes)) {
 			return false
 		}
 	}
 	return true
+}
+
+// Whether a Pack with the frame may take the consumer's way past a root cut.
+// The exact next message of a lane pays in full and is delivered as it arrives,
+// so what it carries doesn't matter: refused, it would hold up all that follows.
+// A packet to the provider has its own way, with the bytes its delivery needs,
+// and the encryption's control may choose another session.
+func receiveConsumerFrame(kind protocol.MessageType, messageByteCount int) bool {
+	switch kind {
+	case protocol.MessageType_IpIpPacketToProvider,
+		protocol.MessageType_TransferEncryptedControl:
+		return false
+	case protocol.MessageType_IpIpPacketFromProvider:
+		return 0 < messageByteCount
+	default:
+		return true
+	}
 }
 
 // Secured protocol ordinals already completed delivery in this generation.

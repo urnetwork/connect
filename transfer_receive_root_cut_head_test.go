@@ -59,11 +59,23 @@ func (self *receiveRootCutFixture) send(slot int, count int) *windowRoundFrame {
 	self.t.Helper()
 	frames := make([]*protocol.Frame, count)
 	for index := range frames {
-		packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck,
-			uint32(1000+slot*8+index), bytes.Repeat([]byte{0x58}, 1240))
-		frames[index] = &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider,
-			Raw: true, MessageBytes: MessagePoolCopy(packet)}
+		frames[index] = self.packetFrame(slot*8 + index)
 	}
+	return self.sendFrames(frames...)
+}
+
+// A raw 1280-byte packet to the consumer.
+func (self *receiveRootCutFixture) packetFrame(number int) *protocol.Frame {
+	packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck,
+		uint32(1000+number), bytes.Repeat([]byte{0x58}, 1240))
+	return &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider,
+		Raw: true, MessageBytes: MessagePoolCopy(packet)}
+}
+
+// As send, one Pack of the frames, which it takes.
+func (self *receiveRootCutFixture) sendFrames(frames ...*protocol.Frame) *windowRoundFrame {
+	self.t.Helper()
+	count := len(frames)
 	if !self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 		if err == nil {
 			self.ackedCount++

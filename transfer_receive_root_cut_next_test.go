@@ -1,8 +1,14 @@
 package connect
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
+
+	"github.com/urnetwork/connect/protocol"
+	"google.golang.org/protobuf/proto"
 )
 
 // Fills the root past a cut with bytes that no receive sequence holds, as the
@@ -52,6 +58,211 @@ func TestReceiveRootCutAdmitsNextMessageOfQuietSequence(t *testing.T) {
 				f.deliveredCount, f.ackedCount, f.root.UsedByteCount())
 		}
 	})
+}
+
+// What an exit reports once it has taken a connection's opening packet
+// (publishQueuedOpeningOwned).
+func (self *receiveRootCutFixture) openingOwnedFrame() *protocol.Frame {
+	self.t.Helper()
+	messageBytes, err := ProtoMarshal(&protocol.QueuedOpeningOwned{
+		SequenceId: NewId().Bytes(), OpeningOrdinal: 7, GenerationId: NewId().Bytes()})
+	if err != nil {
+		self.t.Fatal(err)
+	}
+	return &protocol.Frame{MessageType: protocol.MessageType_TransferQueuedOpeningOwned, MessageBytes: messageBytes}
+}
+
+// Counts the messages of a kind that the receiver's application gets.
+func (self *receiveRootCutFixture) countReceived(kind protocol.MessageType) *int {
+	count := new(int)
+	self.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+		for _, frame := range frames {
+			if frame.MessageType == kind {
+				*count += 1
+			}
+		}
+	})
+	return count
+}
+
+// An exit reports that it took a connection's opening packet, and the
+// connection's answer follows on the same lane. While other owners kept a cut
+// root full, the 38-byte report was refused each time it was sent, because its
+// kind was not among those that need no room (protocolOnlyFrame), and
+// the answer waited behind it for as long as the cut lasted.
+func TestReceiveRootCutAdmitsAnOpeningsReport(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newReceiveRootCutFixture(t)
+		reportCount := f.countReceived(protocol.MessageType_TransferQueuedOpeningOwned)
+		held := f.cutBelowForeignOwner()
+
+		report, answer := f.sendFrames(f.openingOwnedFrame()), f.send(2, 1)
+		f.forward(report, f.receiverIn)
+		f.forward(answer, f.receiverIn)
+		f.acknowledge()
+		if f.refusals() != 0 || *reportCount != 1 || f.deliveredCount != 2 || f.ackedCount != 3 || f.root.UsedByteCount() != held {
+			t.Fatalf("a connection's answer waited behind the exit's report: refusals=%d reports=%d delivered=%d acknowledged=%d root=%d of %d",
+				f.refusals(), *reportCount, f.deliveredCount, f.ackedCount, f.root.UsedByteCount(), f.root.TotalByteCount())
+		}
+	})
+}
+
+// The platform tells a client the public addresses it is seen at on the same lane
+// as its other news. While other owners kept a cut root full, that message of a
+// few bytes was refused each time it was sent, because its kind was not among
+// those that need no room, and the peer list, a move and a close behind it
+// waited for as long as the cut lasted.
+func TestReceiveRootCutAdmitsThePublicAddresses(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := &receiveRootCutFixture{root: NewTransferMemoryBudget(receiveRootCutByteCount)}
+		f.windowRoundFixture = newWindowRoundFixtureWithIds(t, ControlId, Id{}, nil, func(receive *ReceiveBufferSettings) {
+			receive.ReceiveQueueBudget = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, f.root)
+			receive.ReceiveHeadRecoveryBudget = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, f.root)
+			receive.ReceiveQueueRetainedByteAccounting = true
+		})
+		networks, _ := newTestProviderLocalNetworks(t, newTestProviderLocalRead(t))
+		f.receiver.settings.providerLocalNetworksForTest = networks
+		kinds := []protocol.MessageType{}
+		f.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+			for _, frame := range frames {
+				kinds = append(kinds, frame.MessageType)
+			}
+		})
+		send := func(message proto.Message) *windowRoundFrame {
+			frame := RequireToFrameWithDefaultProtocolVersion(message)
+			if !f.sender.SendWithTimeout(frame, f.receiver.ClientId(), func(err error) {
+				if err == nil {
+					f.ackedCount++
+				}
+			}, time.Second) {
+				MessagePoolReturn(frame.MessageBytes)
+				t.Fatal("the platform's message was refused")
+			}
+			return f.take(f.senderOut)
+		}
+		peers := &protocol.NetworkPeersUpdate{Peers: []*protocol.NetworkPeer{{ClientId: NewId().Bytes()}}}
+		f.forward(send(peers), f.receiverIn)
+		f.acknowledge()
+		if len(kinds) != 1 || f.ackedCount != 1 || f.root.UsedByteCount() != 0 {
+			t.Fatal("the warm round was not delivered and released")
+		}
+		held := f.cutBelowForeignOwner()
+
+		for _, wire := range []*windowRoundFrame{
+			send(&protocol.ObservedAddresses{Addresses: [][]byte{{192, 0, 2, 1}}}),
+			send(peers),
+			send(&protocol.ResidentMigrate{MoveId: NewId().Bytes()}),
+			send(&protocol.CloseSequences{PeerIds: [][]byte{NewId().Bytes()}}),
+		} {
+			f.forward(wire, f.receiverIn)
+		}
+		f.acknowledge()
+		if f.refusals() != 0 || f.ackedCount != 5 || f.root.UsedByteCount() != held || !slices.Equal(kinds[1:], []protocol.MessageType{
+			protocol.MessageType_TransferObservedAddresses, protocol.MessageType_TransferNetworkPeersUpdate,
+			protocol.MessageType_TransferResidentMigrate, protocol.MessageType_TransferCloseSequences}) {
+			t.Fatalf("the platform's news waited behind the public addresses: refusals=%d received=%v acknowledged=%d root=%d of %d",
+				f.refusals(), kinds[1:], f.ackedCount, f.root.UsedByteCount(), f.root.TotalByteCount())
+		}
+	})
+}
+
+// An exit's sender joins its small messages with packets that are ready at the
+// same time, and tells a client that its network changed. Such a message was
+// refused under a cut although it was the lane's next one: only packets alone
+// passed. It is counted in full, and gives its bytes back at once.
+func TestReceiveRootCutAdmitsAnExitsOtherMessages(t *testing.T) {
+	packet := func(f *receiveRootCutFixture) *protocol.Frame { return f.packetFrame(8) }
+	report := func(f *receiveRootCutFixture) *protocol.Frame { return f.openingOwnedFrame() }
+	hint := func(f *receiveRootCutFixture) *protocol.Frame {
+		messageBytes := encodeNetworkQualityMessage(NewId(), 1)
+		defer MessagePoolReturn(messageBytes)
+		return f.sender.buildSubprotocolFrame(networkQualitySubprotocolId,
+			wrapSubprotocolBytes(networkQualitySubprotocolId, messageBytes))
+	}
+	for _, c := range []struct {
+		name        string
+		newFrames   []func(*receiveRootCutFixture) *protocol.Frame
+		packetCount int
+	}{
+		{"report first", []func(*receiveRootCutFixture) *protocol.Frame{report, packet}, 1},
+		{"packet first", []func(*receiveRootCutFixture) *protocol.Frame{packet, report}, 1},
+		{"network hint", []func(*receiveRootCutFixture) *protocol.Frame{hint}, 0},
+		{"network hint and packet", []func(*receiveRootCutFixture) *protocol.Frame{hint, packet}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			GetMessagePoolAggregateStats()
+			synctest.Test(t, func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				f := newReceiveRootCutFixture(t)
+				held := f.cutBelowForeignOwner()
+
+				frames := []*protocol.Frame{}
+				for _, newFrame := range c.newFrames {
+					frames = append(frames, newFrame(f))
+				}
+				before, _ := f.head.Counts()
+				next, after := f.sendFrames(frames...), f.send(2, 1)
+				cost := f.cost(next)
+				f.forward(next, f.receiverIn)
+				if paid, _ := f.head.Counts(); f.refusals() != 0 || paid-before != cost {
+					t.Fatalf("the exit's message was refused %d times and paid %d bytes, want %d", f.refusals(), paid-before, cost)
+				}
+				f.forward(after, f.receiverIn)
+				f.acknowledge()
+				if f.refusals() != 0 || f.deliveredCount != 2+c.packetCount || f.ackedCount != 3 || f.root.UsedByteCount() != held {
+					t.Fatalf("the lane waited behind the exit's message: refusals=%d delivered=%d of %d acknowledged=%d root=%d of %d",
+						f.refusals(), f.deliveredCount, 2+c.packetCount, f.ackedCount, f.root.UsedByteCount(), f.root.TotalByteCount())
+				}
+			})
+		})
+	}
+}
+
+// No kind of message, also none added later, is refused as a lane's next one
+// while the root is cut, alone or joined with a packet. Two kinds stay outside:
+// a packet to the provider, which has its own way, and the encryption's control
+// joined with data.
+func TestReceiveRootCutAdmitsEveryKindOfNextMessage(t *testing.T) {
+	kinds := map[protocol.MessageType]string{protocol.MessageType(999): "unknown"}
+	for number, name := range protocol.MessageType_name {
+		kinds[protocol.MessageType(number)] = name
+	}
+	for kind, name := range kinds {
+		for _, joined := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s joined=%t", name, joined), func(t *testing.T) {
+				GetMessagePoolAggregateStats()
+				synctest.Test(t, func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					f := newReceiveRootCutFixture(t)
+					held := f.cutBelowForeignOwner()
+					frame := f.packetFrame(8)
+					frame.MessageType = kind
+					if kind != protocol.MessageType_IpIpPacketToProvider && kind != protocol.MessageType_IpIpPacketFromProvider {
+						// no message of any kind, so nothing acts on it
+						MessagePoolReturn(frame.MessageBytes)
+						frame.Raw, frame.MessageBytes = false, MessagePoolCopy([]byte{0xff})
+					}
+					frames := []*protocol.Frame{frame}
+					if joined {
+						frames = append(frames, f.packetFrame(9))
+					}
+					refusalCount := uint64(0)
+					if kind == protocol.MessageType_IpIpPacketToProvider || joined && kind == protocol.MessageType_TransferEncryptedControl {
+						refusalCount = 1
+					}
+					f.forward(f.sendFrames(frames...), f.receiverIn)
+					if f.refusals() != refusalCount || f.root.UsedByteCount() != held {
+						t.Fatalf("the lane's next message was refused %d times, want %d; root=%d of %d",
+							f.refusals(), refusalCount, f.root.UsedByteCount(), f.root.TotalByteCount())
+					}
+				})
+			})
+		}
+	}
 }
 
 // The first message of a new sequence is its next one too: an exit whose first
