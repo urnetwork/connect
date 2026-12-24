@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -450,14 +451,14 @@ func TestIdleLaneKeepsOpenForATunnelPacketBeyondThePlaces(t *testing.T) {
 func TestTunnelPacketBeyondThePlacesHoldsBackTheFastWay(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		written := 0
+		written := atomic.Int32{}
 		released := make(chan struct{})
 		release := sync.OnceFunc(func() { close(released) })
 		defer release()
 		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) {
 			settings.forceContractFailureForTest = func(sendSequenceId) bool {
 				// the question's turn, after the app's two packets
-				if written += 1; written == 3 {
+				if written.Add(1) == 3 {
 					<-released
 				}
 				return false
@@ -493,12 +494,14 @@ func TestLaneThatEndsGivesUpTheTunnelPacketsBesideItsChannel(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		writing, released := make(chan struct{}), make(chan struct{})
+		write := sync.OnceFunc(func() { close(writing) })
 		release := sync.OnceFunc(func() { close(released) })
 		defer release()
 		budget := NewTransferMemoryBudget(mib(4))
 		lane := newTunnelFullLaneWithSettings(t, budget, 0, func(settings *SendBufferSettings) {
 			settings.forceContractFailureForTest = func(sendSequenceId) bool {
-				close(writing)
+				// also the client's own messages as it closes
+				write()
 				<-released
 				return true
 			}
