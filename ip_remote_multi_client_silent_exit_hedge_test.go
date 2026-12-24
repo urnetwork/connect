@@ -386,6 +386,34 @@ func TestSilentExitHedgeEndsItsPassWhenItGivesUp(t *testing.T) {
 	})
 }
 
+// The hedge's time to build counts from its grant, not from each pass: a window
+// that lost its silent exit meanwhile and holds a new one doesn't hedge again.
+func TestSilentExitHedgeStaysGivenUpOnceItsWindowIsReadyAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		settings := DefaultMultiClientSettings()
+		settings.UserTrafficCarried = func() bool { return false }
+		settings.SilentExitHedgeBudget = NewSilentExitHedgeBudgetWithDefaults()
+		coldStart := newDeviceColdStart(settings, false)
+		coldStart.noteSyn()
+		time.Sleep(settings.SilentExitHedgeTimeout)
+		// the client still sends
+		coldStart.noteSyn()
+		if hedge, _ := coldStart.hedge(time.Now(), WindowTypeQuality, true, true); !hedge {
+			t.Fatal("the lead window doesn't hedge its silent exit")
+		}
+		time.Sleep(settings.SilentExitHedgeBuildTimeout)
+		if hedge, _ := coldStart.hedge(time.Now(), WindowTypeQuality, true, false); hedge {
+			t.Fatal("a window without its exit hedges")
+		}
+		for range 2 {
+			if hedge, _ := coldStart.hedge(time.Now(), WindowTypeQuality, true, true); hedge {
+				t.Fatalf("the hedge builds again %v after its grant", time.Since(*coldStart.startTime.Load())-settings.SilentExitHedgeTimeout)
+			}
+			time.Sleep(settings.SilentExitHedgeBuildTimeout)
+		}
+	})
+}
+
 // A slow exit is not a dead one: when the added exit has not answered either,
 // the first exit's late answer has the connection, at its own time, though the
 // SYN went out again since, and the connection stays there.
