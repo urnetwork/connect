@@ -130,6 +130,20 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	return owner
 }
 
+// A copy of a message that was handed on and answered asks for that answer
+// again. A receiver without room for the copy needs none to give it: the newest
+// cumulative answer covers the message. Without it the sender would write the
+// copy until there is room, and hold back what waits for this answer. A message
+// that no answer covers is refused as before. A session that requires encryption
+// takes no plaintext copy, as in takeReceiveHeadRecoveryOwnerInSession.
+func (self *ReceiveSequence) repeatAnswer(scan receiveMemoryPackScan, decrypted bool) bool {
+	if !decrypted && self.session != nil && self.session.RequireEncryption() {
+		return false
+	}
+	return self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
+		compactContractRecoverySupported: true, unwrapped: !decrypted})
+}
+
 // Root admission lock held. Whether byteCount more of the head run fits what
 // this sequence's run may hold past a root cut (ReceiveHeadRunMaxByteCount, at
 // most 4 GiB, so the run's count never overflows).

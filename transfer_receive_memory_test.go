@@ -25,7 +25,8 @@ func receiveMemoryTestState(t *testing.T, capacity ByteCount) (*TransferMemoryBu
 	queue.lifetimeBudget = true
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	sequence := &ReceiveSequence{ctx: ctx, receiveQueue: queue, receiveBufferSettings: settings, nextSequenceNumber: 1}
+	sequence := &ReceiveSequence{ctx: ctx, receiveQueue: queue, receiveBufferSettings: settings, nextSequenceNumber: 1,
+		ackWindow: newSequenceAckWindow()}
 	buffer := &ReceiveBuffer{receiveBufferSettings: settings}
 	t.Cleanup(func() {
 		sequence.releaseHoldPromise()
