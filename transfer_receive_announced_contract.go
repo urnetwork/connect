@@ -43,16 +43,13 @@ func (self *ReceiveSequence) earlyContractWaits() bool {
 // Reports an announced contract at the sequence's exit, and returns whether it
 // did. Its sender may already send on it, and goes on with it in this client's
 // next sequence. So its use is a checkpoint, like the current contract's: a
-// final would end the contract for both. A contract that was read early and has
-// no use has nothing to report, as if it had not been read.
+// final would end the contract for both. For the same reason a contract without
+// use is left to its sender, which can still use it and closes it otherwise.
 func (self *ReceiveSequence) exitAnnouncedContract(contract *sequenceContract) bool {
 	if !contract.announced {
 		return false
 	}
 	if contract.ackedByteCount == 0 && contract.unackedByteCount == 0 {
-		if !self.earlyContractWaits() || self.earlyContractId != contract.contractId {
-			return false
-		}
 		self.client.ContractManager().closeContractStats(contract.contractId)
 		return true
 	}

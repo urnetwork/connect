@@ -3,7 +3,9 @@
 package connect
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -524,6 +526,66 @@ func TestAnnouncedContractFinishedAtTheExitGetsAFinal(t *testing.T) {
 		self.stop()
 		if got, want := self.post(next), (receiveContractBoundClose{count: 1, acked: announcedContractPackByteCount}); got != want {
 			t.Errorf("the finished contract was reported as %+v, want %+v", got, want)
+		}
+	})
+}
+
+// The sender announces a contract, and the connection pauses before its first
+// use. The receiver's sequence ends in the pause and the sender's does not, so
+// the sender goes on with the contract. Its use is all that is reported of it.
+func TestAnnouncedContractLeftUnusedThroughAPauseIsNotClosed(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newExpirationLifecycleFixture(t, true)
+		defer f.close()
+		f.authority.initialDeadline = time.Now().Add(time.Hour)
+		send := func(count int, until func() bool) {
+			for index := 0; index < count && !until(); index++ {
+				f.finishSend(f.startSend(strings.Repeat("x", 4096)))
+			}
+			if !until() {
+				t.Fatalf("not reached after %d messages", count)
+			}
+		}
+		var sender *SendSequence
+		var receiver *ReceiveSequence
+		send(16, func() bool {
+			if f.sender.sendBuffer.lookupSendSequence(sendSequenceId{Destination: f.receiver.ClientId()}, nil) == nil {
+				return false
+			}
+			sender, receiver = f.sequences()
+			return sender.aheadSendContract != nil && sender.aheadSendContract.acknowledgedAhead
+		})
+		ahead := sender.aheadSendContract
+
+		receiveIdle, sendIdle := receiver.receiveBufferSettings.IdleTimeout, sender.sendBufferSettings.IdleTimeout
+		if sendIdle <= receiveIdle {
+			t.Fatalf("the sender's sequence ends after %s, want later than the receiver's after %s", sendIdle, receiveIdle)
+		}
+		time.Sleep((receiveIdle + sendIdle) / 2)
+		synctest.Wait()
+		select {
+		case <-receiver.exit:
+		default:
+			t.Fatal("the receiver's sequence goes on through the pause")
+		}
+		send(32, func() bool { return sender.sendContract == ahead && 0 < ahead.ackedByteCount })
+		if current, _ := f.sequences(); current != sender {
+			t.Fatal("the sender's sequence ended in the pause")
+		}
+		used := uint64(ahead.ackedByteCount)
+		f.close()
+
+		f.reverseAuthority.stateLock.Lock()
+		defer f.reverseAuthority.stateLock.Unlock()
+		reports := []string{}
+		for _, report := range f.reverseAuthority.reports {
+			if RequireIdFromBytes(report.ContractId) == ahead.contractId {
+				reports = append(reports, fmt.Sprintf("%d bytes, checkpoint %t", report.AckedByteCount, report.Checkpoint))
+			}
+		}
+		if want := []string{fmt.Sprintf("%d bytes, checkpoint true", used)}; !slices.Equal(reports, want) {
+			t.Errorf("the contract the sender went on with was reported as %q, want %q", reports, want)
 		}
 	})
 }
