@@ -485,6 +485,43 @@ func TestAnnouncedContractOfAPeerRemovedAtTheExitGetsAFinal(t *testing.T) {
 	})
 }
 
+// The peer is removed while the sequence reports its contracts: the exit has
+// taken the close requests and has not finished its reports. Each contract it
+// reports as unfinished still gets a final, after its count.
+func TestAnnouncedContractOfAPeerRemovedDuringTheReportsGetsAFinal(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		self := newAnnouncedContractFixture(t)
+		current, next := self.ids[0], self.keep(self.newFrame())
+		self.run()
+		self.admit(self.announcement(1, next), self.pack(3, next, true, false))
+		reports := 0
+		self.client.ContractManager().beforeOriginalCloseFrameForTest = func(*protocol.CloseContract) {
+			reports++
+			if reports != 1 {
+				return
+			}
+			taken := func() bool {
+				self.sequence.closeStateLock.Lock()
+				defer self.sequence.closeStateLock.Unlock()
+				return self.sequence.closeRequestsTaken
+			}()
+			if taken {
+				t.Error("the exit has already finished its reports")
+			}
+			self.sequence.closeContractsAndCancel()
+		}
+		self.stop()
+		want := receiveContractBoundClose{count: 2}
+		if got := self.post(next); got != want {
+			t.Errorf("after its count the announced contract was reported as %+v, want an empty final %+v", got, want)
+		}
+		if got := self.post(current); got != want {
+			t.Errorf("after its count the current contract was reported as %+v, want an empty final %+v", got, want)
+		}
+	})
+}
+
 // The sender has finished with the last contract and goes on with the announced
 // one. The sequence ends with a final for the last contract alone.
 func TestAnnouncedContractStaysOpenWhenTheLastOneIsFinished(t *testing.T) {
