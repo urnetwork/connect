@@ -612,7 +612,7 @@ func (self *ExtenderDirectory) ForgetGatedRecords() int {
 		} else {
 			self.countKeyRecordWithLock(keyRecord)
 		}
-		for ip, address := range self.ipAddresses {
+		for _, address := range self.ipAddresses {
 			if address.publicKeyHex != keyHex {
 				continue
 			}
@@ -620,7 +620,7 @@ func (self *ExtenderDirectory) ForgetGatedRecords() int {
 				address.publicKeyHex = ""
 				continue
 			}
-			delete(self.ipAddresses, ip)
+			self.deleteAddressWithLock(address)
 		}
 		count += 1
 	}

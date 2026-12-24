@@ -345,7 +345,7 @@ func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (ch
 		for _, ip := range keyRecord.ips {
 			if address := self.ipAddresses[ip]; address != nil && address.publicKeyHex == keyHex {
 				// never a manual address: a record with one is kept
-				delete(self.ipAddresses, ip)
+				self.deleteAddressWithLock(address)
 			}
 		}
 		if self.log.V(2).Enabled() {
