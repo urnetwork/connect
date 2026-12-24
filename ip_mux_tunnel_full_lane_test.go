@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -39,11 +40,20 @@ func newTunnelFullLane(t *testing.T, budget *TransferMemoryBudget) *tunnelFullLa
 // tunnel's.
 func newTunnelFullLaneWithCount(t *testing.T, budget *TransferMemoryBudget, laneCount int) *tunnelFullLane {
 	t.Helper()
+	return newTunnelFullLaneWithSettings(t, budget, laneCount, nil)
+}
+
+// configure changes what the test forces in the lane.
+func newTunnelFullLaneWithSettings(t *testing.T, budget *TransferMemoryBudget, laneCount int, configure func(*SendBufferSettings)) *tunnelFullLane {
+	t.Helper()
 	lane := &tunnelFullLane{tunnelPort: 47100}
 	released := make(chan struct{})
 	lane.groupDispositionQueueFixture = newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {
 		sendSettings := settings.SendBufferSettings
 		sendSettings.SequenceBufferSize = 2
+		if configure != nil {
+			configure(sendSettings)
+		}
 		if laneCount == 0 {
 			return
 		}
@@ -184,6 +194,20 @@ func (self *tunnelFullLane) resendIndexByteCount() ByteCount {
 		byteCount += sequence.resendQueue.indexByteCount
 	}
 	return byteCount
+}
+
+// The one queue that all flows share.
+func (self *tunnelFullLane) sequence() *SendSequence {
+	self.t.Helper()
+	self.client.sendBuffer.mutex.Lock()
+	defer self.client.sendBuffer.mutex.Unlock()
+	for id, sequence := range self.client.sendBuffer.sendSequences {
+		if id.Destination == self.peer {
+			return sequence
+		}
+	}
+	self.t.Fatal("premise: no sequence to the peer")
+	return nil
 }
 
 // DNS questions of the tunnel at a full lane, one in a packet or ten, leave with
@@ -335,6 +359,170 @@ func TestTunnelPacketsAtAFullLaneEndWithTheLane(t *testing.T) {
 		}
 		if used := budget.UsedByteCount() + budget.CountedByteCount(); used != 0 {
 			t.Errorf("the closed lane's ledger still counts %d bytes", used)
+		}
+		if started, ended := lane.started.Load(), lane.terminal.Load(); started == 0 || started != ended {
+			t.Errorf("%d of %d packets had their end reported", ended, started)
+		}
+	})
+}
+
+// A lane sleeps while it may send nothing of what holds its places: here an app's
+// acknowledgement waits until earlier ones are confirmed, the end of its upload
+// waits behind that, and its last data, sent again, behind the end. A question
+// that comes meanwhile wakes the lane and leaves at once.
+func TestTunnelPacketWakesTheLaneItEntersBeyondThePlaces(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLane(t, nil)
+		payload := bytes.Repeat([]byte{0x5a}, 1000)
+		apps := [][]byte{
+			groupRecoveryPacket(3000, 500, 64, tcpFlagAck, nil),
+			groupRecoveryPacket(3000, 501, 64, tcpFlagAck, nil),
+			groupRecoveryPacket(3000, 502, 64, tcpFlagAck, nil),
+			groupRecoveryPacket(3000, 502, 64, tcpFlagAck|tcpFlagFin, nil),
+			groupRecoveryPacket(1000, 502, 64, tcpFlagAck, payload),
+			groupRecoveryPacket(2000, 502, 64, tcpFlagAck, payload),
+		}
+		lane.unpark()
+		for index, packet := range apps {
+			if lane.offer(packet) != 1 {
+				t.Fatalf("premise: the app's packet %d found no place", index)
+			}
+			synctest.Wait()
+		}
+		sequence := lane.sequence()
+		if count := sequence.packAdmission.count; len(lane.route) != 2 || count != 2 || len(sequence.packs) != 0 {
+			t.Fatalf("premise: %d packets left, %d with data hold a place, %d of them not taken yet",
+				len(lane.route), count, len(sequence.packs))
+		}
+		slept := time.Now()
+		question := lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))
+		if !lane.pump(question) {
+			t.Fatal("the full lane refused the tunnel's question")
+		}
+		synctest.Wait()
+		if len(lane.route) != 3 || !time.Now().Equal(slept) {
+			t.Fatal("the sleeping lane left the tunnel's question waiting")
+		}
+		for index, want := range [][]byte{apps[0], apps[1], question} {
+			wire := <-lane.route
+			pack := decodeSendPackLifecycleWirePack(t, wire)
+			if len(pack.Frames) != 1 || !bytes.Equal(pack.Frames[0].MessageBytes, want) {
+				t.Errorf("packet %d on the wire is another one", index)
+			}
+			MessagePoolReturn(wire)
+		}
+	})
+}
+
+// A lane that is asked to close for a waiting sender stays open for a question
+// that came after its last look at the queue. The question is put back once the
+// lane sleeps, which leaves what such a late arrival leaves.
+func TestIdleLaneKeepsOpenForATunnelPacketBeyondThePlaces(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) {
+			settings.MaxSequenceCount = 2
+		})
+		apps := lane.fill()
+		question := lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))
+		if !lane.pump(question) {
+			t.Fatal("the full lane refused the tunnel's question")
+		}
+		sequence := lane.sequence()
+		late := sequence.tunnelPacks.take()
+		if len(late) != 1 {
+			t.Fatalf("premise: %d packets wait beside the channel", len(late))
+		}
+		lane.unpark()
+		lane.acknowledgeAll(apps...)
+		if sequence.reclaimableSince() == 0 {
+			t.Fatal("premise: the lane is not idle")
+		}
+		sequence.tunnelPacks.push(late[0])
+		sequence.idleReclaim <- struct{}{}
+		lane.acknowledgeAll(question)
+	})
+}
+
+// The fast way writes ahead of the queue, so it is closed while a question waits
+// beyond the places, also once the places are free, and opens when it has left.
+func TestTunnelPacketBeyondThePlacesHoldsBackTheFastWay(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		written := 0
+		released := make(chan struct{})
+		release := sync.OnceFunc(func() { close(released) })
+		defer release()
+		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) {
+			settings.forceContractFailureForTest = func(sendSequenceId) bool {
+				// the question's turn, after the app's two packets
+				if written += 1; written == 3 {
+					<-released
+				}
+				return false
+			}
+		})
+		apps := lane.fill()
+		question := lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))
+		if !lane.pump(question) {
+			t.Fatal("the full lane refused the tunnel's question")
+		}
+		lane.unpark()
+		synctest.Wait()
+		admission := lane.sequence().packAdmission
+		if len(lane.route) != 2 || admission.count != 0 {
+			t.Fatalf("premise: %d packets left and %d hold a place", len(lane.route), admission.count)
+		}
+		passed := admission.tryAcquireEmpty(sendSchedulingKey{})
+		release()
+		if passed {
+			t.Fatal("the fast way was open while the tunnel's question waited")
+		}
+		lane.acknowledgeAll(apps[0], apps[1], question)
+		if !admission.tryAcquireEmpty(sendSchedulingKey{}) {
+			t.Fatal("the fast way stays closed after the tunnel's question has left")
+		}
+		admission.release(sendSchedulingKey{})
+	})
+}
+
+// A lane that ends in the middle of a write gives up the questions that came
+// during it: their places in the bound, their bytes and their packets.
+func TestLaneThatEndsGivesUpTheTunnelPacketsBesideItsChannel(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		writing, released := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(released) })
+		defer release()
+		budget := NewTransferMemoryBudget(mib(4))
+		lane := newTunnelFullLaneWithSettings(t, budget, 0, func(settings *SendBufferSettings) {
+			settings.forceContractFailureForTest = func(sendSequenceId) bool {
+				close(writing)
+				<-released
+				return true
+			}
+		})
+		lane.fill()
+		lane.unpark()
+		<-writing
+		sequence := lane.sequence()
+		for index := range 3 {
+			if !lane.pump(lane.packet(uint32(7000+108*index), tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))) {
+				t.Fatalf("the full lane refused the tunnel's question %d", index+1)
+			}
+		}
+		if waiting := sequence.tunnelPacks.Len(); waiting != 3 {
+			t.Fatalf("premise: %d questions wait beside the channel", waiting)
+		}
+		release()
+		<-sequence.done
+		synctest.Wait()
+		if waiting := lane.parent.tunnelPackBound.count.Load(); waiting != 0 {
+			t.Errorf("%d of the tunnel's packets still count as waiting", waiting)
+		}
+		if used := budget.UsedByteCount() + budget.CountedByteCount(); used != 0 {
+			t.Errorf("the ended lane's ledger still counts %d bytes", used)
 		}
 		if started, ended := lane.started.Load(), lane.terminal.Load(); started == 0 || started != ended {
 			t.Errorf("%d of %d packets had their end reported", ended, started)
