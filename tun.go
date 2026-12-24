@@ -1575,7 +1575,8 @@ func raceTunDialContext(
 			case results <- tunDialResult{conn: conn, err: err}:
 			case <-raceCtx.Done():
 				if conn != nil {
-					conn.Close()
+					// connected after the race was over: no byte went out on it
+					closeConnWithReset(conn)
 				}
 			}
 		})
@@ -1769,6 +1770,31 @@ func (self *TunTcpConn) TcpInfo() (tcpip.TCPInfoOption, error) {
 		return tcpip.TCPInfoOption{}, fmt.Errorf("Could not read tcp info err=%s", tcpipErr)
 	}
 	return info, nil
+}
+
+// CloseWithReset closes the connection with a reset in place of a FIN: the
+// stack lets go of the socket, and of what it has not delivered, now. After a
+// Close it keeps the socket until the other side acknowledges the FIN, or
+// until its retries run out (TunSettings.TcpMaxRto) while the tunnel carries
+// nothing. For a connection whose last bytes no one needs. Safe to call more
+// than once, and beside Close.
+func (self *TunTcpConn) CloseWithReset() error {
+	self.endpoint.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true})
+	return self.TCPConn.Close()
+}
+
+// A connection that can end with a reset (TunTcpConn).
+type connWithReset interface {
+	CloseWithReset() error
+}
+
+// Closes conn with a reset where it can, else as usual. The host's own
+// sockets close as usual: the kernel keeps those, not this process.
+func closeConnWithReset(conn net.Conn) error {
+	if resetConn, ok := conn.(connWithReset); ok {
+		return resetConn.CloseWithReset()
+	}
+	return conn.Close()
 }
 
 // creates a tcp endpoint and connects it. This mirrors

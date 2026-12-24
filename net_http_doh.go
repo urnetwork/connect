@@ -701,7 +701,15 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts, keyExchangeHold *dohKeyExchangeHold) *http.Client {
 	tr := &http.Transport{
 		// plain http urls only: every https dial is DialTLSContext's, below
-		DialContext: dialContext,
+		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+			conn, err := dialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			// no handshake to wait for
+			dohConnOpened(conn)
+			return conn, nil
+		},
 		// Request cancellation releases httpSem, but net/http may keep its
 		// reusable dial alive. Bound dialing, handshaking and pooled sockets
 		// per resolver origin in this transport, including those detached dials.
@@ -793,9 +801,15 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			watch := &dohServerHelloWatch{Conn: conn}
 			tlsConn := tls.Client(watch, config)
 			if err := tlsConn.HandshakeContext(attemptCtx); err != nil {
+				if attemptCtx.Err() == nil && watch.serverHello() {
+					// the server is there, and one side refused the other: it
+					// reads the alert before the close, as before
+					dohConnOpened(conn)
+				}
 				conn.Close()
 				return nil, watch.serverHello(), err
 			}
+			dohConnOpened(conn)
 			// the server answered, so a refusal here is never retried without
 			// a name
 			if err := keyExchangeHold.check(log, host, tlsConn.ConnectionState()); err != nil {
@@ -1181,6 +1195,7 @@ func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) 
 			return true
 		}()
 		if !tracked {
+			// nothing went out on it yet: it is reset (dohPathConn.opened)
 			pathConn.Close()
 			if cause := context.Cause(linkedCtx); cause != nil {
 				return nil, cause
@@ -1220,7 +1235,7 @@ func (self *dohCacheLifecycle) networkChanged(cause error) {
 	// connection under the wrapper calls no code that takes this lock.
 	for pathConn := range self.pathConns {
 		pathConn.withdrawn.Store(true)
-		pathConn.Conn.Close()
+		pathConn.closeConn()
 	}
 	self.pathConns = map[*dohPathConn]bool{}
 }
@@ -1338,6 +1353,16 @@ type dohPathConn struct {
 	lifecycle *dohCacheLifecycle
 	// a network change closed the connection (networkChanged)
 	withdrawn atomic.Bool
+	// The connection's tls handshake is over, or it has none (plain http): a
+	// request can go out on it. Until then nothing was asked on it, and its
+	// close gives up a dial. That close is a reset where the dialer's
+	// connection has one (connWithReset). While the tunnel carries nothing no
+	// one acknowledges a FIN, so the tun's stack would keep the socket with
+	// the handshake's bytes and send them again until its retries run out,
+	// and the flow would stay in the multi client's table with it: a page of
+	// many names gives up several dials a second then, and the app's memory
+	// grew by all of them. Once opened, it closes as any connection does.
+	opened atomic.Bool
 	// closed when the owner closed the connection
 	ownerClosed    chan struct{}
 	ownerCloseOnce sync.Once
@@ -1361,7 +1386,23 @@ func (self *dohPathConn) Close() error {
 		close(self.ownerClosed)
 		self.lifecycle.memoryTarget.Release(dohConnReserveByteCount)
 	})
+	return self.closeConn()
+}
+
+// Closes the dialed connection: by a reset until it is opened.
+func (self *dohPathConn) closeConn() error {
+	if !self.opened.Load() {
+		return closeConnWithReset(self.Conn)
+	}
 	return self.Conn.Close()
+}
+
+// Marks the connection of a cache's http client under conn opened
+// (dohPathConn.opened).
+func dohConnOpened(conn net.Conn) {
+	if pathConn := dohPathConnOf(conn); pathConn != nil {
+		pathConn.opened.Store(true)
+	}
 }
 
 // The connection of a cache's http client under conn, the connection an
