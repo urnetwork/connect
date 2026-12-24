@@ -22,6 +22,10 @@ type receiveRootCutFixture struct {
 	root, rx, head, pack *TransferMemoryBudget
 	// the highest sequence number the sender has written
 	written uint64
+	// Set, send keeps the sender's announcement of its next contract here
+	// instead of forwarding it.
+	keepAnnouncement bool
+	announcement     *windowRoundFrame
 }
 
 // The warm round delivers one Pack and returns every claim before the test.
@@ -101,6 +105,10 @@ func (self *receiveRootCutFixture) sendFrames(frames ...*protocol.Frame) *window
 		}
 		// the sequence's signed opening is ordinary protocol traffic
 		if len(wire.pack.Frames) == 0 {
+			if self.keepAnnouncement && self.announcement == nil && wire.pack.GetContractAhead() {
+				self.announcement = wire
+				continue
+			}
 			self.forward(wire, self.receiverIn)
 			self.acknowledge()
 			continue

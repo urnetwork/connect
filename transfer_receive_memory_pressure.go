@@ -244,6 +244,9 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 	}
 	for index := len(self.heldScratch) - 1; !fits() && index >= 0; index-- {
 		item := self.heldScratch[index]
+		if item.staysUnderDataPressure() && request.sequenceNumber < item.sequenceNumber {
+			continue
+		}
 		if item.sequenceNumber <= request.sequenceNumber || item.committed || !item.ack ||
 			item.memoryBudget != budget || item.decodedOwner == nil ||
 			!item.decodedOwner.receivePack.receiveMemoryOwned {
@@ -287,6 +290,9 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 	root.admissionLock.Unlock()
 	for index := len(self.heldScratch) - 1; removeCount > 0; index-- {
 		item := self.heldScratch[index]
+		if item.staysUnderDataPressure() {
+			continue
+		}
 		self.receiveQueue.RemoveByMessageId(item.messageId)
 		self.client.receiveQueueTentativeEvictionCount.Add(1)
 		self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
