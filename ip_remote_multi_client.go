@@ -4028,10 +4028,10 @@ func NewRemoteUserNatMultiClient(
 	// the lead's (ip_remote_multi_client_cold_hold.go)
 	if settings.UserTrafficCarried != nil {
 		coldHoldHooks := &windowColdHoldHooks{
-			exitHeld:            multiClient.coldHoldExitHeld,
-			coldStart:           multiClient.coldStart,
-			offerAddedExit:      multiClient.offerAddedExit,
-			siblingDestinations: multiClient.siblingDestinations,
+			exitHeld:         multiClient.coldHoldExitHeld,
+			coldStart:        multiClient.coldStart,
+			offerAddedExit:   multiClient.offerAddedExit,
+			heldDestinations: multiClient.heldDestinations,
 		}
 		for _, window := range multiClient.windows {
 			window.coldHoldHooks.Store(coldHoldHooks)
@@ -16080,7 +16080,7 @@ func (self *multiClientWindow) removeLateClientArgs(clientArgs *MultiClientGener
 
 // The exclusions of one discovery round: the destinations of the exits the
 // window holds that take new flows or are reserved for a service refresh, those
-// a silent exit hedge must not repeat (hedgeSiblingDestinations), the
+// a silent exit hedge must not repeat (hedgeHeldDestinations), the
 // service refresh's refusals, and the providers cooling off unless the
 // starvation escape skips them (ip_remote_multi_client_cooloff.go). For the
 // escape the window holds a provider while one of its exits does
@@ -16101,7 +16101,7 @@ func (self *multiClientWindow) discoveryRoundExclusions(probeOnly bool, demandRe
 		}
 	}
 	self.stateLock.Unlock()
-	for _, destination := range self.hedgeSiblingDestinations() {
+	for _, destination := range self.hedgeHeldDestinations() {
 		windowDestinations[destination] = true
 	}
 	self.addServiceRefreshExclusions(windowDestinations)
@@ -17568,6 +17568,10 @@ func (self *multiClientWindow) resize() {
 					)
 				},
 			}
+			if 0 < coldHold.added {
+				// the hedge gives up then
+				expandPass.requestEndTime = coldHold.hedgeTime
+			}
 			windowClientStats.addExpandPass(self.windowType, expandPass.state)
 			neededCount := min(targetWindowSize-len(clients), strictCapacity)
 			plannedAdmitCount, _ := multiClientExpandPlan(
@@ -17760,6 +17764,9 @@ type windowExpandPassPlan struct {
 	// its search added no exit (ip_remote_multi_client_search.go). Nil in bare
 	// fixtures.
 	publish func()
+	// When the pass stops asking for candidates, if before WindowExpandTimeout
+	// is over: the end of a silent exit hedge. Zero for none.
+	requestEndTime time.Time
 }
 
 // multiClientExpandStepMax bounds every object-producing expansion pass, not
@@ -18414,9 +18421,13 @@ func (self *multiClientWindow) expand(
 		}
 	}()
 
+	requestTimeout := self.settings.WindowExpandTimeout
+	if !pass.requestEndTime.IsZero() {
+		requestTimeout = min(requestTimeout, time.Until(pass.requestEndTime))
+	}
 	requestEndTime, passEndTime := multiClientExpandDeadlines(
 		time.Now(),
-		self.settings.WindowExpandTimeout,
+		requestTimeout,
 		self.settings.clientSetupTimeout(),
 		self.settings.PingTimeout,
 	)

@@ -109,8 +109,8 @@ func compareMultiHopIds(a MultiHopId, b MultiHopId) int {
 // and in id order, then the same way those of the candidates it is evaluating
 // that it does not hold (windowCandidateName). The platform counts at most the
 // first 64 (server PayoutGroupWindowMaxCount), so the held exits come first.
-// While the window builds the exit of a silent exit hedge, its siblings' exits
-// follow (hedgeSiblingDestinations). Must be called with no lock held.
+// While the window builds the exit of a silent exit hedge, the device's other
+// exits follow (hedgeHeldDestinations). Must be called with no lock held.
 func (self *multiClientWindow) windowListDestinations() []MultiHopId {
 	var held []MultiHopId
 	var candidates []MultiHopId
@@ -134,7 +134,7 @@ func (self *multiClientWindow) windowListDestinations() []MultiHopId {
 	})
 	slices.SortFunc(candidates, compareMultiHopIds)
 	destinations := append(held, candidates...)
-	for _, destination := range self.hedgeSiblingDestinations() {
+	for _, destination := range self.hedgeHeldDestinations() {
 		if !slices.Contains(destinations, destination) {
 			destinations = append(destinations, destination)
 		}

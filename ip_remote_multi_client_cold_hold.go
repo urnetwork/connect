@@ -54,8 +54,8 @@ type windowColdHoldHooks struct {
 	coldStart *deviceColdStart
 	// offers an exit the hedge added to the connections that wait
 	offerAddedExit func(client *multiClientChannel)
-	// the destinations of the exits every window but the given one holds
-	siblingDestinations func(window *multiClientWindow) []MultiHopId
+	// the destinations of the exits the device's normal windows hold
+	heldDestinations func() []MultiHopId
 }
 
 // One resize pass's cold hold.
@@ -96,6 +96,7 @@ func (self *multiClientWindow) coldHoldEnabled(fixedDestination bool) bool {
 // wakes the window's resize pass. Must be called with no lock held: the hedge
 // reads the sibling windows' exits.
 func (self *multiClientWindow) coldHoldPlan(now time.Time, fixedDestination bool, inactive bool, lead bool) windowColdHold {
+	self.coldStart().beginPass(self.windowType)
 	coldHold := self.coldHoldPlanAt(now, fixedDestination, inactive, lead)
 	if coldHold.held {
 		self.coldHoldTarget.Store(int32(coldHold.target+coldHold.added) + 1)

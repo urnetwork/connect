@@ -177,10 +177,10 @@ func TestColdDeviceConnectsPastTwoSilentExits(t *testing.T) {
 	})
 }
 
-// The second window's hedge asks for an exit that is none of the first window's
-// and of none of their parties; at any other time a window's requests name its
-// own exits alone.
-func TestSilentExitHedgeNamesTheFirstWindowsExits(t *testing.T) {
+// A hedge asks for an exit that is none of the device's and of none of their
+// parties, in either window, though the first exit is warned by then; at any
+// other time a window's requests name its own exits alone.
+func TestSilentExitHedgeNamesTheExitsTheDeviceHolds(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		providers := newSilentExitTestProviders()
@@ -188,20 +188,24 @@ func TestSilentExitHedgeNamesTheFirstWindowsExits(t *testing.T) {
 		first := silenceFirstExit(h, providers)
 		h.syn(reraceFlow(4, 0, 42115))
 
+		first.setWarning(true, warnUnhealthy)
 		coldStart, speed := h.multiClient.coldStart, h.multiClient.windows[WindowTypeSpeed]
 		if named := speed.windowListDestinations(); len(named) != 0 {
 			t.Fatalf("a window that builds nothing names %d exits", len(named))
 		}
 		hedgeTime := time.Now().Add(DefaultMultiClientSettings().SilentExitSecondHedgeTimeout)
 		coldStart.synTime.Store(&hedgeTime)
-		if hedge, _ := coldStart.hedge(hedgeTime, WindowTypeSpeed, false, true); !hedge {
-			t.Fatal("the second window does not hedge")
-		}
-		if named := speed.windowListDestinations(); len(named) != 1 || named[0] != first.Destination() {
-			t.Errorf("the hedge's request names %v, want the first exit", named)
-		}
-		if excluded, _, _ := speed.discoveryRoundExclusions(false, nil); !excluded[first.Destination()] {
-			t.Error("the hedge's request does not exclude the first exit")
+		for _, windowType := range []WindowType{WindowTypeQuality, WindowTypeSpeed} {
+			window := h.multiClient.windows[windowType]
+			if hedge, _ := coldStart.hedge(hedgeTime, windowType, windowType == WindowTypeQuality, true); !hedge {
+				t.Fatalf("the %v window does not hedge", windowType)
+			}
+			if named := window.windowListDestinations(); len(named) != 1 || named[0] != first.Destination() {
+				t.Errorf("the %v window's request names %v, want the first exit", windowType, named)
+			}
+			if excluded, _, _ := window.discoveryRoundExclusions(false, nil); !excluded[first.Destination()] {
+				t.Errorf("the %v window's request does not exclude the first exit", windowType)
+			}
 		}
 	})
 }
@@ -317,10 +321,15 @@ func TestSilentExitHedgeGivesUpWithoutAnotherProvider(t *testing.T) {
 				}
 			}
 			h, _ := newSilentExitTestHarness(t, providers, host, budget, stats)
-			first := silentExitTestProvider(h, silenceFirstExit(h, providers))
-			for _, exit := range h.generator.exitList() {
-				if exit != first {
-					exit.failNextEvaluations(1 << 20)
+			if host == nil {
+				h.sleep(5 * time.Second)
+				providers.silent[providers.specs[0].name].Store(true)
+			} else {
+				first := silentExitTestProvider(h, silenceFirstExit(h, providers))
+				for _, exit := range h.generator.exitList() {
+					if exit != first {
+						exit.failNextEvaluations(1 << 20)
+					}
 				}
 			}
 			h.synsThrough(reraceFlow(4, 0, 42113), 15*time.Second)
@@ -340,10 +349,41 @@ func TestSilentExitHedgeGivesUpWithoutAnotherProvider(t *testing.T) {
 		fullCandidates, fullLate := candidateCounts(nil, nil, failing)
 		t.Logf("candidates in the first 20 s and the next 31 s: held %d and %d, hedged %d and %d, in full %d and %d",
 			heldCandidates, heldLate, candidates, late, fullCandidates, fullLate)
-		if heldCandidates+8 < candidates || heldLate < late {
+		if heldCandidates+heldLate+8 < candidates+late {
 			t.Errorf("without another provider the hedges tried %d candidates and then %d, against %d and %d without them", candidates, late, heldCandidates, heldLate)
 		}
 	}
+}
+
+// The pass of a hedge that finds no exit ends with the hedge, and not after
+// WindowExpandTimeout.
+func TestSilentExitHedgeEndsItsPassWhenItGivesUp(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		providers, settings := newSilentExitTestProviders(), DefaultMultiClientSettings()
+		providers.specs = providers.specs[:1]
+		h, _ := newSilentExitTestHarness(t, providers, &coldHoldTestHost{}, NewSilentExitHedgeBudgetWithDefaults(), nil)
+		silenceFirstExit(h, providers)
+		start := time.Now()
+		h.synsThrough(reraceFlow(4, 0, 42116), 7*time.Second)
+		for _, c := range []struct {
+			windowType   WindowType
+			hedgeTimeout time.Duration
+		}{
+			{WindowTypeQuality, settings.SilentExitHedgeTimeout},
+			{WindowTypeSpeed, settings.SilentExitSecondHedgeTimeout},
+		} {
+			endTime := start.Add(c.hedgeTimeout + settings.SilentExitHedgeBuildTimeout)
+			h.sleep(time.Until(endTime) - 500*time.Millisecond)
+			if !h.multiClient.coldStart.buildingExit(c.windowType) {
+				t.Errorf("the %v window builds no exit before its hedge gives up", c.windowType)
+			}
+			h.sleep(time.Second)
+			if h.multiClient.coldStart.buildingExit(c.windowType) {
+				t.Errorf("the %v window still asks for an exit once its hedge gave up", c.windowType)
+			}
+		}
+	})
 }
 
 // A slow exit is not a dead one: when the added exit has not answered either,

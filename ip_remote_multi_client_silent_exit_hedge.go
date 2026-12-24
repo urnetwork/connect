@@ -14,8 +14,10 @@
 //     exit.
 //   - SilentExitSecondHedgeTimeout after it the other normal window builds
 //     one too.
-//   - The second window's exit is none of the first one's exits, nor of their
-//     parties (hedgeSiblingDestinations).
+//   - The added exit is none of the exits the device holds, nor of their
+//     parties, in either window (hedgeHeldDestinations): a window's own
+//     requests may name an exit again once it is warned, as a silent one soon
+//     is.
 //   - A connection that waits is offered to the added exit at once, with a copy
 //     of its SYN, and not only at its client's next repeat, which may be
 //     seconds away (offerAddedExit).
@@ -25,7 +27,7 @@
 //     device adds two at most, and never more than its windows hold anyway once
 //     it carries traffic. The window's own size still bounds the target.
 //   - A window that finds no exit to add within SilentExitHedgeBuildTimeout
-//     gives up for good.
+//     asks for no other and gives up for good.
 //   - A device that sent no SYN for SilentExitHedgeTimeout has no client that
 //     waits, and adds nothing until its next one.
 //   - The first answer to any flow, a reset included, ends the hedge. The hold
@@ -238,7 +240,6 @@ func (self *deviceColdStart) hedge(now time.Time, windowType WindowType, lead bo
 		windowHedge = &windowSilentExitHedge{}
 		self.windowHedges[windowType] = windowHedge
 	}
-	windowHedge.building = false
 	if windowHedge.ended {
 		return false, time.Time{}
 	}
@@ -324,6 +325,19 @@ func (self *multiClientWindow) silentExitHedgePlan(now time.Time, coldHold windo
 	return coldHold
 }
 
+// A pass of the window begins to plan: it builds no exit for the hedge until
+// hedge says so. Nil-safe.
+func (self *deviceColdStart) beginPass(windowType WindowType) {
+	if self == nil || self.budget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if windowHedge := self.windowHedges[windowType]; windowHedge != nil {
+		windowHedge.building = false
+	}
+}
+
 // Whether the window's last pass builds the exit of its hedge. Nil-safe.
 func (self *deviceColdStart) buildingExit(windowType WindowType) bool {
 	if self == nil {
@@ -336,30 +350,30 @@ func (self *deviceColdStart) buildingExit(windowType WindowType) bool {
 }
 
 // While the window builds the exit of its hedge, the destinations of the exits
-// its sibling windows hold: those are what the device has no answer from, so
-// the window's requests exclude them and name them as its own
+// the device holds, warned ones included: those are what it has no answer from,
+// so the window's requests exclude them and name them as its own
 // (ip_remote_multi_client_window_destinations.go). None at any other time.
 // Must be called with no lock held.
-func (self *multiClientWindow) hedgeSiblingDestinations() []MultiHopId {
+func (self *multiClientWindow) hedgeHeldDestinations() []MultiHopId {
 	hooks := self.coldHoldHooks.Load()
-	if hooks == nil || hooks.siblingDestinations == nil || !hooks.coldStart.buildingExit(self.windowType) {
+	if hooks == nil || hooks.heldDestinations == nil || !hooks.coldStart.buildingExit(self.windowType) {
 		return nil
 	}
-	return hooks.siblingDestinations(self)
+	return hooks.heldDestinations()
 }
 
-// The destinations of the exits the device's other normal windows hold, in id
-// order. Takes each window's lock in turn, never two at once.
-func (self *RemoteUserNatMultiClient) siblingDestinations(window *multiClientWindow) []MultiHopId {
+// The destinations of the exits the device's normal windows hold, in id order.
+// Takes each window's lock in turn, never two at once.
+func (self *RemoteUserNatMultiClient) heldDestinations() []MultiHopId {
 	destinations := []MultiHopId{}
-	for windowType, sibling := range self.windows {
-		if windowType == WindowTypeLimited || sibling == nil || sibling == window {
+	for windowType, window := range self.windows {
+		if windowType == WindowTypeLimited || window == nil {
 			continue
 		}
 		func() {
-			sibling.stateLock.Lock()
-			defer sibling.stateLock.Unlock()
-			for _, client := range sibling.clients {
+			window.stateLock.Lock()
+			defer window.stateLock.Unlock()
+			for _, client := range window.clients {
 				destinations = append(destinations, client.Destination())
 			}
 		}()
