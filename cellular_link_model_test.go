@@ -38,7 +38,10 @@ package connect
 //   - a tcp stream (cellularLink.relayStream, cellularLink.dialStream): its
 //     bytes cross in segments of the MTU, a lost segment is sent again after
 //     the retransmission timeout, doubling per attempt, and the bytes arrive
-//     in order, so a loss holds everything behind it;
+//     in order, so a loss holds everything behind it. The stream sends all it
+//     is given at once, so a transfer larger than the radio's queue overflows
+//     it and collapses into timeouts, which no real sender does: such a
+//     transfer needs the profile's congestionWindow;
 //   - the frames a window client exchanges with the platform over its h1
 //     transport, which is such a stream (cellularFrameLink);
 //   - udp datagrams, h3's, which a loss drops (cellularLink.datagramShape).
@@ -170,6 +173,10 @@ type cellularLinkProfile struct {
 	// the policer's rate for cellularUdpThrottled
 	udpThrottleBitsPerSecond int64
 	tcp                      cellularTcpPolicy
+	// tcp streams have a congestion window (relayStream), so a transfer larger
+	// than the radio's queue does not overflow it; without one a stream sends
+	// all it is given at once
+	congestionWindow bool
 }
 
 // Poor LTE (cellular-1210 repro.md §3, profile a).
@@ -590,6 +597,14 @@ func (self *cellularLink) transmit(direction cellularDirection, byteCount int, p
 // stream, what the chunk is (the file comment, Determinism), and is called in
 // the order the chunks enter.
 //
+// With the profile's congestionWindow a chunk enters only while the bytes that
+// entered and are not acknowledged, half a round trip after their delivery, are
+// fewer than the window. The window starts at ten segments, also after an idle
+// retransmission timeout, grows by each acknowledged byte, and ends at what the
+// path and half of the radio's queue hold. Segments leave at the radio's rate,
+// and one lost for the first time is sent again after a round trip, when the
+// acknowledgements of those behind it tell. A loss does not shrink the window.
+//
 // The stream is one sender (cellularTrain). What it sends at an instant goes
 // on the air a nanosecond later, once the bubble has run everything else of
 // that instant, so every chunk that entered at the instant is in; its packets
@@ -634,6 +649,20 @@ func (self *cellularLink) relayStream(
 	mss := self.profile.mtu - cellularTcpHeaderByteCount
 	retransmitTimeout := self.profile.retransmitTimeout()
 	train := &cellularTrain{}
+	const initialWindowSegmentCount = 10
+	initialWindow := initialWindowSegmentCount * self.profile.mtu
+	maxWindow := max(initialWindow, int(self.profile.rate(direction)/8*(self.profile.rtt+self.profile.queue/2).Microseconds()/1000/1000))
+	window := initialWindow
+	unacknowledged := 0
+	// the delivered chunks whose acknowledgements are on their way, in order
+	type acknowledgement struct {
+		at        time.Time
+		byteCount int
+	}
+	var acknowledgements []acknowledgement
+	// when the last chunk entered, and when its last segment has left
+	enteredLastAt := time.Now()
+	pacedUntil := enteredLastAt
 	var inflight []*chunk
 	releaseAll := func() {
 		for _, c := range inflight {
@@ -648,6 +677,9 @@ func (self *cellularLink) relayStream(
 		black, broken, changed := self.streamState(rebindCount)
 		if broken {
 			releaseAll()
+			window = initialWindow
+			unacknowledged = 0
+			acknowledgements = nil
 		}
 		now := time.Now()
 		if black && !wasBlack {
@@ -695,8 +727,12 @@ func (self *cellularLink) relayStream(
 			}
 			if lost {
 				// the sender learns of the loss one timeout after it sent
-				s.nextAt = now.Add(s.retransmit)
-				s.retransmit = min(2*s.retransmit, cellularMaxRetransmitTimeout)
+				if self.profile.congestionWindow && s.attempt == 0 {
+					s.nextAt = now.Add(self.profile.rtt + self.profile.rttJitter/2)
+				} else {
+					s.nextAt = now.Add(s.retransmit)
+					s.retransmit = min(2*s.retransmit, cellularMaxRetransmitTimeout)
+				}
 				s.attempt += 1
 			} else {
 				s.arrived = true
@@ -706,6 +742,8 @@ func (self *cellularLink) relayStream(
 			return
 		}
 		var next []byte
+		// out owns next once it took it
+		var deliveredByteCount int
 		var send chan<- []byte
 		var wake time.Time
 		if 0 < len(inflight) {
@@ -724,6 +762,7 @@ func (self *cellularLink) relayStream(
 					wake = deliverAt
 				} else {
 					next, send = head.bytes, out
+					deliveredByteCount = len(head.bytes)
 				}
 			}
 		}
@@ -735,12 +774,20 @@ func (self *cellularLink) relayStream(
 				}
 			}
 		}
+		for 0 < len(acknowledgements) && !now.Before(acknowledgements[0].at) {
+			unacknowledged -= acknowledgements[0].byteCount
+			window = min(window+acknowledgements[0].byteCount, maxWindow)
+			acknowledgements = acknowledgements[1:]
+		}
+		if 0 < len(acknowledgements) && (wake.IsZero() || acknowledgements[0].at.Before(wake)) {
+			wake = acknowledgements[0].at
+		}
 		var due <-chan time.Time
 		if !wake.IsZero() {
 			due = time.After(wake.Sub(now))
 		}
 		var receive <-chan []byte
-		if inOpen {
+		if inOpen && (!self.profile.congestionWindow || unacknowledged < window) {
 			receive = in
 		}
 		select {
@@ -758,18 +805,35 @@ func (self *cellularLink) relayStream(
 			// the loop's now is from before its wait
 			enteredAt := time.Now()
 			c := &chunk{bytes: bytes, key: name(bytes), enteredAt: enteredAt}
+			if self.profile.congestionWindow {
+				if unacknowledged == 0 && retransmitTimeout <= enteredAt.Sub(enteredLastAt) {
+					window = initialWindow
+				}
+				unacknowledged += len(bytes)
+				enteredLastAt = enteredAt
+			}
 			remaining := len(bytes) + overhead
 			for 0 < remaining {
 				payload := min(remaining, mss)
 				remaining -= payload
-				c.segments = append(c.segments, &segment{
+				s := &segment{
 					byteCount:  payload + cellularTcpHeaderByteCount,
 					nextAt:     enteredAt,
 					retransmit: retransmitTimeout,
-				})
+				}
+				if self.profile.congestionWindow {
+					if s.nextAt.Before(pacedUntil) {
+						s.nextAt = pacedUntil
+					}
+					pacedUntil = s.nextAt.Add(self.airTime(direction, s.byteCount))
+				}
+				c.segments = append(c.segments, s)
 			}
 			inflight = append(inflight, c)
 		case send <- next:
+			if self.profile.congestionWindow {
+				acknowledgements = append(acknowledgements, acknowledgement{at: time.Now().Add(self.profile.rtt / 2), byteCount: deliveredByteCount})
+			}
 			inflight = inflight[1:]
 		case <-due:
 		case <-changed:
