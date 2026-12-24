@@ -187,9 +187,10 @@ func connectedTransportCount(transports []*PlatformTransport) (count int) {
 	return
 }
 
-// The transports of a phone behind a QUIC extender connect, as many as have the
-// memory for h1 and a carrier. Their h1 claims alone used to leave none for a
-// carrier, every dial was refused, and nothing connected.
+// A phone behind a QUIC extender opens 12 transports, whose h1 claims alone fill
+// its 8 MiB: as many connect as h1 and a carrier fit, which is 4. Before, no
+// carrier fit beside the 12 claims, every dial was refused, and nothing
+// connected.
 func TestTransportsBehindAnExtenderGetTheMemoryOfTheirCarriers(t *testing.T) {
 	fixture := newH1CarrierClaimFixture(t, false)
 	transports := []*PlatformTransport{}

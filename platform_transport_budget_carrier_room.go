@@ -5,9 +5,11 @@ package connect
 //
 // An h1 transport claims its own graph when it is made, and learns only in its
 // dial whether an extender carries it. The carrier has a claim of its own, and
-// over QUIC it is the larger of the two. The h1 claims of a phone's transports
-// left no room for one beside them: every dial was refused, every transport went on
-// holding its h1 claim, and a device behind an extender connected one exit or none.
+// over QUIC it is the larger of the two. A phone's windows open as many
+// transports as their h1 claims fit, so those claims filled the budget and no
+// carrier fit beside them: every dial was refused, every transport went on
+// holding its h1 claim, and a device behind an extender connected one exit or
+// none.
 //
 // So a transport whose carrier is refused gives its h1 claim back and waits for
 // both as one (giveBackForCarrier): the pending claim asks for its own bytes
@@ -28,6 +30,20 @@ package connect
 // first waits for no other waiter and holds nothing, no two of them can hold
 // each other up. A handoff goes by no order: the replacement takes the place of
 // the carrier it replaces.
+//
+// The transports wait in one queue, in the order of their last turns (roomSequence).
+// The next one is the first for which there can be memory beside what the connected
+// transports have (canHaveRoomLocked): it has the next memory that is free, and goes
+// to the end of the queue. Until then only dials without an extender are admitted,
+// beside the dial of another transport that has a room, and those cost no place.
+// Those before the next one for which there can be no memory hold nobody up, and are
+// first again as soon as a connection ends or the budget grows.
+//
+// A transport that can also connect without its extender does not wait for the
+// room all the time (transport_h1_carrier_claim.go). After a while it stays in the
+// queue and takes the memory for h1 alone too (acceptDirect). The next one does not:
+// dials of others that end soon are all that it waits for. So each comes to dial with
+// the room after at most one turn of every other.
 //
 // A budget none of whose h1 claims ever met a carrier knows no such order: its
 // claims are admitted without a look at each other (carrierClaimCount), and
@@ -158,6 +174,7 @@ func (self *platformTransportBudgetReservation) giveBackForCarrier(carrierByteCo
 		}
 	}
 	self.givenBack = true
+	self.acceptsDirect = false
 	self.turnCarrierByteCount = carrierByteCount
 	self.turnOver = last
 	for claim := self; claim != nil; claim = claim.parent {
@@ -166,6 +183,7 @@ func (self *platformTransportBudgetReservation) giveBackForCarrier(carrierByteCo
 			claim.sequence = claim.budget.nextSequence
 		} else if previous := claim.handoffFrom; previous != nil {
 			claim.sequence = min(claim.sequence, previous.sequence)
+			claim.roomSequence = min(claim.roomSequence, previous.roomSequence)
 		}
 		claim.clearHandoffToLocked()
 		claim.clearHandoffLocked()
@@ -215,8 +233,15 @@ func (self *platformTransportBudgetReservation) keepCarrierRoom(carrierByteCount
 	for claim := self; claim != nil; claim = claim.parent {
 		claim.carrierByteCount = carrierByteCount
 		claim.noteCarrierRoomLocked()
+		claim.takeTurnLocked()
 	}
 	return true
+}
+
+// Puts this h1 claim at the end of the queue.
+func (self *platformTransportBudgetReservation) takeTurnLocked() {
+	self.budget.nextSequence += 1
+	self.roomSequence = self.budget.nextSequence
 }
 
 // Whether an empty budget admits this claim beside a carrier of
@@ -267,7 +292,7 @@ func (self *platformTransportBudgetReservation) setDisconnected() bool {
 }
 
 // Ends the room this h1 claim keeps or waits for, for a transport that is not
-// about to dial through an extender.
+// about to dial through an extender, and its wait in the queue.
 func (self *platformTransportBudgetReservation) dropCarrierRoom() {
 	if self == nil {
 		return
@@ -277,7 +302,57 @@ func (self *platformTransportBudgetReservation) dropCarrierRoom() {
 		claim.move.moving, claim.move.trial, claim.move.keepsRoom = false, false, false
 		claim.move.leftCarrierByteCount = 0
 		claim.carrierByteCount = 0
+		claim.acceptsDirect = false
 	})
+}
+
+// From now on this h1 claim, which waits for a carrier's room, is admitted without
+// one too, unless it is the next one for the room.
+func (self *platformTransportBudgetReservation) acceptDirect() {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if !self.closed && !self.acquired && 0 < self.carrierByteCount {
+		self.acceptsDirect = true
+		self.chooseRoomLocked()
+	}
+}
+
+// What a claim that also takes h1 alone asks for now: the room when it is the next
+// one for it.
+func (self *platformTransportBudgetReservation) chooseRoomLocked() {
+	if !self.acceptsDirect {
+		return
+	}
+	carrierByteCount := ByteCount(0)
+	if self == self.budget.nextInQueueLocked() {
+		carrierByteCount = self.queuedByteCountLocked()
+	}
+	if carrierByteCount == self.carrierByteCount {
+		return
+	}
+	for claim := self; claim != nil; claim = claim.parent {
+		claim.carrierByteCount = carrierByteCount
+	}
+	self.budget.notifyChangedLocked()
+}
+
+// The carrier's room that this waiting h1 claim is in the queue for, 0 for h1 alone.
+// A transport that h3 carries changes over to h1 without a carrier
+// (canTakeOverLocked), and one for which tcp is proven waits for h1 alone
+// (takeDirectProofLocked).
+func (self *platformTransportBudgetReservation) queuedByteCountLocked() ByteCount {
+	if self.carrierByteCount == 0 && self.owner.acceptsDirect && !self.owner.move.goesDirect && !self.isCarriedByH3Locked() {
+		return self.owner.turnCarrierByteCount
+	}
+	return self.carrierByteCount
+}
+
+// Whether this h1 claim has the room of a carrier or waits for one.
+func (self *platformTransportBudgetReservation) hasRoom() bool {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return 0 < self.carrierByteCount
 }
 
 func (self *platformTransportBudgetReservation) setCarrierRoom(set func(claim *platformTransportBudgetReservation)) {
@@ -287,11 +362,11 @@ func (self *platformTransportBudgetReservation) setCarrierRoom(set func(claim *p
 	if self.closed {
 		return
 	}
-	room, connected := self.carrierByteCount, self.connected
+	room, queuedByteCount, connected := self.carrierByteCount, self.queuedByteCountLocked(), self.connected
 	for claim := self; claim != nil; claim = claim.parent {
 		set(claim)
 	}
-	if room != self.carrierByteCount || connected != self.connected {
+	if room != self.carrierByteCount || queuedByteCount != self.queuedByteCountLocked() || connected != self.connected {
 		budget.notifyCarrierRulesLocked()
 	}
 }
@@ -373,58 +448,176 @@ func (self *platformTransportBudgetReservation) hasCarrierRoomLocked() bool {
 	return self.carrierOf != nil && self.carrierOf.acquired && self.byteCount <= self.carrierOf.carrierRoomLocked()
 }
 
-// The first in the order of the h1 claims that wait, while one of them waits for
-// a carrier's room; nil while none does, and they are then admitted as they
-// come. A claim that the budget cannot admit even alone is passed over.
+// The h1 claim that is admitted next while one of those that wait is in the queue for
+// a carrier's room; nil while none is, and they are then admitted as they come.
 //
-// A device's carriers are of two priorities, its own and its windows', and each
-// needs one before the other needs a second: a claim whose priority holds no
-// place goes first. Then the more important priority goes first, then a
-// transport that h3 does not carry, and then the older transport.
+// It is the next one in the queue. While another transport dials with a room, and
+// there is not the memory for both, it is the first of those that dial without: the
+// end of that dial frees the room, and the memory beside it is for them.
 func (self *PlatformTransportBudget) firstH1WaiterLocked() *platformTransportBudgetReservation {
-	if self.carrierClaimCount == 0 {
-		return nil
+	next := self.nextInQueueLocked()
+	if next == nil || !next.isTurnTakenLocked() || next.capacityFitsLocked(next.requiredCapacityLocked()) {
+		return next
 	}
-	waits := func(candidate *platformTransportBudgetReservation) bool {
-		return candidate.class == platformTransportBudgetH1 && candidate.waiting &&
-			candidate.fitsWithCarrierLocked(candidate.carrierByteCount)
-	}
-	ordered := false
+	connected := platformTransportBudgetConnected{}
+	servedPriorities := self.servedPrioritiesLocked()
+	first := next
 	for candidate := range self.reservations {
-		if 0 < candidate.carrierByteCount && waits(candidate) {
-			ordered = true
-			break
+		if candidate != next && candidate.class == platformTransportBudgetH1 && candidate.waiting && candidate.carrierByteCount == 0 &&
+			(first == next || candidate.precedesLocked(first, servedPriorities, candidate.sequence < first.sequence)) &&
+			candidate.canHaveRoomLocked(0, connected) {
+			first = candidate
 		}
 	}
-	if !ordered {
+	return first
+}
+
+// The first h1 claim in the queue for which there can be memory, nil while none is
+// in it for a carrier's room.
+func (self *PlatformTransportBudget) nextInQueueLocked() (next *platformTransportBudgetReservation) {
+	if self.carrierClaimCount == 0 {
+		return
+	}
+	connected := platformTransportBudgetConnected{}
+	servedPriorities := self.servedPrioritiesLocked()
+	waitsForRoom := false
+	for candidate := range self.reservations {
+		if candidate.class != platformTransportBudgetH1 || !candidate.waiting ||
+			!candidate.canHaveRoomLocked(candidate.queuedByteCountLocked(), connected) {
+			continue
+		}
+		waitsForRoom = waitsForRoom || 0 < candidate.queuedByteCountLocked()
+		if next == nil || candidate.precedesLocked(next, servedPriorities, candidate.roomSequence < next.roomSequence) {
+			next = candidate
+		}
+	}
+	if !waitsForRoom {
 		return nil
 	}
+	return
+}
 
+// The priorities of which a claim holds a place.
+func (self *PlatformTransportBudget) servedPrioritiesLocked() map[int]bool {
 	servedPriorities := map[int]bool{}
 	for candidate := range self.reservations {
 		if candidate.holdsPlaceLocked() {
 			servedPriorities[candidate.priority] = true
 		}
 	}
-	precedes := func(a *platformTransportBudgetReservation, b *platformTransportBudgetReservation) bool {
-		if a.priority != b.priority {
-			if served := servedPriorities[a.priority]; served != servedPriorities[b.priority] {
-				return !served
+	return servedPriorities
+}
+
+// Whether this waiting h1 claim is more important than the other one, or as
+// important and earlier.
+//
+// One that is to return to its extender goes before all others (returnRoomLocked).
+// A device's carriers are of two priorities, its own and its windows', and each
+// needs one before the other needs a second: a claim whose priority holds no
+// place goes first. Then the more important priority goes first, and then a
+// transport that h3 does not carry.
+func (self *platformTransportBudgetReservation) precedesLocked(other *platformTransportBudgetReservation, servedPriorities map[int]bool, earlier bool) bool {
+	if returns := 0 < self.returnRoomLocked(); returns != (0 < other.returnRoomLocked()) {
+		// the budget keeps that memory from every other claim
+		return returns
+	}
+	if self.priority != other.priority {
+		if served := servedPriorities[self.priority]; served != servedPriorities[other.priority] {
+			return !served
+		}
+		return self.priority < other.priority
+	}
+	if carried := self.isCarriedByH3Locked(); carried != other.isCarriedByH3Locked() {
+		return !carried
+	}
+	return earlier
+}
+
+// What the connected transports have, by budget, as far as it was looked at under
+// one hold of the lock.
+type platformTransportBudgetConnected map[*PlatformTransportBudget]*platformTransportBudgetConnectedUse
+
+type platformTransportBudgetConnectedUse struct {
+	byteCount      platformTransportBudgetBytes
+	transportCount int
+	// the h1 claim that a transport which h3 carries can change over to at any time
+	// (takeoverClaimLocked), nil for none
+	takeover *platformTransportBudgetReservation
+}
+
+func (self platformTransportBudgetConnected) useLocked(budget *PlatformTransportBudget) *platformTransportBudgetConnectedUse {
+	if use := self[budget]; use != nil {
+		return use
+	}
+	use := &platformTransportBudgetConnectedUse{}
+	self[budget] = use
+	for candidate := range budget.reservations {
+		switch candidate.class {
+		case platformTransportBudgetH1:
+			if !candidate.connected {
+				if candidate.owner.givenBack && candidate.isCarriedByH3Locked() && (use.takeover == nil || use.takeover.byteCount < candidate.byteCount) {
+					use.takeover = candidate
+				}
+				continue
 			}
-			return a.priority < b.priority
+			// with its carrier, or the memory to return to it
+			use.byteCount = use.byteCount.addByteCount(max(candidate.carrierByteCount, candidate.returnRoomLocked()))
+		case platformTransportBudgetH3Auto:
+			if !candidate.acquired || candidate.connectedModeCount == 0 && !candidate.reconnecting {
+				continue
+			}
+		case platformTransportBudgetH3Explicit:
+			if !candidate.acquired {
+				continue
+			}
+		default:
+			// a carrier is in the room of its transport
+			continue
 		}
-		if carried := a.isCarriedByH3Locked(); carried != b.isCarriedByH3Locked() {
-			return !carried
+		use.byteCount = use.byteCount.addByteCount(candidate.byteCount)
+		if candidate.usesSlot {
+			use.transportCount += 1
 		}
-		return a.sequence < b.sequence
 	}
-	var first *platformTransportBudgetReservation
-	for candidate := range self.reservations {
-		if waits(candidate) && (first == nil || precedes(candidate, first)) {
-			first = candidate
+	return use
+}
+
+// Whether the budget can admit this h1 claim beside a carrier of carrierByteCount
+// without the end of a connection: when the dials that others make now are over, or
+// at once. The first claim of a new transport takes the memory of h3 connections.
+func (self *platformTransportBudgetReservation) canHaveRoomLocked(carrierByteCount ByteCount, connected platformTransportBudgetConnected) bool {
+	for claim := self.owner; claim != nil; claim = claim.parent {
+		if !claim.fitsWithCarrierLocked(carrierByteCount) {
+			return false
+		}
+		if !claim.owner.givenBack {
+			continue
+		}
+		use := connected.useLocked(claim.budget)
+		byteCount := use.byteCount.addByteCount(claim.byteCount).addByteCount(carrierByteCount)
+		transportCount := use.transportCount
+		if claim.usesSlot {
+			transportCount += 1
+		}
+		if use.takeover != nil && !claim.isCarriedByH3Locked() {
+			byteCount = byteCount.addByteCount(use.takeover.byteCount)
+			if use.takeover.usesSlot {
+				transportCount += 1
+			}
+		}
+		if !claim.capacityFitsLocked(byteCount, transportCount) {
+			return false
 		}
 	}
-	return first
+	return true
+}
+
+// Whether this h1 claim is the next one in the queue, and waits for a carrier's room.
+// Dials of others have the memory until then.
+func (self *platformTransportBudgetReservation) isNextForRoom() bool {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return 0 < self.queuedByteCountLocked() && self == self.budget.nextInQueueLocked()
 }
 
 // Whether this is an h1 claim that another one, or an h3 lease, is admitted

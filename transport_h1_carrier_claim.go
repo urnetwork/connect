@@ -26,10 +26,11 @@ package connect
 // better mode carries, keeps no room.
 //
 // A strategy that can also connect without an extender needs no carrier for
-// that. Its transport stops waiting for the carrier's room after a retry delay,
-// which doubles from wait to wait, or at once when the network changes, and
-// dials with its h1 claim alone. If the carrier is refused again, it waits
-// behind the others.
+// that. After a retry delay, which doubles from wait to wait, its transport takes
+// the memory for its h1 claim alone too, and dials with that. When the network
+// changes it does so at once. If the carrier is refused again, it waits in the
+// place it had before that dial. The next one for the room waits for it alone, as
+// long as dials of others can take to end.
 
 import (
 	"context"
@@ -209,9 +210,13 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 			probe.end()
 		}
 	}()
-	// the first of the growing delays is over
+	// the first of the growing delays is over, and all of the delay
 	var first <-chan time.Time
-	firstOver := false
+	firstOver, retryOver := false, false
+	// the claim also takes the memory for a dial without the extender, unless it is
+	// the next one for the room, and that until next
+	acceptsDirect := false
+	var next <-chan time.Time
 	direct := self.dialsWithoutExtender()
 	if direct {
 		delay := self.dialRetryDelay(NewReconnect(self.settings.ReconnectTimeout), nil)
@@ -254,14 +259,24 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 				return dialWaitHeld
 			}
 			acquired = true
-			wait.direct = wait.direct || claim.goesDirect()
+			wait.direct = wait.direct && !claim.hasRoom() || claim.goesDirect()
 			return dialWaitElapsed
 		}
-		if firstOver && retry != nil && claim.leavesExtenderToOthers() {
-			// nothing carries the device's traffic meanwhile
-			retry = nil
-			dialDirect()
+		if retryOver || firstOver && retry != nil && claim.leavesExtenderToOthers() {
+			// at once after the first delay while nothing carries the device's
+			// traffic
+			retry, retryOver, firstOver = nil, false, false
+			if direct {
+				wait.direct, acceptsDirect = true, true
+				claim.acceptDirect()
+			}
 			continue
+		}
+		if !acceptsDirect || !claim.isNextForRoom() {
+			next = nil
+		} else if next == nil {
+			// no longer than one dial of an extender and one of h3 take
+			next = time.After(2 * self.settings.WsHandshakeTimeout)
 		}
 		var probeDue <-chan time.Time
 		if wait.direct && probe == nil && 0 < self.settings.H1DirectProofTimeout {
@@ -286,9 +301,11 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 			dialDirect()
 		case <-first:
 			first, firstOver = nil, true
-		case <-retry:
-			retry = nil
+		case <-next:
+			acceptsDirect = false
 			dialDirect()
+		case <-retry:
+			retry, retryOver = nil, true
 		}
 	}
 }

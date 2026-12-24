@@ -193,6 +193,9 @@ type platformTransportBudgetReservation struct {
 	carrierUsedByteCount ByteCount
 	// it is one of the budget's carrierClaimCount
 	countsCarrierRoom bool
+	// the place of this h1 claim in the queue: its last turn, or its transport's
+	// age
+	roomSequence uint64
 	// the transport of this h1 claim is connected
 	connected bool
 	// the owner of this h1 claim or Auto h3 lease is waiting for it, or asking
@@ -215,7 +218,10 @@ type platformTransportBudgetReservation struct {
 	leaseTurn            uint64
 	transportLease       *platformTransportBudgetReservation
 	transportH1Claim     *platformTransportBudgetReservation
-	move                 platformTransportBudgetExtenderMove
+	// this h1 claim waits in the queue for a carrier's room, and dials without one
+	// when there is memory for that before it is the next, on the claim of owner
+	acceptsDirect bool
+	move          platformTransportBudgetExtenderMove
 }
 
 // PlatformTransportBudgetStats projects byte sums into the public signed
@@ -589,6 +595,8 @@ func (self *PlatformTransportBudget) registerLocked(
 		sequence:  self.nextSequence,
 		pending:   true,
 		deferred:  deferred,
+
+		roomSequence: self.nextSequence,
 	}
 	if owner == nil {
 		owner = reservation
@@ -673,8 +681,10 @@ func (self *platformTransportBudgetReservation) pendingH1CapacityLocked(
 				continue
 			}
 			turnRoomCounted = true
-			// the turn after this one may need the carrier's room again
-			byteCount = byteCount.addByteCount(max(0, candidate.owner.turnCarrierByteCount-candidate.carrierByteCount))
+			if turnCarrierByteCount := max(candidate.carrierByteCount, candidate.owner.turnCarrierByteCount); candidate.canHaveRoomLocked(turnCarrierByteCount, platformTransportBudgetConnected{}) {
+				// the turn after this one may need the carrier's room again
+				byteCount = byteCount.addByteCount(turnCarrierByteCount - candidate.carrierByteCount)
+			}
 		}
 		if !candidate.usesSlot {
 			byteCount = byteCount.addByteCount(candidate.byteCount).addByteCount(candidate.carrierByteCount)
@@ -1292,6 +1302,7 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 		return true, false, budget.root.notify
 	}
 	self.setWaitingLocked(true)
+	self.chooseRoomLocked()
 	if self.canAcquireHierarchyLocked() {
 		for claim := self; claim != nil; claim = claim.parent {
 			_, usesHandoff := claim.admissionLocked()
@@ -1354,9 +1365,13 @@ func (self *platformTransportBudgetReservation) acquireLocked(usesHandoff bool) 
 			budget.pendingH1SlotCount -= 1
 		}
 	}
+	if self.class == platformTransportBudgetH1 && self == budget.nextInQueueLocked() {
+		self.takeTurnLocked()
+	}
 	self.pending = false
 	self.waiting = false
 	self.acquired = true
+	self.acceptsDirect = false
 	if usesHandoff {
 		budget.activeHandoff = self
 		budget.handoffAcquisitionCount += 1

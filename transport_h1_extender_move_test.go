@@ -221,15 +221,101 @@ func TestTheOnlyConnectedTransportsStayWithTheirExtender(t *testing.T) {
 	})
 }
 
-// 3 of 12 transports may use nothing but their extender. The phone moves to a
-// network on which tcp works, and for ten minutes the memory of their carriers
-// is what others wait for. They stay with the extender.
+// Phones with every kind of transport at once: some extenders work and some are
+// silent, some transports may use nothing else, with and without h3 and tcp. No
+// transport without a connection waits for longer than 5 minutes for a dial through
+// its extender while the budget can have the memory for one beside the connections,
+// or for a dial without it while there can be the memory for that. Some waited for as
+// long as the phone was on the network: those that others passed at every turn, and
+// all of them behind one for which there could be no memory.
+func TestEveryTransportComesToDial(t *testing.T) {
+	const count, step = 12, 100 * time.Millisecond
+	const blocked, dead = 1, 2
+	for _, phone := range []struct {
+		// the extenders that work, and the transports that may use nothing else
+		works, extenderOnly int
+		tcp, h3             int
+	}{
+		{tcp: blocked, h3: dead},
+		{works: 3, tcp: blocked, h3: dead},
+		{works: 3, extenderOnly: 11, tcp: blocked, h3: dead},
+		{works: 12, extenderOnly: 6, tcp: blocked, h3: dead},
+		{works: 3, tcp: blocked},
+		{works: 12, extenderOnly: 6, tcp: blocked},
+		{works: 3, extenderOnly: 2, h3: dead},
+		{works: 12, extenderOnly: 3},
+	} {
+		options := leaseTestDeviceOptions{transportCount: count, relayedCount: phone.works, extenderOnlyCount: phone.extenderOnly, extenderOnlyLast: true}
+		options.start = func(device *leaseTestDevice) {
+			device.h3Blocked.Store(phone.h3 == dead)
+			device.tcpWorks.Store(phone.tcp != blocked)
+			device.extenderWorks.Store(0 < phone.works)
+			device.directDialNanos.Store(int64(100 * time.Millisecond))
+		}
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			extenderWaits, waits := [count]time.Duration{}, [count]time.Duration{}
+			for range 8 * time.Minute / step {
+				time.Sleep(step)
+				device.budget.root.mutex.Lock()
+				for i, transport := range device.transports {
+					claim := transport.h1BudgetReservation
+					connected := claim.connected || claim.isCarriedByH3Locked()
+					if connected || 0 < claim.carrierUsedByteCount {
+						extenderWaits[i] = 0
+					} else if device.fitsBesideConnectionsLocked(claim, true) {
+						extenderWaits[i] += step
+					}
+					if connected || claim.acquired || count-phone.extenderOnly <= i {
+						waits[i] = 0
+					} else if device.fitsBesideConnectionsLocked(claim, false) {
+						waits[i] += step
+					}
+				}
+				device.budget.root.mutex.Unlock()
+				for i := range count {
+					if 5*time.Minute < max(extenderWaits[i], waits[i]) {
+						t.Fatalf("%+v: transport %d waits for a dial through its extender for %s, and for any for %s: %+v", phone, i, extenderWaits[i], waits[i], device.budget.Stats())
+					}
+				}
+			}
+		})
+	}
+}
+
+// Whether the budget has the memory for the h1 claim beside the transports that are
+// connected, with the carrier of an extender or without, and with the h1 claim that
+// it keeps for one that h3 carries.
+func (self *leaseTestDevice) fitsBesideConnectionsLocked(claim *platformTransportBudgetReservation, extender bool) bool {
+	const extenderByteCount = ByteCount(1097728)
+	byteCount, takeoverByteCount := claim.byteCount, ByteCount(0)
+	if extender {
+		byteCount += extenderByteCount
+	}
+	for _, transport := range self.transports {
+		h1, h3 := transport.h1BudgetReservation, transport.h3BudgetReservation
+		if h1.connected {
+			byteCount += h1.byteCount + max(h1.carrierByteCount, h1.returnRoomLocked())
+		} else if h1.isCarriedByH3Locked() {
+			byteCount += h3.byteCount
+			takeoverByteCount = max(takeoverByteCount, h1.byteCount)
+		}
+	}
+	return byteCount+takeoverByteCount <= self.budget.admissionByteCountLocked()
+}
+
+// Extenders carry 4 of 12 transports, and 3 of the 4 may use nothing else. The
+// phone moves to a network on which tcp works, and for ten minutes the memory of
+// their carriers is what others wait for. They stay with the extender.
 func TestATransportThatMayOnlyUseExtendersNeverLeavesThem(t *testing.T) {
-	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, extenderOnlyCount: 3}, func(t *testing.T, device *leaseTestDevice) {
+	// no other has an extender that works, so that it is these 4 in every order of
+	// the turns
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 12, relayedCount: 4, extenderOnlyCount: 3}, func(t *testing.T, device *leaseTestDevice) {
 		device.h3Blocked.Store(true)
 		device.extenderWorks.Store(true)
 		device.directDialNanos.Store(int64(500 * time.Millisecond))
-		time.Sleep(3 * time.Minute)
+		device.wait(t, "extenders carry the 4 transports", 10*time.Minute, func() bool {
+			return device.extenderCarrierCount() == 4
+		})
 		device.tcpWorks.Store(true)
 		device.changeNetwork()
 		time.Sleep(10 * time.Second)

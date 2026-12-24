@@ -209,19 +209,18 @@ func TestAClaimWaitAfterANetworkChangeDialsDirect(t *testing.T) {
 // without the extender after a delay, which has grown to its longest, a minute. It
 // is as short as the first one only while nothing connects the device and another
 // transport dials its extender: then the direct dial is all the device has when
-// tcp works again and nothing tells it. It used to be a minute then too. Without
-// another dial of an extender the transport waits on, or none would have the
-// memory for one.
+// tcp works again and nothing tells it. It used to be a minute then too. The next one
+// for the memory waits longer, but not for ever when what has the memory never ends.
 func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 	for _, other := range []struct {
 		name               string
 		hasRoom, connected bool
-		short              bool
+		short, next        bool
 	}{
 		{name: "dials its extender", hasRoom: true, short: true},
 		{name: "is connected by its extender", hasRoom: true, connected: true},
 		{name: "is connected without one", connected: true},
-		{name: "dials without one"},
+		{name: "has the memory for h1 and does not dial", next: true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			transport, wait, claim := newClaimWaitTestTransport(t, other.hasRoom)
@@ -231,13 +230,78 @@ func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 				claim.setConnected(false)
 			}
 			wait.waitCount = 20
+			if !other.next {
+				before := &carrierRoomTestTransport{name: "one that is before it", claim: claim.budget.register(platformTransportBudgetH1, carrierRoomTestH1ByteCount, true)}
+				before.refuse(t)
+				if before.ask() {
+					t.Fatalf("there is memory for a carrier: %+v", claim.budget.Stats())
+				}
+				wait.claim.roomSequence = before.claim.roomSequence + 1
+			}
 			startTime := time.Now()
 			if result := transport.waitH1Claim(t.Context(), wait); result != dialWaitElapsed || !wait.direct {
 				t.Fatalf("the wait ended with %d, for a dial without the extender: %t", result, wait.direct)
 			}
-			delay := time.Since(startTime)
-			if other.short && transport.settings.ReconnectTimeout < delay || !other.short && delay != transport.settings.H1CarrierRetryMaxDelay {
+			delay, maxDelay := time.Since(startTime), transport.settings.H1CarrierRetryMaxDelay
+			if other.next {
+				maxDelay += 2 * transport.settings.WsHandshakeTimeout
+			}
+			if other.short && transport.settings.ReconnectTimeout < delay || !other.short && delay != maxDelay {
 				t.Errorf("another transport %s, and the direct dial comes after %s", other.name, delay)
+			}
+		})
+	}
+}
+
+// A transport is the next one for its extender's memory, with which another
+// dials. Its delay is over before that dial is, and it waits on all the same, for a
+// dial through its extender. It used to dial without one then, and to be busy with
+// that when the memory came free, turn after turn. When the other dial connects, the
+// memory does not come free, and the transport dials without its extender.
+func TestTheNextForAnExtendersMemoryWaitsForTheDialThatHasIt(t *testing.T) {
+	const dialTimeout = 15 * time.Second
+	for _, connects := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			transport, wait, other := newClaimWaitTestTransport(t, true)
+			wait.waitCount = 2
+			time.AfterFunc(dialTimeout, func() {
+				if connects {
+					(&carrierRoomTestTransport{name: "the other transport", claim: other}).connect(t)
+				} else {
+					other.giveBackForCarrier(carrierRoomTestCarrierByteCount, true)
+				}
+			})
+			startTime := time.Now()
+			result := transport.waitH1Claim(t.Context(), wait)
+			if delay := time.Since(startTime); result != dialWaitElapsed || delay != dialTimeout || wait.direct != connects {
+				t.Errorf("the other dial ends after %s and connects: %t. The wait ended with %d after %s, for a dial without the extender: %t", dialTimeout, connects, result, delay, wait.direct)
+			}
+		})
+	}
+}
+
+// A transport is the next one for its extender's memory, and all that another holds
+// of it is a dial without an extender. Its delay is over before that dial is, and it
+// waits on all the same, for a dial through its extender. It used to dial without one
+// then, and to go behind every other for it. When the other dial connects, the
+// transport dials without its extender.
+func TestTheNextForAnExtendersMemoryWaitsForADialWithoutOne(t *testing.T) {
+	const dialTimeout = 15 * time.Second
+	for _, connects := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			transport, wait, other := newClaimWaitTestTransport(t, false)
+			wait.waitCount = 2
+			time.AfterFunc(dialTimeout, func() {
+				if connects {
+					other.setConnected(false)
+				} else {
+					other.giveBackForCarrier(carrierRoomTestCarrierByteCount, true)
+				}
+			})
+			startTime := time.Now()
+			result := transport.waitH1Claim(t.Context(), wait)
+			if delay := time.Since(startTime); result != dialWaitElapsed || delay != dialTimeout || wait.direct != connects {
+				t.Errorf("the other dial ends after %s and connects: %t. The wait ended with %d after %s, for a dial without the extender: %t", dialTimeout, connects, result, delay, wait.direct)
 			}
 		})
 	}

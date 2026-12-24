@@ -372,8 +372,14 @@ type leaseTestDeviceOptions struct {
 	transportCount int
 	// how many of the transports have the extender that relays, the first ones
 	relayedCount int
-	// how many of those may use nothing else, the first ones
+	// how many of the transports may use nothing but their extender, the first ones,
+	// or the last ones
 	extenderOnlyCount int
+	extenderOnlyLast  bool
+	// the transports have no h3
+	h1Only bool
+	// sets what works before the transports start
+	start func(device *leaseTestDevice)
 	// no transport has an extender
 	noExtender bool
 	// the claims of so many transports are withheld from the budget
@@ -484,8 +490,8 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			})
 		}
 		relayed, silent := newStrategy(leaseTestExtenderIp, false), newStrategy(leaseTestSilentExtenderIp, false)
-		relayedOnly := newStrategy(leaseTestExtenderIp, true)
-		device.strategies = []*ClientStrategy{relayed, silent, relayedOnly}
+		relayedOnly, silentOnly := newStrategy(leaseTestExtenderIp, true), newStrategy(leaseTestSilentExtenderIp, true)
+		device.strategies = []*ClientStrategy{relayed, silent, relayedOnly, silentOnly}
 
 		target := mib(32)
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
@@ -502,12 +508,25 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2}
 		settings.QuicTlsConfig = &tls.Config{RootCAs: certificate.roots}
 		settings.H3PacketConnFactory = func(context.Context) (net.PacketConn, error) { return network.dial(), nil }
+		if options.start != nil {
+			options.start(device)
+		}
 		for i := range options.transportCount {
+			extenderOnly := i < options.extenderOnlyCount
+			if options.extenderOnlyLast {
+				extenderOnly = options.transportCount-options.extenderOnlyCount <= i
+			}
 			strategy := silent
-			if i < options.extenderOnlyCount {
+			if relays := i < options.relayedCount; relays && extenderOnly {
 				strategy = relayedOnly
-			} else if i < options.relayedCount {
+			} else if relays {
 				strategy = relayed
+			} else if extenderOnly {
+				strategy = silentOnly
+			}
+			targetMode := TransportModeAuto
+			if options.h1Only {
+				targetMode = TransportModeH1
 			}
 			transportSettings := *settings
 			transportSettings.SendRouteObserver = func(_ Transport, _ Route, connected bool) {
@@ -525,7 +544,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 				NewRouteManagerWithLogger(ctx, strconv.Itoa(i), NewNoopLogger()),
 				"wss://"+carrierTestConnectHost,
 				&ClientAuth{ByJwt: "synthetic", InstanceId: NewId(), AppVersion: "test"},
-				TransportModeAuto,
+				targetMode,
 				&transportSettings,
 			))
 		}

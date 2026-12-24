@@ -472,6 +472,54 @@ func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
 	}
 }
 
+// A transport has left its extender, and the direct connection is lost soon. The
+// budget keeps the memory for its way back. Another transport waits for the same
+// memory, and is before it in the queue. The one that the memory is kept for has it
+// first. With the other one before it, neither was admitted.
+func TestTheWayBackToAnExtenderGoesBeforeTheQueue(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 1)
+	moved, waiting := self.extended[0], self.waiting[0]
+	// it dials without its extender while the other one dials with one
+	moved.claim.setDisconnected()
+	waiting.claim.dropCarrierRoom()
+	self.addMemory(carrierRoomTestH1ByteCount)
+	if !waiting.ask() {
+		t.Fatalf("no h1: %+v", self.budget.Stats())
+	}
+	waiting.failDial(t)
+	self.addMemory(-carrierRoomTestH1ByteCount)
+	moved.claim.setConnected(true)
+	// it is before the one that moves in the queue
+	moved.claim.roomSequence = waiting.claim.roomSequence + 1
+	if waiting.ask() {
+		t.Fatalf("there is memory: %+v", self.budget.Stats())
+	}
+
+	self.direct[0].claim.proveDirect()
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Fatalf("%d transports left their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	moved.leaveExtender()
+	moved.claim.setConnected(false)
+	moved.claim.setDisconnected()
+	moved.claim.stopMoves()
+	if !moved.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+		t.Fatalf("the transport that is to return keeps its claim: %+v", self.budget.Stats())
+	}
+	// both wait, and then both ask again
+	for range 2 {
+		for _, transport := range []*leaseTestTransport{waiting, moved} {
+			if !transport.claim.IsAcquired() {
+				transport.ask()
+			}
+		}
+	}
+	if waiting.claim.IsAcquired() || !moved.claim.IsAcquired() {
+		t.Fatalf("the transport that is to return has its memory: %t, and the other one: %t: %+v", moved.claim.IsAcquired(), waiting.claim.IsAcquired(), self.budget.Stats())
+	}
+	moved.connect(t)
+}
+
 // A transport waits for h1 alone behind the lease of another, as its last dial
 // failed. That other one is connected over h1 and does not use the lease, so the
 // memory of an extender's carrier does connect the first one, and the transport
@@ -532,6 +580,43 @@ func TestAProofWakesATransportThatFoundItsExtendersMemoryAtOnce(t *testing.T) {
 	}
 	if !extended.claim.startMove() {
 		t.Errorf("the transport stays with its extender: %+v", budget.Stats())
+	}
+}
+
+// The next one for an extender's memory also dials without its extender, and has to
+// wait: another transport dials with the memory for both. Then tcp is proven. It has
+// the memory for h1 alone at once, and does not wait for its extender's any more.
+func TestAProofEndsTheWaitOfTheNextForAnExtendersMemory(t *testing.T) {
+	budget := NewPlatformTransportBudget(leaseTestPlace+2*carrierRoomTestH1ByteCount, 0)
+	direct := newCarrierRoomTestTransport(budget, "direct", 0)
+	dialing := newCarrierRoomTestTransport(budget, "dialing", 0)
+	next := newCarrierRoomTestTransport(budget, "next", 0)
+	for _, transport := range []*carrierRoomTestTransport{direct, dialing, next} {
+		transport.claim.noteDial(true)
+		if !transport.ask() {
+			t.Fatalf("%s got no h1: %+v", transport.name, budget.Stats())
+		}
+	}
+	direct.claim.setConnected(false)
+	for _, transport := range []*carrierRoomTestTransport{dialing, next} {
+		if !transport.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+			t.Fatalf("%s did not give its h1 claim back", transport.name)
+		}
+	}
+	if !dialing.ask() || next.ask() {
+		t.Fatalf("not one transport has the memory for a carrier: %+v", budget.Stats())
+	}
+	next.claim.acceptDirect()
+	if next.ask() || !next.claim.isNextForRoom() {
+		t.Fatalf("the next one does not wait for its extender's memory: %+v", budget.Stats())
+	}
+
+	direct.claim.proveDirect()
+	if !next.ask() || next.claim.hasRoom() {
+		t.Fatalf("no memory for h1 alone once tcp is proven: %+v", budget.Stats())
+	}
+	if _, goesDirect := next.claim.startDirectDial(); !goesDirect {
+		t.Error("the dial does not leave the extenders out")
 	}
 }
 

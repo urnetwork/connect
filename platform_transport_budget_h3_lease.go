@@ -202,6 +202,9 @@ func (self *platformTransportBudgetReservation) isTurnOverLocked() bool {
 // which comes free when that dial fails. It has a carrier's room, which a
 // transport that is held or stands down does not keep.
 func (self *platformTransportBudgetReservation) isTurnTakenLocked() bool {
+	if self.budget.carrierClaimCount == 0 {
+		return false
+	}
 	for candidate := range self.budget.reservations {
 		if candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && 0 < candidate.carrierByteCount &&
 			self.byteCount+self.owner.turnCarrierByteCount <= candidate.byteCount+candidate.carrierByteCount {
