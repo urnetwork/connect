@@ -65,6 +65,7 @@ func (self *PlatformTransport) startH1DirectProof(wait *h1CarrierWait, extender 
 func (self *PlatformTransport) leavesExtender(wait *h1CarrierWait) (leaves bool, notify <-chan struct{}) {
 	// before the claims are read
 	notify = wait.claim.budget.CapacityNotify()
+	wait.claim.setCanDialDirect(self.dialsWithoutExtender())
 	if !wait.claim.startMove() {
 		return false, notify
 	}

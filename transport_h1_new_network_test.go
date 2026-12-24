@@ -4,6 +4,8 @@ package connect
 // for an extender carrier's memory or behind an h3 dial when it comes.
 
 import (
+	"context"
+	"net/netip"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -119,7 +121,11 @@ func newClaimWaitTestTransport(t *testing.T, otherHasRoom bool) (transport *Plat
 	if !other.TryAcquire() || otherHasRoom && !(other.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) && other.TryAcquire()) {
 		t.Fatalf("the other transport has no memory: %+v", budget.Stats())
 	}
-	if !claim.TryAcquire() || !claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+	if !claim.TryAcquire() {
+		t.Fatalf("there is no memory for h1: %+v", budget.Stats())
+	}
+	claim.noteDial(true)
+	if !claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
 		t.Fatalf("the claim is not given back: %+v", budget.Stats())
 	}
 	other.noteDial(true)
@@ -261,6 +267,69 @@ func TestTheDelayOfADirectDialGrowsUnlessTheDeviceIsNotConnected(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A transport may only use extenders, since the user wants no other way or named
+// extenders of his own, and waits for its extender's memory for the 20th time, which
+// others have. Then the user takes that back, and the transport dials without an
+// extender at once, though its delay has grown to a minute. It used to wait on for its
+// extender's memory alone. When the user asks for it during a wait, the transport
+// waits for that memory alone.
+func TestATransportThatWaitsDialsDirectlyOnceItNeedNotUseExtenders(t *testing.T) {
+	for _, setting := range []struct {
+		name string
+		set  func(strategy *ClientStrategy, extendersAlone bool)
+	}{
+		{name: "always use extenders", set: (*ClientStrategy).SetAlwaysUseExtenders},
+		{name: "custom extenders", set: func(strategy *ClientStrategy, extendersAlone bool) {
+			extenders := map[netip.Addr]string{}
+			if extendersAlone {
+				extenders[netip.MustParseAddr("198.51.100.40")] = ""
+			}
+			strategy.SetCustomExtenders(extenders)
+		}},
+	} {
+		for _, extendersAlone := range []bool{true, false} {
+			synctest.Test(t, func(t *testing.T) {
+				transport, wait, other := newClaimWaitTestTransport(t, false)
+				other.setConnected(false)
+				wait.waitCount = 20
+				setting.set(transport.clientStrategy, extendersAlone)
+				const changeDelay = 10 * time.Second
+				time.AfterFunc(changeDelay, func() { setting.set(transport.clientStrategy, !extendersAlone) })
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				startTime := time.Now()
+				result := transport.waitH1Claim(ctx, wait)
+				if delay := time.Since(startTime); delay != changeDelay {
+					t.Errorf("%s is set: %t, and changes after %s. The wait goes on until %s", setting.name, extendersAlone, changeDelay, delay)
+				}
+				if want := map[bool]dialWait{true: dialWaitElapsed, false: dialWaitHeld}[extendersAlone]; result != want || wait.direct != extendersAlone {
+					t.Errorf("%s is set until the change: %t. The wait ended with %d, want %d, for a dial without the extender: %t", setting.name, extendersAlone, result, want, wait.direct)
+				}
+			})
+		}
+	}
+}
+
+// The user turns "always use extenders" off while a transport is in its pause after a
+// failed dial. The wait for its extender's memory that follows is its 20th, and the
+// transport dials without the extender at once. It used to wait out its delay, since
+// the change was over when the wait began.
+func TestAClaimWaitAfterExtendersAreNotAllThatItMayUseDialsDirect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport, wait, other := newClaimWaitTestTransport(t, false)
+		other.setConnected(false)
+		wait.waitCount = 20
+		transport.clientStrategy.SetAlwaysUseExtenders(true)
+		wait.claim.noteDial(transport.dialsWithoutExtender())
+		transport.clientStrategy.SetAlwaysUseExtenders(false)
+		startTime := time.Now()
+		result := transport.waitH1Claim(t.Context(), wait)
+		if delay := time.Since(startTime); result != dialWaitElapsed || !wait.direct || 0 < delay {
+			t.Errorf("the wait ended with %d after %s, for a dial without the extender: %t", result, delay, wait.direct)
+		}
+	})
 }
 
 // Whether the transport has its h1 claim, and whether the budget counts it as one
@@ -483,7 +552,7 @@ func TestExtendersKeepTheirRoomOnANewNetworkBesideTheOthersClaims(t *testing.T) 
 		self := newMoveTestBudget(t, keeps.extendedCount, 0, keeps.waitingCount)
 		change := func() (count int) {
 			for _, transport := range self.extended {
-				transport.claim.resumeMoves()
+				transport.claim.startOnNewNetwork()
 			}
 			for _, transport := range self.extended {
 				if transport.claim.keepsRoomOnNewNetwork() {
@@ -546,7 +615,7 @@ func TestH3DialsLeaveTheirTurnsOnANewNetworkToTheH1Claims(t *testing.T) {
 		}
 		for range 2 {
 			for _, transport := range transports {
-				transport.claim.resumeMoves()
+				transport.claim.startOnNewNetwork()
 			}
 			if count := count(); count != revocable.want {
 				t.Errorf("h3 connected one: %t, total %d: an h1 claim may revoke %d of 3 leases on a new network, want %d", revocable.connected, revocable.totalByteCount, count, revocable.want)

@@ -89,6 +89,19 @@ func (self *platformTransportBudgetReservation) noteDial(canDialDirect bool) {
 	self.setDialingLocked(true)
 }
 
+// Notes whether the claim's transport may connect without an extender, and returns
+// whether that changed since its last dial.
+func (self *platformTransportBudgetReservation) setCanDialDirect(canDialDirect bool) (changed bool) {
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	changed = self.move.canDialDirect != canDialDirect
+	if changed {
+		self.move.canDialDirect = canDialDirect
+		self.budget.notifyCarrierRulesLocked()
+	}
+	return
+}
+
 // The transport has been connected without an extender for long enough: tcp
 // works. Nothing when that connection is over.
 func (self *platformTransportBudgetReservation) proveDirect() {

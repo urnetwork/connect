@@ -806,6 +806,9 @@ type ClientStrategy struct {
 	// platform transports on this strategy, which re-dial their live
 	// connection through an extender (addAlwaysUseExtendersListener).
 	alwaysUseExtendersListeners *CallbackList[func()]
+	// Tells of each change of alwaysUseExtenders and of the custom extenders
+	// (extenderSettingsNotify). Set at construction, as alwaysUseExtenders is.
+	extenderSettingsMonitor *Monitor
 	// The generator the weighted order of an eval draws from
 	// (shuffleDialers). Nil, as production leaves it, is the top-level
 	// math/rand/v2 generator; a test sets a seeded one, so the draw is the
@@ -1145,6 +1148,7 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		alwaysUseExtenders:          NewMonitorValue(false),
 		extenderUnreachable:         NewMonitorValue(false),
 		alwaysUseExtendersListeners: NewCallbackList[func()](),
+		extenderSettingsMonitor:     NewMonitor(),
 		h3PathHold:                  h3PathHold,
 
 		apiRaceCopySlots: newApiRaceCopySlots(settings.ApiRaceCopyMaxCount),
@@ -1310,6 +1314,7 @@ func (self *ClientStrategy) SetCustomExtenders(extenderIpSecrets map[netip.Addr]
 	for _, dialer := range retiredDialers {
 		dialer.retire()
 	}
+	self.notifyExtenderSettings()
 }
 
 // Turns always use extenders on or off (EXTENDER.md E9). On, every request
@@ -1348,6 +1353,7 @@ func (self *ClientStrategy) SetAlwaysUseExtenders(alwaysUseExtenders bool) {
 	if self.log.V(1).Enabled() {
 		self.log.Infof("[net]always use extenders = %t\n", alwaysUseExtenders)
 	}
+	self.notifyExtenderSettings()
 	if !alwaysUseExtenders {
 		return
 	}
@@ -1364,6 +1370,22 @@ func (self *ClientStrategy) AlwaysUseExtenders() bool {
 		return false
 	}
 	return self.alwaysUseExtenders.Value()
+}
+
+// Closes at the next change of the user's settings that rule out every dial without an
+// extender, or allow them again (SetAlwaysUseExtenders, SetCustomExtenders). A bare
+// test strategy has a nil channel, which never closes.
+func (self *ClientStrategy) extenderSettingsNotify() <-chan struct{} {
+	if self == nil || self.extenderSettingsMonitor == nil {
+		return nil
+	}
+	return self.extenderSettingsMonitor.NotifyChannel()
+}
+
+func (self *ClientStrategy) notifyExtenderSettings() {
+	if self.extenderSettingsMonitor != nil {
+		self.extenderSettingsMonitor.NotifyAll()
+	}
 }
 
 // The setting, and a channel that closes at its next change. A bare test

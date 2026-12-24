@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -125,6 +126,52 @@ func TestEveryTransportConnectsAfterDirectConnectionsWereCut(t *testing.T) {
 			device.directLifeNanos.Store(0)
 			device.checkAllConnect(t, what+", and "+cut.what+" was cut", cut.want)
 		})
+	}
+}
+
+// The user wants extenders alone, which connect 4 of the transports, and then turns
+// that off again. tcp works, and every transport is connected within seconds: those
+// that wait dial without an extender at once, and those that an extender carries
+// leave it. They used to wait on for their extenders' memory, since nothing told them,
+// and had no connection for as long as the others kept theirs.
+func TestEveryTransportConnectsOnceExtendersAreNotAllThatItMayUse(t *testing.T) {
+	for _, h3Blocked := range []bool{true, false} {
+		for _, count := range []int{9, 12} {
+			options := leaseTestDeviceOptions{transportCount: count, relayedCount: count}
+			if count == 9 {
+				options.withheldCount = 2
+			}
+			setAlwaysUseExtenders := func(device *leaseTestDevice, alwaysUseExtenders bool) {
+				for _, strategy := range device.strategies {
+					strategy.SetAlwaysUseExtenders(alwaysUseExtenders)
+				}
+			}
+			options.start = func(device *leaseTestDevice) {
+				device.h3Blocked.Store(h3Blocked)
+				device.extenderWorks.Store(true)
+				device.tcpWorks.Store(true)
+				device.directDialNanos.Store(int64(500 * time.Millisecond))
+				setAlwaysUseExtenders(device, true)
+			}
+			runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+				time.Sleep(10 * time.Minute)
+				if connectedCount, _ := device.connections(); connectedCount == 0 || connectedCount == count {
+					t.Fatalf("extenders connect %d of %d transports, want some: %+v", connectedCount, count, device.budget.Stats())
+				}
+				setAlwaysUseExtenders(device, false)
+				device.checkAllConnect(t, fmt.Sprintf("%d transports, h3 blocked: %t", count, h3Blocked), 40*time.Second)
+
+				// and extenders alone again: none keeps a direct connection or
+				// makes another, and the extender connects as many as before
+				time.Sleep(time.Minute)
+				setAlwaysUseExtenders(device, true)
+				dialCount := device.tcpDialCount.Load()
+				time.Sleep(10 * time.Minute)
+				if extendedCount := device.extenderCarrierCount(); device.tcpDialCount.Load() != dialCount || extendedCount != 4 || device.h1Count() != 4 {
+					t.Errorf("%d transports, h3 blocked: %t, extenders alone: %d direct dials, %d connected, %d of them by the extender, want 4", count, h3Blocked, device.tcpDialCount.Load()-dialCount, device.h1Count(), extendedCount)
+				}
+			})
+		}
 	}
 }
 

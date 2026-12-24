@@ -28,9 +28,9 @@ package connect
 // A strategy that can also connect without an extender needs no carrier for
 // that. After a retry delay, which doubles from wait to wait, its transport takes
 // the memory for its h1 claim alone too, and dials with that. When the network
-// changes it does so at once. If the carrier is refused again, it waits in the
-// place it had before that dial. The next one for the room waits for it alone, as
-// long as dials of others can take to end.
+// changes, or the user no longer wants extenders alone, it does so at once. If the
+// carrier is refused again, it waits in the place it had before that dial. The next
+// one for the room waits for it alone, as long as dials of others can take to end.
 
 import (
 	"context"
@@ -192,7 +192,8 @@ func (self *PlatformTransport) startOnNewNetwork(wait *h1CarrierWait, kickGenera
 
 // Waits for the h1 claim the runner gave back, at once when it did not. On
 // dialWaitElapsed the claim is acquired, with the room of its carrier unless
-// the dial is to go without. dialWaitHeld sends the runner back to admission.
+// the dial is to go without. dialWaitHeld sends the runner back to admission, or to
+// a wait for the extender alone.
 func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierWait) dialWait {
 	claim := wait.claim
 	wait.direct = false
@@ -217,7 +218,10 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 	// the next one for the room, and that until next
 	acceptsDirect := false
 	var next <-chan time.Time
+	// before direct is read
+	extendersNotify := self.clientStrategy.extenderSettingsNotify()
 	direct := self.dialsWithoutExtender()
+	settingsChanged := claim.setCanDialDirect(direct)
 	if direct {
 		delay := self.dialRetryDelay(NewReconnect(self.settings.ReconnectTimeout), nil)
 		if 1 < wait.waitCount && !wait.returns {
@@ -240,8 +244,9 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 		}
 	}
 	kickGeneration := self.kickGeneration.Load()
-	if kickGeneration != wait.kickGeneration {
-		// the network changed before the wait, and the runner has not dialed since
+	if kickGeneration != wait.kickGeneration || settingsChanged {
+		// the network or the user's settings changed before the wait, and the runner
+		// has not dialed since
 		dialDirect()
 	}
 	for {
@@ -298,7 +303,21 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 		case <-modeNotify:
 		case <-kick:
 			kickGeneration = self.kickGeneration.Load()
+			// the user may want extenders alone from now on, which kicks too
+			direct = direct && self.dialsWithoutExtender()
 			dialDirect()
+		case <-extendersNotify:
+			extendersNotify = self.clientStrategy.extenderSettingsNotify()
+			before := direct
+			direct = self.dialsWithoutExtender()
+			claim.setCanDialDirect(direct)
+			if !direct {
+				// the wait is for the extender alone from now on
+				return dialWaitHeld
+			}
+			if !before {
+				dialDirect()
+			}
 		case <-first:
 			first, firstOver = nil, true
 		case <-next:
