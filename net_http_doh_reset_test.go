@@ -8,11 +8,13 @@ package connect
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,8 @@ type testDohSilentPeer struct {
 	asked chan struct{}
 	// each connection's first FIN or RST
 	ends chan *parsedTcp
+	// a FIN is answered with a reset, as by a peer that is there
+	answersFin atomic.Bool
 }
 
 func newTestDohSilentPeer(t *testing.T, tlsTimeout time.Duration) *testDohSilentPeer {
@@ -80,8 +84,14 @@ func (self *testDohSilentPeer) run() {
 		MessagePoolReturn(packet)
 		switch {
 		case segment.syn:
+			// a port can come again
+			delete(askedPorts, segment.sourcePort)
+			delete(endedPorts, segment.sourcePort)
 			self.tun.Write(orphanRstSynAck(segment, 9000))
 		case segment.fin || segment.rst:
+			if !segment.rst && self.answersFin.Load() {
+				self.tun.Write(testDohFinReset(segment))
+			}
 			if !endedPorts[segment.sourcePort] {
 				endedPorts[segment.sourcePort] = true
 				self.ends <- segment
@@ -93,6 +103,27 @@ func (self *testDohSilentPeer) run() {
 			}
 		}
 	}
+}
+
+// The reset a peer answers fin with.
+func testDohFinReset(fin *parsedTcp) []byte {
+	path := &IpPath{
+		Version:         4,
+		Protocol:        IpProtocolTcp,
+		SourceIp:        fin.destinationIp,
+		SourcePort:      int(fin.destinationPort),
+		DestinationIp:   fin.sourceIp,
+		DestinationPort: int(fin.sourcePort),
+	}
+	packet, tcpHeader := ipTransportPacket(path, ipProtocolNumberTcp, TcpHeaderSizeWithoutExtensions)
+	binary.BigEndian.PutUint16(tcpHeader[0:2], uint16(path.SourcePort))
+	binary.BigEndian.PutUint16(tcpHeader[2:4], uint16(path.DestinationPort))
+	binary.BigEndian.PutUint32(tcpHeader[4:8], fin.ackNumber)
+	binary.BigEndian.PutUint32(tcpHeader[8:12], fin.seq+uint32(len(fin.payload))+1)
+	tcpHeader[12] = byte(TcpHeaderSizeWithoutExtensions/4) << 4
+	tcpHeader[13] = tcpFlagRst | tcpFlagAck
+	binary.BigEndian.PutUint16(tcpHeader[16:18], ipPathTransportChecksum(path, ipProtocolNumberTcp, tcpHeader))
+	return packet
 }
 
 // Asks for one name until the returned function is called.
@@ -414,4 +445,57 @@ func TestDohConnectionOfARefusedCertificateIsNotReset(t *testing.T) {
 	if (<-server.conns).waitReset(t) {
 		t.Fatal("a connection whose server answered was reset, expected the usual close")
 	}
+}
+
+// A connection that answered and is retired by a network change closes as
+// before: only one that was not ready yet is reset.
+func TestDohOpenedConnectionRetiredByANetworkChangeIsNotReset(t *testing.T) {
+	answerAddr := netip.MustParseAddr("192.0.2.80")
+	server := newTestDohResetServer(t, true, func(_ string, w http.ResponseWriter, r *http.Request) {
+		writeDohWire(w, r, []netip.Addr{answerAddr}, 60, false)
+	})
+	cache := NewDohCache(server.settings)
+	defer cache.Close()
+	if addrs, _ := cache.QueryResult(t.Context(), "A", "opened.example"); len(addrs) != 1 || addrs[0] != answerAddr {
+		t.Fatalf("the lookup answered %v, expected %s", addrs, answerAddr)
+	}
+	conn := <-server.conns
+	if !conn.open() {
+		t.Fatal("the connection ended before the network change")
+	}
+	cache.NetworkChanged()
+	if conn.waitReset(t) {
+		t.Fatal("a network change reset a connection that had answered, expected the usual close")
+	}
+}
+
+// Close and CloseWithReset at the same time, in either order: both return, and
+// the stack holds no socket once the peer has seen the end.
+func TestTunTcpConnResetBesideClose(t *testing.T) {
+	peer := newTestDohSilentPeer(t, time.Hour)
+	peer.answersFin.Store(true)
+	for round := range 200 {
+		conn, err := peer.tun.DialContext(t.Context(), "tcp4", "192.0.2.54:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tunConn, ok := conn.(*TunTcpConn)
+		if !ok {
+			t.Fatalf("the tun dialed a %T", conn)
+		}
+		start := make(chan struct{})
+		var ends sync.WaitGroup
+		for _, end := range []func() error{tunConn.Close, tunConn.CloseWithReset, tunConn.Close, tunConn.CloseWithReset} {
+			ends.Go(func() {
+				<-start
+				end()
+			})
+		}
+		close(start)
+		ends.Wait()
+		if end := peer.firstEnd(t); !end.fin && !end.rst {
+			t.Fatalf("round %d: the connection did not end", round)
+		}
+	}
+	peer.waitNoSocket(t)
 }
