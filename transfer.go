@@ -18479,7 +18479,9 @@ type receiveSuccessor struct {
 type receiveSuccessorPack struct {
 	receivePack *ReceivePack
 	byteCount   ByteCount
-	budget      *TransferMemoryBudget
+	// none for a protocol Pack, which counts itself (countReceiveMemory)
+	countedByteCount ByteCount
+	budget           *TransferMemoryBudget
 }
 
 // Keeps a Pack for the sequence that follows on its lane, and reports whether
@@ -18523,11 +18525,16 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 		item.memoryBudget = nil
 		budget.Release(byteCount)
 	}
-	budget.Count(byteCount)
+	countedByteCount := byteCount
+	if owner := receivePack.decodedOwner; owner != nil && owner.countedBudget != nil {
+		countedByteCount = 0
+	}
+	budget.Count(countedByteCount)
 	successor.packs = append(successor.packs, receiveSuccessorPack{
-		receivePack: receivePack,
-		byteCount:   byteCount,
-		budget:      budget,
+		receivePack:      receivePack,
+		byteCount:        byteCount,
+		countedByteCount: countedByteCount,
+		budget:           budget,
 	})
 	if self.receiveSuccessors == nil {
 		self.receiveSuccessors = map[receiveSequenceHeadKey]*receiveSuccessor{}
@@ -18542,7 +18549,7 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 func (self *ReceiveBuffer) takeSuccessorPackWithLock(headKey receiveSequenceHeadKey, successor *receiveSuccessor) receiveSuccessorPack {
 	kept := successor.packs[0]
 	successor.packs = slices.Delete(successor.packs, 0, 1)
-	kept.budget.Uncount(kept.byteCount)
+	kept.budget.Uncount(kept.countedByteCount)
 	self.receiveBufferSettings.SuccessorBudget.Release(kept.byteCount)
 	peerId := headKey.Source.SourceId
 	if remaining := self.receiveSuccessorPeerByteCounts[peerId] - kept.byteCount; 0 < remaining {
@@ -20875,6 +20882,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		transportType:         receivePack.TransportType,
 		unwrapped:             receivePack.Unwrapped,
 		headRun:               paidHeadRun,
+		countedByteCount:      item.countedByteCount,
 	}
 	if paidBudget != nil {
 		paidBudget.admissionRoot().admissionLock.Unlock()
@@ -21466,8 +21474,9 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 		// nack items send no ack, so `unwrapped` was historically unused here;
 		// the EncryptionModeRequired receive gate in `receiveHead` now reads it
 		// to refuse plaintext application frames on this path too
-		unwrapped: receivePack.Unwrapped,
-		headRun:   paidHeadRun,
+		unwrapped:        receivePack.Unwrapped,
+		headRun:          paidHeadRun,
+		countedByteCount: item.countedByteCount,
 	}
 
 	if paidBudget != nil {
@@ -21633,7 +21642,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		}
 	}
 	self.deliverPeer = peer
-	item.deliverFrameCount = len(appFrames)
+	item.deliverFrameCount = int32(len(appFrames))
 	item.deliverFrameCountSet = true
 	self.deliverItems = append(self.deliverItems, item)
 	self.workerItem = nil
@@ -22199,7 +22208,10 @@ type receiveItem struct {
 	receivedAtNanos   int64
 	receiveTime       time.Time
 	frames            []*protocol.Frame
-	deliverFrameCount int
+	deliverFrameCount int32
+	// What a protocol Pack counts in its owner's countedBudget
+	// (countReceiveMemory). Alive through both item rebuilds.
+	countedByteCount uint32
 	// Extra downstream ownership credit, separately added before any SACK.
 	// Only this exact portion may move to the NAT while receive roots live.
 	deliveryPrepaid    ByteCount

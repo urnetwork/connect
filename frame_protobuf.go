@@ -737,6 +737,8 @@ type decodedPackOwner struct {
 	// Embedding keeps the historical inUse selector in the item flag padding.
 	// The pipeline rebuilds preserve it until release zeroes this item.
 	receiveItem
+	// Where a protocol Pack counts what it holds (countReceiveMemory).
+	countedBudget *TransferMemoryBudget
 }
 
 type decodedPackOwnerPoolShard struct {
@@ -857,6 +859,7 @@ func (owner *decodedPackOwner) release() {
 	}
 	returnDecodedPackMessageBytes(&owner.pack)
 	owner.releaseReceiveMemory()
+	owner.uncountReceiveMemory()
 	owner.pack = protocol.Pack{}
 	for i := range owner.frames {
 		owner.frames[i] = protocol.Frame{}

@@ -109,6 +109,49 @@ func TestReceiveRootCutAdmitsAnOpeningsReport(t *testing.T) {
 	})
 }
 
+// A protocol message takes no admission, but the memory it holds is counted once,
+// from its arrival, also while it waits behind a missing message, until it is
+// delivered.
+func TestReceivedProtocolIsCountedOnce(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newReceiveRootCutFixture(t)
+		// besides the messages, the reader's space and the queue's index are counted
+		counted := func() ByteCount {
+			return f.root.CountedByteCount() - f.receiver.receiveDecodeCountedByteCount -
+				f.receiveSequence().receiveQueue.indexByteCount
+		}
+		before := counted()
+		missing, report := f.send(1, 1), f.sendFrames(f.openingOwnedFrame())
+		cost := f.cost(report)
+		f.forward(report, f.receiverIn)
+		if held := counted() - before; held != cost || f.root.UsedByteCount() != 0 {
+			t.Fatalf("a held report counts %d bytes and is admitted %d, want %d and none", held, f.root.UsedByteCount(), cost)
+		}
+		f.forward(missing, f.receiverIn)
+		f.acknowledge()
+		if after := counted(); f.deliveredCount != 2 || f.ackedCount != 3 || after != before {
+			t.Fatalf("delivered=%d acknowledged=%d counted=%d, want 2, 3 and %d", f.deliveredCount, f.ackedCount, after, before)
+		}
+
+		// one that asks for no acknowledgement is taken in on a path of its own
+		reportCount := f.countReceived(protocol.MessageType_TransferQueuedOpeningOwned)
+		if !f.sender.SendMultiWithTimeout([]*protocol.Frame{f.openingOwnedFrame()}, f.receiver.ClientId(), func(error) {},
+			time.Second, NoAck(), TransferKey{LogicalLane: 1}) {
+			t.Fatal("the report was refused")
+		}
+		unacknowledged := f.take(f.senderOut)
+		if unacknowledged.pack == nil || !unacknowledged.pack.Nack {
+			t.Fatal("the report asks for an acknowledgement")
+		}
+		f.forward(unacknowledged, f.receiverIn)
+		if after := counted(); *reportCount != 1 || after != before {
+			t.Fatalf("%d reports without acknowledgement delivered and %d bytes counted, want 1 and %d", *reportCount, after, before)
+		}
+	})
+}
+
 // The platform tells a client the public addresses it is seen at on the same lane
 // as its other news. While other owners kept a cut root full, that message of a
 // few bytes was refused each time it was sent, because its kind was not among

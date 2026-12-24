@@ -32,9 +32,9 @@ type transferItem struct {
 	sequenceNumber uint64
 
 	// the index of the item in the heap
-	heapIndex int
+	heapIndex int32
 	// the index of the item in the max heap
-	maxHeapIndex int
+	maxHeapIndex int32
 }
 
 // transferQueueItem implementation
@@ -59,19 +59,19 @@ func (self *transferItem) SequenceNumber() uint64 {
 }
 
 func (self *transferItem) HeapIndex() int {
-	return self.heapIndex
+	return int(self.heapIndex)
 }
 
 func (self *transferItem) SetHeapIndex(heapIndex int) {
-	self.heapIndex = heapIndex
+	self.heapIndex = int32(heapIndex)
 }
 
 func (self *transferItem) MaxHeapIndex() int {
-	return self.maxHeapIndex
+	return int(self.maxHeapIndex)
 }
 
 func (self *transferItem) SetMaxHeapIndex(maxHeapIndex int) {
-	self.maxHeapIndex = maxHeapIndex
+	self.maxHeapIndex = int32(maxHeapIndex)
 }
 
 type TransferQueueCmpFunction[T transferQueueItem] func(a T, b T) int
