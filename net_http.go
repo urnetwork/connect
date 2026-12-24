@@ -5612,6 +5612,37 @@ func (self *HttpStatusError) PaymentRequired() bool {
 	return self.StatusCode == http.StatusPaymentRequired
 }
 
+// HttpAnswerUnreadableError is a 200 answer whose json did not decode into the
+// caller's type: a field of another type, or a value its type refuses, such as
+// an id that is not one. The server answered, so the request may have taken
+// effect. It is transparent: Error is Err's, the decoder's own error, and
+// errors.Is and errors.As see through it.
+type HttpAnswerUnreadableError struct {
+	Err error
+}
+
+func (self *HttpAnswerUnreadableError) Error() string {
+	if self.Err == nil {
+		return "the answer could not be read"
+	}
+	return self.Err.Error()
+}
+
+func (self *HttpAnswerUnreadableError) Unwrap() error {
+	return self.Err
+}
+
+// Decodes a 200 answer's body into result. A body that is json and does not
+// decode is an HttpAnswerUnreadableError; one that is not json returns the
+// decoder's error as it is.
+func decodeHttpAnswer(bodyBytes []byte, result any) error {
+	err := json.Unmarshal(bodyBytes, result)
+	if err == nil || !json.Valid(bodyBytes) {
+		return err
+	}
+	return &HttpAnswerUnreadableError{Err: err}
+}
+
 func HttpPostWithStrategy[R any](
 	ctx context.Context,
 	clientStrategy *ClientStrategy,
@@ -5664,7 +5695,7 @@ func HttpPostWithRawFunction[R any](
 		if err != nil {
 			return err
 		}
-		return json.Unmarshal(bodyBytes, &result)
+		return decodeHttpAnswer(bodyBytes, &result)
 	}()
 	if err != nil {
 		var empty R
@@ -5843,7 +5874,7 @@ func HttpGetWithRawFunction[R any](
 		if err != nil {
 			return err
 		}
-		return json.Unmarshal(bodyBytes, &result)
+		return decodeHttpAnswer(bodyBytes, &result)
 	}()
 	if err != nil {
 		var empty R
@@ -5962,7 +5993,7 @@ func HttpPostWithStreamFunction[R any](
 		callback.Result(empty, err)
 		return empty, err
 	}
-	if err := json.Unmarshal(bodyBytes, &result); err != nil {
+	if err := decodeHttpAnswer(bodyBytes, &result); err != nil {
 		var empty R
 		callback.Result(empty, err)
 		return empty, err
