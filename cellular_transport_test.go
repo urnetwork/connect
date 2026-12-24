@@ -1126,7 +1126,9 @@ func cellularPingArrivals(t *testing.T, profile cellularLinkProfile, seed uint64
 // time between two pings, HostSleepPingTimeout and the nap that crosses it, is
 // the client's, and this is what it leaves for the link: at least as much again
 // as the slowest wake-up and crossing take. Without the notices the same naps
-// leave the platform waiting past its limit.
+// leave the platform waiting past its limit. The links lose nothing here: a ping
+// that is lost is not covered, since tcp's own timer, which sends it again,
+// stands still too while the phone sleeps.
 func TestCellularNapsKeepWithinTheReadLimit(t *testing.T) {
 	const probeCount = 120
 	end := probeCount * (napTestAwake + napTestAsleep)
