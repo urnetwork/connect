@@ -214,6 +214,27 @@ func TestAClaimWaitAfterANetworkChangeDialsDirect(t *testing.T) {
 	})
 }
 
+// The network changes while a transport waits for its extender's memory, which another
+// connection has for good. Its delay has grown to a minute, and there is memory for h1
+// alone. It dials with that at once, without its extender.
+func TestATransportThatWaitsDialsDirectlyWhenTheNetworkChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport, wait, other := newClaimWaitTestTransport(t, false)
+		other.setConnected(false)
+		wait.waitCount = 20
+		const changeDelay = 10 * time.Second
+		time.AfterFunc(changeDelay, func() {
+			transport.kickGeneration.Add(1)
+			transport.notifyKick()
+		})
+		startTime := time.Now()
+		result := transport.waitH1Claim(t.Context(), wait)
+		if delay := time.Since(startTime); result != dialWaitElapsed || !wait.direct || delay != changeDelay {
+			t.Errorf("the network changes after %s. The wait ended with %d after %s, for a dial without the extender: %t", changeDelay, result, delay, wait.direct)
+		}
+	})
+}
+
 // A transport waits for its extender's memory for the 20th time, and may dial
 // without the extender after a delay, which has grown to its longest, a minute. It
 // is as short as the first one only while nothing connects the device and another

@@ -903,10 +903,14 @@ func (self *leaseTestTransport) failTurn() {
 // too, the direct connection has to prove tcp itself first. A lease that h3
 // connected, or connects again, stays.
 func TestAProofGoesBeforeALeaseThatConnectsNobody(t *testing.T) {
-	carry := func(waiting *leaseTestTransport) {
+	// h3 carries the transport or not, with a lease that costs no memory
+	setCarried := func(waiting *leaseTestTransport, carried bool) {
 		waiting.claim.budget.root.mutex.Lock()
 		defer waiting.claim.budget.root.mutex.Unlock()
-		waiting.lease.acquired, waiting.lease.connectedModeCount = true, 1
+		waiting.lease.acquired, waiting.lease.connectedModeCount = carried, 0
+		if carried {
+			waiting.lease.connectedModeCount = 1
+		}
 	}
 	for _, leaseCase := range []struct {
 		state   string
@@ -966,7 +970,7 @@ func TestAProofGoesBeforeALeaseThatConnectsNobody(t *testing.T) {
 		}
 		leaseCase.change(leased)
 		if leaseCase.carried {
-			carry(waiting)
+			setCarried(waiting, true)
 		}
 		proving.claim.proveDirect()
 		if waiting.ask() {
@@ -975,6 +979,9 @@ func TestAProofGoesBeforeALeaseThatConnectsNobody(t *testing.T) {
 		want := map[bool]uint64{true: 1}[leaseCase.revoked]
 		if revokedCount := budget.Stats().PreemptedH3Count; uint64(revokedCount) != want {
 			t.Errorf("%s: %d leases were revoked for h1, want %d", leaseCase.state, revokedCount, want)
+		}
+		if leaseCase.carried {
+			setCarried(waiting, false)
 		}
 	}
 }

@@ -156,7 +156,8 @@ func (self *PlatformTransport) yieldH1CarrierRoom(wait *h1CarrierWait) {
 
 // Keeps the room of the extender carrier that the next dial needs, for a
 // transport that only an extender connects. False when the budget has no room
-// and the runner gave its claim back to wait for it.
+// and the runner gave its claim back to wait for it. It only saves a dial whose
+// carrier the budget would refuse, after which the runner waits for the same room.
 func (self *PlatformTransport) keepH1CarrierRoom(wait *h1CarrierWait) bool {
 	if wait.claim == nil || wait.direct || self.clientStrategy == nil {
 		return true

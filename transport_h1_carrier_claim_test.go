@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -241,6 +242,63 @@ func TestTransportsBehindAnExtenderKeepTheirPlacesAcrossABreak(t *testing.T) {
 	transports[0].Close()
 	if !waitForCondition(10*time.Second, waiter.IsConnected) {
 		t.Fatalf("the fifth transport did not get the closed one's place: %+v", fixture.settings.PlatformTransportBudget.Stats())
+	}
+}
+
+// Extenders are all that five transports may use, and there is memory for four. The
+// four connections break at once, and the extender does not answer for a while, so
+// each redial fails. For H1CarrierPlaceTimeout the four keep their memory all the
+// same, and are connected again when the extender is back. When it stays away for
+// longer, the fifth has a turn.
+func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
+	const count, placeCount = 5, 4
+	for _, outage := range []struct {
+		duration time.Duration
+		keeps    bool
+	}{
+		{duration: 30 * time.Second, keeps: true},
+		{duration: 5 * time.Minute},
+	} {
+		options := leaseTestDeviceOptions{transportCount: count, relayedCount: count, extenderOnlyCount: count, h1Only: true}
+		options.start = func(device *leaseTestDevice) { device.extenderWorks.Store(true) }
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			allPlaces := func() bool { return device.extenderCarrierCount() == placeCount }
+			device.wait(t, "the extender carries four", time.Minute, allPlaces)
+			waiting := slices.IndexFunc(device.transports, func(transport *PlatformTransport) bool {
+				return !transport.h1BudgetReservation.IsAcquired()
+			})
+			if waiting < 0 {
+				t.Fatalf("no transport waits: %+v", device.budget.Stats())
+			}
+
+			device.extenderWorks.Store(false)
+			dialCount := device.extenderDialCount.Load()
+			device.h1Front.drop()
+			hadTurn := false
+			watch := func(until func() bool) {
+				for !until() {
+					hadTurn = hadTurn || device.transports[waiting].h1BudgetReservation.IsAcquired()
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			endTime := time.Now().Add(outage.duration)
+			watch(func() bool { return !time.Now().Before(endTime) })
+			// each of the four dials again only after its first redial failed
+			if redialCount := device.extenderDialCount.Load() - dialCount; redialCount < 2*placeCount {
+				t.Fatalf("%d redials in %s, want at least %d", redialCount, outage.duration, 2*placeCount)
+			}
+			if outage.keeps {
+				device.extenderWorks.Store(true)
+				endTime = time.Now().Add(20 * time.Second)
+				watch(func() bool { return allPlaces() || !time.Now().Before(endTime) })
+				if !allPlaces() {
+					t.Errorf("the extender carries %d transports again, want %d: %+v", device.extenderCarrierCount(), placeCount, device.budget.Stats())
+				}
+			}
+			if hadTurn == outage.keeps {
+				t.Errorf("the extender does not answer for %s, and the transport that waits had a turn: %t", outage.duration, hadTurn)
+			}
+		})
 	}
 }
 
