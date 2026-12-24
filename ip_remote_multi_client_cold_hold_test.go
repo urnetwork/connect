@@ -230,6 +230,88 @@ func TestColdDeviceHedgesASlowLeadCandidate(t *testing.T) {
 	})
 }
 
+// The hedge does not try the provider that just failed the lead again while
+// others are listed: a cold device tries it once at most before its first exit.
+func TestColdDeviceHedgesWithAProviderThatDidNotFailTheLead(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	leadFailedCount := 0
+	// the order of a listing is random: without the lead's failures, one device
+	// in four has the failing provider first in its lead's and in its hedge's
+	for range 48 {
+		synctest.Test(t, func(t *testing.T) {
+			host := &coldHoldTestHost{}
+			start := time.Now()
+			// listed two at a time, the failing one always among them
+			specs := []reraceExitSpec{{name: "fails", failEvaluations: 1000}, {name: "a"}, {name: "b"}, {name: "c"}}
+			h := newReraceHarnessFormingExits(t, specs, func(settings *MultiClientSettings) {
+				settings.WindowSizes[WindowTypeQuality] = WindowSizeSettings{WindowSizeMin: 5, WindowSizeMax: 5, WindowSizeHardMax: 5, WindowSizeReconnectScale: 1}
+				settings.WindowSizes[WindowTypeSpeed] = WindowSizeSettings{WindowSizeMin: 1, WindowSizeMax: 1, WindowSizeHardMax: 1, FixedWindowSize: 1, WindowSizeReconnectScale: 1}
+				settings.StrictWindowSizeHardMax, settings.StandingReserve, settings.EvaluationPoolMultiple = true, false, 1
+				settings.StrictWindowHandover = true
+				settings.WindowExpandBlockCount = 2
+				settings.UserTrafficCarried = host.userTrafficCarried
+			}, func(rerace *reraceGenerator) MultiClientGenerator {
+				return newColdHoldTestGenerator(rerace)
+			}, nil, 0)
+			if firstExit := coldHoldTestFirstExit(h, start, time.Minute); time.Minute <= firstExit {
+				t.Fatal("the cold device has no exit after a minute")
+			}
+			switch tryCount := h.exit("fails").evaluations.Load(); tryCount {
+			case 0:
+			case 1:
+				leadFailedCount += 1
+			default:
+				t.Fatalf("the cold device tried the provider that failed %d times before its first exit, want once", tryCount)
+			}
+		})
+	}
+	if leadFailedCount == 0 {
+		t.Fatal("no device tried the failing provider first: the test does not reach the hedge")
+	}
+}
+
+// Only a held window of a device without an exit puts what failed another
+// window last. It refuses nothing, and one asked for by name keeps its place.
+func TestColdHoldFailedLastOrdersOnlyTheFirstExitsListing(t *testing.T) {
+	window := newBalanceHoldTestWindow(&balanceHoldFixedProbeGenerator{}, false)
+	a, b, c := NewId(), NewId(), NewId()
+	failed := map[Id]bool{b: true}
+	exitHeld := false
+	window.coldHoldHooks.Store(&windowColdHoldHooks{
+		exitHeld:       func() bool { return exitHeld },
+		providerFailed: func(clientId Id) bool { return failed[clientId] },
+	})
+	listed := []enumeratedDestination{}
+	for _, clientId := range []Id{b, a, c} {
+		listed = append(listed, enumeratedDestination{destination: RequireMultiHopId(clientId)})
+	}
+	requireOrder := func(what string, want ...Id) {
+		t.Helper()
+		got := []Id{}
+		for _, enumerated := range window.coldHoldFailedLast(listed) {
+			got = append(got, enumerated.destination.Tail())
+		}
+		AssertEqual(t, len(got), len(want))
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: %v, want %v", what, got, want)
+			}
+		}
+	}
+	requireOrder("a window that is not held", b, a, c)
+	window.coldHoldTarget.Store(2)
+	requireOrder("a held window", a, c, b)
+	exitHeld = true
+	requireOrder("the device holds an exit", b, a, c)
+	exitHeld = false
+	listed[0].recentExit = true
+	requireOrder("the one that failed is asked for by name", b, a, c)
+	listed[0].recentExit = false
+	failed[a], failed[c] = true, true
+	requireOrder("all failed", b, a, c)
+	AssertEqual(t, listed[0].destination.Tail(), b)
+}
+
 // The hold needs the host's record and a normal discovery window: an app (no
 // record), a fixed destination (a hosted proxy pinned to one exit), the
 // limited window and a profile's inactive window are never held. Held, the
