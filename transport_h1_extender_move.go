@@ -73,8 +73,8 @@ type h1ExtenderWatch struct {
 
 // When the watch of a connection asks again whether to end it.
 type connectionLeaveWait struct {
-	// the budget changed
-	capacity <-chan struct{}
+	// the budget, or the user's settings of the extenders, changed
+	capacity, extenders <-chan struct{}
 	// the next look for tcp is due
 	due <-chan time.Time
 }
@@ -83,7 +83,8 @@ type connectionLeaveWait struct {
 // transport looks for tcp here when another one waits for it that cannot (startProbe).
 func (self *h1ExtenderWatch) leaves(ctx context.Context) (leaves bool, wait connectionLeaveWait) {
 	transport, claim := self.transport, self.wait.claim
-	// before the claims are read
+	// before the settings and the claims are read
+	wait.extenders = transport.clientStrategy.extenderSettingsNotify()
 	wait.capacity = claim.budget.CapacityNotify()
 	claim.setCanDialDirect(transport.dialsWithoutExtender())
 	if !claim.startMove() {

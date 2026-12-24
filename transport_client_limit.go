@@ -381,6 +381,7 @@ func (self *PlatformTransport) runConnectionWatchUntilLeaves(
 		case <-heldNotify:
 		case <-clientLimitNotify:
 		case <-leaveWait.capacity:
+		case <-leaveWait.extenders:
 		case <-leaveWait.due:
 		}
 	}

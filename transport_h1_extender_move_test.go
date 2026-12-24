@@ -327,6 +327,41 @@ func TestANewTransportConnectsBesideThoseThatExtendersCarry(t *testing.T) {
 	)
 }
 
+// The same phone, and the user has allowed no connection without an extender. Then the
+// user allows them. The new transport cannot hear that, and nothing else changes on the
+// phone. Those that the extenders carry hear it, and one looks for tcp and leaves.
+func TestTheOthersHearForANewTransportThatItMayDialDirect(t *testing.T) {
+	for _, options := range []leaseTestDeviceOptions{
+		{transportCount: 5, relayedCount: 5, withheldCount: 2, heldCount: 1},
+		{transportCount: 8, relayedCount: 8, withheldCount: 2, heldCount: 1, tcpExtender: true},
+	} {
+		allow := func(device *leaseTestDevice, allowed bool) {
+			for _, strategy := range device.strategies {
+				strategy.SetAlwaysUseExtenders(!allowed)
+			}
+		}
+		options.start = func(device *leaseTestDevice) {
+			device.h3Blocked.Store(true)
+			device.extenderWorks.Store(true)
+			device.tcpWorks.Store(true)
+			allow(device, false)
+		}
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			what := fmt.Sprintf("extender over tcp: %t", options.tcpExtender)
+			device.wait(t, what+": the extenders carry all but the new one", 5*time.Minute, func() bool {
+				return device.extenderCarrierCount() == options.transportCount-1
+			})
+			device.transports[options.transportCount-1].SetEnabled(true)
+			time.Sleep(time.Hour)
+			if count, dialCount := device.h1Count(), device.tcpDialCount.Load(); count != options.transportCount-1 || 0 < dialCount {
+				t.Fatalf("%s: with extenders alone %d are connected, want all but one, and %d dials went without one", what, count, dialCount)
+			}
+			allow(device, true)
+			device.checkAllConnect(t, what+", every connection is allowed", 30*time.Second)
+		})
+	}
+}
+
 // The same phone on a network on which tcp does not work. The others look for it, with
 // growing pauses, and keep their connections. Once tcp works the new one connects after
 // the longest pause at most.
