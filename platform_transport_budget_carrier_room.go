@@ -270,6 +270,7 @@ func (self *platformTransportBudgetReservation) setConnected(extender bool) {
 			unproven:       !extender && claim.move.moving,
 			trial:          !extender && claim.move.moving,
 		}
+		claim.budget.rateLimited = false
 		claim.turnOver = false
 		claim.carrierByteCount = 0
 		if extender {

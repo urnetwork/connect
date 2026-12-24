@@ -485,6 +485,52 @@ func TestTheBudgetKnowsWhetherATransportDials(t *testing.T) {
 	}
 }
 
+// A transport gets its first h1 claim and is held from its start: by its owner, or since
+// the network has no address of its family. The budget takes a transport that has just got
+// its claim for one that is about to dial. The runner tells it that this one does not,
+// before it waits.
+func TestATransportThatIsHeldFromItsStartDoesNotDialWithItsFirstClaim(t *testing.T) {
+	restore := swapControlFamilyProbe(func(family int) bool { return family == 4 })
+	t.Cleanup(restore)
+	for _, hold := range []struct {
+		name  string
+		start func(settings *PlatformTransportSettings)
+	}{
+		{name: "held by its owner", start: func(settings *PlatformTransportSettings) {
+			settings.StartDisabled, settings.AcquireH1ClaimWhileDisabled = true, true
+		}},
+		{name: "without an address of its family", start: func(settings *PlatformTransportSettings) { settings.IpFamily = 6 }},
+	} {
+		budget := NewPlatformTransportBudget(64*1024*1024, 4)
+		settings := testingDefaultPlatformTransportSettings()
+		settings.PlatformTransportBudget = budget
+		parked := make(chan struct{}, 1)
+		settings.heldParkForTest = func() {
+			select {
+			case parked <- struct{}{}:
+			default:
+			}
+		}
+		hold.start(settings)
+		strategy := NewClientStrategyWithDefaults(t.Context())
+		t.Cleanup(strategy.Close)
+		transport := NewPlatformTransportWithTargetMode(t.Context(), strategy, NewRouteManager(t.Context(), hold.name),
+			"wss://127.0.0.1:1", &ClientAuth{InstanceId: NewId()}, TransportModeH1, settings)
+		t.Cleanup(transport.Close)
+		select {
+		case <-parked:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: the runner does not wait: %s", hold.name, transport.State())
+		}
+		budget.root.mutex.Lock()
+		acquired, dialing := transport.h1BudgetReservation.acquired, transport.h1BudgetReservation.dialing
+		budget.root.mutex.Unlock()
+		if !acquired || dialing {
+			t.Errorf("%s: the transport has its claim: %t, and dials: %t", hold.name, acquired, dialing)
+		}
+	}
+}
+
 // A transport dials h1 and is then held by its owner. The memory for the extender of
 // another one, which waits, is all but 1 B free beside it, so the next one for that
 // memory waited for the dial to end and kept a third back, for whose h1 there is

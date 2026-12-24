@@ -27,11 +27,12 @@ func (self *h1ExtenderDial) leavesOut(dialer *clientDialer) bool {
 // What the transport's next dial knows of its extenders. A move leaves them out,
 // and so does the first dial by a proof. A transport whose direct connection was
 // lost soon leaves the other routes out once, or the race of a dial could give
-// it the next such connection.
+// it the next such connection. So does one whose direct dial the platform answered
+// with too many: that answer to one route ends the race of all.
 func (self *PlatformTransport) startH1ExtenderDial(wait *h1CarrierWait) *h1ExtenderDial {
 	dial := &h1ExtenderDial{claim: wait.claim}
 	wait.moving, dial.directOnly = wait.claim.startDirectDial()
-	wait.returns = wait.returns && wait.claim.areMovesStopped()
+	wait.returns = wait.returns && (wait.claim.areMovesStopped() || wait.claim.isRateLimited())
 	if wait.returns && !dial.directOnly && !wait.direct && self.clientStrategy != nil && self.clientStrategy.dialsWithExtender() {
 		wait.returns = false
 		dial.extenderOnly = true
@@ -114,8 +115,11 @@ func (self *h1ExtenderWatch) end() {
 }
 
 // The dial of a move failed. Returns whether the runner goes back to its
-// extender at once, in the room it kept.
-func (self *PlatformTransport) failH1Move(wait *h1CarrierWait, canceled bool) bool {
+// extender at once, in the room it kept. It does after a delay when the platform
+// takes no more dials for now (rateLimited). That stops the moves too: the platform
+// may answer each direct dial so and take those through an extender, and the transports
+// would leave their extenders for nothing one after the other, without end.
+func (self *PlatformTransport) failH1Move(wait *h1CarrierWait, canceled bool, rateLimited bool) bool {
 	if !wait.moving {
 		return false
 	}
@@ -127,7 +131,7 @@ func (self *PlatformTransport) failH1Move(wait *h1CarrierWait, canceled bool) bo
 	self.log.Infof("[t]no direct connection in place of the extender's: back to the extender\n")
 	wait.claim.stopMoves(self.settings.H1MoveStopTimeout, self.settings.H1MoveStopMaxTimeout)
 	wait.returns = true
-	return true
+	return !rateLimited
 }
 
 // A direct connection ended after duration. One that had proven tcp and is lost

@@ -658,6 +658,141 @@ func TestAMoveWhoseDirectDialFailsGoesBackToTheExtender(t *testing.T) {
 	})
 }
 
+// How many transports are connected within the duration, looked at every second: the
+// fewest, and the seconds for which each of wantCount was not.
+func (self *leaseTestDevice) connectedDuring(duration time.Duration, wantCount int) (fewestCount int, missing time.Duration) {
+	fewestCount = len(self.transports)
+	for elapsed := time.Duration(0); elapsed < duration; elapsed += time.Second {
+		time.Sleep(time.Second)
+		connectedCount, _ := self.connections()
+		fewestCount = min(fewestCount, connectedCount)
+		missing += time.Duration(max(0, wantCount-connectedCount)) * time.Second
+	}
+	return
+}
+
+// tcp works, and the platform takes no more direct connections, only those through an
+// extender: it answers that it had too many. A transport that leaves its extender is
+// without a connection until it is back. They used to go on doing that without end, each
+// as soon as the last one was back. The answer stops them as a dial that fails does, for a
+// time that grows, so a few leave in an hour. One at a time is without a connection, and
+// for no longer than the platform asks it to wait and its next dial takes.
+//
+// Beside extenders over quic two transports have the memory to dial without one, and
+// connect before the limit. When their connections have lasted, that ends a stop. And one
+// may leave its extender before the limit already. In its room another one goes on dialing,
+// which shows when the limit ends, so none leaves for as long as it lasts.
+func TestAMoveThatThePlatformRefusesForNowStopsTheMoves(t *testing.T) {
+	for _, phone := range []struct {
+		options                    leaseTestDeviceOptions
+		extendedCount, directCount int
+		retryAfter                 time.Duration
+	}{
+		{options: leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true}, extendedCount: 9},
+		{options: leaseTestDeviceOptions{transportCount: 12, relayedCount: 12}, extendedCount: 4, directCount: 2},
+		{options: leaseTestDeviceOptions{transportCount: 12, relayedCount: 12}, extendedCount: 4, directCount: 2, retryAfter: 45 * time.Second},
+	} {
+		runLeaseTestDevice(t, phone.options, func(t *testing.T, device *leaseTestDevice) {
+			what := fmt.Sprintf("extender over tcp %t, wait of %s", phone.options.tcpExtender, phone.retryAfter)
+			device.limitedFront.retryAfterSeconds.Store(int64(phone.retryAfter / time.Second))
+			device.h3Blocked.Store(true)
+			device.extenderWorks.Store(true)
+			device.wait(t, what+": the extenders carry as many as they have room for", 5*time.Minute, func() bool {
+				return device.extenderCarrierCount() == phone.extendedCount && device.h1Count() == phone.extendedCount
+			})
+			beforeCount := phone.extendedCount + phone.directCount
+			device.tcpWorks.Store(true)
+			device.wait(t, what+": those with the memory connect without an extender", 2*time.Minute, func() bool {
+				return device.h1Count() == beforeCount
+			})
+			device.directRateLimited.Store(true)
+			_, startCounts := device.connections()
+			fewestCount, missing := device.connectedDuring(time.Hour, beforeCount)
+			lostCount := 0
+			_, lostCounts := device.connections()
+			for i := range lostCounts {
+				lostCount += lostCounts[i] - startCounts[i]
+			}
+			most := 1 + phone.directCount + maxMoveStopCount(device.transports[0].settings, time.Hour)
+			t.Logf("%s: %d transports left their extenders in an hour, at most %d may, %d of %d were connected all the time, and one was not for %s", what, lostCount, most, fewestCount, beforeCount, missing)
+			if lostCount == 0 && phone.directCount == 0 || most < lostCount || fewestCount < beforeCount-1 || time.Duration(most)*(phone.retryAfter+30*time.Second) < missing {
+				t.Errorf("%s: %d connections ended in an hour, at most %d may, %d of %d were connected all the time, and one was not for %s: %+v", what, lostCount, most, fewestCount, beforeCount, missing, device.budget.Stats())
+			}
+			device.directRateLimited.Store(false)
+			device.checkAllConnect(t, what+": the platform takes direct connections again", device.transports[0].settings.H1MoveStopMaxTimeout+2*time.Minute)
+		})
+	}
+}
+
+// The platform answered the direct dial of a transport that had left its extender that it
+// had too many. Its next dial leaves the direct route out, though no stop of the moves is
+// on any more: the same answer to that route would end the race of both, and the extender
+// would not get to answer. Once the platform has taken a connection both race again.
+func TestATransportGoesBackToItsExtenderAfterThePlatformsWait(t *testing.T) {
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 1, relayedCount: 1}, func(t *testing.T, device *leaseTestDevice) {
+		transport := device.transports[0]
+		claim := transport.h1BudgetReservation
+		goesBack := func() bool {
+			return transport.startH1ExtenderDial(&h1CarrierWait{claim: claim, returns: true}).extenderOnly
+		}
+		if goesBack() {
+			t.Error("the next dial leaves the direct route out, and nothing speaks against it")
+		}
+		claim.noteRateLimited()
+		if !goesBack() {
+			t.Error("the platform takes no direct connection for now, and the next dial races one with the extender's")
+		}
+		claim.setConnected(true)
+		if goesBack() {
+			t.Error("the platform took a connection, and the next dial leaves the direct route out")
+		}
+	})
+}
+
+// The platform takes no connection at all for an hour, through an extender or not, and
+// answers that it has too many. As many are connected as the phone has memory for, and
+// a new one begins to wait. One leaves its extender for that, since tcp works, and is
+// not back before the limit ends. No other follows it, though the stops of the moves
+// end several times in the hour. After the limit all are connected.
+//
+// tcp comes back with the limit, and extenders carry all but the new one. Or tcp has
+// worked for a while before, and some are connected without an extender.
+func TestALimitOfThePlatformCostsOneConnectionAtMost(t *testing.T) {
+	for _, phone := range []struct {
+		options     leaseTestDeviceOptions
+		tcpDuration time.Duration
+	}{
+		{options: leaseTestDeviceOptions{transportCount: 5, relayedCount: 5, withheldCount: 2}},
+		{options: leaseTestDeviceOptions{transportCount: 8, relayedCount: 8, withheldCount: 2, tcpExtender: true}},
+		{options: leaseTestDeviceOptions{transportCount: 12, relayedCount: 12}, tcpDuration: 20 * time.Minute},
+		{options: leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true}, tcpDuration: 20 * time.Minute},
+		{options: leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true}, tcpDuration: 20 * time.Minute},
+	} {
+		options, beforeCount := phone.options, phone.options.transportCount-1
+		options.heldCount = 1
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			what := fmt.Sprintf("%d transports, extender over tcp %t", options.transportCount, options.tcpExtender)
+			device.h3Blocked.Store(true)
+			device.extenderWorks.Store(true)
+			time.Sleep(5 * time.Minute)
+			device.tcpWorks.Store(true)
+			time.Sleep(phone.tcpDuration)
+			device.h1Front.rateLimited.Store(true)
+			if connectedCount, _ := device.connections(); connectedCount != beforeCount {
+				t.Fatalf("%s: %d are connected before the limit, want %d: %+v", what, connectedCount, beforeCount, device.budget.Stats())
+			}
+			device.transports[beforeCount].SetEnabled(true)
+			fewestCount, _ := device.connectedDuring(time.Hour, beforeCount)
+			t.Logf("%s: %d of %d are connected all through an hour in which the platform takes no connection", what, fewestCount, beforeCount)
+			if fewestCount < beforeCount-1 {
+				t.Errorf("%s: %d were connected at one time, want one less than %d at least", what, fewestCount, beforeCount)
+			}
+			device.h1Front.rateLimited.Store(false)
+			device.checkAllConnect(t, what+": the platform takes connections again", device.transports[0].settings.H1MoveStopMaxTimeout+2*time.Minute)
+		})
+	}
+}
+
 // tcp stays blocked. The transports that an extender carries are the only ones
 // connected, others wait for their memory, and none leaves its extender.
 func TestTheOnlyConnectedTransportsStayWithTheirExtender(t *testing.T) {

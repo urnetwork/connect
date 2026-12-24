@@ -13,8 +13,10 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -539,6 +541,10 @@ func (self *carrierTestFront) release() {
 // A test front's h1: connect's websocket, which authenticates by its headers,
 // on in-memory pipes.
 type carrierTestH1Front struct {
+	// answers new connections with 429 Too Many Requests, and with a Retry-After
+	// unless that is zero
+	rateLimited       atomic.Bool
+	retryAfterSeconds atomic.Int64
 	// its connections write nothing, as ones a filter froze
 	silent bool
 
@@ -564,6 +570,16 @@ func (self *carrierTestH1Front) serve(conn net.Conn) {
 	reader := bufio.NewReader(conn)
 	request, err := http.ReadRequest(reader)
 	if err != nil {
+		return
+	}
+	if self.rateLimited.Load() {
+		response := "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n"
+		if seconds := self.retryAfterSeconds.Load(); 0 < seconds {
+			response += "Retry-After: " + strconv.FormatInt(seconds, 10) + "\r\n"
+		}
+		io.WriteString(conn, response+"\r\n")
+		// the client closes: on a pipe two that close at once wait for each other
+		io.Copy(io.Discard, conn)
 		return
 	}
 	upgrader := websocket.Upgrader{}

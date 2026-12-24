@@ -808,6 +808,34 @@ func TestAnExtendersTransportLooksForTcpForANewOne(t *testing.T) {
 	}
 }
 
+// The platform answered a direct dial that it had too many, and a new transport was given
+// its first claim. Its runner is only starting and has not dialed. It will show whether the
+// platform takes connections again, so nobody leaves an extender for the other one that
+// waits. Once it is held it shows nothing, and one leaves.
+func TestATransportWithItsFirstClaimShowsWhetherThePlatformTakesConnections(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 2, 1)
+	waiting := self.waiting[0]
+	waiting.claim.dropCarrierRoom()
+	waiting.claim.stopWaiting()
+	self.direct[0].claim.proveDirect()
+	self.direct[1].claim.setDisconnected()
+	self.direct[1].claim.Release()
+	self.direct[0].claim.noteRateLimited()
+	added := newLeaseTestTransports(t, self.budget, 1)[0]
+	// as Acquire does, before there is a runner
+	if acquired, _, _ := added.claim.TryAcquireOrPreempt(false); !acquired || waiting.ask() {
+		t.Fatalf("memory for more or fewer than the new transport: %+v", self.budget.Stats())
+	}
+	if moving := self.startMoves(); 0 < len(moving) {
+		t.Errorf("%d transports leave their extenders, and the new one is about to dial: %+v", len(moving), self.budget.Stats())
+		moving[0].claim.endMove()
+	}
+	added.claim.park()
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Errorf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+}
+
 // Whether the budget woke those that watch it since they took notify.
 func isWoken(notify <-chan struct{}) bool {
 	select {

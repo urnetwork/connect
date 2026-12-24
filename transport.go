@@ -3757,6 +3757,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// failed, and the carriers wait on its next dial rather than start
 			// at once (transport_retry_after.go)
 			rateLimited := platformRateLimited(err)
+			if rateLimited {
+				h1Claim.noteRateLimited()
+			}
 			carrierWait.returns = carrierWait.returns || extenderDial.extenderOnly && 0 < extenderDial.refused()
 			if refusedByteCount := extenderDial.refused(); 0 < refusedByteCount && !closing && !kickedDuringDial &&
 				!heldDuringDial && refusal == 0 && !rateLimited &&
@@ -3767,7 +3770,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				hadConnection = false
 				continue
 			}
-			if self.failH1Move(carrierWait, closing || kickedDuringDial || heldDuringDial || refusal != 0 || rateLimited) {
+			if self.failH1Move(carrierWait, closing || kickedDuringDial || heldDuringDial || refusal != 0, rateLimited) {
 				hadConnection = true
 				afterKick = true
 				continue

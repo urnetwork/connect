@@ -261,6 +261,10 @@ func TestTheNextForAnExtendersMemoryWaitsForNothingThatLasts(t *testing.T) {
 			if !held.TryAcquire() {
 				t.Fatalf("no memory for %s: %+v", holder, budget.Stats())
 			}
+			if held == parked.claim {
+				// as its runner does before it waits for the network
+				held.park()
+			}
 			// 1 B less than h1 and a carrier is free beside it
 			budget.SetWithheld(1, 0)
 			direct.claim.dropCarrierRoom()

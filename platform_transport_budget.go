@@ -114,6 +114,8 @@ type PlatformTransportBudget struct {
 	movesStopped     bool
 	moveStopTimer    *time.Timer
 	moveStopDelay    time.Duration
+	// the platform answered an h1 dial that it had too many, and has taken none since
+	rateLimited bool
 	// the connection that proves it when no transport has the memory for one, and
 	// from when on, and after which delay, the next one is made
 	probe      *platformTransportBudgetProbe
@@ -1404,6 +1406,10 @@ func (self *platformTransportBudgetReservation) acquireLocked(usesHandoff bool) 
 	budget.reservedByteCount += min(self.byteCount, math.MaxInt64-budget.reservedByteCount)
 	if self.usesSlot {
 		budget.usedTransportCount += 1
+	}
+	if self.class == platformTransportBudgetH1 && self == self.owner {
+		// the runner starts with the first claim, and dials unless it is held (park)
+		self.setDialingLocked(true)
 	}
 }
 

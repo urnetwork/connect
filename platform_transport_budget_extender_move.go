@@ -231,6 +231,10 @@ func (self *platformTransportBudgetReservation) startMove() bool {
 			// connection has lasted
 			return false
 		}
+		if budget.rateLimited && candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.dialing {
+			// that one shows when the platform takes connections again
+			return false
+		}
 		if candidate.acquired && candidate.preemptRequested {
 			// memory is about to come free
 			return false
@@ -501,8 +505,29 @@ func (self *platformTransportBudgetReservation) endMoveTrial() {
 	}
 }
 
+// The platform answered an h1 dial that it had too many. Until it takes one again, and
+// while a transport dials that would show it, none leaves its extender: that one would
+// be without a connection for as long as the limit lasts.
+func (self *platformTransportBudgetReservation) noteRateLimited() {
+	if self == nil {
+		return
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	self.budget.rateLimited = true
+}
+
+func (self *platformTransportBudgetReservation) isRateLimited() bool {
+	if self == nil {
+		return false
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return self.budget.rateLimited
+}
+
 // Ends the move without a verdict: the dial was canceled, or the platform
-// refused it.
+// refused the credential.
 func (self *platformTransportBudgetReservation) endMove() {
 	self.budget.root.mutex.Lock()
 	defer self.budget.root.mutex.Unlock()
@@ -621,6 +646,7 @@ func (self *platformTransportBudgetReservation) startOnNewNetwork() {
 	self.budget.root.mutex.Lock()
 	defer self.budget.root.mutex.Unlock()
 	self.budget.moveStopDelay = 0
+	self.budget.rateLimited = false
 	if stopped := self.budget.clearMoveStopLocked(); stopped || self.budget.probe != nil {
 		self.budget.probe = nil
 		self.budget.notifyChangedLocked()
