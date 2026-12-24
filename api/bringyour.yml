@@ -5433,13 +5433,9 @@ paths:
       tags: [Network]
       summary: Report that a provider carried nothing
       description: |
-        A real client network reporting that a provider carried nothing. It
-        feeds the provider probe control plane, but unlike that plane's
-        routes it is not authenticated by the operator secret: the reporter
-        is a network, and the network is the unit the quorum counts, so the
-        reporting network is taken from the session jwt and never from the
-        body. A met quorum only brings the provider's next probe forward.
-        Unknown fields in the body are rejected.
+        A real client network reporting that a provider carried nothing. The
+        report is checked and accepted, and nothing stores it until the apps
+        report. Unknown fields in the body are rejected.
       operationId: providerClientVerdictSubmit
       security:
         - BearerAuth: []
