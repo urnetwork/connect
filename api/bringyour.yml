@@ -21985,6 +21985,41 @@ paths:
         "503":
           description: Wakes are not enabled, or the network's state is not available; see Retry-After.
 
+  /sidecar/waiting:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: The caller's own member's devices that wait to be let in
+      description: |
+        The devices that the caller's member set up in the caller's network
+        and that the network has not let in yet, newest first and at most
+        100, so a person finds the one to approve on a computer. A device
+        that is in, one that was taken out, a tagged or ephemeral one,
+        another member's and another network's are never listed.
+
+        The caller must be a sidecar's client whose device the network's
+        verified state holds admitted, neither revoked nor parked, untagged
+        and not ephemeral. Any other caller is refused with 403.
+
+        The answer authorizes nothing: a device is let in by a person who
+        compares its safety number on both devices.
+      operationId: sidecarWaiting
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SidecarWaitingResult"
+        "401":
+          description: The caller is not a client, or its client is removed.
+        "403":
+          description: The caller is not an admitted device of a member.
+        "503":
+          description: The network's state is not available.
+
   /sidecar/hint:
     post:
       x-internal: true
@@ -49150,6 +49185,34 @@ components:
     SidecarWakeResult:
       type: object
       properties: {}
+
+    SidecarWaitingResult:
+      type: object
+      required:
+        - devices
+      properties:
+        devices:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/SidecarWaitingDevice"
+
+    SidecarWaitingDevice:
+      type: object
+      required:
+        - sidecar_id
+        - create_time
+      properties:
+        sidecar_id:
+          type: string
+          format: uuid
+        device_name:
+          type: string
+          description: What the device says it is called. Left out where it has no name.
+        create_time:
+          type: string
+          format: date-time
+          description: When the device was set up.
 
     SidecarHintArgs:
       type: object
