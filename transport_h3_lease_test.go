@@ -393,6 +393,8 @@ type leaseTestDeviceOptions struct {
 	tcpExtender bool
 	// the claims of so many transports are withheld from the budget
 	withheldCount int
+	// PlatformTransportSettings.H1MoveTrialTimeout, zero for the default
+	moveTrialTimeout time.Duration
 	// the size of the dial ledger, zero for none
 	dialLedgerByteCount ByteCount
 	// leaseTestDevice.holdsRoutes is used
@@ -529,6 +531,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		device.budget.SetWithheld(ByteCount(options.withheldCount)*settings.H1MemoryReservationByteCount(), options.withheldCount)
 		settings.Log = NewNoopLogger()
 		settings.h1ClaimedForTest = options.h1Claimed
+		if 0 < options.moveTrialTimeout {
+			settings.H1MoveTrialTimeout = options.moveTrialTimeout
+		}
 		settings.afterRoutesRemovedForTest = options.routesRemoved
 		settings.EnableH1Plus = false
 		settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2}

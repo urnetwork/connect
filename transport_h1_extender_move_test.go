@@ -2,6 +2,7 @@ package connect
 
 import (
 	"fmt"
+	mathrand "math/rand/v2"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -266,7 +267,9 @@ func runTestDirectConnectionThatIsCut(t *testing.T, options leaseTestDeviceOptio
 // is seen each new one shows that tcp works, and several transports leave their
 // extender, one after the other. All of them return to it. Only the one for which the
 // memory came free last used to, and the phone had fewer connections for as long as it
-// was on the network.
+// was on the network. Connections of 40 s last with the default H1MoveTrialTimeout, and
+// nobody has to return then. A longer one is set there, and more transports leave before
+// the first cut than with the others.
 func TestTransportsReturnToTheirExtenderWhenSeveralHaveLeftIt(t *testing.T) {
 	for _, options := range []leaseTestDeviceOptions{
 		{transportCount: 12, relayedCount: 12},
@@ -275,6 +278,9 @@ func TestTransportsReturnToTheirExtenderWhenSeveralHaveLeftIt(t *testing.T) {
 		{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true},
 	} {
 		for _, lifeDuration := range []time.Duration{8 * time.Second, 12 * time.Second, 20 * time.Second, 40 * time.Second} {
+			if 30*time.Second <= lifeDuration {
+				options.moveTrialTimeout = time.Minute
+			}
 			runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 				what := fmt.Sprintf("%d transports, extender over tcp: %t, direct connections of %s: ", options.transportCount, options.tcpExtender, lifeDuration)
 				device.h3Blocked.Store(true)
@@ -293,6 +299,40 @@ func TestTransportsReturnToTheirExtenderWhenSeveralHaveLeftIt(t *testing.T) {
 				device.wait(t, what+"the extender carries as many as before", 2*time.Minute, func() bool {
 					return device.extenderCarrierCount() == extendedCount
 				})
+			})
+		}
+	}
+}
+
+// The network cuts every direct connection after 20 to 50 s, for an hour. That is more
+// than the extender has room for: about as many transports are connected as where
+// nothing is cut, and not only those that the extender carries. A direct connection had
+// to last for a minute before the next transport left, and it never did.
+func TestDirectConnectionsOfHalfAMinuteConnectMoreThanTheExtender(t *testing.T) {
+	for _, tcpExtender := range []bool{false, true} {
+		for _, options := range []leaseTestDeviceOptions{
+			{transportCount: 12, relayedCount: 12, tcpExtender: tcpExtender},
+			{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: tcpExtender},
+		} {
+			runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+				device.h3Blocked.Store(true)
+				device.extenderWorks.Store(true)
+				device.directDialNanos.Store(int64(500 * time.Millisecond))
+				time.Sleep(5 * time.Minute)
+				device.tcpWorks.Store(true)
+				random := mathrand.New(mathrand.NewPCG(1, 1))
+				sum := 0
+				for range 3600 {
+					device.directLifeNanos.Store(int64(20*time.Second) + random.Int64N(int64(30*time.Second)))
+					time.Sleep(time.Second)
+					connectedCount, _ := device.connections()
+					sum += connectedCount
+				}
+				// 10 of 12 and 8 of 9
+				if wantCount := options.transportCount * 8 / 9; sum < wantCount*3600 {
+					t.Errorf("%.2f of %d transports are connected in the mean of an hour, extender over tcp: %t, want %d: %+v",
+						float64(sum)/3600, options.transportCount, tcpExtender, wantCount, device.budget.Stats())
+				}
 			})
 		}
 	}

@@ -889,10 +889,12 @@ type PlatformTransportSettings struct {
 	H1DirectProofTimeout time.Duration
 	// How long an h1 connection that proved tcp has to last, and one that a
 	// transport left its extender for. If it is lost sooner, no transport of the
-	// device leaves its extender for a time (H1MoveStopTimeout). Default 60 s, the time
-	// a lost connection keeps its place in the budget (H1CarrierPlaceTimeout), so
-	// on a network that cuts every connection later than this a transport moves at
-	// most once a minute. Non-positive: no loss ends the moves.
+	// device leaves its extender for a time (H1MoveStopTimeout). Default 30 s: where
+	// direct connections live longer than that, and are cut then, they still connect
+	// more transports than the extenders have room for, each for most of the time. With
+	// a longer time the transports keep to their extenders there, and with a shorter
+	// one they leave them for connections that are gone sooner. A transport loses its
+	// connection at most twice a minute then. Non-positive: no loss ends the moves.
 	H1MoveTrialTimeout time.Duration
 	// How long no transport leaves its extender after a direct connection was lost
 	// sooner than H1MoveTrialTimeout. Each further stop is twice as long as the last,
@@ -1331,7 +1333,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		HoldAutoH3LeaseWhileStoodDown: false,
 		AutoH3LeaseTurnTimeout:        15 * time.Second,
 		H1DirectProofTimeout:          3 * time.Second,
-		H1MoveTrialTimeout:            60 * time.Second,
+		H1MoveTrialTimeout:            30 * time.Second,
 		H1MoveStopTimeout:             1 * time.Minute,
 		H1MoveStopMaxTimeout:          10 * time.Minute,
 		H1DirectProbeMemoryByteCount:  48 * 1024,
