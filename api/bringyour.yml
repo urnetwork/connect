@@ -24134,14 +24134,29 @@ paths:
         the invite names: the device that admits the person's first device
         signs the invite's role in the team's config repo, and the server
         mirrors it from there. The answer names the team, the new `member_id`
-        and the invite's role. The invite is spent; an expired one is refused
-        and gone. Then `POST /auth/network-switch` gives the person a
-        credential for the team. `invite_bearer` is the bearer alone: a body
-        holding the link's fragment is a client's mistake, and the client
-        refuses to send it.
+        and the invite's role. The invite is spent, and the same person who
+        sends it again gets the same answer; an expired one is refused. Then
+        `POST /auth/network-switch` gives the person a credential for the team.
+        `invite_bearer` is the bearer alone: a body holding the link's fragment
+        is a client's mistake, and the client refuses to send it.
+
+        `ur login --invite` accepts with a one-command admin token, whose
+        command the person reads and allows in the browser. Its body names
+        `invite_id` and `bearer_sha256`, and the bearer comes in the
+        `X-UR-Invite-Bearer` header alone. The first answer to the token holds
+        `auth_key`, which enrolls the person's own device: no tag and no
+        pre-approval, one use, 5 minutes. The same token again gets the answer
+        without it. An invite gives at most 5 keys.
       operationId: networkMemberInviteAccept
       security:
         - BearerAuth: []
+      parameters:
+        - name: X-UR-Invite-Bearer
+          in: header
+          required: false
+          description: The invite's bearer, with a one-command admin token alone.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -24226,10 +24241,12 @@ paths:
 
         The people who may invite read it, with their own sign-in: a member's
         credential reaches the route only with the members permission
-        (`RolePermissionRefused`), and any other caller, an API key and a
-        client among them, is refused 403 "Only the team's Owners and Admins
-        may read who asks to join." A network outside the team tier is refused
-        402 with a `QuotaRefusal` whose `limit_key` is `team`.
+        (`RolePermissionRefused`). A member's own device reads it with its
+        client credential, but only the joins for the invites that member made,
+        and only while the member may invite. Any other caller, an API key among
+        them, is refused 403 "Only the team's Owners and Admins may read who
+        asks to join." A network outside the team tier is refused 402 with a
+        `QuotaRefusal` whose `limit_key` is `team`.
       operationId: networkMemberInviteJoins
       security:
         - BearerAuth: []
@@ -50799,6 +50816,9 @@ components:
         expire_days:
           description: 1 to 30.
           type: integer
+        network_id:
+          description: udid. The team the caller means, refused where the credential is another network's.
+          type: string
     NetworkMemberInviteResult:
       type: object
       properties:
@@ -50818,11 +50838,15 @@ components:
               type: string
     NetworkMemberInviteAcceptArgs:
       type: object
-      required:
-        - invite_bearer
       properties:
         invite_bearer:
-          description: "`ur-invite-<invite_id>-<secret>`, never the link's fragment."
+          description: "`ur-invite-<invite_id>-<secret>`, never the link's fragment. Required with the person's own sign-in, refused with an admin token."
+          type: string
+        invite_id:
+          description: udid. The invite, with an admin token alone.
+          type: string
+        bearer_sha256:
+          description: The SHA-256 of the bearer in `X-UR-Invite-Bearer`, in lowercase hex, with an admin token alone.
           type: string
     NetworkMemberInviteAcceptResult:
       type: object
@@ -50835,6 +50859,9 @@ components:
           type: string
         invited_role:
           description: The role the invite names, which the admitting device signs; the membership holds member until then.
+          type: string
+        auth_key:
+          description: The key the person's own device enrolls with, in the first answer to a one-command admin token alone.
           type: string
         error:
           type: object
