@@ -12034,9 +12034,18 @@ sendSequenceLoop:
 		// go first; it is taken once the introduction is acknowledged, or once
 		// its caller's budget has run out, for the deadline to drop.
 		held := func(candidate *SendPack) bool {
-			// Already-unordered pure TCP feedback owns no sequence-space
-			// dependency. Its separate receipt count cannot hold eligible DATA.
-			if candidate.pureTcpAck && !self.immediateSendAvailable(candidate, sendTime) {
+			// Already-unordered pure TCP feedback, and a SYN-ACK, which its own
+			// flow cannot pass, own no sequence-space dependency of another
+			// flow. Their separate receipt count cannot hold eligible DATA.
+			// DATA that asks for immediate delivery is not passed: it is no
+			// barrier in its flow, so later DATA of the flow would overtake it.
+			if (candidate.pureTcpAck || candidate.tcpOrderBarrier) && !self.immediateSendAvailable(candidate, sendTime) {
+				return true
+			}
+			// Nor can what may not pass a held Pack of its own flow, such as the
+			// FIN after a held acknowledgement. In ingress order a Pack is met
+			// behind another of its flow only when that one is held.
+			if !scheduler.canPassTcpLifecycle(candidate) {
 				return true
 			}
 			if !self.noAckPackHeldAtContract(candidate, sendTime) {
