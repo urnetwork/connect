@@ -20082,13 +20082,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/OauthUserInfo"
         "401":
-          description: invalid_token -- no bearer token, or it is invalid or expired.
+          description: invalid_token -- no bearer token, or it is invalid or expired, or its application was disconnected.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/OauthError"
         "403":
           description: insufficient_scope -- the token does not carry `openid`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthError"
+        "503":
+          description: temporarily_unavailable -- whether the application was disconnected could not be read. Try again.
           content:
             application/json:
               schema:
@@ -20227,8 +20233,9 @@ paths:
         `endpoint_network_name`), whom it signs in (`edge_audience`) and
         whether its visitors pay for their own data (`visitor_pays`,
         `accept_charge_unavailable`). Its refusals the page names are
-        `not_invited` (403), `accept_charge_required` (403) and
-        `accept_charge_unavailable` (503), in the `OauthError` envelope.
+        `not_invited` (403), `accept_charge_required` (403),
+        `team_charges_off` (403) and `accept_charge_unavailable` (503), in the
+        `OauthError` envelope.
       operationId: oauthConsent
       security:
         - BearerAuth: []
@@ -20319,7 +20326,10 @@ paths:
         /64 or /32, the address this request comes from. The grant is sealed
         under the code itself until the code is redeemed, so the server
         stores no address it can read. Where no grant can be issued,
-        `accept_charge` is refused 503 `accept_charge_unavailable`.
+        `accept_charge` is refused 503 `accept_charge_unavailable`. Where the
+        visitor signs in with a team that doesn't pay at other networks'
+        sites, it is refused 403 `team_charges_off`, and so is every sign-in
+        to a site that requires it (`POST /network/team-charges`).
       operationId: oauthAuthorize
       security:
         - BearerAuth: []
@@ -20447,6 +20457,105 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: The revocation mark could not be set yet, or charge grants are not available. Call again.
+
+  /oauth/applications:
+    get:
+      tags: [Other]
+      summary: List the applications connected to the network
+      description: |
+        Account › Connected apps. The applications the caller approved with
+        "Sign in with URnetwork" in the network it is signed in to, the last
+        approved first. In a team, an Owner or Admin gets every member's,
+        `all_members` is true, and each application names who approved it.
+        Everybody else gets their own.
+
+        `client_name` is the name the application gave itself. Only one with
+        `verified` true is URnetwork's own. `client_uri` and `redirect_host`
+        follow the consent page's rules, so another application's site is
+        named only where it is also where approving it sent the person.
+        `renew_time` is when the application last renewed its access. It is
+        absent where the application holds nothing to renew with, so it gets
+        back in only while the person is there.
+
+        Only a person's own sign-in reads this list: a client token is
+        refused by the router, and an API key, a token an API key made and
+        an admin token are refused 403. Published sites are not here: see
+        `GET /oauth/charge-grants`.
+      operationId: oauthApplications
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthApplicationsResult"
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /oauth/application-revoke:
+    post:
+      tags: [Other]
+      summary: Disconnect an application from the network
+      description: |
+        Ends one application's access to the caller's network: the approval
+        is forgotten, and its unused codes and refresh tokens are ended.
+        Then the access tokens it already has are refused, at URnetwork's
+        MCP server and at `GET /oauth/userinfo`. The answer comes only once
+        both are done. An end that could not reach the access tokens yet
+        answers 503, and the same call again finishes it. Calling again is
+        always safe.
+
+        The application gets `invalid_grant` when it renews and 401 when it
+        calls. To come back it has to ask the person again.
+
+        A person can always disconnect what they connected, whatever their
+        role is by now. In a team, an Owner or Admin can disconnect another
+        member's by naming that member's `user_id`, which records an
+        `application.end` admin event.
+
+        `remains` names what the end does not reach, and is absent where
+        nothing is left. `resources` are the other places that take a token
+        the application already has, such as the network's own MCP enclave,
+        each until `until_time`. With `mcp_enclave`, the application could
+        start the network's MCP enclave: one that runs keeps running, and is
+        billed, until it is stopped. A client_id that nobody registered, and
+        that nothing was approved for or issued to here, answers `error.code`
+        `unknown_application`.
+
+        Removing a member from a team ends every application the member
+        approved for it, in the same way.
+
+        Only a person's own sign-in calls this: an API key, a token an API
+        key made and an admin token are refused 403, and so is a member that
+        names somebody else and is no Owner or Admin.
+      operationId: oauthApplicationRevoke
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OauthApplicationRevokeArgs"
+      responses:
+        "200":
+          description: The end, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OauthApplicationRevokeResult"
+        "400":
+          description: No `client_id`.
+        "401":
+          description: No signed-in URnetwork session.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: The approval is ended and the access tokens are not refused yet. Call again.
 
   /oauth/endpoint-charges-end:
     post:
@@ -23200,6 +23309,85 @@ paths:
         "503":
           description: Teams, authentication or storage are unavailable.
 
+  /network/team-charges:
+    get:
+      tags: [Network]
+      summary: Read whether a team pays at other networks' sites
+      description: |
+        Some published sites ask their visitors to pay for their own data.
+        When a member of a team agrees, the team's data balance pays.
+        `allowed` says whether members may do that at sites of other
+        networks: true until the team turns it off. `can_change` says whether
+        the caller may change it. The team's own sites aren't affected, since
+        the same balance pays there either way.
+
+        Every member of the team reads it, with a person's own sign-in. A
+        personal network has no such setting and is refused 403, `code`
+        `team_charges_no_team`. No plan is asked.
+      operationId: networkTeamCharges
+      security:
+        - NetworkJwtAuth: []
+      responses:
+        "200":
+          description: The setting.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamChargesResult"
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams or storage are unavailable.
+    post:
+      tags: [Network]
+      summary: Say whether a team pays at other networks' sites
+      description: |
+        An Owner, an Admin or a Billing admin sets `allowed`, the value that
+        stands afterwards. The server reads the role from the membership. Any
+        other member is refused 403, `code` `team_charges_role`, and a body
+        without `allowed` 400, `team_charges_value`. A personal network is
+        refused 403, `team_charges_no_team`, and so is an API key or an admin
+        token, without a code. A team whose plan has lapsed can still turn it
+        off.
+
+        Turning it off ends every permission by which a member let the team
+        pay at a site of another network, and
+        `ended_charge_grant_count` counts them. Within about 10 minutes
+        nothing more is charged to the team for them; normally that takes
+        seconds. A site that asks its visitors to pay then opens for members
+        and pays itself, and one that requires it doesn't open for them.
+        Turning it on again brings no permission back: each site asks again.
+        The team's own sites aren't affected.
+
+        A change records a `team_charges.on` or `team_charges.off` admin
+        event. The same value again changes nothing.
+      operationId: networkTeamChargesSet
+      security:
+        - NetworkJwtAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamChargesArgs"
+      responses:
+        "200":
+          description: The setting as it stands now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamChargesSetResult"
+        "400":
+          description: No `allowed`.
+        "401":
+          description: The network JWT is missing, invalid or revoked.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams or storage are unavailable.
+
   /network/member-invite:
     post:
       tags: [Network]
@@ -23288,6 +23476,15 @@ paths:
         keys alone. Each count is left out when it is zero. A `MemberRevoke`
         that lands in the log with no denial before it ends the member's auth
         keys and API keys the same way.
+
+        Every application the member approved for the team on the consent
+        page is ended in the same write, and the access tokens it still has
+        are refused once that is done: `ended_application_count` counts them.
+        The charges the member let the team pay for at sites it signed in to
+        end with them: `ended_charge_grant_count` counts them. Within
+        about 10 minutes nothing more is charged to the team for them;
+        normally that takes seconds. What the member pays with its own
+        network, or lets another team pay for, stays.
 
         A person whose own network became this team has no other network. If
         the removal leaves the person with none, it gives the person a new,
@@ -47812,6 +48009,13 @@ components:
             visitor signs in without paying. Where the site requires it, the
             consent is refused instead with `accept_charge_unavailable`.
           type: boolean
+        team_charges_off:
+          description: |
+            An edge login's alone. The site asks visitors to pay or requires
+            it, and the visitor's team doesn't pay at other networks' sites.
+            Under `ask` the page shows no checkbox and the site pays. Under
+            `required` the visitor can't sign in.
+          type: boolean
         endpoint_name:
           description: An edge login's alone. The site's host, as the visitor's browser shows it.
           type: string
@@ -47929,6 +48133,121 @@ components:
           properties:
             code:
               description: "`unknown_grant`: the caller holds no grant of that id."
+              type: string
+            message:
+              type: string
+
+    OauthApplicationsResult:
+      type: object
+      required:
+        - applications
+        - all_members
+      properties:
+        applications:
+          type: array
+          items:
+            $ref: "#/components/schemas/OauthApplication"
+        all_members:
+          description: The list holds every member's applications, since the caller is a team's Owner or Admin.
+          type: boolean
+
+    OauthApplication:
+      type: object
+      required:
+        - client_id
+        - verified
+        - scopes
+        - approve_time
+        - user_id
+        - own
+      properties:
+        client_id:
+          type: string
+        client_name:
+          description: The name the application gave itself.
+          type: string
+        client_uri:
+          description: The application's site, only where it may be named.
+          type: string
+        verified:
+          description: URnetwork registered the application itself.
+          type: boolean
+        redirect_host:
+          description: Where approving sent the person, as the consent page names it. Absent where the application registered more than one.
+          type: string
+        redirect_type:
+          description: "`web`, `loopback` or `app`."
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        approve_time:
+          description: The last approval.
+          type: string
+          format: date-time
+        renew_time:
+          description: When the application last renewed its access. Absent where it holds nothing to renew with.
+          type: string
+          format: date-time
+        user_id:
+          description: Who approved it.
+          type: string
+        member_id:
+          description: The approver's membership, in a team.
+          type: string
+        email:
+          description: The approver's email, in a team, where the membership has one.
+          type: string
+        own:
+          description: The caller approved it.
+          type: boolean
+
+    OauthApplicationRevokeArgs:
+      type: object
+      required:
+        - client_id
+      properties:
+        client_id:
+          type: string
+        user_id:
+          description: Who approved the application, where that is not the caller.
+          type: string
+
+    OauthApplicationRevokeResult:
+      type: object
+      required:
+        - ended
+      properties:
+        ended:
+          description: This call ended something. False where an earlier one had, or nothing was connected.
+          type: boolean
+        remains:
+          description: What the end does not reach. Absent where nothing is left.
+          type: object
+          properties:
+            resources:
+              description: The other places that take a token the application already has, each until it expires.
+              type: array
+              items:
+                type: object
+                required:
+                  - resource
+                  - until_time
+                properties:
+                  resource:
+                    type: string
+                  until_time:
+                    type: string
+                    format: date-time
+            mcp_enclave:
+              description: The application could start the network's MCP enclave. One that runs keeps running, and is billed, until it is stopped.
+              type: boolean
+        error:
+          type: object
+          properties:
+            code:
+              description: "`unknown_application`: nobody registered the client_id, and nothing was approved for or issued to it here."
               type: string
             message:
               type: string
@@ -50579,6 +50898,12 @@ components:
         deleted_api_key_count:
           description: The API keys the member's user made in the team, which the denial deleted with their auth codes.
           type: integer
+        ended_application_count:
+          description: The applications the member's user approved for the team, which the denial ended.
+          type: integer
+        ended_charge_grant_count:
+          description: The sites that charged the team for the member's own traffic with its consent, which the denial ended.
+          type: integer
         bundle_still_admits:
           description: A revoked auth key was pre-approved, so a copy of its bundle still admits devices until its Delegation ends.
           type: boolean
@@ -50932,6 +51257,39 @@ components:
         tier:
           type: string
           enum: [free, pro, team]
+
+    NetworkTeamChargesResult:
+      type: object
+      required:
+        - allowed
+        - can_change
+      properties:
+        allowed:
+          description: Members may let the team pay at other networks' sites.
+          type: boolean
+        can_change:
+          description: The caller's role may change it.
+          type: boolean
+
+    NetworkTeamChargesArgs:
+      type: object
+      required:
+        - allowed
+      properties:
+        allowed:
+          type: boolean
+
+    NetworkTeamChargesSetResult:
+      type: object
+      required:
+        - allowed
+        - ended_charge_grant_count
+      properties:
+        allowed:
+          type: boolean
+        ended_charge_grant_count:
+          description: The permissions it ended. 0 where it was turned on or did not change.
+          type: integer
 
     NetworkTeamSettingsResult:
       type: object
