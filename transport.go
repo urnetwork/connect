@@ -3797,7 +3797,6 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		// auth succeeded: the backend is reachable
 		self.noteDialSuccess()
 		self.setH1DialFailed(false)
-		h1Claim.setConnected(dialExtenderIp.IsValid())
 		carrierWait.waitCount = 0
 		carrierWait.moved, carrierWait.moving = carrierWait.moving, false
 		connectTime := time.Now()
@@ -3805,6 +3804,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// the dial completed just as the network changed, so it may ride
 			// the path that went away: replace it now rather than find out
 			// through the connection's pings
+			h1Claim.setConnected(dialExtenderIp.IsValid())
 			ws.Close()
 			cancelDial()
 			hadConnection = true
@@ -3997,6 +3997,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					sendRoom:           sendRoom,
 				},
 			)
+			// not before the connection has its routes: from here on the h3 that
+			// carried the transport until now may lose its memory to another one
+			h1Claim.setConnected(dialExtenderIp.IsValid())
 			// the extender carrying this connection is published for exactly
 			// its lifetime, so the ips and the directory's in-use count follow
 			// the connection rather than the dial (K1, K4). Acquire both before

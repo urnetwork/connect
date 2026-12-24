@@ -347,6 +347,10 @@ type leaseTestDevice struct {
 	// the direct h1 dials of a transport that leaves its extender find nothing
 	movesFail    atomic.Bool
 	tcpDialCount atomic.Int64
+	// a connection that is made waits here for its routes, until what it sends
+	// is closed
+	holdsRoutes atomic.Bool
+	routeHolds  chan chan struct{}
 	// the sockets opened for the QUIC carriers of extenders that h1 dials
 	extenderDialCount atomic.Int64
 
@@ -376,6 +380,8 @@ type leaseTestDeviceOptions struct {
 	withheldCount int
 	// the size of the dial ledger, zero for none
 	dialLedgerByteCount ByteCount
+	// leaseTestDevice.holdsRoutes is used
+	holdsRoutes bool
 	// PlatformTransportSettings.h1ClaimedForTest
 	h1Claimed func()
 }
@@ -392,6 +398,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			budget:     NewMobilePlatformTransportBudgetForMemoryTarget(mib(32)),
 			liveCounts: make([]int, options.transportCount),
 			lostCounts: make([]int, options.transportCount),
+			routeHolds: make(chan chan struct{}),
 		}
 		network.setShape(func(packet *simnet.Packet) []time.Duration {
 			if to, ok := packet.To.(*net.UDPAddr); ok && to.IP.Equal(leaseTestExtenderIp) && !device.extenderWorks.Load() {
@@ -506,6 +513,12 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			transportSettings.SendRouteObserver = func(_ Transport, _ Route, connected bool) {
 				device.noteConnection(i, connected)
 			}
+			if options.holdsRoutes {
+				transportSettings.TransportGenerator = func() (Transport, Transport) {
+					device.holdRoutes(ctx)
+					return NewSendGatewayTransport(), NewReceiveGatewayTransport()
+				}
+			}
 			device.transports = append(device.transports, NewPlatformTransportWithTargetMode(
 				ctx,
 				strategy,
@@ -565,6 +578,22 @@ func relayLeaseTestCarrier(w http.ResponseWriter, r *http.Request, dialPlatform 
 	stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 	stream.Close()
 	<-done
+}
+
+func (self *leaseTestDevice) holdRoutes(ctx context.Context) {
+	if !self.holdsRoutes.Load() {
+		return
+	}
+	hold := make(chan struct{})
+	select {
+	case self.routeHolds <- hold:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-hold:
+	case <-ctx.Done():
+	}
 }
 
 func (self *leaseTestDevice) noteConnection(i int, connected bool) {
@@ -729,6 +758,43 @@ func TestAutoTransportsGoOverToH1WithoutAGapOnceTcpWorks(t *testing.T) {
 			t.Errorf("%d transports had h1 beside h3, want the %d that h3 carried", device.overlapCount, connectedCount)
 		}
 	})
+}
+
+// h3 carries transports, and tcp works again. Each comes over to h1, and there is
+// a moment between its h1 connection and the routes of that. All that follows from
+// the connection happens in this moment, and h3 still carries the transport. Others
+// used to have the memory of its h3 as soon as the h1 connection was made, and the
+// transport had no connection until the routes were there. A device without an
+// extender does not do that either.
+func TestH3CarriesATransportUntilItsH1ConnectionHasItsRoutes(t *testing.T) {
+	for _, options := range []leaseTestDeviceOptions{
+		{transportCount: 12, holdsRoutes: true},
+		{transportCount: 8, noExtender: true, holdsRoutes: true},
+	} {
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			time.Sleep(5 * time.Minute)
+			if connectedCount, _ := device.connections(); connectedCount == 0 {
+				t.Errorf("h3 carries none of %d transports: %+v", options.transportCount, device.budget.Stats())
+			}
+			device.checkKept(t)
+			device.holdsRoutes.Store(true)
+			device.tcpWorks.Store(true)
+			timeout := time.After(10 * time.Minute)
+			for made := true; made || device.h1Count() < options.transportCount; {
+				made = false
+				select {
+				case hold := <-device.routeHolds:
+					synctest.Wait()
+					close(hold)
+					made = true
+				case <-time.After(time.Minute):
+				case <-timeout:
+					t.Fatalf("%d of %d transports are connected over h1: %+v", device.h1Count(), options.transportCount, device.budget.Stats())
+				}
+			}
+			device.checkConnectionsKept(t)
+		})
+	}
 }
 
 // h3 carries as many of 12 transports as have room, and the phone moves to a
