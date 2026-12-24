@@ -220,6 +220,40 @@ func (self *parsedPacketGroup) collapsePromotionByteCount() ByteCount {
 	return bytes
 }
 
+// What the group holds on the heap besides its packets, each object as the heap
+// sizes it: the descriptor, the list of its packets, their paths with their
+// addresses and server names, and its observers' records.
+func (self *parsedPacketGroup) heldByteCount() ByteCount {
+	byteCount := HeapObjectByteCount(int(unsafe.Sizeof(*self))) +
+		HeapObjectByteCount(cap(self.packets)*int(unsafe.Sizeof(parsedPacket{})))
+	if path := self.ipPath; path != nil {
+		// the members' paths borrow its addresses
+		byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*path))) +
+			HeapObjectByteCount(len(path.SourceIp)+len(path.DestinationIp))
+	}
+	memberPathCount := 0
+	for index := range self.packets {
+		packet := &self.packets[index]
+		if packet.ipPath != nil {
+			byteCount += HeapObjectByteCount(len(packet.ipPath.ServerName))
+			if packet.ipPath != self.ipPath {
+				memberPathCount += 1
+			}
+		}
+		if packet.transportAttribution != nil && packet.transportAttribution != self.transportAttribution {
+			byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*packet.transportAttribution)))
+		}
+	}
+	byteCount += HeapObjectByteCount(memberPathCount * int(unsafe.Sizeof(IpPath{})))
+	if self.transportAttribution != nil {
+		byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*self.transportAttribution)))
+	}
+	if self.admissionObservations != nil {
+		byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*self.admissionObservations)))
+	}
+	return byteCount
+}
+
 // The serializer has already reserved this charge jointly with its item.
 // Splitting it changes ownership, never the parent's total or availability.
 func (self *parsedPacketGroup) retainGroupMemory(budget *TransferMemoryBudget, bytes ByteCount) {

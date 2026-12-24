@@ -366,7 +366,7 @@ func (self *SendSequence) reserveNextRawGroup(pack *SendPack) bool {
 		self.resendMemoryGrant = 0
 	}
 	budget.endNextMessage(&self.nextMessageTurn)
-	if !budget.tryPassNextMessage(need, pack.queuedMemoryByteCount(), &self.nextMessageTurn, &pack.nextMessageClaim) {
+	if !budget.tryPassNextMessage(need, pack.queuedByteCount, &self.nextMessageTurn, &pack.nextMessageClaim) {
 		return false
 	}
 	self.resendMemoryGrant = need

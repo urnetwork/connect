@@ -1440,8 +1440,8 @@ type SendPack struct {
 	// pre-sequence slot, including while a logical group is between chunks.
 	admission    *sendPackAdmission
 	admissionKey sendSchedulingKey
-	// what the Pack counts in its admission's ledger while it holds the slot
-	// (countQueued)
+	// what the Pack holds while it waits, counted in its admission's ledger
+	// while it holds the slot (countQueued)
 	queuedByteCount ByteCount
 	// set while a packet of the tunnel waits at admission without a slot
 	// of it (enterBeyondPlaces): the bound it counts in
@@ -1511,6 +1511,7 @@ func (self *SendPack) invokeAck(err error) {
 
 func (self *SendPack) releaseAdmission() {
 	if self.admission == nil {
+		self.queuedByteCount = 0
 		self.nextMessageClaim.release()
 		return
 	}
@@ -1531,29 +1532,35 @@ func (self *SendPack) releaseAdmission() {
 }
 
 // Counts what an admitted Pack holds while it waits for its sequence, until
-// it gives up its slot (releaseAdmission): the envelope, and each frame with
-// the pool root of its message. A stalled route holds a sequence's whole
-// admission this way, and a no-acknowledgement Pack is charged for nothing
-// else. A Pack the fast path writes never waits and is not counted. The
-// caller owns the Pack: this comes before its handoff.
+// it gives up its slot (releaseAdmission), each object as the heap sizes it:
+// the envelope, the list of its frames, each frame with the pool root of its
+// message, and the group of packets it was made for. A stalled route holds a
+// sequence's whole admission this way, and a no-acknowledgement Pack is
+// charged for nothing else. A Pack the fast path writes never waits and is not
+// counted. One whose sequence has no queue takes no slot: its bytes only count
+// in the share it takes past a root cut (reserveNextRawGroup). The caller owns
+// the Pack: this comes before its handoff.
 func (self *SendPack) countQueued() {
-	if self.admission == nil || self.admission.memoryBudget == nil {
-		return
-	}
 	self.queuedByteCount = self.queuedMemoryByteCount()
-	self.admission.memoryBudget.Count(self.queuedByteCount)
+	if self.admission != nil {
+		self.admission.memoryBudget.Count(self.queuedByteCount)
+	}
 }
 
 func (self *SendPack) queuedMemoryByteCount() ByteCount {
-	byteCount := ByteCount(unsafe.Sizeof(*self))
+	byteCount := HeapObjectByteCount(int(unsafe.Sizeof(*self))) +
+		HeapObjectByteCount(cap(self.Frames)*int(unsafe.Sizeof((*protocol.Frame)(nil))))
 	for _, frame := range self.frameList() {
 		if frame == nil {
 			continue
 		}
-		byteCount += MessagePoolRootByteCount(frame.MessageBytes)
+		byteCount += messageHeapByteCount(frame.MessageBytes)
 		if frame != &self.singleFrameValue {
-			byteCount += ByteCount(unsafe.Sizeof(*frame))
+			byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*frame)))
 		}
+	}
+	if group, ok := self.ackTarget.(*parsedPacketGroup); ok {
+		byteCount += group.heldByteCount()
 	}
 	return byteCount
 }

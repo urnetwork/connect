@@ -19,25 +19,36 @@ var heapSizeClassByteCounts = [...]int{
 // The heap's page, which an object past the largest size class takes whole.
 const heapPageByteCount = 8 * 1024
 
+// The class of each size, by the size in steps of 8 bytes up to 1024 and of 128
+// bytes past it: every class past 1024 is a multiple of 128 bytes. A waiting
+// packet asks for several sizes (SendPack.countQueued).
+var heapSmallSizeByteCounts, heapLargeSizeByteCounts = func() (small [1024/8 + 1]uint16, large [32*1024/128 + 1]uint16) {
+	class := 0
+	fill := func(byteCounts []uint16, step int) {
+		for index := range byteCounts {
+			for heapSizeClassByteCounts[class] < index*step {
+				class += 1
+			}
+			byteCounts[index] = uint16(heapSizeClassByteCounts[class])
+		}
+	}
+	fill(small[:], 8)
+	class = 0
+	fill(large[:], 128)
+	return
+}()
+
 // HeapObjectByteCount is the bytes the heap gives an object of byteCount bytes;
 // 0 for none. It allocates nothing.
 func HeapObjectByteCount(byteCount int) ByteCount {
-	if byteCount <= 0 {
+	switch {
+	case byteCount <= 0:
 		return 0
-	}
-	largest := heapSizeClassByteCounts[len(heapSizeClassByteCounts)-1]
-	if largest < byteCount {
+	case byteCount <= 1024:
+		return ByteCount(heapSmallSizeByteCounts[(byteCount+7)/8])
+	case byteCount <= 32*1024:
+		return ByteCount(heapLargeSizeByteCounts[(byteCount+127)/128])
+	default:
 		return ByteCount((byteCount + heapPageByteCount - 1) / heapPageByteCount * heapPageByteCount)
 	}
-	// the classes are few and sorted
-	low, high := 0, len(heapSizeClassByteCounts)-1
-	for low < high {
-		middle := (low + high) / 2
-		if heapSizeClassByteCounts[middle] < byteCount {
-			low = middle + 1
-		} else {
-			high = middle
-		}
-	}
-	return ByteCount(heapSizeClassByteCounts[low])
 }
