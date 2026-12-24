@@ -241,7 +241,9 @@ func TestColdDeviceHedgesWithAProviderThatDidNotFailTheLead(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			host := &coldHoldTestHost{}
 			start := time.Now()
-			// listed two at a time, the failing one always among them
+			// listed two at a time, the failing one always among them. Its
+			// evaluation fails at once, well within ColdHoldHedgeTimeout: the
+			// lead has given it up when the hedge lists
 			specs := []reraceExitSpec{{name: "fails", failEvaluations: 1000}, {name: "a"}, {name: "b"}, {name: "c"}}
 			h := newReraceHarnessFormingExits(t, specs, func(settings *MultiClientSettings) {
 				settings.WindowSizes[WindowTypeQuality] = WindowSizeSettings{WindowSizeMin: 5, WindowSizeMax: 5, WindowSizeHardMax: 5, WindowSizeReconnectScale: 1}
