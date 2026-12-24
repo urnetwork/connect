@@ -427,7 +427,8 @@ type DohSettings struct {
 	// mid-session network change until the new path answers
 	// (DnsUpgradeSettings.NetworkChangeAttemptTimeout), and zero while it is
 	// otherwise cold. Warm is bounded by it as a fan-out is. Zero or
-	// negative, or nil, applies RequestTimeout alone.
+	// negative, or nil, applies RequestTimeout alone, until the path answers
+	// (DohPathProven).
 	DohRequestCap func() time.Duration
 	// DohDialCap reports a bound for one remote DoH connection's dial that
 	// applies now, below the dialer's own timeout. A connect through a
@@ -438,8 +439,17 @@ type DohSettings struct {
 	// a mid-session network change until the new path answers
 	// (DnsUpgradeSettings.NetworkChangeDohDialTimeout), and zero while it is
 	// otherwise cold, when a dial parks until a forming tunnel can carry it.
-	// Zero or negative, or nil, leaves the dial to the dialer's timeout.
+	// Zero or negative, or nil, leaves the dial to the dialer's timeout,
+	// until the path answers (DohPathProven).
 	DohDialCap func() time.Duration
+	// DohPathProven returns a context that ends at the path's next answer. A
+	// fan-out or dial that starts while no cap applies waits for a path that
+	// may carry nothing yet; once the path has answered another one, it is
+	// held to the cap that applies from then (DohRequestCap, DohDialCap),
+	// counted from that moment. Without this it kept its request slots, for
+	// up to RequestTimeout, on servers that do not answer over a path that
+	// works. nil leaves such a fan-out and dial without a cap to their end.
+	DohPathProven func() context.Context
 	// How long a server whose request ended unanswered at a deadline (its
 	// fan-out's, a tcp dial's or a tls handshake's) is launched after every
 	// server that did not, within its tier (see launchOrder). Such a request
@@ -1786,7 +1796,7 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// across paths would let the DoH server link the host address with the tunnel egress.
 	// Within a path, resumption saves a handshake round trip on every re-dial.
 	// the remote dials take the owner's dial cap (DohSettings.DohDialCap)
-	remoteDialContext := dohCappedDialContext(settings.DohDialCap, settings.DialContext)
+	remoteDialContext := dohCappedDialContext(settings, settings.DialContext)
 	// one count of the named handshakes and their nameless retries for both
 	// paths (net_http_doh_tls_name.go)
 	tlsNameCounts := &dohTlsNameCounts{}
@@ -1863,20 +1873,73 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	return cache
 }
 
-// A dial bounded by the cap dialCap reports at its start (DohSettings.DohDialCap);
-// with no cap, or a nil dialCap, the dial itself.
-func dohCappedDialContext(dialCap func() time.Duration, dial DialContextFunction) DialContextFunction {
+// A dial bounded by the owner's cap (DohSettings.DohDialCap): the one that
+// applies at its start, or, for a dial that starts with none, the one that
+// applies once the path has answered (DohSettings.DohPathProven), from then.
+// Either ends the dial as a timeout, which demotes its server. Without a cap
+// callback, the dial itself.
+func dohCappedDialContext(settings *DohSettings, dial DialContextFunction) DialContextFunction {
+	// the callbacks and not settings, which reach the cache's owner
+	// (dohHeldDial)
+	dialCap := settings.DohDialCap
+	pathProven := settings.DohPathProven
 	if dialCap == nil {
 		return dial
 	}
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
-		if dialTimeout := dialCap(); 0 < dialTimeout {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, dialTimeout)
-			defer cancel()
+		dialTimeout, proven := dohPathCap(dialCap, pathProven)
+		if 0 < dialTimeout {
+			dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+			defer dialCancel()
+			return dial(dialCtx, network, address)
 		}
-		return dial(ctx, network, address)
+		if proven == nil {
+			return dial(ctx, network, address)
+		}
+		dialCtx, dialCancel := context.WithCancelCause(ctx)
+		defer dialCancel(nil)
+		stop := context.AfterFunc(proven, func() {
+			dialTimeout := dialCap()
+			if dialTimeout <= 0 {
+				return
+			}
+			timer := time.AfterFunc(dialTimeout, func() {
+				dialCancel(context.DeadlineExceeded)
+			})
+			// the dial's end stops it
+			context.AfterFunc(dialCtx, func() {
+				timer.Stop()
+			})
+		})
+		defer stop()
+		conn, err := dial(dialCtx, network, address)
+		if err != nil && context.Cause(dialCtx) == context.DeadlineExceeded {
+			// the dialer saw a cancellation
+			return nil, fmt.Errorf("dial %s: %w", address, context.DeadlineExceeded)
+		}
+		return conn, err
 	}
+}
+
+// The cap that applies now (DohSettings.DohRequestCap or DohDialCap), or zero
+// and the context that ends at the path's next answer
+// (DohSettings.DohPathProven), nil without one. The cap is read again after
+// the context is taken, so an answer between the two is not missed.
+func dohPathCap(pathCap func() time.Duration, pathProven func() context.Context) (time.Duration, context.Context) {
+	if pathCap == nil {
+		return 0, nil
+	}
+	if timeout := pathCap(); 0 < timeout {
+		return timeout, nil
+	}
+	if pathProven == nil {
+		return 0, nil
+	}
+	proven := pathProven()
+	if timeout := pathCap(); 0 < timeout {
+		return timeout, nil
+	}
+	return 0, proven
 }
 
 func maxConcurrentHttpRequests(settings *DohSettings) int {
@@ -3870,6 +3933,56 @@ func dohFanOutTimeout(settings *DohSettings) (time.Duration, bool) {
 	return settings.RequestTimeout, false
 }
 
+// The time one fan-out has: timeout from its start, and, for one that starts
+// while no cap applies, the cap that applies once the path has answered
+// (DohSettings.DohPathProven), from then. The fan-out's collector selects on
+// both channels, so the fan-out has no worker for it. Not safe for concurrent
+// use.
+type dohFanOutLimit struct {
+	settings *DohSettings
+	timeout  time.Duration
+	// whether timeout, or since the path's answer capTimer, is the owner's cap
+	capped bool
+	// ends at the path's next answer; nil once it did, or with none to wait for
+	proven   <-chan struct{}
+	capTimer *time.Timer
+	// receives when the cap that applied at the path's answer ends the fan-out
+	expired <-chan time.Time
+}
+
+// The limit of a fan-out that starts now. The caller stops it.
+func newDohFanOutLimit(settings *DohSettings) dohFanOutLimit {
+	limit := dohFanOutLimit{
+		settings: settings,
+	}
+	limit.timeout, limit.capped = dohFanOutTimeout(settings)
+	if !limit.capped && settings.DohRequestCap != nil && settings.DohPathProven != nil {
+		proven := settings.DohPathProven()
+		// read again: an answer before the context was taken is not missed
+		limit.timeout, limit.capped = dohFanOutTimeout(settings)
+		if !limit.capped {
+			limit.proven = proven.Done()
+		}
+	}
+	return limit
+}
+
+// The path has answered: the cap that applies now starts.
+func (self *dohFanOutLimit) pathProven() {
+	self.proven = nil
+	if requestCap, capped := dohFanOutTimeout(self.settings); capped {
+		self.capped = true
+		self.capTimer = time.NewTimer(requestCap)
+		self.expired = self.capTimer.C
+	}
+}
+
+func (self *dohFanOutLimit) stop() {
+	if self.capTimer != nil {
+		self.capTimer.Stop()
+	}
+}
+
 // Whether a request failed at a deadline of its own path, a tcp dial's or a
 // tls handshake's, before its fan-out ended: it rode a stalled path.
 func dohRequestTimedOut(err error) bool {
@@ -4233,8 +4346,9 @@ func (self *dohClient) queryResultPass(
 	activeQueryCount, endQuery := self.beginQuery()
 	defer endQuery()
 
-	fanOutTimeout, capApplied := dohFanOutTimeout(settings)
-	queryCtx, queryCancel := context.WithTimeout(ctx, fanOutTimeout)
+	limit := newDohFanOutLimit(settings)
+	defer limit.stop()
+	queryCtx, queryCancel := context.WithTimeout(ctx, limit.timeout)
 	defer queryCancel()
 
 	// the lead servers first, then weighted-random order: the best recent performers tend to
@@ -4324,32 +4438,42 @@ func (self *dohClient) queryResultPass(
 		}
 		return dohUrl
 	}
-	for range queryCount {
+	// the result at the fan-out's end with servers still unanswered, at a
+	// deadline of its own or its caller's end
+	unanswered := func(deadline bool) *dohQueryResult {
+		if deadline {
+			// demoted before the caller can retry
+			stalls.record(self.stats)
+		}
+		miss := mergedResult.Miss && ctx.Err() == nil
+		missServer := ""
+		if miss {
+			missServer = mergedResult.Server
+		}
+		return &dohQueryResult{
+			AddrTtls: mergedResult.AddrTtls,
+			Txts:     mergedResult.Txts,
+			// Keep an observed empty answer at our own fanout deadline.
+			// Caller cancellation retains the existing deadline outcome.
+			Miss:     miss,
+			Blocked:  miss && blockedMiss,
+			LoneMiss: miss && len(missSources) == 1 && builtInMisses,
+			// our own cap ended an unanswered fan-out
+			Capped: limit.capped && !miss && ctx.Err() == nil &&
+				len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
+			Server: missServer,
+		}
+	}
+	for received := 0; received < queryCount; {
 		select {
 		case <-queryCtx.Done():
-			if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
-				// demoted before the caller can retry
-				stalls.record(self.stats)
-			}
-			miss := mergedResult.Miss && ctx.Err() == nil
-			missServer := ""
-			if miss {
-				missServer = mergedResult.Server
-			}
-			return &dohQueryResult{
-				AddrTtls: mergedResult.AddrTtls,
-				Txts:     mergedResult.Txts,
-				// Keep an observed empty answer at our own fanout deadline.
-				// Caller cancellation retains the existing deadline outcome.
-				Miss:     miss,
-				Blocked:  miss && blockedMiss,
-				LoneMiss: miss && len(missSources) == 1 && builtInMisses,
-				// our own cap ended an unanswered fan-out
-				Capped: capApplied && !miss && ctx.Err() == nil &&
-					len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
-				Server: missServer,
-			}
+			return unanswered(errors.Is(queryCtx.Err(), context.DeadlineExceeded))
+		case <-limit.proven:
+			limit.pathProven()
+		case <-limit.expired:
+			return unanswered(true)
 		case result := <-receiveResults:
+			received += 1
 			stalls.completed(result.Server)
 			if len(mergedResult.AddrTtls) == 0 {
 				// the first records are the result's own map, which its
@@ -4846,8 +4970,9 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	activeQueryCount, endQuery := self.beginQuery()
 	defer endQuery()
 
-	fanOutTimeout, capApplied := dohFanOutTimeout(settings)
-	queryCtx, queryCancel := context.WithTimeout(ctx, fanOutTimeout)
+	limit := newDohFanOutLimit(settings)
+	defer limit.stop()
+	queryCtx, queryCancel := context.WithTimeout(ctx, limit.timeout)
 	defer queryCancel()
 
 	ordered := self.fanOutServers(self.launchOrder(dohUrls), settings.MaxServersPerQuery)
@@ -4908,16 +5033,26 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 		}
 	})
 
-	for range ordered {
+	// the result at the fan-out's end with servers still unanswered
+	// (see queryResultPass)
+	unanswered := func(deadline bool) dohForwardResult {
+		if deadline {
+			// demoted before the caller can retry
+			stalls.record(self.stats)
+		}
+		// our own cap ended the unanswered fan-out
+		return dohForwardResult{capped: limit.capped && ctx.Err() == nil}
+	}
+	for received := 0; received < len(ordered); {
 		select {
 		case <-queryCtx.Done():
-			if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
-				// demoted before the caller can retry
-				stalls.record(self.stats)
-			}
-			// our own cap ended the unanswered fan-out
-			return dohForwardResult{capped: capApplied && ctx.Err() == nil}
+			return unanswered(errors.Is(queryCtx.Err(), context.DeadlineExceeded))
+		case <-limit.proven:
+			limit.pathProven()
+		case <-limit.expired:
+			return unanswered(true)
 		case result := <-results:
+			received += 1
 			stalls.completed(result.server)
 			if result.usable {
 				queryCancel()

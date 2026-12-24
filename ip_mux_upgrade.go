@@ -73,7 +73,10 @@ type DnsUpgradeSettings struct {
 	// flight retries at once through the others, until ResolveTimeout ends
 	// it. While cold, one attempt may use the whole ResolveTimeout, as a
 	// tunnel that is still forming needs, except after a mid-session network
-	// change (NetworkChangeAttemptTimeout). Non-positive disables the cap.
+	// change (NetworkChangeAttemptTimeout). The first answer to another
+	// attempt ends that: from then on it has the warm cap, since its servers
+	// are then what does not answer, not the tunnel. Non-positive disables the
+	// cap.
 	WarmAttemptTimeout time.Duration
 	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
 	// after a mid-session network change (UpgradeMux.NetworkChanged once the
@@ -133,7 +136,8 @@ type DnsUpgradeSettings struct {
 	// tunnel while the tunnel DoH is warm (DohDialTimeout, read live; a cold
 	// connect keeps the tun's 30s, which parks it until a forming tunnel can
 	// carry it, except after a mid-session network change,
-	// NetworkChangeDohDialTimeout), its tls handshake (DohTlsTimeout), and
+	// NetworkChangeDohDialTimeout, and from the tunnel's next answer has the
+	// warm one), its tls handshake (DohTlsTimeout), and
 	// the HTTP/2 health check of a pooled connection
 	// (DohHttp2ReadIdleTimeout, then DohHttp2PingTimeout; see
 	// DohSettings.Http2ReadIdleTimeout). The last
@@ -709,6 +713,11 @@ type UpgradeMux struct {
 	// the generation a mid-session network change started: until it is
 	// proven, the network change caps apply (tunnelDohNetworkChanged)
 	tunnelDohNetworkChangeGeneration atomic.Uint64
+	// ends at the next tunnel DoH answer; nil until an attempt or dial that
+	// has no cap asks for it, one for all of them (tunnelDohNextAnswer).
+	// Under tunnelDohStateLock
+	tunnelDohAnswerCtx    context.Context
+	tunnelDohAnswerCancel context.CancelFunc
 
 	// dnsProberRunning guards the single cold-phase warm-probe goroutine.
 	// Explicit warm/network-change requests are coalesced through one buffered
@@ -1118,6 +1127,9 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 		}
 		return 0
 	}
+	// an attempt or dial that started without a cap is held to the warm caps
+	// from the path's next answer
+	dohSettings.DohPathProven = self.tunnelDohNextAnswer
 	// no exit carries ipv6: the ipv6 servers are left out rather than dialed
 	// into a timeout (see SetIpv6Unroutable)
 	dohSettings.RemoteIpv6Unroutable = self.isIpv6Unroutable
@@ -1927,18 +1939,40 @@ func (self *UpgradeMux) markTunnelDohProven() {
 // generation before touching connections, so a late completion from an old
 // socket cannot make the replacement path appear warm.
 func (self *UpgradeMux) markTunnelDohProvenForGeneration(generation uint64) bool {
+	answerCancel, ok := func() (context.CancelFunc, bool) {
+		self.tunnelDohStateLock.Lock()
+		defer self.tunnelDohStateLock.Unlock()
+		if self.tunnelDohGeneration.Load() != generation {
+			return nil, false
+		}
+		self.tunnelDohLastSuccessNanos.Store(time.Now().UnixNano())
+		self.tunnelDohFailures.Store(0)
+		self.tunnelDohFailureGeneration.Store(generation)
+		// Publish the matching generation last. A lock-free reader that observes
+		// it also observes the success time and cleared failure count above.
+		self.tunnelDohProvenGeneration.Store(generation)
+		answerCancel := self.tunnelDohAnswerCancel
+		self.tunnelDohAnswerCtx = nil
+		self.tunnelDohAnswerCancel = nil
+		return answerCancel, true
+	}()
+	if answerCancel != nil {
+		// the path is warm: the attempts and dials without a cap get one
+		answerCancel()
+	}
+	return ok
+}
+
+// A context that ends at the next tunnel DoH answer of the current generation
+// (DohSettings.DohPathProven), shared by every attempt and dial that waits for
+// one. One that never comes leaves nothing running.
+func (self *UpgradeMux) tunnelDohNextAnswer() context.Context {
 	self.tunnelDohStateLock.Lock()
 	defer self.tunnelDohStateLock.Unlock()
-	if self.tunnelDohGeneration.Load() != generation {
-		return false
+	if self.tunnelDohAnswerCtx == nil {
+		self.tunnelDohAnswerCtx, self.tunnelDohAnswerCancel = context.WithCancel(context.Background())
 	}
-	self.tunnelDohLastSuccessNanos.Store(time.Now().UnixNano())
-	self.tunnelDohFailures.Store(0)
-	self.tunnelDohFailureGeneration.Store(generation)
-	// Publish the matching generation last. A lock-free reader that observes
-	// it also observes the success time and cleared failure count above.
-	self.tunnelDohProvenGeneration.Store(generation)
-	return true
+	return self.tunnelDohAnswerCtx
 }
 
 // markTunnelDohUnproven advances the resolver generation and clears failures.
