@@ -114,4 +114,8 @@ replace github.com/pion/sctp => ./sctp
 // in yamux/URNETWORK.md says.
 replace github.com/libp2p/go-yamux/v5 => ./yamux
 
+// URnetwork's gvisor. Go ignores a dependency's replacements, so a module that
+// requires a published connect runs on the public gvisor: ask for what only
+// ours has through an interface, as tun.go's carrierPacingEndpoint.
+// internal/publicmodules builds connect that way.
 replace gvisor.dev/gvisor => ../gvisor
