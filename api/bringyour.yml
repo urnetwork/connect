@@ -13133,7 +13133,10 @@ paths:
         them, and `claim_prompt` is the board's claim prompt, the one the
         Earnings tile shows Claim your spot on. The live estimate knows no
         measurability, so before the first snapshot no network is eligible.
-        `bound`/`hotkey`/`uid` reflect an active head binding. `chain_id`,
+        `bound`/`hotkey`/`uid` reflect an active head binding. A binding
+        that is on record and starts with a later epoch is not `bound` yet:
+        `bound_from_epoch` names its first epoch, and `claim_prompt` is false
+        from then on. `chain_id`,
         `netuid` and `coordinator` name the deployment a fleet manifest
         binds to. `source` is "server" until validators publish consensus
         scores on chain; a chain outage degrades to the estimate, never an
@@ -13162,6 +13165,15 @@ paths:
         When both signatures verify the response carries the
         `bindFleetMember` calldata for the operator to submit from their own
         key. The server never submits on chain.
+        `valid_from_epoch` has to be the next epoch, or for a client with
+        bindings the epoch after them; shortly before an epoch starts, the
+        one after it is taken too. Another first epoch is refused with
+        `error.message`, which names the epoch to sign and when it begins.
+        `GET /sn/head` lists these epochs in `bind_from_epochs`. They are the
+        contract's epochs (`epoch`), not the chain's own epoch numbers.
+        While the client has a binding on record that starts later than these,
+        every binding is refused, and `error.message` says to revoke the one
+        on record first.
       operationId: snHeadBinding
       security:
         - BearerAuth: []
@@ -27966,6 +27978,8 @@ components:
           description: |
             The network qualifies for a head spot: `in_head` and `measurable`.
             Until 2026-11-17 it meant `in_head` alone.
+            False too while a head binding that starts with a later epoch is
+            on record (`bound_from_epoch`).
           type: boolean
         in_head:
           description: |
@@ -27989,7 +28003,8 @@ components:
         claim_prompt:
           description: |
             The board's claim prompt: measurable, inside the cutoff and not
-            claimed yet. The Earnings tile shows Claim your spot on it.
+            claimed yet, also not by a binding that starts with a later
+            epoch. The Earnings tile shows Claim your spot on it.
           type: boolean
         score:
           description: |
@@ -28026,6 +28041,20 @@ components:
         epoch:
           description: The current contract epoch.
           type: integer
+        bound_from_epoch:
+          description: |
+            The first epoch of the network's head binding while it has not
+            started; absent when `bound`, and when no binding is on record.
+          type: integer
+        bind_from_epochs:
+          description: |
+            The first epochs a new binding of the network's clients can have,
+            ascending: the next epoch, the one after it shortly before the
+            next starts, and for each client with bindings the epoch after
+            them. Absent while the current epoch is not known.
+          type: array
+          items:
+            type: integer
         netuid:
           type: integer
         chain_id:
@@ -28902,8 +28931,14 @@ components:
             The apps prompt the network to claim a head seat: it is
             `measurable`, its `position` is 200 or better, and it has no
             active claimed fleet. A network that already claimed is not
-            prompted. Apps use this flag rather than computing it.
+            prompted, also when its binding starts with a later epoch. Apps
+            use this flag rather than computing it.
           type: boolean
+        bound_from_epoch:
+          description: |
+            On the caller's own row: the first epoch of the network's head
+            binding while it has not started; absent otherwise.
+          type: integer
         is_me:
           description: The row is the caller's own network; false without a bearer token.
           type: boolean
