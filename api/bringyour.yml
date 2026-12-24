@@ -51747,10 +51747,10 @@ components:
           description: The role the invite names, which the admitting device signs; the membership holds member until then.
           type: string
         waiting_for_seat:
-          description: Every paid seat is taken. The person is a member with no access until a seat is free or added.
+          description: Every paid seat is taken. The person is a member with no access, and gets no `auth_key`, until a seat is free or added. The same command run again then answers with a key.
           type: boolean
         auth_key:
-          description: The key the person's own device enrolls with, in the first answer to a one-command admin token alone.
+          description: The key the person's own device enrolls with, in the first answer to a one-command admin token alone. Absent while `waiting_for_seat`.
           type: string
         error:
           type: object
