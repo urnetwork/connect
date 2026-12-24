@@ -5,6 +5,7 @@
 package connect
 
 import (
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,6 +114,95 @@ func TestFullReceiveRootRefusesAPlaintextCopy(t *testing.T) {
 		synctest.Wait()
 		if refused := fixture.receiver.receivePackDecodeOwnerRefusalCount.Load() - refusals; refused != 1 || len(fixture.receiverOut) != 0 {
 			t.Fatalf("a plaintext copy was refused %d times and got %d answers", refused, len(fixture.receiverOut))
+		}
+	})
+}
+
+// The everyday case: two clients with a real handshake, where every message is
+// encrypted. The receiver keeps the room to decrypt from the message itself, so
+// a copy is opened below the cut as well. The answer that was lost is encrypted,
+// and so is the repeated one. The lane opens after the handshake: the answers of
+// one that saw the handshake's own messages stay in the clear.
+func TestReceiveRootCutRepeatsALostAnswerWhenEncrypted(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		const rootByteCount = ByteCount(4 * 1024 * 1024)
+		root := NewTransferMemoryBudget(rootByteCount)
+		foreign := NewTransferMemoryBudgetWithParent(rootByteCount, root)
+		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			if side == 1 {
+				receive := settings.ReceiveBufferSettings
+				receive.ReceiveQueueBudget = NewTransferMemoryBudgetWithParent(rootByteCount/4, root)
+				receive.ReceiveHeadRecoveryBudget = NewTransferMemoryBudgetWithParent(rootByteCount/4, root)
+				receive.ReceiveQueueRetainedByteAccounting = true
+			}
+		})
+		held := ByteCount(0)
+		defer func() {
+			foreign.Release(held)
+			p.close()
+			if used := root.UsedByteCount(); used != 0 {
+				t.Errorf("the closed receiver keeps %d bytes", used)
+			}
+		}()
+		lane := TransferKey{LogicalLane: 1}
+		if err := p.waitResult("the handshake", p.send("first")); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.waitResult("the lane's first message", p.send("second", lane)); err != nil {
+			t.Fatal(err)
+		}
+
+		// every answer is lost until the root is cut and a copy is on its way
+		cut, lostAnswerCount, copyCount, clearCopyCount, clearAnswerCount := false, 0, 0, 0, 0
+		p.setWirePolicy(func(side int, wire []byte) bool {
+			_, sealed := tlsWireContents(wire)
+			switch {
+			case side == 0 && sealed == nil:
+				clearCopyCount++
+			case side == 0 && cut:
+				copyCount++
+			case side == 1 && sealed == nil && 0 < copyCount:
+				clearAnswerCount++
+			case side == 1 && sealed != nil && copyCount == 0 && slices.Contains(p.deliveries(1), "third"):
+				lostAnswerCount++
+			}
+			return side == 0 || 0 < copyCount
+		})
+		done := p.send("third", lane)
+		p.await("the lost answer", func() bool { return 0 < lostAnswerCount })
+		if len(done) != 0 {
+			t.Fatal("premise: the answer was not lost")
+		}
+		receiver := p.clients[1]
+		if receiver.receiveDecodeReservedByteCount.Load() == 0 {
+			t.Fatal("premise: the receiver keeps no room to decrypt")
+		}
+		if !foreign.TryReserve(rootByteCount / 2) {
+			t.Fatal("premise: the root refused the other owner")
+		}
+		held = rootByteCount / 2
+		root.SetTotalByteCount(held - 1)
+		used, refusals := root.UsedByteCount(), receiver.receivePackDecodeOwnerRefusalCount.Load()
+		p.wireLock.Lock()
+		cut = true
+		p.wireLock.Unlock()
+
+		if err := p.waitResult("the answer to a copy", done); err != nil {
+			t.Fatal(err)
+		}
+		p.wireLock.Lock()
+		copies, clearCopies, clearAnswers := copyCount, clearCopyCount, clearAnswerCount
+		p.wireLock.Unlock()
+		if copies == 0 || clearCopies != 0 {
+			t.Fatalf("premise: %d encrypted copies, %d in the clear", copies, clearCopies)
+		}
+		if clearAnswers != 0 {
+			t.Fatalf("an encrypted copy got %d answers in the clear", clearAnswers)
+		}
+		if refused := receiver.receivePackDecodeOwnerRefusalCount.Load() - refusals; refused != 0 ||
+			!slices.Equal(p.deliveries(1), []string{"first", "second", "third"}) || root.UsedByteCount() != used {
+			t.Fatalf("after the repeated answer: refused %d times, handed on %v, root %d with %d held",
+				refused, p.deliveries(1), root.UsedByteCount(), used)
 		}
 	})
 }
