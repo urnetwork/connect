@@ -388,8 +388,8 @@ func (self *RemoteUserNatMultiClient) processNativeAckRetry(owner *tcpNativeAckR
 		accepted := false
 		if err == nil {
 			group := &parsedPacketGroup{ipPath: path, pinAppId: owner.pin.appId, pinSite: owner.pin.site, byteCount: ByteCount(len(packet)), nativeAckRetry: &retry,
-				measurement: update.exitPinned,
-				packets:     []parsedPacket{{packet: packet, ipPath: path, payload: payload, pin: owner.pin}}}
+				packets: []parsedPacket{{packet: packet, ipPath: path, payload: payload, pin: owner.pin}}}
+			group.setMeasurement(update.exitPinned)
 			admission := ipPacketGroupAdmission{expectedUpdate: update, expectedEpoch: retry.epoch}
 			if retry.current() && group.prepareCollapseAdmissionWithRefusal(update, &admission, self) {
 				group.completionSelection = retry.selection

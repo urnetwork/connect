@@ -31,7 +31,7 @@ func (self *UpgradeMux) SendNativePacketBatch(source TransferPath, provideMode p
 	}
 	return self.mux.sendPacketBatchWithUpstreams(source, provideMode, packets, localTimeout,
 		func(source TransferPath, provideMode protocol.ProvideMode, packet []byte, timeout time.Duration) bool {
-			return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true)
+			return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, 0)
 		}, nil, upstream.sendNativePacketGroupWithResults, true)
 }
 

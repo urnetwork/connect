@@ -49,6 +49,9 @@ type sendPackAdmission struct {
 	byKey    map[sendSchedulingKey]int
 	waiters  []*sendPackAdmissionWaiter
 	closed   bool
+	// Packs that wait for the sequence without a slot (enterBeyond). They keep
+	// none from another sender.
+	beyondCount int
 	// The ledger the admitted Packs count in while they wait for the sequence
 	// (SendPack.countQueued). nil counts nothing.
 	memoryBudget *TransferMemoryBudget
@@ -153,13 +156,31 @@ func (self *sendPackAdmission) tryAcquire(
 func (self *sendPackAdmission) tryAcquireEmpty(key sendSchedulingKey) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
-	if self.closed || self.count != 0 {
+	if self.closed || self.count != 0 || self.beyondCount != 0 {
 		return false
 	}
 	self.count = 1
 	self.byKey[key] = 1
 	self.publishProtocolReadinessWithLock()
 	return true
+}
+
+// Lets a Pack that found no slot wait for the sequence without one. The caller
+// bounds how many do (tunnelPackBound), and each leaves with leaveBeyond.
+func (self *sendPackAdmission) enterBeyond() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed {
+		return false
+	}
+	self.beyondCount += 1
+	return true
+}
+
+func (self *sendPackAdmission) leaveBeyond() {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.beyondCount -= 1
 }
 
 func (self *sendPackAdmission) release(key sendSchedulingKey) {

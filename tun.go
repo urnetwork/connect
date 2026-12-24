@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	// "github.com/gopacket/gopacket"
 	// "github.com/gopacket/gopacket/layers"
@@ -181,6 +182,9 @@ type TunSettings struct {
 
 	ChannelSize int
 	Mtu         int
+	// PacketMemoryTarget, when set, counts the packets that wait to be read
+	// from the tun (ChannelSize). It never holds one back.
+	PacketMemoryTarget *MemoryTarget
 
 	// Disables ipv6 addresses, routes, packet injection and dialing without
 	// reducing the link mtu. The zero value allows ipv6 when Mtu meets the
@@ -799,12 +803,71 @@ type tunLinkEndpoint struct {
 	// unbounded backpressure.
 	waitTimeout time.Duration
 	dropCount   atomic.Uint64
+	queued      tunQueuedPackets
 
 	// dispatcher is the NIC's network dispatcher, captured at Attach so
 	// WriteBatch can deliver GRO-coalesced packets through the same path
 	// InjectInbound uses.
 	dispatcherMu sync.RWMutex
 	dispatcher   stack.NetworkDispatcher
+}
+
+// What the packets waiting in a tun's outbound queue count in the owner's
+// ledger (TunSettings.PacketMemoryTarget). Safe for concurrent use.
+type tunQueuedPackets struct {
+	memoryTarget *MemoryTarget
+	stateLock    sync.Mutex
+	byteCount    ByteCount
+	closed       bool
+}
+
+// A queued packet: its bytes, and the clone the queue holds.
+func tunQueuedPacketByteCount(packet *stack.PacketBuffer) ByteCount {
+	return ByteCount(unsafe.Sizeof(stack.PacketBuffer{})) + ByteCount(packet.Size())
+}
+
+func (self *tunQueuedPackets) add(byteCount ByteCount) {
+	if self.memoryTarget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.byteCount += byteCount
+	self.memoryTarget.Count(byteCount)
+}
+
+func (self *tunQueuedPackets) remove(byteCount ByteCount) {
+	if self.memoryTarget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.byteCount -= byteCount
+	self.memoryTarget.Release(byteCount)
+}
+
+// Takes what is left out of the ledger: the queue is closed and drained.
+func (self *tunQueuedPackets) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.closed = true
+	self.memoryTarget.Release(self.byteCount)
+	self.byteCount = 0
+}
+
+// Discards the packets still queued. Safe against a writer and a reader.
+func (self *tunLinkEndpoint) Close() {
+	self.Endpoint.Close()
+	self.queued.close()
 }
 
 func (self *tunLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
@@ -848,6 +911,7 @@ func (self *tunLinkEndpoint) notifySpace() {
 func (self *tunLinkEndpoint) Read() *stack.PacketBuffer {
 	packet := self.Endpoint.Read()
 	if packet != nil {
+		self.queued.remove(tunQueuedPacketByteCount(packet))
 		self.notifySpace()
 	}
 	return packet
@@ -856,6 +920,7 @@ func (self *tunLinkEndpoint) Read() *stack.PacketBuffer {
 func (self *tunLinkEndpoint) ReadContext(ctx context.Context) *stack.PacketBuffer {
 	packet := self.Endpoint.ReadContext(ctx)
 	if packet != nil {
+		self.queued.remove(tunQueuedPacketByteCount(packet))
 		self.notifySpace()
 	}
 	return packet
@@ -873,8 +938,15 @@ func (self *tunLinkEndpoint) WritePackets(packets stack.PacketBufferList) (int, 
 		}
 	}()
 	for {
+		// counted before they can be read
+		for _, packet := range packetSlice[written:] {
+			self.queued.add(tunQueuedPacketByteCount(packet))
+		}
 		n, err := self.Endpoint.WritePackets(remaining)
 		written += n
+		for _, packet := range packetSlice[written:] {
+			self.queued.remove(tunQueuedPacketByteCount(packet))
+		}
 		if 0 < n && waitedForSpace {
 			// Batch reads coalesce their space notifications into one token.
 			// Pass it on after making progress so other parked writers can
@@ -984,6 +1056,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		tcpip.LinkAddress(fmt.Sprintf("%x", nicId)),
 		settings.OutboundQueueWaitTimeout,
 	)
+	ep.queued.memoryTarget = settings.PacketMemoryTarget
 
 	releaseOnError := func() {
 		ep.Close()

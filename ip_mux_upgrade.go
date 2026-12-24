@@ -993,6 +993,7 @@ func upgradeMuxTunSettings(settings *UpgradeMuxSettings, log Logger) *TunSetting
 	tunSettings.DialRace = 1
 	if settings != nil && settings.Dns != nil {
 		tunSettings.DohTlsTimeout = settings.Dns.DohTlsTimeout
+		tunSettings.PacketMemoryTarget = settings.Dns.MemoryTarget
 	}
 	return tunSettings
 }
@@ -4672,7 +4673,7 @@ func (self *UpgradeMux) SetUpstreamBatchClient(upstream *RemoteUserNatMultiClien
 		packet []byte,
 		timeout time.Duration,
 	) bool {
-		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true)
+		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, groupMarkTunnel)
 	})
 }
 

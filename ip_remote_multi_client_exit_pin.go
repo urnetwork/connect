@@ -17,7 +17,7 @@ package connect
 //
 // A pinned flow is a measurement, judged like a provider probe
 // (ip_remote_multi_client_probe.go): its sends book no evidence against the
-// exit (parsedPacketGroup.measurement), so an unanswered or refused
+// exit (groupMarkMeasurement), so an unanswered or refused
 // measurement cannot walk an idle exit into the no-receive-syn verdict, and
 // its failed connects feed nothing (measurementDialFailure). What the exit
 // answers it, and the peer's acknowledgements of its sends, count as
