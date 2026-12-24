@@ -474,6 +474,12 @@ type DohSettings struct {
 	// handshake all of TlsTimeout, and only a reset, an end of stream or a
 	// refusal before the server's hello leads to the retry.
 	NamedTlsTimeout time.Duration
+	// How long one connection to a DoH server may take in all, its tcp connect
+	// and the handshakes of TlsTimeout together. A dial that reaches it ends as
+	// a stalled one, so the lookup goes on over another server instead of
+	// waiting out each part's own bound. Zero or negative leaves the parts to
+	// their own.
+	DialTlsTimeout time.Duration
 	// The HTTP/2 health check of a DoH connection: with no frame received
 	// for Http2ReadIdleTimeout the client sends a PING, and closes the
 	// connection when no frame answers within Http2PingTimeout, failing its
@@ -781,10 +787,16 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// after its connections end (dohHeldDial).
 	tlsTimeout := settings.TlsTimeout
 	namedTlsTimeout := settings.NamedTlsTimeout
+	dialTlsTimeout := settings.DialTlsTimeout
 	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
+		}
+		if 0 < dialTlsTimeout {
+			var dialCancel context.CancelFunc
+			ctx, dialCancel = context.WithTimeout(ctx, dialTlsTimeout)
+			defer dialCancel()
 		}
 		// called once connected: the connect has the dial's own bound
 		handshakeContext := func() (context.Context, context.CancelFunc) {
