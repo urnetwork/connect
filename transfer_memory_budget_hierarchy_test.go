@@ -155,10 +155,10 @@ func TestTransferMemoryBudgetHierarchyRefusalDoesNotChargeAncestors(t *testing.T
 	AssertEqual(t, leaf.Available(), ByteCount(10))
 }
 
-// A head recovery reservation passes only the root's cut: it fills the root up
-// to its nominal total, never past the nominal total, its own total or an
-// intermediate parent's, and an uncut root bounds it as it bounds every owner.
-func TestTransferMemoryBudgetHeadRecoveryPassesOnlyTheRootCut(t *testing.T) {
+// A head recovery reservation passes a cut of the root, and of a part between it
+// and the root: it fills each up to its nominal total, never past that or past
+// its own total, and an uncut root bounds it as it bounds every owner.
+func TestTransferMemoryBudgetHeadRecoveryPassesOnlyACut(t *testing.T) {
 	root := NewTransferMemoryBudget(100)
 	client := NewTransferMemoryBudgetWithParent(120, root)
 	rx := NewTransferMemoryBudgetWithParent(120, client)
@@ -183,12 +183,27 @@ func TestTransferMemoryBudgetHeadRecoveryPassesOnlyTheRootCut(t *testing.T) {
 	AssertEqual(t, reserve(recovery, 1, true), false)
 	recovery.Release(20)
 	AssertEqual(t, reserve(recovery, 31, true), false)
-	client.SetTotalByteCount(85)
-	AssertEqual(t, reserve(recovery, 10, true), false)
-	AssertEqual(t, reserve(recovery, 5, true), true)
-	recovery.Release(5)
+
+	// the part is lowered below what it holds, with the root cut and without
+	client.SetTotalByteCount(70)
+	for _, rootByteCount := range []ByteCount{50, 100} {
+		root.SetTotalByteCount(rootByteCount)
+		AssertEqual(t, reserve(rx, 1, false), false)
+		AssertEqual(t, reserve(recovery, 1, false), false)
+		AssertEqual(t, reserve(recovery, 21, true), false)
+		AssertEqual(t, reserve(recovery, 20, true), true)
+		AssertEqual(t, root.UsedByteCount(), ByteCount(100))
+		recovery.Release(20)
+	}
 	rx.Release(80)
-	for _, budget := range []*TransferMemoryBudget{root, client, rx, recovery} {
+
+	// a part's nominal total bounds it below the root's
+	small := NewTransferMemoryBudgetWithParent(40, root)
+	smallRecovery := NewTransferMemoryBudgetWithParent(60, small)
+	AssertEqual(t, reserve(smallRecovery, 41, true), false)
+	AssertEqual(t, reserve(smallRecovery, 40, true), true)
+	smallRecovery.Release(40)
+	for _, budget := range []*TransferMemoryBudget{root, client, rx, recovery, small, smallRecovery} {
 		stats := budget.Stats()
 		AssertEqual(t, stats.UsedByteCount, ByteCount(0))
 		AssertEqual(t, stats.ReservedByteCount, stats.ReleasedByteCount)

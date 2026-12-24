@@ -228,7 +228,7 @@ func NewTransferMemoryBudgetWithParent(totalByteCount ByteCount, parent *Transfe
 		budget.parent = parent
 		budget.root = parent.admissionRoot()
 		budget.root.admissionLock.Lock()
-		budget.root.hasChildren.Store(true)
+		parent.hasChildren.Store(true)
 		budget.root.admissionLock.Unlock()
 	}
 	return budget
@@ -461,8 +461,9 @@ func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount,
 	return self.tryReserveUnderWithLock(byteCount, leaveByteCount, false)
 }
 
-// Reserves as tryReserveWithLock does, except that the admission root admits
-// up to the larger of its live limit and its nominal total. Only the exact next
+// Reserves as tryReserveWithLock does, except that the admission root, and a
+// part of the tree between it and this budget, admits up to the larger of its
+// live limit and its nominal total. Only the exact next
 // message of a receive sequence, and where the sequence holds later messages
 // the run just above it, reserve this way. A root cut below what the tree holds
 // (the sdk's memory brake, a measured reserve) would refuse that message on
@@ -470,19 +471,21 @@ func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount,
 // sequence itself, which drains only through it, or others, such as the
 // envelopes of open send sequences. Admission takes at most one
 // such head at a sequence's delivery point, and a sequence's run at most
-// ReceiveBufferSettings.ReceiveHeadRunMaxByteCount; the nominal total and every
-// other budget's own total still bound them all. Caller holds the admission
-// root's lock.
+// ReceiveBufferSettings.ReceiveHeadRunMaxByteCount; the nominal totals and this
+// budget's own total still bound them all. Caller holds the admission root's
+// lock.
 func (self *TransferMemoryBudget) tryReserveHeadRecoveryWithLock(byteCount ByteCount) bool {
 	return self.tryReserveUnderWithLock(byteCount, 0, true)
 }
 
-// The total a head recovery reservation may fill: for the admission root, the
-// larger of its live limit and its nominal total; for any other budget, its
-// total, unscaled by the root's limit.
+// The total a head recovery reservation may fill: for the admission root and for
+// a part with children of its own, the larger of its live limit and its nominal
+// total; for any other budget, its total, unscaled by the root's limit. A part is
+// lowered as the root is, and may then hold more than its total: the sdk's client
+// part gives room to the provider part when the device starts to provide.
 func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
 	total := self.totalByteCount.Load()
-	if self.parent == nil {
+	if self.parent == nil || self.hasChildren.Load() {
 		total = max(total, self.nominalByteCount)
 	}
 	return total
