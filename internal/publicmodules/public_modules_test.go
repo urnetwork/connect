@@ -8,7 +8,10 @@
 // thing through an interface, and has to work without it.
 //
 // Our modules under names of their own (github.com/urnetwork/...) are not in
-// question: a published connect requires their published versions, and gets them.
+// question here: a published connect requires their published versions, and gets
+// them. This test builds with the checkouts beside connect, as go.mod says. Run in
+// a release's own tree, whose go.mod requires the published versions, it builds
+// with those.
 package publicmodules
 
 import (
@@ -16,8 +19,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,6 +46,10 @@ type moduleFile struct {
 		New moduleVersion
 	}
 }
+
+// The systems the project is built for beside this host's: a call only ours have
+// can sit in one system's files.
+var projectSystems = []string{"linux", "windows"}
 
 // An empty project that requires connect builds every package of it that can be
 // imported, with the public version of each module go.mod replaces.
@@ -69,8 +79,9 @@ func TestConnectBuildsWithPublicModules(t *testing.T) {
 	}
 	if strings.TrimSpace(runGo(repositoryDir, "env", "GOPROXY")) == "off" {
 		// nothing is downloaded, and go checked what the module cache holds
-		// when it was. A module the cache lacks fails the build by its name
-		env = append(env, "GOSUMDB=off")
+		// when it was. A module the cache lacks fails the build by its name.
+		// GONOPROXY could otherwise name modules to fetch without a proxy
+		env = append(env, "GOSUMDB=off", "GONOPROXY=none")
 	}
 
 	var connect moduleFile
@@ -88,17 +99,23 @@ func TestConnectBuildsWithPublicModules(t *testing.T) {
 	}
 	replaced[connect.Module.Path] = moduleVersion{Path: repositoryDir}
 
+	// a release's module path ends in its year (/v2026), and its version starts
+	// with it
+	connectVersion := "v0.0.0"
+	if major := path.Base(connect.Module.Path); regexp.MustCompile(`^v[0-9]+$`).MatchString(major) {
+		connectVersion = major + ".0.0"
+	}
 	var project strings.Builder
 	fmt.Fprintf(&project, "module outside.example/project\n\ngo %s\n\n", connect.Go)
-	fmt.Fprintf(&project, "require %s v0.0.0\n", connect.Module.Path)
+	fmt.Fprintf(&project, "require %s %s\n", connect.Module.Path, connectVersion)
 	for _, require := range connect.Require {
 		fmt.Fprintf(&project, "require %s %s\n", require.Path, require.Version)
 	}
-	for path, target := range replaced {
+	for replacedPath, target := range replaced {
 		if target.Version == "" && !filepath.IsAbs(target.Path) {
 			target.Path = filepath.Join(repositoryDir, target.Path)
 		}
-		fmt.Fprintf(&project, "replace %s => %s %s\n", path, strconv.Quote(target.Path), target.Version)
+		fmt.Fprintf(&project, "replace %s => %s %s\n", replacedPath, strconv.Quote(target.Path), target.Version)
 	}
 	if err := os.WriteFile(filepath.Join(projectDir, "go.mod"), []byte(project.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -112,23 +129,33 @@ func TestConnectBuildsWithPublicModules(t *testing.T) {
 	}
 
 	// connect's go.sum does not list the public versions, so go adds them (-mod=mod)
-	packages := []string{}
-	for line := range strings.Lines(runGo(projectDir, "list", "-mod=mod", "-f", "{{if or .GoFiles .CgoFiles}}{{.Name}} {{.ImportPath}}{{end}}", connect.Module.Path+"/...")) {
-		name, path, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if path != "" && name != "main" && !strings.Contains(path+"/", "/internal/") {
-			packages = append(packages, path)
+	hostEnv := env
+	for _, system := range append([]string{runtime.GOOS}, projectSystems...) {
+		if system != runtime.GOOS {
+			env = append(slices.Clone(hostEnv), "GOOS="+system, "CGO_ENABLED=0")
+		} else {
+			env = hostEnv
 		}
+		packages := []string{}
+		for line := range strings.Lines(runGo(projectDir, "list", "-mod=mod", "-f", "{{if or .GoFiles .CgoFiles}}{{.Name}} {{.ImportPath}}{{end}}", connect.Module.Path+"/...")) {
+			name, importPath, _ := strings.Cut(strings.TrimSpace(line), " ")
+			if importPath != "" && name != "main" && !strings.Contains(importPath+"/", "/internal/") {
+				packages = append(packages, importPath)
+			}
+		}
+		if !slices.Contains(packages, connect.Module.Path) {
+			t.Fatalf("%s: connect itself is not among the %d packages to build", system, len(packages))
+		}
+		runGo(projectDir, append([]string{"build", "-mod=mod"}, packages...)...)
+		t.Logf("%s: %d packages build", system, len(packages))
 	}
-	if len(packages) == 0 {
-		t.Fatal("no packages of connect to build")
-	}
-	runGo(projectDir, append([]string{"build", "-mod=mod"}, packages...)...)
+	env = hostEnv
 
-	for _, path := range publicPaths {
-		module := strings.TrimSpace(runGo(projectDir, "list", "-mod=mod", "-m", "-f", "{{.Version}}{{with .Replace}} replaced by {{.Path}}{{end}}", path))
+	for _, publicPath := range publicPaths {
+		module := strings.TrimSpace(runGo(projectDir, "list", "-mod=mod", "-m", "-f", "{{.Version}}{{with .Replace}} replaced by {{.Path}}{{end}}", publicPath))
 		if strings.Contains(module, "replaced") {
-			t.Errorf("%s %s: the project did not build with the public module", path, module)
+			t.Errorf("%s %s: the project did not build with the public module", publicPath, module)
 		}
-		t.Logf("%s %s: %d packages build", path, module, len(packages))
+		t.Logf("with the public %s %s", publicPath, module)
 	}
 }

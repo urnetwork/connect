@@ -38,10 +38,7 @@ temporary modfile.
 
 A module that requires a published Connect or SDK and declares no replacement
 gets the unmodified v1.12.2. The two work with each other: the packet format is
-the same. Without the changes here its sending rate grows more slowly after a
-scheduling gap, and it holds memory longer: delivered chunks, and a closed
-association while the runtime keeps its stopped timers.
-`internal/publicmodules` checks that Connect builds with it.
+the same. `internal/publicmodules` checks that Connect builds with it.
 
 Run `go test -race -short ./...` here as well as Connect's
 `TestProviderUdpSctpCompactQueueAdmitsColdHighRttFixedOffer`,
