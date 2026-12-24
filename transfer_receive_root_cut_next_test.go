@@ -119,7 +119,7 @@ func TestReceiveRootCutAdmitsThePublicAddresses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
 		f := &receiveRootCutFixture{root: NewTransferMemoryBudget(receiveRootCutByteCount)}
-		f.windowRoundFixture = newWindowRoundFixtureWithIds(t, ControlId, Id{}, nil, func(receive *ReceiveBufferSettings) {
+		f.windowRoundFixture = newWindowRoundFixtureFromPlatform(t, func(receive *ReceiveBufferSettings) {
 			receive.ReceiveQueueBudget = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, f.root)
 			receive.ReceiveHeadRecoveryBudget = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, f.root)
 			receive.ReceiveQueueRetainedByteAccounting = true
