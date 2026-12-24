@@ -180,10 +180,14 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 							return
 						}
 						candidate := &owner.receivePack
-						charge := max(ByteCount(len(candidate.TransferFrameBytes)), candidate.sequenceQueueByteCount)
+						kept := owner.metadataQueueByteCount()
+						for _, frame := range owner.pack.Frames {
+							kept += MessagePoolRootByteCount(frame.MessageBytes)
+						}
 						if !owner.inUse || !candidate.receiveMemoryOwned || candidate.Pack != &owner.pack ||
 							candidate.TransportType != TransportTypeH1 || owner.receiveItem.memoryBudget != rx ||
-							receiveMemoryQuotaStop(pack, owner.receiveItem.memoryBudget) != root || charge <= 0 || charge > owner.receiveItem.QueueByteCount() {
+							receiveMemoryQuotaStop(pack, owner.receiveItem.memoryBudget) != root ||
+							kept != owner.receiveItem.QueueByteCount() {
 							t.Error("adaptive public target lost its exact canonical paid-H1 authority")
 							return
 						}

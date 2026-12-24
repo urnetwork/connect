@@ -26,16 +26,17 @@ func TestSharedPumpPausedWorkerUnpausedStreamControl(t *testing.T) {
 	testSharedPumpPausedWorkerRecovery(t, false)
 }
 
-// All settings precede construction. The existing fixture installs the actual
-// 32 MiB RX/root and H1 limits and charges every decoded physical owner.
+// All settings precede construction. The existing fixture installs the H1
+// limits of 32 MiB and charges every decoded physical owner. The receive memory
+// is smaller than theirs, so that it is full before the handoff count is.
 func testSharedPumpPausedWorkerRecovery(t *testing.T, paused bool) {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
 		layout := consumerPaidPackByteLayout{
-			label: "32", byteLimit: 174762, leafBytes: 2181038,
-			rootBytes: 21810380, countLimit: 85,
+			label: "32", byteLimit: 174762, leafBytes: 1303602,
+			rootBytes: 13036020, countLimit: 85,
 		}
 		root := NewTransferMemoryBudget(layout.rootBytes)
 		rx := NewTransferMemoryBudgetWithParent(layout.leafBytes, root)

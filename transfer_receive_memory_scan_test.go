@@ -68,7 +68,7 @@ func receiveMemoryScanTestOwnedCost(t *testing.T, carrier []byte, scan receiveMe
 			t.Fatal(err)
 		}
 		pack := &owner.receivePack
-		*pack = ReceivePack{Pack: external, decodedOwner: owner, TransferFrameBytes: MessagePoolShareReadOnly(carrier), MessageByteCount: MessageByteCount(external.Frames)}
+		*pack = ReceivePack{Pack: external, decodedOwner: owner, MessageByteCount: MessageByteCount(external.Frames)}
 	} else {
 		var ok bool
 		owner, ok = decodePackOwned(carrier[scan.packOffset : scan.packOffset+scan.packByteCount])
@@ -76,7 +76,7 @@ func receiveMemoryScanTestOwnedCost(t *testing.T, carrier []byte, scan receiveMe
 			t.Fatal("preflight selected no actual owned Pack")
 		}
 		pack := &owner.receivePack
-		*pack = ReceivePack{Pack: &owner.pack, decodedOwner: owner, TransferFrameBytes: MessagePoolShareReadOnly(carrier), MessageByteCount: MessageByteCount(owner.pack.Frames)}
+		*pack = ReceivePack{Pack: &owner.pack, decodedOwner: owner, MessageByteCount: MessageByteCount(owner.pack.Frames)}
 	}
 	cost := owner.receivePack.receiveQueueByteCount()
 	owner.receivePack.messagePoolReturn()
@@ -107,7 +107,7 @@ func TestReceiveMemoryScanCanonicalAndLegacyOwnedBounds(t *testing.T) {
 				if cost > scan.retainedByteCount {
 					t.Fatalf("predecode bound underprices actual owned storage: count=%d actual=%d bound=%d", count, cost, scan.retainedByteCount)
 				}
-				if count == 8 && !legacy && (cost != 30544 || scan.retainedByteCount != 30544 || scan.metadataByteCount != 1872) {
+				if count == 8 && !legacy && (cost != 18256 || scan.retainedByteCount != 18256 || scan.metadataByteCount != 1872) {
 					t.Fatalf("ordinary8-frame envelope changed: actual=%d scan=%+v", cost, scan)
 				}
 				if allocated := testing.AllocsPerRun(100, func() {
@@ -294,8 +294,8 @@ func TestReceiveMemoryScanLegacyPayloadAndCarrierClass(t *testing.T) {
 	copy(large, wire)
 	defer MessagePoolReturn(large)
 	scan, status = scanReceiveMemoryPack(large, path)
-	if status != receiveMemoryPackScanReady || scan.retainedByteCount < MessagePoolRootByteCount(large)+256+1024 || receiveMemoryScanTestOwnedCost(t, large, scan) > scan.retainedByteCount {
-		t.Fatal("actual larger retained carrier root escaped preflight pricing")
+	if status != receiveMemoryPackScanReady || scan.retainedByteCount != 256+1024 || receiveMemoryScanTestOwnedCost(t, large, scan) > scan.retainedByteCount {
+		t.Fatal("the buffer a message came in is priced with its packet")
 	}
 }
 

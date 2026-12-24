@@ -380,7 +380,7 @@ func TestReceiveHoldWithoutEvictionNoticesKeepsEveryAcknowledgementForALargerPre
 	synctest.Test(t, func(t *testing.T) {
 		root := NewTransferMemoryBudget(mib(1))
 		budget := NewTransferMemoryBudgetWithParent(mib(1), root)
-		recovery := NewTransferMemoryBudgetWithParent(kib(64), root)
+		recovery := NewTransferMemoryBudgetWithParent(kib(32), root)
 		t.Cleanup(func() {
 			assertRetainedBudgetBalance(t, recovery)
 			assertRetainedBudgetBalance(t, root)

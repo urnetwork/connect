@@ -136,7 +136,7 @@ func testFreshConsumerOpeningForeignRx(t *testing.T, fullDataHead bool) freshCon
 	var result freshConsumerOpeningResult
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignCost = ByteCount(5120)
+		const foreignCost = ByteCount(3072)
 		root := NewTransferMemoryBudget(2 * foreignCost)
 		client := NewTransferMemoryBudgetWithParent(2*foreignCost, root)
 		rx := NewTransferMemoryBudgetWithParent(foreignCost, client)

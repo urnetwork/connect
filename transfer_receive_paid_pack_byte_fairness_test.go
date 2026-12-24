@@ -18,7 +18,7 @@ func TestReceivePaidH1RxSaturationPreservesSiblingCurrentHead(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		layout := consumerPaidPackByteLayout{label: "32-rx-fairness", byteLimit: 174762, leafBytes: 2181038, rootBytes: 21810380, countLimit: 85}
+		layout := consumerPaidPackByteLayout{label: "32-rx-fairness", byteLimit: 174762, leafBytes: 1303602, rootBytes: 13036020, countLimit: 85}
 		root := NewTransferMemoryBudget(layout.rootBytes)
 		rx := NewTransferMemoryBudgetWithParent(layout.leafBytes, root)
 		head := NewTransferMemoryBudgetWithParent(layout.leafBytes, root)

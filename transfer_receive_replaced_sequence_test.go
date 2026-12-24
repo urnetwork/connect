@@ -418,9 +418,11 @@ func TestReplacedReceiveSequenceClaimsItsMemoryAtTheHandover(t *testing.T) {
 					again := p.send("again")
 					synctest.Wait()
 					count, keptByteCount := keptSuccessorPacks(p.clients[1].receiveBuffer, Id{})
-					if count != 1 || budget.CountedByteCount() != keptByteCount || budget.UsedByteCount() != used {
+					// besides the kept message, the one being read is counted
+					counted := budget.CountedByteCount() - p.clients[1].receiveDecodeCountedByteCount
+					if count != 1 || counted != keptByteCount || budget.UsedByteCount() != used {
 						t.Fatalf("%d messages of %d bytes kept, %d counted, %d used, want 1 counted and %d used",
-							count, keptByteCount, budget.CountedByteCount(), budget.UsedByteCount(), used)
+							count, keptByteCount, counted, budget.UsedByteCount(), used)
 					}
 					if full {
 						budget.SetTotalByteCount(0)

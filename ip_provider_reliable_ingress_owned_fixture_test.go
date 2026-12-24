@@ -47,7 +47,7 @@ func (self *reliableTcpIngressFixture) decodeOwnedPack(sequence *ReceiveSequence
 		sequenceNumber: pack.SequenceNumber, head: pack.Head, nack: pack.Nack,
 		frames: pack.Frames, contractFrame: pack.ContractFrame, contractAhead: pack.ContractAhead,
 		forceStream: pack.ForceStream, companionContract: pack.CompanionContract, logicalLane: pack.LogicalLane})
-	defer func() { MessagePoolReturn(wire) }()
+	defer MessagePoolReturn(wire)
 	settings := *self.client.settings
 	settings.ReceiveBufferSettings = sequence.receiveBufferSettings
 	key := receiveSequenceId{Source: self.source.SourceMask(), SequenceId: sequence.sequenceId,
@@ -83,10 +83,10 @@ func (self *reliableTcpIngressFixture) decodeOwnedPack(sequence *ReceiveSequence
 	output.Source, output.SequenceId = self.source, sequence.sequenceId
 	output.Ctx, output.Unwrapped, output.EncryptionRole = self.ctx, true, sequenceTlsRoleServer
 	output.ReceiveCallback, output.MessageByteCount = self.client.receiveCallback, MessageByteCount(output.Pack.Frames)
-	output.TransferFrameBytes, output.TransportType = wire, TransportTypeH1
+	output.sequenceQueueByteCount, output.TransportType = ByteCount(len(wire)), TransportTypeH1
 	output.receivePublishedReliable = !output.Pack.Nack
 	output.receiveConsumerData = receiveHeadRecoveryPack(output.Pack)
-	actual := MessagePoolRootByteCount(wire) + owner.metadataQueueByteCount()
+	actual := owner.metadataQueueByteCount()
 	for _, frame := range output.Pack.Frames {
 		actual += MessagePoolRootByteCount(frame.MessageBytes)
 	}
@@ -101,10 +101,9 @@ func (self *reliableTcpIngressFixture) decodeOwnedPack(sequence *ReceiveSequence
 	if root != nil {
 		root.admissionLock.Unlock()
 	}
-	wire = nil
 	if !paid {
 		output.messagePoolReturn()
-		self.t.Fatal("provider fixture wire, roots and decoded owner were not exactly paid before handoff")
+		self.t.Fatal("provider fixture roots and decoded owner were not exactly paid before handoff")
 	}
 	return output
 }

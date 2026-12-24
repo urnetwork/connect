@@ -238,9 +238,9 @@ func (self *transferQueue[T]) CanAdd(byteCount ByteCount, maxByteCount ByteCount
 
 // CanAddWithQueueByteCount keeps the per-sequence protocol window independent
 // from aggregate retained-allocation accounting. This matters for mobile H1:
-// a 1,500-byte frame may retain a 2-KiB packet root, a 4-KiB carrier root, and
-// an owner envelope, but it should still consume only 1,500 bytes of the
-// useful per-flow bandwidth-delay window.
+// a 1,500-byte frame may retain a 2-KiB packet root and an owner envelope, but
+// it should still consume only 1,500 bytes of the useful per-flow
+// bandwidth-delay window.
 func (self *transferQueue[T]) CanAddWithQueueByteCount(
 	byteCount ByteCount,
 	queueByteCount ByteCount,
