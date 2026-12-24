@@ -344,10 +344,11 @@ func (self *sendPackScheduler) TakeFifoEligible(
 	return nil
 }
 
-// TakeFifoEligibleAround passes the unordered Packs that held reports:
-// NoAck at a contract boundary (FILLFRACTION.md), or validated pure TCP feedback
-// whose separate immediate custody is full. The first nonheld Pack keeps the
-// FIFO rule and all eligibility gates, preserving order among ordinary DATA.
+// TakeFifoEligibleAround passes the Packs that held reports: NoAck at a
+// contract boundary (FILLFRACTION.md), validated immediate TCP controls whose
+// separate custody is full, and what must stay behind such a control in its own
+// flow. The first nonheld Pack keeps the FIFO rule and all eligibility gates,
+// preserving order among ordinary DATA.
 // With nothing held this is TakeFifoEligible.
 func (self *sendPackScheduler) TakeFifoEligibleAround(
 	held func(*SendPack) bool,
