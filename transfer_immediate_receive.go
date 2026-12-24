@@ -160,6 +160,11 @@ func (self *ReceiveSequence) immediateContract(item *receiveItem) (*sequenceCont
 	if contract == nil || contract.expired() {
 		return nil, false
 	}
+	if item.contractFrame != nil && contract != self.receiveContract {
+		// It brings the contract the stream changes to. Its turn makes that
+		// contract current, for the data behind it, which names none.
+		return nil, false
+	}
 	if item.contractFrame != nil && (item.contractFrame.MessageType != protocol.MessageType_TransferContract ||
 		!contract.verifiedReceiveProofSet || sha256.Sum256(item.contractFrame.MessageBytes) != contract.verifiedReceiveProof) {
 		return nil, false
