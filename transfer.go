@@ -12680,6 +12680,11 @@ sendSequenceLoop:
 				if 0 < self.resendMemoryGrant {
 					budget.Release(self.resendMemoryGrant)
 					self.resendMemoryGrant = 0
+					if nothingInFlight {
+						// The message these bytes were for is gone, and no
+						// other event may come to end its share.
+						budget.endNextMessage(&self.nextMessageTurn)
+					}
 					if nextMessagePasses {
 						// what this pass published still counted these bytes
 						continue sendSequenceLoop

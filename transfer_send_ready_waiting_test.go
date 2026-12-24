@@ -293,6 +293,62 @@ func TestExpiredUploadThatGetsItsTurnOpensTheDoor(t *testing.T) {
 	})
 }
 
+// An upload is on its way past a cut, and the next one waits for its memory. The
+// time of its sender runs out. The acknowledgement of the first gives its bytes
+// to the second, which is dropped. Nothing is on the way or queued then, and the
+// share of the first is free at once, not at the sequence's next event.
+func TestExpiredUploadThatTakesOverTheRoomGivesTheShareBack(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		self := newLaneShareFixture(t, 1, mib(4), kib(400), readyOfferSettings(8))
+		limit := self.cutToWhatStays()
+		// room for one upload and not for two, which others hold for now
+		room := kib(60)
+		self.root.SetTotalByteCount(limit + room)
+		if !self.root.TryReserve(room) {
+			t.Fatal("premise: the others found no room")
+		}
+		ended := map[error]int{}
+		var stateLock sync.Mutex
+		upload := func() {
+			frame := &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketToProvider, Raw: true,
+				MessageBytes: MessagePoolCopy(ipOosTcpPacketSequence(self.path(41000), tcpFlagAck, 1, make([]byte, 9000)))}
+			if !self.exits[0].receiver.SendWithTimeout(frame, self.exits[0].sender.ClientId(), func(err error) {
+				stateLock.Lock()
+				defer stateLock.Unlock()
+				ended[err]++
+			}, time.Second, scheduleIpFlow(self.path(41000))) {
+				t.Fatal("premise: an upload was refused")
+			}
+			synctest.Wait()
+		}
+		upload()
+		self.root.admissionLock.Lock()
+		passed := self.root.nextMessages.passedByteCount
+		self.root.admissionLock.Unlock()
+		if passed <= room/2 || room < passed {
+			t.Fatalf("premise: the first upload passes with a share of %d, and there is room for one like it of %d", passed, room)
+		}
+		self.root.Release(room)
+		upload()
+		time.Sleep(2 * time.Second)
+		stateLock.Lock()
+		early := len(ended)
+		stateLock.Unlock()
+		if early != 0 {
+			t.Fatal("premise: an upload ended before the acknowledgement")
+		}
+		self.carry()
+		stateLock.Lock()
+		if len(ended) != 2 || ended[nil] != 1 {
+			t.Errorf("premise: the uploads ended with %v, want the first delivered and the second dropped", ended)
+		}
+		stateLock.Unlock()
+		self.requireNoShare()
+	})
+}
+
 // Clients of exits close while their large messages are in flight, as when the
 // exits are removed, and what ends a message there takes a while. Until then it
 // still holds memory. Its share was free before that: as many offers of other
