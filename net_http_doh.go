@@ -3018,6 +3018,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 		defer forwardDone()
 		now := time.Now()
 		capped := false
+		unreached := false
 		if rs.EnableRemoteDoh {
 			remote := self.remoteClient.forwardRaw(
 				forwardCtx,
@@ -3031,6 +3032,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 				return remote, false
 			}
 			capped = remote.capped
+			unreached = remote.unreached
 		}
 		if rs.EnableLocalDoh {
 			local := self.localClient.forwardRaw(
@@ -3045,9 +3047,10 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 				return local, false
 			}
 			capped = capped || local.capped
+			unreached = unreached || local.unreached
 		}
 		withdrawn := attemptCtx.Err() == nil && errors.Is(context.Cause(forwardCtx), errDohNetworkChanged)
-		return dohForwardResult{capped: capped && !withdrawn}, withdrawn
+		return dohForwardResult{capped: capped && !withdrawn, unreached: unreached}, withdrawn
 	}
 	result, withdrawn := attempt(ctx)
 	if withdrawn && 0 < self.settings.RequestTimeout {
@@ -3073,9 +3076,9 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	if response, ok := self.staleForward(qType, domain, time.Now()); ok {
 		self.staleServeCount.Add(1)
 		logStaleServe(self.log, fmt.Sprint(qType), domain, "raw")
-		return dohForwardResult{response: response, usable: true, stale: true, capped: result.capped}
+		return dohForwardResult{response: response, usable: true, stale: true, capped: result.capped, unreached: result.unreached}
 	}
-	return dohForwardResult{capped: result.capped}
+	return dohForwardResult{capped: result.capped, unreached: result.unreached}
 }
 
 // resolve runs the resolver chain (remote DoH -> local DoH -> remote DNS -> local DNS) for one
@@ -4001,16 +4004,16 @@ func dohUrlOperator(dohUrl string) string {
 }
 
 // The servers that failed one question while its owner keeps asking it
-// (UpgradeMux.resolveTunnelDoh), so that each attempt asks the others first. A
-// server fails a question with a response that is no answer: an rcode other
-// than NOERROR and NXDOMAIN, a policy-filtered response the guard rejects
-// (dohGuardedResult), a DNS message that does not parse, or an HTTP status
-// other than 200. That depends on the name, so it says nothing of the server's
-// other answers and leaves its score alone, and the draw by score
-// (serverStats.order) gave every attempt to the servers that had just failed it.
-// A server that sends no response is no failure of the question: a stall
-// demotes it for every question (serverStats.recordStall). Every method takes a
-// nil *dohFailedServers, which holds none. Safe for concurrent use.
+// (UpgradeMux.resolveTunnelDoh and forwardTunnelDoh), so that each attempt asks
+// the others first. A server fails a question with a response that is no
+// answer: an rcode other than NOERROR and NXDOMAIN, a policy-filtered response
+// the guard rejects (dohGuardedResult), a DNS message that does not parse, or
+// an HTTP status other than 200. That depends on the name, so it says nothing
+// of the server's other answers and leaves its score alone, and the draw by
+// score (serverStats.order) gave every attempt to the servers that had just
+// failed it. A server that sends no response is no failure of the question: a
+// stall demotes it for every question (serverStats.recordStall). Every method
+// takes a nil *dohFailedServers, which holds none. Safe for concurrent use.
 type dohFailedServers struct {
 	stateLock sync.Mutex
 	// each once, the one that failed last at the end
@@ -5187,6 +5190,9 @@ type dohForwardResult struct {
 	stale bool
 	// the fan-out reached its cap (DohSettings.DohRequestCap) unanswered
 	capped bool
+	// a path's servers were asked and none sent a response, not even one that
+	// is no answer: each connect or request failed, or was still out at the end
+	unreached bool
 	// the DoH url that answered, for a usable response
 	server string
 	// the response is a fresh one the cache kept (DohCache.cachedForward)
@@ -5229,7 +5235,14 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	queryCtx, queryCancel := context.WithTimeout(ctx, limit.timeout)
 	defer queryCancel()
 
-	ordered := self.fanOutServers(self.launchOrder(dohUrls), settings.MaxServersPerQuery)
+	// the servers that failed this question's earlier attempts last (see
+	// queryResultPass)
+	failedServers := dohFailedServersOf(ctx)
+	ordered := failedServers.orderLast(self.launchOrder(dohUrls), self.servers.operator)
+	ordered = self.fanOutServers(
+		failedServers.candidates(ordered, settings.MaxServersPerQuery),
+		settings.MaxServersPerQuery,
+	)
 	if len(ordered) == 0 {
 		return dohForwardResult{}
 	}
@@ -5238,7 +5251,9 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	type rawResult struct {
 		data   []byte
 		usable bool
-		server string
+		// the server sent a response, usable or not
+		responded bool
+		server    string
 	}
 	results := make(chan rawResult, len(ordered))
 
@@ -5278,8 +5293,13 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 						// a dial or handshake through a stalled exit (see queryResult)
 						self.stats.recordStall(dohUrl)
 					}
+					responded := dohServerResponded(err)
+					if !usable && responded {
+						// before the fan-out's end, as in queryResultPass
+						failedServers.add(dohUrl)
+					}
 					select {
-					case results <- rawResult{data: data, usable: usable, server: dohUrl}:
+					case results <- rawResult{data: data, usable: usable, responded: responded, server: dohUrl}:
 					case <-queryCtx.Done():
 					}
 				})
@@ -5287,6 +5307,8 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 		}
 	})
 
+	// a server has sent a response, usable or not
+	responded := false
 	// the result at the fan-out's end with servers still unanswered
 	// (see queryResultPass)
 	unanswered := func(deadline bool) dohForwardResult {
@@ -5295,7 +5317,7 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 			stalls.record(self.stats)
 		}
 		// our own cap ended the unanswered fan-out
-		return dohForwardResult{capped: limit.capped && ctx.Err() == nil}
+		return dohForwardResult{capped: limit.capped && ctx.Err() == nil, unreached: !responded}
 	}
 	for received := 0; received < len(ordered); {
 		select {
@@ -5312,9 +5334,10 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 				queryCancel()
 				return dohForwardResult{response: result.data, usable: true, server: result.server}
 			}
+			responded = responded || result.responded
 		}
 	}
-	return dohForwardResult{}
+	return dohForwardResult{unreached: !responded}
 }
 
 // A copy of a DNS message with the ttl of every resource record, in the

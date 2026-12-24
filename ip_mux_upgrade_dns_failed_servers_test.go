@@ -253,6 +253,37 @@ func TestDnsNameThatTwoServersLeaveUnansweredIsAnsweredByAnother(t *testing.T) {
 	})
 }
 
+// An HTTPS question is asked again when a server stays silent. The server that
+// failed it at the first try is not asked again while others are left, though
+// it is the only one of its ip family.
+func TestDnsHttpsQuestionAskedAgainLeavesOutTheServerThatFailedIt(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		dohUrls := dnsFailedServersOwnList()
+		harness := newDnsFailedServersMux(t, dohUrls)
+		defer harness.close()
+		harness.servers.answer(dnsFailedName, dnsFailoverAnswer{httpsHint: netip.MustParseAddr("203.0.113.20"), ttl: 300})
+		harness.fail(dnsFailedName, dnsFailedRcode(dnsmessage.RCodeServerFailure), dohUrls[1])
+		harness.fail(dnsFailedName, dnsFailedResponse{silent: true}, dohUrls[0])
+		startTime := time.Now()
+		harness.send(dnsFailedName, dnsTypeHttps, 0x2010)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		asked := harness.servers.requestsFor(dnsFailedName)
+		if elapsed, ok := harness.answeredAfter(0x2010, startTime); !ok || elapsed != 4*time.Second {
+			t.Errorf("answered %v after %v, want after 4s; asked %s", ok, elapsed, dnsFailoverAsked(asked, startTime))
+		}
+		failedCount := 0
+		for _, request := range asked {
+			if request.host == dnsFailoverHost(t, dohUrls[1]) {
+				failedCount += 1
+			}
+		}
+		if failedCount != 1 {
+			t.Errorf("the server that failed the question was asked %d times, want once; asked %s", failedCount, dnsFailoverAsked(asked, startTime))
+		}
+	})
+}
+
 // Guard: a name that every server fails costs two requests a try and three
 // tries, the last 3s after the question, which then ends.
 func TestDnsNameThatEveryServerFailsEndsAfterThreeTriesOfTwoServers(t *testing.T) {

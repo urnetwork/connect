@@ -51,6 +51,10 @@ type dnsFailoverAnswer struct {
 	addrs     []netip.Addr
 	httpsHint netip.Addr
 	ttl       uint32
+	// a failure in place of the answer: the response's rcode, or its HTTP
+	// status, zero for none
+	rcode      dnsmessage.RCode
+	httpStatus int
 }
 
 // One request a synthetic server received.
@@ -196,6 +200,9 @@ func (self *dnsFailoverServers) roundTrip(request *http.Request) (*http.Response
 	}()
 	recorder := httptest.NewRecorder()
 	recorder.Header().Set("Content-Type", "application/dns-message")
+	if answer.httpStatus != 0 {
+		recorder.WriteHeader(answer.httpStatus)
+	}
 	recorder.Write(dnsFailoverResponse(self.t, header.ID, question, answer))
 	response := recorder.Result()
 	response.Request = request
@@ -205,7 +212,7 @@ func (self *dnsFailoverServers) roundTrip(request *http.Request) (*http.Response
 // The DNS response of a synthetic server to question.
 func dnsFailoverResponse(t *testing.T, id uint16, question dnsmessage.Question, answer dnsFailoverAnswer) []byte {
 	t.Helper()
-	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, Response: true, RecursionAvailable: true})
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, Response: true, RecursionAvailable: true, RCode: answer.rcode})
 	b.EnableCompression()
 	if err := b.StartQuestions(); err != nil {
 		t.Fatal(err)

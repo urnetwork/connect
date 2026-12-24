@@ -8,7 +8,9 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -142,6 +144,12 @@ func (self *dnsOutagePath) leave() {
 	for _, server := range servers {
 		server.Close()
 	}
+}
+
+func (self *dnsOutagePath) isAway() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.away
 }
 
 func (self *dnsOutagePath) comeBack() {
@@ -351,6 +359,182 @@ func TestDnsFirstConnectWaitsForItsOneConnect(t *testing.T) {
 		}
 		if _, mostDialing, synCount := path.takeDials(); mostDialing != 1 || synCount != 1 {
 			t.Fatalf("%d connects at once and %d syns, want one of each", mostDialing, synCount)
+		}
+	})
+}
+
+// Root cause: an HTTPS question whose connects had ended before the tunnel was
+// back failed for good, where an address question is asked again 1 and 2s
+// later, so after an outage of 30s or more it had no answer until the client
+// asked again. Pinned, for a tunnel that is away for every whole number of
+// seconds up to 48: a question of either type, asked once as it goes away, is
+// answered at the same time after its return.
+func TestDnsHttpsQuestionIsAnsweredAsSoonAsAnAddressAfterTheTunnelIsBack(t *testing.T) {
+	// one bubble for every outage, so that each reports
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		for awaySeconds := 1; awaySeconds <= 48; awaySeconds += 1 {
+			// back between two seconds, so no syn leaves at that instant
+			away := time.Duration(awaySeconds)*time.Second + 10*time.Millisecond
+			answered := func(qType dnsmessage.Type) (time.Duration, bool) {
+				path := &dnsOutagePath{}
+				harness := newDnsOutageMux(t, path, dnsFailoverServerA, dnsFailoverServerB, dnsFailoverServerC, dnsFailoverServerD)
+				defer harness.close()
+				harness.send("page-000.example", dnsmessage.TypeA, 0x1001)
+				synctest.Wait()
+				if _, ok := harness.answeredAfter(0x1001, time.Now()); !ok {
+					t.Fatal("the tunnel did not answer before it went away")
+				}
+				// past the warm lease: the tunnel is cold
+				time.Sleep(31 * time.Second)
+
+				path.leave()
+				synctest.Wait()
+				harness.send("page-001.example", qType, 0x1002)
+				time.Sleep(away)
+				path.comeBack()
+				backTime := time.Now()
+				time.Sleep(20 * time.Second)
+				synctest.Wait()
+				return harness.answeredAfter(0x1002, backTime)
+			}
+			addressElapsed, ok := answered(dnsmessage.TypeA)
+			if !ok {
+				t.Errorf("away %v: the address question has no answer within 20s of the tunnel's return", away)
+			}
+			if elapsed, ok := answered(dnsTypeHttps); !ok {
+				t.Errorf("away %v: the HTTPS question has no answer within 20s of the tunnel's return, the address one after %v", away, addressElapsed)
+			} else if elapsed != addressElapsed {
+				t.Errorf("away %v: the HTTPS question answered %v after the tunnel's return, the address one after %v", away, elapsed, addressElapsed)
+			}
+		}
+	})
+}
+
+// Guard: a server's failure is an answer to an HTTPS question and is passed on
+// at once, not after the retries of a question that reached no server. Some
+// domains' servers fail every HTTPS question, and a browser waits for that
+// before it opens the page.
+func TestDnsHttpsQuestionThatAServerFailsIsAnsweredAtOnce(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		servers := newDnsFailoverServers(t)
+		servers.answer("page-000.example", dnsFailoverAnswer{rcode: dnsmessage.RCodeServerFailure})
+		servers.answer("page-001.example", dnsFailoverAnswer{httpStatus: http.StatusNotImplemented})
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, nil)
+		defer harness.close()
+		startTime := time.Now()
+		harness.send("page-000.example", dnsTypeHttps, 0x1101)
+		harness.send("page-001.example", dnsTypeHttps, 0x1102)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		for _, id := range []uint16{0x1101, 0x1102} {
+			reply, ok := harness.reply(id)
+			if !ok {
+				t.Errorf("question %#x: no answer, want the server's failure", id)
+				continue
+			}
+			if rcode := dnsFailoverParse(t, reply.payload).rcode; rcode != dnsmessage.RCodeServerFailure || !reply.time.Equal(startTime) {
+				t.Errorf("question %#x: %v after %v, want a server failure at once", id, rcode, reply.time.Sub(startTime))
+			}
+		}
+	})
+}
+
+// A mux with one pipeline and one DNS server, whose tunnel answered and then went
+// away: from then on a connect fails after a second.
+func newDnsOnePipelineOutage(t *testing.T) (*dnsFailoverMux, *dnsOutagePath) {
+	t.Helper()
+	path := &dnsOutagePath{}
+	harness := newDnsDialedMux(t, []string{dnsFailoverServerA}, func(ctx context.Context, network string, address string, serve func(net.Conn)) (net.Conn, error) {
+		if path.isAway() {
+			time.Sleep(time.Second)
+			return nil, errors.New("no route to the server")
+		}
+		return path.dialContext(ctx, network, address, serve)
+	})
+	harness.mux.settings.Load().Dns.MaxInflightQueries = 1
+	harness.send("page-000.example", dnsmessage.TypeA, 0x1301)
+	synctest.Wait()
+	if _, ok := harness.answeredAfter(0x1301, time.Now()); !ok {
+		t.Fatal("the tunnel did not answer before it went away")
+	}
+	path.leave()
+	synctest.Wait()
+	return harness, path
+}
+
+// Root cause: an HTTPS question that waited for its next try kept one of the few
+// pipelines, and an address question that came meanwhile waited until the end of
+// that pause and of the try. Pinned, with one pipeline: the address is answered
+// at once. In the slowest of 100 traced pages the last address came 5s after the
+// tunnel only because no pipeline or place to wait was free each time it was
+// asked, not because it met a copy of itself that waited and shared its wait.
+func TestDnsHttpsQuestionInItsPauseGivesItsPlaceToAnAddressAtOnce(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		harness, path := newDnsOnePipelineOutage(t)
+		defer harness.close()
+		harness.send("page-001.example", dnsTypeHttps, 0x1302)
+		// its connect failed after 1s, and its next try is due after 2s
+		time.Sleep(1500 * time.Millisecond)
+		synctest.Wait()
+		if _, ok := harness.reply(0x1302); ok {
+			t.Fatal("premise: the HTTPS question does not wait for its next try")
+		}
+		path.comeBack()
+		startTime := time.Now()
+		harness.send("page-002.example", dnsmessage.TypeA, 0x1303)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if elapsed, ok := harness.answeredAfter(0x1303, startTime); !ok || elapsed != 0 {
+			t.Errorf("the address: answered %v after %v, want at once", ok, elapsed)
+		}
+	})
+}
+
+// The same for an address that waits already when the HTTPS question's try fails:
+// no pause begins.
+func TestDnsHttpsQuestionDoesNotPauseWhileAnAddressWaits(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		harness, path := newDnsOnePipelineOutage(t)
+		defer harness.close()
+		startTime := time.Now()
+		harness.send("page-001.example", dnsTypeHttps, 0x1302)
+		harness.send("page-002.example", dnsmessage.TypeA, 0x1303)
+		time.Sleep(500 * time.Millisecond)
+		path.comeBack()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if elapsed, ok := harness.answeredAfter(0x1303, startTime); !ok || elapsed != time.Second {
+			t.Errorf("the address: answered %v after %v, want after the 1s of the HTTPS question's connect", ok, elapsed)
+		}
+	})
+}
+
+// Only as many HTTPS questions give up their next try as other questions wait: of
+// two in their pause one goes on, and is answered with its next try.
+func TestDnsHttpsQuestionsInTheirPauseGiveNoMorePlacesThanAreAskedFor(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		harness, path := newDnsOnePipelineOutage(t)
+		defer harness.close()
+		harness.mux.settings.Load().Dns.MaxInflightQueries = 2
+		startTime := time.Now()
+		harness.send("page-001.example", dnsTypeHttps, 0x1302)
+		harness.send("page-002.example", dnsTypeHttps, 0x1303)
+		time.Sleep(1500 * time.Millisecond)
+		path.comeBack()
+		harness.send("page-003.example", dnsmessage.TypeA, 0x1304)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		answered := 0
+		for _, id := range []uint16{0x1302, 0x1303} {
+			if elapsed, ok := harness.answeredAfter(id, startTime); ok {
+				answered += 1
+				if elapsed != 2*time.Second {
+					t.Errorf("HTTPS question %#x: answered after %v, want at its next try after 2s", id, elapsed)
+				}
+			}
+		}
+		if answered != 1 {
+			t.Errorf("%d of the two HTTPS questions in their pause were answered, want the one whose place nobody needed", answered)
 		}
 	})
 }
