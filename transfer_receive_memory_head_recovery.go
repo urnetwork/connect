@@ -75,6 +75,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber == promise.ingressFloor &&
 		(establishedContractShape || !scan.head && !scan.contractIdSet && !scan.contractFrameSet) && receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
+	platformCurrent := receivePlatformNextScan(sequence.source, scan) && scan.sequenceNumber == promise.ingressFloor
 	// Already-delivered originals need bounded physical decode custody to
 	// repeat their ACK under DATA pressure. They never enter delivery again.
 	// The ordinary worker retains duplicate/receipt and contract checks.
@@ -84,7 +85,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
 	allowed := establishedPast || provider && promised ||
-		consumer && (promised || consumerPrefix || establishedCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
+		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
 	if promise.closed || sequence.ctx.Err() != nil ||
 		scan.sequenceNumber != promise.ingressFloor && !consumerPrefix && !establishedPast ||
@@ -240,6 +241,17 @@ func receiveConsumerRecoverySession(scan receiveMemoryPackScan) bool {
 	}
 	_, ok := sequenceTlsRoleFromProtobuf(protocol.SequenceRole(scan.sessionRole))
 	return ok
+}
+
+// Whether the Pack can be the next message of the platform's own lane, which has
+// no contract. Refused under a root cut, it would hold up all the platform's news
+// behind it, and the platform may send a kind that this version doesn't know. Any
+// other lane needs its verified contract. The source is checked before: run takes
+// ControlId from the platform's carrier alone (platformAttributesSource).
+func receivePlatformNextScan(source TransferPath, scan receiveMemoryPackScan) bool {
+	return source.SourceId == ControlId && !scan.legacy && scan.sequenceNumber != ^uint64(0) &&
+		scan.frameCount != 0 && scan.consumerFrameCount == scan.frameCount &&
+		!scan.contractIdSet && !scan.contractFrameSet && receiveConsumerRecoverySession(scan)
 }
 
 // Only the actual empty full opening at zero can derive its consumer role
@@ -492,19 +504,23 @@ func (self *ReceiveBuffer) takeReceiveFreshOpeningOwner(scan receiveMemoryPackSc
 
 // A never-seen generation has no published backlog from which to derive
 // prefix permission. Its full-proof opening still needs physical memory
-// before the ordinary worker can validate it. Spend only available recovery
+// before the ordinary worker can validate it. The platform's lane opens without
+// a proof (receivePlatformNextScan). Spend only available recovery
 // and ancestor bytes; create no sequence, promise, ACK or pending queue here.
 func (self *ReceiveBuffer) takeReceiveFreshOpeningOwnerInSession(scan receiveMemoryPackScan, role sequenceTlsRole, companion, decrypted bool) *decodedPackOwner {
 	budget := self.receiveBufferSettings.receiveHeadRecoveryBudget()
 	opening := receiveConsumerOpeningHeadScan(scan)
 	consumer := scan.frameCount != 0 && scan.consumerFrameCount == scan.frameCount
+	proof := scan.contractFrameSet && scan.contractFrameType == int32(protocol.MessageType_TransferContract) && !scan.contractIdSet
+	if scan.path.SourceId == ControlId {
+		proof = receivePlatformNextScan(scan.path.SourceMask(), scan)
+	}
 	if budget == nil || self.client == nil || self.ctx == nil || !scan.loanSafe || scan.compatibility || scan.legacy ||
-		!scan.head || scan.nack || scan.contractAhead || scan.hasEncryptedControl ||
-		!scan.contractFrameSet || scan.contractFrameType != int32(protocol.MessageType_TransferContract) || scan.contractIdSet ||
+		!scan.head || scan.nack || scan.contractAhead || scan.hasEncryptedControl || !proof ||
 		!receiveConsumerRecoverySession(scan) || !opening && !consumer || scan.sequenceNumber == ^uint64(0) ||
 		!scan.pathMatches || scan.retainedByteCount <= 0 || scan.logicalLane > maxLogicalDataLaneCount ||
 		(role != sequenceTlsRoleClient && role != sequenceTlsRoleServer) ||
-		scan.path.DestinationId != self.client.ClientId() || scan.path.SourceId == ControlId ||
+		scan.path.DestinationId != self.client.ClientId() ||
 		scan.path.SourceId == self.client.ClientId() || scan.path.IsStream() {
 		return nil
 	}
@@ -559,9 +575,14 @@ func (self *ReceiveBuffer) takeReceiveFreshOpeningOwnerInSession(scan receiveMem
 // may each prepay bytes, but only the first exact live owner may register;
 // every refused caller retains its ordinary refund responsibility.
 func (self *ReceiveSequence) bindReceiveFreshOpeningWithLock(pack *ReceivePack) bool {
+	proof := func() bool {
+		if self.source.SourceId == ControlId {
+			return pack.Pack.ContractFrame == nil
+		}
+		return pack.Pack.ContractFrame != nil && pack.Pack.ContractFrame.MessageType == protocol.MessageType_TransferContract
+	}
 	if pack != &pack.decodedOwner.receivePack || pack.Pack == nil || !pack.Pack.Head ||
-		pack.Pack.SequenceNumber == ^uint64(0) || pack.Pack.ContractFrame == nil || pack.Pack.ContractId != nil ||
-		pack.Pack.ContractFrame.MessageType != protocol.MessageType_TransferContract ||
+		pack.Pack.SequenceNumber == ^uint64(0) || pack.Pack.ContractId != nil || !proof() ||
 		!receiveHeadRecoveryOpeningPack(pack.Pack) && !receiveHeadRecoveryPack(pack.Pack) ||
 		len(pack.Pack.Frames) != 0 && pack.Unwrapped && self.session != nil && self.session.RequireEncryption() ||
 		self.receiveQueue == nil || !self.receiveQueue.lifetimeBudget ||

@@ -61,6 +61,34 @@ func newWindowRoundFixtureWithIds(
 	sendCarrier ...TransportType,
 ) *windowRoundFixture {
 	t.Helper()
+	// Preserve the ordinary allocation order when the caller uses new IDs.
+	clientId := func(id Id) func() Id {
+		return func() Id {
+			if id == (Id{}) {
+				return NewId()
+			}
+			return id
+		}
+	}
+	return newWindowRoundFixtureWithIdFuncs(t, clientId(senderId), clientId(receiverId), configureSend, configureReceive, sendCarrier...)
+}
+
+// The platform sends to a new client. Its ControlId is the zero ID, for which
+// newWindowRoundFixtureWithIds takes a new one.
+func newWindowRoundFixtureFromPlatform(t *testing.T, configureReceive func(*ReceiveBufferSettings)) *windowRoundFixture {
+	t.Helper()
+	return newWindowRoundFixtureWithIdFuncs(t, func() Id { return ControlId }, NewId, nil, configureReceive)
+}
+
+func newWindowRoundFixtureWithIdFuncs(
+	t *testing.T,
+	senderId func() Id,
+	receiverId func() Id,
+	configureSend func(*SendBufferSettings),
+	configureReceive func(*ReceiveBufferSettings),
+	sendCarrier ...TransportType,
+) *windowRoundFixture {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	newSettings := func() *ClientSettings {
 		settings := DefaultClientSettings()
@@ -84,19 +112,12 @@ func newWindowRoundFixtureWithIds(
 	if configureReceive != nil {
 		configureReceive(receiverSettings.ReceiveBufferSettings)
 	}
-	// Preserve the ordinary allocation order when the caller uses new IDs.
-	clientId := func(id Id) Id {
-		if id == (Id{}) {
-			return NewId()
-		}
-		return id
-	}
 	fixture := &windowRoundFixture{
 		t:           t,
 		ctx:         ctx,
 		cancel:      cancel,
-		sender:      NewClient(ctx, clientId(senderId), NewNoContractClientOob(), senderSettings),
-		receiver:    NewClient(ctx, clientId(receiverId), NewNoContractClientOob(), receiverSettings),
+		sender:      NewClient(ctx, senderId(), NewNoContractClientOob(), senderSettings),
+		receiver:    NewClient(ctx, receiverId(), NewNoContractClientOob(), receiverSettings),
 		senderOut:   make(Route, 128),
 		senderIn:    make(Route, 128),
 		receiverOut: make(Route, 128),
