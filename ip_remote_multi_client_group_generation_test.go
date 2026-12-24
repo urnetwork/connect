@@ -739,7 +739,8 @@ func TestTcpGroupRecoveryLateCandidateResetCannotCloseNewSynWinner(t *testing.T)
 func TestTcpGroupRecoveryUnwrittenNewSynPromotionKeepsSemanticTail(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		budget := NewTransferMemoryBudget(kib(64))
+		// the limit of the sequences' owner, which its next message doesn't pass either
+		budget := NewTransferMemoryBudgetWithParent(kib(64), NewTransferMemoryBudget(kib(64)))
 		var reservations atomic.Int64
 		admitted := make(chan *parsedPacketGroup, 2)
 		f := newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {

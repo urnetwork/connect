@@ -334,6 +334,14 @@ func (self *transferQueue[T]) Clear() []T {
 	return items
 }
 
+// Whether nothing in the queue holds bytes of the budget. What does not count
+// there, as SYNs and bare acknowledgements do not, may still be queued.
+func (self *transferQueue[T]) holdsNothing() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.queueByteCount == 0
+}
+
 func (self *transferQueue[T]) QueueSize() (int, ByteCount) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()

@@ -183,6 +183,13 @@ func (self *sendPackAdmission) leaveBeyond() {
 	self.beyondCount -= 1
 }
 
+// Whether no Pack waits for the sequence, in a place or beyond them.
+func (self *sendPackAdmission) empty() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.count == 0 && self.beyondCount == 0
+}
+
 func (self *sendPackAdmission) release(key sendSchedulingKey) {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
@@ -270,6 +277,17 @@ func (self *sendPackScheduler) FifoHead() *SendPack {
 		return nil
 	}
 	return self.order[0]
+}
+
+// The oldest Pack that needs bytes of the budget, nil for none. SYNs and bare
+// acknowledgements ahead of it may wait for a turn of their own.
+func (self *sendPackScheduler) fifoBudgetHead() *SendPack {
+	for _, sendPack := range self.order {
+		if !sendPack.NoBudget {
+			return sendPack
+		}
+	}
+	return nil
 }
 
 func (self *sendPackScheduler) Push(sendPack *SendPack) {

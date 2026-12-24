@@ -492,6 +492,18 @@ func (self *TransferMemoryBudget) headRecoveryTotalByteCount() ByteCount {
 }
 
 func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
+	if !self.fitsUnderWithLock(byteCount, leaveByteCount, headRecovery) {
+		return false
+	}
+	for budget := self; budget != nil; budget = budget.parent {
+		budget.usedByteCount.Add(byteCount)
+		budget.reservedByteCount.Add(byteCount)
+	}
+	return true
+}
+
+// Whether tryReserveUnderWithLock would reserve byteCount.
+func (self *TransferMemoryBudget) fitsUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
 	if byteCount < 0 {
 		return false
 	}
@@ -504,10 +516,6 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 		if total < byteCount || total-byteCount < used {
 			return false
 		}
-	}
-	for budget := self; budget != nil; budget = budget.parent {
-		budget.usedByteCount.Add(byteCount)
-		budget.reservedByteCount.Add(byteCount)
 	}
 	return true
 }

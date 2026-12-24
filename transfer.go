@@ -1445,6 +1445,9 @@ type SendPack struct {
 	// set while a packet of the tunnel waits at admission without a slot
 	// of it (enterBeyondPlaces): the bound it counts in
 	tunnelPackBound *tunnelPackBound
+	// what a ready offer let in past a root cut for this Pack
+	// (takeNextMessageOffer)
+	nextMessageClaim nextMessageClaim
 }
 
 func (self *SendPack) ackRecord() sendAckRecord {
@@ -1507,6 +1510,7 @@ func (self *SendPack) invokeAck(err error) {
 
 func (self *SendPack) releaseAdmission() {
 	if self.admission == nil {
+		self.nextMessageClaim.release()
 		return
 	}
 	admission := self.admission
@@ -1515,6 +1519,7 @@ func (self *SendPack) releaseAdmission() {
 	self.admissionKey = sendSchedulingKey{}
 	admission.memoryBudget.Uncount(self.queuedByteCount)
 	self.queuedByteCount = 0
+	self.nextMessageClaim.release()
 	if bound := self.tunnelPackBound; bound != nil {
 		self.tunnelPackBound = nil
 		admission.leaveBeyond()
@@ -1534,6 +1539,11 @@ func (self *SendPack) countQueued() {
 	if self.admission == nil || self.admission.memoryBudget == nil {
 		return
 	}
+	self.queuedByteCount = self.queuedMemoryByteCount()
+	self.admission.memoryBudget.Count(self.queuedByteCount)
+}
+
+func (self *SendPack) queuedMemoryByteCount() ByteCount {
 	byteCount := ByteCount(unsafe.Sizeof(*self))
 	for _, frame := range self.frameList() {
 		if frame == nil {
@@ -1544,8 +1554,7 @@ func (self *SendPack) countQueued() {
 			byteCount += ByteCount(unsafe.Sizeof(*frame))
 		}
 	}
-	self.queuedByteCount = byteCount
-	self.admission.memoryBudget.Count(byteCount)
+	return byteCount
 }
 
 func (self *SendPack) releaseRaw() {
@@ -6135,6 +6144,13 @@ func (self SendBufferChunkSettings) logicalGroupLimits(policy transferFlightPoli
 	return frames, byteCount
 }
 
+// The most that one message of a logical group takes on any carrier.
+func (self SendBufferChunkSettings) mostGroupLimits() (int, ByteCount) {
+	_, shared := self.sharedLimits()
+	_, unknown := self.chunkLimits(transferFlightPolicySnapshot{h1Only: true})
+	return sendPackH1GroupMaxFrames, max(shared, unknown, self.H1KnownMaxMessageByteCount, self.establishedByteLimit())
+}
+
 // Resolves the legacy established byte cap without raising a positive lower value.
 func (self SendBufferChunkSettings) establishedByteLimit() ByteCount {
 	if self.H1EstablishedMaxMessageByteCount > 0 {
@@ -8666,6 +8682,11 @@ type SendSequence struct {
 	// This sequence's place among the large next messages that pass a root cut.
 	// Owned by Run.
 	nextMessageTurn nextMessageTurn
+	// Whether one ready offer may be the next message that passes a root cut
+	// (nextMessageOfferOpen).
+	nextMessageOffer atomic.Uint32
+	// runs when an offer has its share, before and after it takes the door
+	nextMessageOfferForTest func(taken bool)
 	// The scratch and growth of a rewrite of one retained Pack, which each
 	// Pack's admission pays and moves here once its wire is built
 	// (sendRewriteReserve); made with the first, nil until then.
@@ -9181,6 +9202,8 @@ type sendPackWait struct {
 	timeout time.Duration
 	// fixed at the first admission wait that blocks; zero before
 	deadline time.Time
+	// the call took the sequence's one ready offer (takeNextMessageOffer)
+	nextMessageOffer bool
 }
 
 // Fires at deadline. The call's timer is created at its first wait and
@@ -9263,6 +9286,10 @@ func (self *SendSequence) awaitResendCapacityWithin(
 		return true, nil
 	}
 	if timeout == 0 {
+		if gate == &self.resendCapacityUnavailable && self.takeNextMessageOffer(sendPack) {
+			wait.nextMessageOffer = true
+			return true, nil
+		}
 		if group, ok := sendPack.ackTarget.(*parsedPacketGroup); ok && group.isSynRetry() {
 			group.noteSynRetryCapacityRefusal(self, gate)
 		}
@@ -9692,6 +9719,15 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 			return false, err
 		}
 	}
+	queued := false
+	defer func() {
+		if !queued {
+			sendPack.releaseAdmission()
+		}
+		if wait.nextMessageOffer {
+			self.endNextMessageOffer()
+		}
+	}()
 	admitted, err := self.acquirePackAdmissionWithin(sendPack, &wait)
 	if err != nil || !admitted {
 		if err == nil {
@@ -9700,14 +9736,8 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		return false, err
 	}
 	sendPack.countQueued()
-	queued := false
 	groupAdmissionTarget, _ := sendPack.ackTarget.(sendGroupAdmissionTarget)
 	sendPack.ackRecord().preparedHandoff().bindSequence(self.preparedHandoffWake)
-	defer func() {
-		if !queued {
-			sendPack.releaseAdmission()
-		}
-	}()
 	if sendPack.ackRecord().retainPastAckTimeout() && !self.protectRetainedAdmission() {
 		return false, errors.New("Done.")
 	}
@@ -11549,6 +11579,10 @@ func (self *SendSequence) Run() {
 		// Lifetime pointers must disappear before send-item pool ownership moves.
 		self.ackLifetimes.clear()
 		self.releaseRetainedSendItems(errors.New("Send sequence closed."))
+		if self.resendQueue.budget != nil {
+			// The share of a next message ends after the memory it stands for.
+			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
+		}
 
 		self.closeContractMultiRouteWriter()
 
@@ -11617,6 +11651,9 @@ func (self *SendSequence) Run() {
 	// and the idle start it last published for it.
 	idleReclaim := self.idleReclaim
 	envelopes := self.sharedEnvelopes()
+	// Set while resendMemoryGrant holds what a queued next message reserved
+	// past a root cut.
+	nextMessagePasses := false
 	// Set while this idle sequence waits for its handshake to end before it is
 	// offered to a waiting sender.
 	var handshakeEstablished, handshakeCanceled <-chan struct{}
@@ -11644,9 +11681,6 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
-		if self.resendQueue.budget != nil {
-			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
-		}
 		if reserve := self.rewriteReserve.Load(); reserve != nil {
 			reserve.drain()
 		}
@@ -11673,6 +11707,12 @@ func (self *SendSequence) Run() {
 		if pendingIngress != nil {
 			self.groupDequeued(pendingIngress)
 			disposeScheduledPack(pendingIngress)
+		}
+	}()
+	defer func() {
+		// Those behind a turn that only waits don't wait for this teardown's callbacks.
+		if self.nextMessageTurn.waiting {
+			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
 		}
 	}()
 	packsClosed := false
@@ -12040,7 +12080,11 @@ sendSequenceLoop:
 			}
 		}
 		resendCapacity = resendCapacity && reliableAdmission && cohortAdmission
-		self.resendCapacityUnavailable.Store(!resendCapacity)
+		// Bytes that a queued next message reserved past a root cut are for it
+		// alone: nothing else enters beside it.
+		nextMessagePasses = nextMessagePasses && 0 < self.resendMemoryGrant
+		self.resendCapacityUnavailable.Store(!resendCapacity || nextMessagePasses)
+		self.publishNextMessageOffer(resendBudgetRefused && reliableAdmission && cohortAdmission)
 		preparedFlightAvailable := reliableAdmission && cohortAdmission &&
 			self.resendQueue.preparedWindowAvailable(self.sendWindowEstimate(sendTime).Window)
 		self.preparedFlightUnavailable.Store(!preparedFlightAvailable)
@@ -12144,6 +12188,10 @@ sendSequenceLoop:
 			bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 		}
 		if sendPack == nil && self.resendQueue.lifetimeBudget {
+			if self.reserveNextRawGroup(scheduler.fifoBudgetHead()) {
+				nextMessagePasses = true
+				continue
+			}
 			// A charged raw group must not hold the very memory its serializer
 			// awaits. Dispose only its unmaterialized range, never its prefix.
 			unfunded := scheduler.TakeUnorderedEligible(func(candidate *SendPack) bool {
@@ -12552,7 +12600,11 @@ sendSequenceLoop:
 		if budget := self.resendQueue.budget; self.resendQueue.lifetimeBudget && budget != nil {
 			blocked := !resendCapacity || scheduler.Len() > 0
 			producerWaiting := self.resendCapacityUnavailable.waiterCount.Load() != 0
+			nothingInFlight := self.resendQueue.holdsNothing()
 			head := scheduler.FifoHead()
+			if nothingInFlight {
+				head = scheduler.fifoBudgetHead()
+			}
 			need := ByteCount(0)
 			if cohortAdmission && blocked && head != nil && !head.NoBudget && !self.noAckPackCanBypassRecoveryAdmission(head) &&
 				!self.noAckPackHeldAtContract(head, sendTime) {
@@ -12571,26 +12623,31 @@ sendSequenceLoop:
 				need = minimumRetainedByteCount
 			}
 			memoryShort := 0 < need && budget.Available()+self.resendMemoryGrant < need
-			if self.nextMessageTurn.waiting && (!memoryShort || self.resendQueue.Len() != 0) ||
-				0 < self.nextMessageTurn.passedByteCount && self.resendQueue.Len() == 0 && self.resendMemoryGrant == 0 {
-				// it needs no turn, or its large message is acknowledged
+			if self.nextMessageTurn.waiting && (!memoryShort || !nothingInFlight) ||
+				self.nextMessageTurn.passed() && nothingInFlight && self.resendMemoryGrant == 0 {
+				// it needs no turn, or its message is acknowledged
 				budget.endNextMessage(&self.nextMessageTurn)
 			}
-			if memoryShort && self.resendQueue.Len() == 0 {
-				// Nothing of this sequence is in flight, so no acknowledgement
-				// will free its room. Its next message may pass a root cut
+			if memoryShort && nothingInFlight {
+				// Nothing in flight holds memory, so no acknowledgement will
+				// free its room. Its next message may pass a root cut
 				// (transfer_send_next_message.go).
 				if 0 < self.resendMemoryGrant {
 					budget.Release(self.resendMemoryGrant)
 					self.resendMemoryGrant = 0
 				}
-				if budget.tryReserveNextMessage(need, &self.nextMessageTurn) {
+				var claim *nextMessageClaim
+				if head != nil {
+					claim = &head.nextMessageClaim
+				}
+				if budget.tryReserveNextMessage(need, &self.nextMessageTurn, claim) {
 					if memoryWaiter != nil {
 						// a grant that raced the abandon is released by it
 						memoryWaiter.abandon()
 						memoryWaiter = nil
 					}
 					self.resendMemoryGrant = need
+					nextMessagePasses = head != nil
 					continue sendSequenceLoop
 				}
 			}
@@ -12612,7 +12669,7 @@ sendSequenceLoop:
 			}
 			keepProducerTurn := producerWaiting && head == nil && preparedFlightAvailable && !flightBlocked
 			// The room of a next message past a cut would only be taken again.
-			keepNextMessage := 0 < need && self.resendQueue.Len() == 0 && budget.Available() < need
+			keepNextMessage := 0 < need && nothingInFlight && budget.Available() < need
 			if !memoryShort && !keepProducerTurn && !keepNextMessage {
 				// Something else holds this loop, or nothing does. A turn it
 				// cannot use passes on now instead of idling here.
@@ -12623,6 +12680,15 @@ sendSequenceLoop:
 				if 0 < self.resendMemoryGrant {
 					budget.Release(self.resendMemoryGrant)
 					self.resendMemoryGrant = 0
+					if nothingInFlight {
+						// The message these bytes were for is gone, and no
+						// other event may come to end its share.
+						budget.endNextMessage(&self.nextMessageTurn)
+					}
+					if nextMessagePasses {
+						// what this pass published still counted these bytes
+						continue sendSequenceLoop
+					}
 				}
 			}
 			if blocked && memoryCapacityNotify == nil {
