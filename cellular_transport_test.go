@@ -1101,3 +1101,52 @@ func TestCellularRepeatedH1RefusalsAreNoBackendFailure(t *testing.T) {
 	}
 	resetBackendDegraded()
 }
+
+// When each ping sent at the given times reaches the far end of the profile's
+// link, both from the start of the run.
+func cellularPingArrivals(t *testing.T, profile cellularLinkProfile, seed uint64, pingTimes []time.Duration) []time.Duration {
+	t.Helper()
+	link := newCellularLink(t.Context(), profile, seed)
+	start := time.Now()
+	arrivals := make([]time.Duration, 0, len(pingTimes))
+	for i, pingTime := range pingTimes {
+		packet := cellularLonePacket(cellularMix(uint64(i) + 1))
+		arrival, lost := link.transmit(cellularUp, cellularTcpHeaderByteCount+16, packet, start.Add(pingTime))
+		if lost {
+			t.Fatalf("%s, seed %d: ping %d was lost, want a link without loss", profile.name, seed, i)
+		}
+		arrivals = append(arrivals, arrival.Sub(start))
+	}
+	return arrivals
+}
+
+// A phone that naps in a slow cell. Its pings lie further apart than the radio
+// stays awake, so each waits for a wake-up of its own beside the link's delay,
+// and still reaches the platform within the read limit of the one before. The
+// time between two pings, HostSleepPingTimeout and the nap that crosses it, is
+// the client's, and this is what it leaves for the link: at least as much again
+// as the slowest wake-up and crossing take. Without the notices the same naps
+// leave the platform waiting past its limit.
+func TestCellularNapsKeepWithinTheReadLimit(t *testing.T) {
+	const probeCount = 120
+	end := probeCount * (napTestAwake + napTestAsleep)
+	settings := DefaultPlatformTransportSettings()
+	for _, base := range cellularProfiles() {
+		profile := base.withRadioWake().withoutRandomLoss()
+		slowest := profile.wakeMax + (profile.rtt+profile.rttJitter)/2
+		for _, seed := range cellularSeeds {
+			longestUnnoticed := time.Duration(0)
+			for phase := time.Duration(0); phase < settings.PingTimeout; phase += time.Second {
+				pingTimes, _ := runNappingPingPacer(t, phase, true, napTestAsleep, probeCount)
+				if longest := longestPingGap(cellularPingArrivals(t, profile, seed, pingTimes), end); napTestPlatformReadTimeout <= longest+slowest {
+					t.Errorf("%s, seed %d, phase %s: %s between two pings at the platform, want its %s limit with %s to spare", profile.name, seed, phase, longest, napTestPlatformReadTimeout, slowest)
+				}
+				pingTimes, _ = runNappingPingPacer(t, phase, false, napTestAsleep, probeCount)
+				longestUnnoticed = max(longestUnnoticed, longestPingGap(cellularPingArrivals(t, profile, seed, pingTimes), end))
+			}
+			if longestUnnoticed < napTestPlatformReadTimeout {
+				t.Errorf("%s, seed %d: without the notices the longest wait was %s: these naps do not show the fault", profile.name, seed, longestUnnoticed)
+			}
+		}
+	}
+}
