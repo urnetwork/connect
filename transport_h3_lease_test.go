@@ -1,9 +1,11 @@
 package connect
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -387,6 +389,8 @@ type leaseTestDeviceOptions struct {
 	start func(device *leaseTestDevice)
 	// no transport has an extender
 	noExtender bool
+	// the extenders are reached over tcp and tls in place of quic
+	tcpExtender bool
 	// the claims of so many transports are withheld from the budget
 	withheldCount int
 	// the size of the dial ledger, zero for none
@@ -457,11 +461,25 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 						Profile: ExtenderProfile{ConnectMode: ExtenderConnectModeQuic, Port: 443},
 						Ip:      netip.MustParseAddr(extenderIp.String()),
 					}}
+					if options.tcpExtender {
+						settings.ExtenderConfigs[0].Profile.ConnectMode = ExtenderConnectModeTcpTls
+					}
 					if options.noExtender {
 						settings.ExtenderConfigs = nil
 					}
 					settings.ConnectSettings.DialContextSettings = &DialContextSettings{
-						DialContext: func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+						DialContext: func(ctx context.Context, _ string, address string) (net.Conn, error) {
+							if options.tcpExtender && address == net.JoinHostPort(extenderIp.String(), "443") {
+								device.extenderDialCount.Add(1)
+								if device.refused.Load() {
+									return nil, errLeaseTestRefused
+								}
+								if !extenderIp.Equal(leaseTestExtenderIp) || !device.extenderWorks.Load() {
+									<-ctx.Done()
+									return nil, ctx.Err()
+								}
+								return device.dialTcpExtender(certificate.certificate, dialPlatform), nil
+							}
 							device.tcpDialCount.Add(1)
 							if !device.tcpWorks.Load() && device.refused.Load() {
 								return nil, errLeaseTestRefused
@@ -605,6 +623,49 @@ func relayLeaseTestCarrier(w http.ResponseWriter, r *http.Request, dialPlatform 
 	stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
 	stream.Close()
 	<-done
+}
+
+// A connection to the extender over tcp and tls, which relays what follows its request
+// to the platform.
+func (self *leaseTestDevice) dialTcpExtender(certificate tls.Certificate, dialPlatform func() net.Conn) net.Conn {
+	client, peer := net.Pipe()
+	self.h1Front.workers.Add(1)
+	go func() {
+		defer self.h1Front.workers.Done()
+		defer peer.Close()
+		conn := tls.Server(peer, &tls.Config{Certificates: []tls.Certificate{certificate}})
+		reader := bufio.NewReader(conn)
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			return
+		}
+		headerBytes := make([]byte, request.ContentLength)
+		if _, err := io.ReadFull(request.Body, headerBytes); err != nil {
+			return
+		}
+		if err := ProtoUnmarshal(headerBytes, &protocol.ExtenderHeader{}); err != nil {
+			return
+		}
+		frameBytes, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+		if err != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(frameBytes), frameBytes); err != nil {
+			return
+		}
+		platform := dialPlatform()
+		defer platform.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			io.Copy(platform, reader)
+			platform.Close()
+		}()
+		io.Copy(conn, platform)
+		peer.Close()
+		<-done
+	}()
+	return client
 }
 
 func (self *leaseTestDevice) holdRoutes(ctx context.Context) {

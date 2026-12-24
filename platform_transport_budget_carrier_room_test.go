@@ -20,6 +20,15 @@ type carrierRoomTestTransport struct {
 	name    string
 	claim   *platformTransportBudgetReservation
 	carrier *platformTransportBudgetReservation
+	// of its extender's carrier, zero for carrierRoomTestCarrierByteCount
+	carrierByteCount ByteCount
+}
+
+func (self *carrierRoomTestTransport) extenderCarrierByteCount() ByteCount {
+	if 0 < self.carrierByteCount {
+		return self.carrierByteCount
+	}
+	return carrierRoomTestCarrierByteCount
 }
 
 func newCarrierRoomTestTransport(budget *PlatformTransportBudget, name string, priority int) *carrierRoomTestTransport {
@@ -47,7 +56,7 @@ func (self *carrierRoomTestTransport) startDialing() {
 
 // Dials an extender: whether its carrier got its memory.
 func (self *carrierRoomTestTransport) dial() bool {
-	carrier := self.claim.budget.registerExtenderCarrier(carrierRoomTestCarrierByteCount, false, self.claim)
+	carrier := self.claim.budget.registerExtenderCarrier(self.extenderCarrierByteCount(), false, self.claim)
 	if !carrier.TryAcquire() {
 		carrier.Release()
 		return false
@@ -74,7 +83,7 @@ func (self *carrierRoomTestTransport) refuse(t *testing.T) {
 	if self.dial() {
 		t.Fatalf("%s got a carrier", self.name)
 	}
-	if !self.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+	if !self.claim.giveBackForCarrier(self.extenderCarrierByteCount(), false) {
 		t.Fatalf("%s did not give its claim back", self.name)
 	}
 }

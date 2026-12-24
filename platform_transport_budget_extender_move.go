@@ -33,9 +33,11 @@ import (
 // If such a claim still finds no memory, one transport that an extender carries
 // moves (startMove): it ends its connection, dials without extenders, and gives
 // its carrier's room to the claims that wait once it has connected. It moves
-// only while a transport without any connection waits, and when that admits one
-// of the claims: that transport's, or the one of a transport that h3 carries and
-// whose lease comes free next. There is no memory to dial first and end
+// only while a transport without any connection waits, and when the memory of all
+// the carriers that can go admits one of the claims: that transport's, or the one of
+// a transport that h3 carries and whose lease comes free next. A carrier over tcp is
+// smaller than an h1 claim, so several transports may have to move for one claim, and
+// those with the largest carriers do first. There is no memory to dial first and end
 // the old connection after: the direct dial needs an h1 claim's bytes, and the
 // claims that wait found not even those. One transport moves at a time, the next
 // once the new connection has proven tcp too. The only connected transport of a
@@ -234,8 +236,14 @@ func (self *platformTransportBudgetReservation) startMove() bool {
 			return false
 		}
 	}
-	if budget.admitsWaitingH1Locked() || !self.connectsWaitingH1Locked() {
+	if budget.admitsWaitingH1Locked() || !budget.movesConnectWaitingH1Locked() {
 		return false
+	}
+	for candidate := range budget.reservations {
+		if self.carrierUsedByteCount < candidate.carrierUsedByteCount && candidate.canMoveLocked() {
+			// fewer have to move when that one does
+			return false
+		}
 	}
 	self.move.moving = true
 	// what it waits for if tcp does not hold
@@ -264,10 +272,19 @@ func (self *platformTransportBudgetReservation) canMoveLocked() bool {
 	return false
 }
 
-// Whether a transport without any connection waits, and the memory of this
-// claim's carrier admits a claim that waits.
-func (self *platformTransportBudgetReservation) connectsWaitingH1Locked() bool {
-	return self.budget.waitsWithoutConnectionLocked() && self.admitsWaitingH1WithoutCarrierLocked()
+// Whether a transport without any connection waits, and the memory of the carriers of
+// all transports that can move, one after the other, admits a claim that waits.
+func (self *PlatformTransportBudget) movesConnectWaitingH1Locked() bool {
+	if !self.waitsWithoutConnectionLocked() {
+		return false
+	}
+	moves := []*platformTransportBudgetReservation{}
+	for candidate := range self.reservations {
+		if candidate.canMoveLocked() {
+			moves = append(moves, candidate)
+		}
+	}
+	return 0 < len(moves) && self.movesAdmitWaitingH1Locked(moves)
 }
 
 // A connection that carries nothing and shows whether tcp works
@@ -291,14 +308,12 @@ func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duratio
 		budget.movesStopped || budget.probe != nil || budget.isDirectProvenLocked() {
 		return nil, 0
 	}
-	connects := false
 	for candidate := range budget.reservations {
 		if candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.move.canDialDirect {
 			return nil, 0
 		}
-		connects = connects || candidate.canMoveLocked() && candidate.connectsWaitingH1Locked()
 	}
-	if !connects {
+	if !budget.movesConnectWaitingH1Locked() {
 		return nil, 0
 	}
 	if delay := time.Until(budget.probeTime); 0 < delay {
@@ -375,19 +390,29 @@ func (self *PlatformTransportBudget) admitsWaitingH1Locked() bool {
 	return false
 }
 
-// The same as if this claim's transport had no extender carrier.
-func (self *platformTransportBudgetReservation) admitsWaitingH1WithoutCarrierLocked() bool {
-	for claim := self; claim != nil; claim = claim.parent {
-		budget, usedByteCount := claim.budget, claim.budget.usedByteCount
-		carrierByteCount, carrierUsedByteCount := claim.carrierByteCount, claim.carrierUsedByteCount
-		defer func() {
-			budget.usedByteCount = usedByteCount
-			claim.carrierByteCount, claim.carrierUsedByteCount = carrierByteCount, carrierUsedByteCount
-		}()
-		budget.usedByteCount = usedByteCount.subtractByteCount(carrierUsedByteCount)
-		claim.carrierByteCount, claim.carrierUsedByteCount = 0, 0
+// The same once the transports of these h1 claims have left their extender carriers.
+// This is about the memory, and not about whose turn it is now: a claim that is behind
+// an h3 lease has its turn after that lease's dial.
+func (self *PlatformTransportBudget) movesAdmitWaitingH1Locked(h1Claims []*platformTransportBudgetReservation) bool {
+	for candidate := range self.reservations {
+		if candidate.turnOver && candidate.class == platformTransportBudgetH1 && candidate.waiting {
+			candidate.turnOver = false
+			defer func() { candidate.turnOver = true }()
+		}
 	}
-	return self.budget.admitsWaitingH1Locked()
+	for _, h1Claim := range h1Claims {
+		for claim := h1Claim; claim != nil; claim = claim.parent {
+			budget, usedByteCount := claim.budget, claim.budget.usedByteCount
+			carrierByteCount, carrierUsedByteCount := claim.carrierByteCount, claim.carrierUsedByteCount
+			defer func() {
+				budget.usedByteCount = usedByteCount
+				claim.carrierByteCount, claim.carrierUsedByteCount = carrierByteCount, carrierUsedByteCount
+			}()
+			budget.usedByteCount = usedByteCount.subtractByteCount(carrierUsedByteCount)
+			claim.carrierByteCount, claim.carrierUsedByteCount = 0, 0
+		}
+	}
+	return self.admitsWaitingH1Locked()
 }
 
 // The bytes that the budget keeps for a transport to return to its extender,

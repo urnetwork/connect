@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -560,6 +561,156 @@ func TestAfterAStopOneTransportLeavesItsExtenderUntilADirectConnectionLasts(t *t
 			t.Fatalf("a direct connection has lasted, and %d transports leave their extenders, want 1", len(moving))
 		}
 	})
+}
+
+// The extenders of four transports are reached over tcp, and their carriers are smaller
+// than an h1 claim, one of them a little larger than the others. The memory of any one
+// carrier does not admit the transport that waits, and that of two does. The transport
+// with the largest leaves its extender first, and one more, and no third. When all
+// carriers together are not enough, none leaves. None ever left, and the one that waited
+// had no connection for as long as the extenders' lived. When the one with the largest may
+// use extenders alone, the other three leave for it.
+func TestSeveralTransportsLeaveSmallCarriersForOneThatWaits(t *testing.T) {
+	const carrierByteCount = carrierRoomTestH1ByteCount/2 - 50
+	for _, test := range []struct{ enough, largestStays bool }{{enough: true}, {enough: true, largestStays: true}, {}} {
+		enough := test.enough
+		// one carrier is 50 larger than the others
+		extendedCount, freeByteCount := 4, ByteCount(50)
+		if !enough {
+			// 1 less than an h1 claim, with both carriers
+			extendedCount, freeByteCount = 2, 49
+		}
+		budget := NewPlatformTransportBudget(
+			ByteCount(extendedCount+1)*carrierRoomTestH1ByteCount+ByteCount(extendedCount)*carrierByteCount+50+freeByteCount, 0)
+		transports := newLeaseTestTransports(t, budget, extendedCount+2)
+		for i, transport := range transports {
+			transport.carrierByteCount = carrierByteCount
+			if i == 1 {
+				transport.carrierByteCount += 50
+			}
+			transport.claim.noteDial(true)
+			transport.refuseWithoutMemory(t)
+		}
+		self := &moveTestBudget{
+			budget:   budget,
+			extended: transports[:extendedCount],
+			direct:   transports[extendedCount : extendedCount+1],
+			waiting:  transports[extendedCount+1:],
+		}
+		for _, transport := range self.extended {
+			if !transport.ask() {
+				t.Fatalf("%s got no place: %+v", transport.name, budget.Stats())
+			}
+			transport.connect(t)
+		}
+		self.direct[0].claim.dropCarrierRoom()
+		if !self.direct[0].ask() {
+			t.Fatalf("no memory for h1: %+v", budget.Stats())
+		}
+		self.waiting[0].claim.dropCarrierRoom()
+		if self.ask(); len(self.waiting) != 1 {
+			t.Fatalf("memory for every transport: %+v", budget.Stats())
+		}
+		self.direct[0].claim.setConnected(false)
+		self.direct[0].claim.proveDirect()
+		transports[1].claim.setCanDialDirect(!test.largestStays)
+
+		left := []string{}
+		for range len(self.extended) {
+			moving := self.startMoves()
+			if len(moving) == 0 {
+				break
+			}
+			if len(moving) != 1 {
+				t.Fatalf("%d transports leave their extenders at once, want 1: %+v", len(moving), budget.Stats())
+			}
+			left = append(left, moving[0].name)
+			moving[0].leaveExtender()
+			moving[0].claim.setConnected(false)
+			if 0 < len(self.startMoves()) {
+				t.Fatal("a transport left its extender before the direct connection of the one before it had proven tcp")
+			}
+			moving[0].claim.proveDirect()
+			self.ask()
+		}
+		leftCount := 2
+		if test.largestStays {
+			leftCount = 3
+		}
+		if enough && (len(left) != leftCount || slices.Contains(left[1:], transports[1].name) || (left[0] == transports[1].name) == test.largestStays || 0 < len(self.waiting)) {
+			t.Errorf("%s stays %t, and %v left their extenders, and %d wait, want %d and none, and that one first unless it stays: %+v",
+				transports[1].name, test.largestStays, left, len(self.waiting), leftCount, budget.Stats())
+		}
+		if !enough && 0 < len(left) {
+			t.Errorf("%v left their extenders, and all of them together give no other one its memory: %+v", left, budget.Stats())
+		}
+	}
+}
+
+// Extenders carry six transports, and the direct dial of the last one failed. An h3 lease
+// waits, and the carriers' memory would be enough for it too, which has its turn first.
+// The last one looks for tcp all the same: once that is proven, its claim goes first.
+// It never did as long as that lease waited, and when tcp worked again it stayed without
+// a connection.
+func TestATransportBehindAnH3LeaseLooksForTcp(t *testing.T) {
+	const carrierByteCount = carrierRoomTestH1ByteCount/2 - 50
+	budget := NewPlatformTransportBudget(7*carrierRoomTestH1ByteCount+6*carrierByteCount-1, 0)
+	transports := newLeaseTestTransports(t, budget, 7)
+	for _, transport := range transports {
+		transport.carrierByteCount = carrierByteCount
+		transport.claim.noteDial(true)
+		transport.refuseWithoutMemory(t)
+	}
+	for _, transport := range transports[:6] {
+		if !transport.ask() {
+			t.Fatalf("%s got no place: %+v", transport.name, budget.Stats())
+		}
+		transport.connect(t)
+	}
+	waiting := transports[6]
+	waiting.failTurn()
+	waiting.claim.dropCarrierRoom()
+	if waiting.ask() || waiting.askLease() {
+		t.Fatalf("memory for every transport: %+v", budget.Stats())
+	}
+	if probe, delay := waiting.claim.startProbe(time.Second, time.Minute); probe == nil {
+		t.Fatalf("the transport does not look for tcp, and asks again after %s: %+v", delay, budget.Stats())
+	}
+}
+
+// A transport that waits looks for tcp so that others leave their extenders for it. When
+// they may use extenders alone, it does not, also when it only waits for the turn of an
+// h3 lease that is before it.
+func TestATransportLooksForTcpOnlyWhenOthersCanLeaveTheirExtenders(t *testing.T) {
+	const otherByteCount = 5 * carrierRoomTestH1ByteCount
+	budget := NewPlatformTransportBudget(2*(carrierRoomTestH1ByteCount+carrierRoomTestCarrierByteCount)+otherByteCount, 0)
+	transports := newLeaseTestTransports(t, budget, 3)
+	for _, transport := range transports {
+		transport.claim.noteDial(true)
+		transport.refuseWithoutMemory(t)
+	}
+	for _, transport := range transports[:2] {
+		if !transport.ask() {
+			t.Fatalf("%s got no place: %+v", transport.name, budget.Stats())
+		}
+		transport.connect(t)
+	}
+	waiting := transports[2]
+	waiting.failTurn()
+	waiting.claim.dropCarrierRoom()
+	filler := fillLeaseTestBudget(t, budget, otherByteCount)
+	if waiting.ask() || waiting.askLease() {
+		t.Fatalf("memory for every transport: %+v", budget.Stats())
+	}
+	filler.Release()
+	for _, canLeave := range []bool{false, true} {
+		for _, transport := range transports[:2] {
+			transport.claim.setCanDialDirect(canLeave)
+		}
+		if probe, _ := waiting.claim.startProbe(time.Second, time.Minute); (probe != nil) != canLeave {
+			t.Fatalf("others can leave their extenders %t, and the transport looks for tcp %t", canLeave, probe != nil)
+		}
+	}
 }
 
 // Moves that failed go on once the network changed and tcp is proven on the new

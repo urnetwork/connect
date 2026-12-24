@@ -46,12 +46,13 @@ func (self *leaseTestDevice) checkAllConnect(t *testing.T, what string, duration
 // race against it.
 func runEachTestExtenderMoveNetwork(t *testing.T, test func(t *testing.T, what string, device *leaseTestDevice)) {
 	for _, count := range []int{9, 12} {
-		for _, extender := range []string{"a working extender", "a silent extender", "no extender"} {
+		for _, extender := range []string{"a working extender", "a working extender over tcp", "a silent extender", "no extender"} {
 			for _, h3Blocked := range []bool{false, true} {
 				options := leaseTestDeviceOptions{transportCount: count, noExtender: extender == "no extender"}
-				if extender == "a working extender" {
+				if extender == "a working extender" || extender == "a working extender over tcp" {
 					options.relayedCount = count
 				}
+				options.tcpExtender = extender == "a working extender over tcp"
 				if count == 9 {
 					options.withheldCount = 2
 				}
@@ -200,6 +201,13 @@ func TestADirectConnectionThatIsCutStopsTheMovesOffTheExtender(t *testing.T) {
 	runTestDirectConnectionThatIsCut(t, leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2}, 5*time.Second)
 }
 
+// The same with an extender over tcp and direct connections of 12 s. The memory of one
+// carrier admits no other transport, so several leave before anyone gains, and before
+// the first cut is seen. The memory for all of them to return is kept.
+func TestDirectConnectionsThatAreCutStopTheMovesOffAnExtenderOverTcp(t *testing.T) {
+	runTestDirectConnectionThatIsCut(t, leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true}, 12*time.Second)
+}
+
 func runTestDirectConnectionThatIsCut(t *testing.T, options leaseTestDeviceOptions, lifeDuration time.Duration) {
 	runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 		device.h3Blocked.Store(true)
@@ -208,8 +216,8 @@ func runTestDirectConnectionThatIsCut(t *testing.T, options leaseTestDeviceOptio
 		device.directDialNanos.Store(int64(dialDuration))
 		time.Sleep(3 * time.Minute)
 		extendedCount := device.extenderCarrierCount()
-		if extendedCount != 4 {
-			t.Fatalf("an extender carries %d transports, want 4: %+v", extendedCount, device.budget.Stats())
+		if extendedCount < 4 || !options.tcpExtender && extendedCount != 4 {
+			t.Fatalf("an extender carries %d transports, want 4, or more over tcp: %+v", extendedCount, device.budget.Stats())
 		}
 
 		device.directLifeNanos.Store(int64(lifeDuration))
@@ -263,10 +271,12 @@ func TestTransportsReturnToTheirExtenderWhenSeveralHaveLeftIt(t *testing.T) {
 	for _, options := range []leaseTestDeviceOptions{
 		{transportCount: 12, relayedCount: 12},
 		{transportCount: 9, relayedCount: 9, withheldCount: 2},
+		{transportCount: 12, relayedCount: 12, tcpExtender: true},
+		{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true},
 	} {
 		for _, lifeDuration := range []time.Duration{8 * time.Second, 12 * time.Second, 20 * time.Second, 40 * time.Second} {
 			runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
-				what := fmt.Sprintf("%d transports, direct connections of %s: ", options.transportCount, lifeDuration)
+				what := fmt.Sprintf("%d transports, extender over tcp: %t, direct connections of %s: ", options.transportCount, options.tcpExtender, lifeDuration)
 				device.h3Blocked.Store(true)
 				device.extenderWorks.Store(true)
 				device.directDialNanos.Store(int64(500 * time.Millisecond))
