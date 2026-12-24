@@ -11,7 +11,8 @@ package connect
 // waited then had no connection until the network changed.
 //
 // So one that waits opens a tls connection to the platform, sends nothing on it,
-// and holds it while it waits (startProbe has the conditions). It proves tcp
+// and holds it while it waits (startProbe has the conditions). For a transport that
+// waits for its first claim, one that an extender carries does. It proves tcp
 // exactly as an h1 connection does: once it has been up for
 // H1DirectProofTimeout, and while it lives. A device makes one probe at a time.
 // The next one follows after a retry delay that doubles up to
@@ -34,8 +35,8 @@ import (
 	"time"
 )
 
-// A running probe, of the runner that waits for its h1 claim. A nil one is no
-// probe.
+// A running probe, of the runner that waits for its h1 claim, or that an extender
+// carries. A nil one is no probe.
 type h1DirectProbe struct {
 	budget *PlatformTransportBudget
 	proof  *platformTransportBudgetProbe
@@ -58,8 +59,8 @@ func (self *h1DirectProbe) end() {
 	}
 }
 
-// The runner has its h1 claim, and dials. A probe that is still to prove tcp is of
-// no more use than that dial.
+// The runner has its h1 claim, and dials, or its connection is over. A probe that is
+// still to prove tcp is of no more use than that dial, or another one's.
 func (self *h1DirectProbe) leave() {
 	if self != nil && !self.budget.isProbeProven(self.proof) {
 		self.end()

@@ -5,6 +5,7 @@ package connect
 // (platform_transport_budget_extender_move.go).
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -60,22 +61,56 @@ func (self *PlatformTransport) startH1DirectProof(wait *h1CarrierWait, extender 
 	}
 }
 
-// For the watch of a connection through an extender: whether to end it for a
-// direct dial now, and when to ask again.
-func (self *PlatformTransport) leavesExtender(wait *h1CarrierWait) (leaves bool, notify <-chan struct{}) {
+// The watch of one connection through an extender: whether to end it for a direct
+// dial.
+type h1ExtenderWatch struct {
+	transport *PlatformTransport
+	wait      *h1CarrierWait
+	// the last probe that the transport made for another one that waits
+	probe *h1DirectProbe
+}
+
+// When the watch of a connection asks again whether to end it.
+type connectionLeaveWait struct {
+	// the budget changed
+	capacity <-chan struct{}
+	// the next look for tcp is due
+	due <-chan time.Time
+}
+
+// Whether to end the connection now, and when to ask again. ctx is the runner's. The
+// transport looks for tcp here when another one waits for it that cannot (startProbe).
+func (self *h1ExtenderWatch) leaves(ctx context.Context) (leaves bool, wait connectionLeaveWait) {
+	transport, claim := self.transport, self.wait.claim
 	// before the claims are read
-	notify = wait.claim.budget.CapacityNotify()
-	wait.claim.setCanDialDirect(self.dialsWithoutExtender())
-	if !wait.claim.startMove() {
-		return false, notify
+	wait.capacity = claim.budget.CapacityNotify()
+	claim.setCanDialDirect(transport.dialsWithoutExtender())
+	if !claim.startMove() {
+		if 0 < transport.settings.H1DirectProofTimeout {
+			proof, delay := claim.startProbe(transport.settings.ReconnectTimeout, transport.settings.H1CarrierRetryMaxDelay)
+			if proof != nil {
+				// the budget has let go of the last one
+				self.probe.end()
+				self.probe = transport.startH1DirectProbe(ctx, claim, proof)
+			} else if 0 < delay {
+				wait.due = time.After(delay)
+			}
+		}
+		return false, wait
 	}
-	if !self.dialsWithoutExtender() {
+	if !transport.dialsWithoutExtender() {
 		// extenders alone since the dial
-		wait.claim.endMove()
-		return false, notify
+		claim.endMove()
+		return false, wait
 	}
-	wait.moving = true
-	return true, notify
+	self.wait.moving = true
+	return true, wait
+}
+
+// The connection is over. A probe that has proven tcp goes on, for the transports
+// that leave their extenders by it.
+func (self *h1ExtenderWatch) end() {
+	self.probe.leave()
 }
 
 // The dial of a move failed. Returns whether the runner goes back to its

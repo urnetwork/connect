@@ -4568,10 +4568,12 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 			// the connection watch (above) returns when the connection ends
 			// or once it closed the connection, which ends it
-			var leaves func() (bool, <-chan struct{})
+			var leaves func() (bool, connectionLeaveWait)
 			if h1Claim != nil && dialExtenderIp.IsValid() {
-				leaves = func() (bool, <-chan struct{}) {
-					return self.leavesExtender(carrierWait)
+				extenderWatch := &h1ExtenderWatch{transport: self, wait: carrierWait}
+				defer extenderWatch.end()
+				leaves = func() (bool, connectionLeaveWait) {
+					return extenderWatch.leaves(ctx)
 				}
 			}
 			self.runConnectionWatchUntilLeaves(handleCtx, kick, leaves, func(reason string) {

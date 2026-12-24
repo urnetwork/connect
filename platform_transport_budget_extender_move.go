@@ -255,11 +255,26 @@ func (self *platformTransportBudgetReservation) startMove() bool {
 // waits already wakes nobody when it asks again, or those that wait would wake each
 // other in turn. Transports leave their extenders only for one that waits, so those
 // that extenders carry are to look again when tcp is proven by now. Later the proof
-// wakes them.
+// wakes them, and one of them looks for it when that one cannot (isFirstWaitLocked).
 func (self *platformTransportBudgetReservation) wakeMovesLocked() {
-	if self.class == platformTransportBudgetH1 && self.budget.isDirectProvenLocked() {
+	if self.class == platformTransportBudgetH1 && (self.budget.isDirectProvenLocked() || self.isFirstWaitLocked()) {
 		self.budget.notifyCarrierRulesLocked()
 	}
+}
+
+// Whether a transport waits for its first h1 claim. Its runner starts with the claim,
+// so it cannot look for tcp itself.
+func (self *platformTransportBudgetReservation) isFirstWaitLocked() bool {
+	return self.class == platformTransportBudgetH1 && self.waiting && !self.owner.givenBack && !self.isCarriedByH3Locked()
+}
+
+func (self *PlatformTransportBudget) hasFirstWaitLocked() bool {
+	for candidate := range self.reservations {
+		if candidate.isFirstWaitLocked() {
+			return true
+		}
+	}
+	return false
 }
 
 // Whether an extender carries the transport of this h1 claim, it may dial without
@@ -303,10 +318,13 @@ func (self *PlatformTransportBudget) movesConnectWaitingH1Locked() bool {
 type platformTransportBudgetProbe struct {
 	// it has been up for long enough to prove tcp
 	proven bool
+	// a transport that an extender carries made it, for one that waits
+	forOthers bool
 }
 
-// Whether the transport of this h1 claim, which waits for h1 alone and has no
-// connection, is to probe tcp now: a transport could leave its extender for it if
+// Whether the transport of this h1 claim is to probe tcp now. It waits for h1 alone
+// and has no connection, or an extender carries it and another transport waits for
+// its first claim. A transport could leave its extender for the one that waits if
 // tcp were proven, and none dials h1 without an extender, which would show the
 // same. One that is held has its claim too, and does not dial. One probe at a
 // time; the next after a delay that doubles from minDelay to maxDelay until the
@@ -316,7 +334,8 @@ func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duratio
 	budget := self.budget
 	budget.root.mutex.Lock()
 	defer budget.root.mutex.Unlock()
-	if self.closed || !self.waiting || 0 < self.carrierByteCount || !self.move.canDialDirect || self.isCarriedByH3Locked() ||
+	forOthers := self.canMoveLocked() && budget.hasFirstWaitLocked()
+	if self.closed || !forOthers && (!self.waiting || 0 < self.carrierByteCount || !self.move.canDialDirect || self.isCarriedByH3Locked()) ||
 		budget.movesStopped || budget.probe != nil || budget.isDirectProvenLocked() {
 		return nil, 0
 	}
@@ -333,7 +352,7 @@ func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duratio
 	}
 	budget.probeDelay = max(minDelay, min(2*budget.probeDelay, maxDelay))
 	budget.probeTime = time.Now().Add(budget.probeDelay)
-	budget.probe = &platformTransportBudgetProbe{}
+	budget.probe = &platformTransportBudgetProbe{forOthers: forOthers}
 	return budget.probe, 0
 }
 
@@ -375,18 +394,25 @@ func (self *PlatformTransportBudget) isProbeProven(probe *platformTransportBudge
 }
 
 // Whether nothing depends on the probe any more: a transport's own connection
-// proves tcp, or the moves were stopped, or the network changed. Until then,
-// returns when to ask again.
+// proves tcp, or the moves were stopped, or the network changed, or it was made for
+// one that waits, and none does and none dials any more. Until then, returns when to
+// ask again.
 func (self *PlatformTransportBudget) isProbeOver(probe *platformTransportBudgetProbe) (over bool, notify <-chan struct{}) {
 	self.root.mutex.Lock()
 	defer self.root.mutex.Unlock()
 	if self.probe != probe || self.movesStopped {
 		return true, nil
 	}
+	dials := false
 	for candidate := range self.reservations {
 		if candidate.move.proven {
 			return true, nil
 		}
+		dials = dials || candidate.move.moving || candidate.move.provable ||
+			candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.dialing
+	}
+	if probe.forOthers && !dials && !self.waitsWithoutConnectionLocked() {
+		return true, nil
 	}
 	return false, self.root.notify
 }

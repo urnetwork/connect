@@ -314,6 +314,50 @@ func TestATransportThatWasHeldWhileItWaitedConnectsOnAQuietPhone(t *testing.T) {
 	)
 }
 
+// Before it the phone has as many transports as its extenders have room for, and all
+// connected while tcp did not work. None is connected without an extender, and none
+// waits, so nobody has seen that tcp works by now, and the new one cannot look for it.
+// One that an extender carries does. The new one used to have no connection for as long
+// as the others had theirs.
+func TestANewTransportConnectsBesideThoseThatExtendersCarry(t *testing.T) {
+	runLastTransportOnAQuietPhone(t, lastTransportIsNew,
+		leaseTestDeviceOptions{transportCount: 5, relayedCount: 5, withheldCount: 2},
+		leaseTestDeviceOptions{transportCount: 8, relayedCount: 8, withheldCount: 2, tcpExtender: true},
+		leaseTestDeviceOptions{transportCount: 10, relayedCount: 10, tcpExtender: true},
+	)
+}
+
+// The same phone on a network on which tcp does not work. The others look for it, with
+// growing pauses, and keep their connections. Once tcp works the new one connects after
+// the longest pause at most.
+func TestTransportsLookForTcpForANewOneWithPauses(t *testing.T) {
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 5, relayedCount: 5, withheldCount: 2, heldCount: 1}, func(t *testing.T, device *leaseTestDevice) {
+		last := device.transports[4]
+		device.h3Blocked.Store(true)
+		device.extenderWorks.Store(true)
+		device.wait(t, "the extender carries four transports", 5*time.Minute, func() bool {
+			return device.extenderCarrierCount() == 4
+		})
+		time.Sleep(time.Minute)
+		_, startCounts := device.connections()
+		dialCount := device.tcpDialCount.Load()
+		last.SetEnabled(true)
+		time.Sleep(time.Hour)
+		most := int64(0)
+		for elapsed, delay := time.Duration(0), last.settings.ReconnectTimeout; elapsed < time.Hour; delay = min(2*delay, last.settings.H1CarrierRetryMaxDelay) {
+			most, elapsed = most+1, elapsed+delay
+		}
+		if count := device.tcpDialCount.Load() - dialCount; count == 0 || most < count {
+			t.Errorf("the phone looked for tcp %d times in an hour, want 1 to %d", count, most)
+		}
+		if connectedCount, lostCounts := device.connections(); connectedCount != 4 || !slices.Equal(lostCounts, startCounts) {
+			t.Errorf("%d transports are connected, want 4, and lost connections %v, before %v", connectedCount, lostCounts, startCounts)
+		}
+		device.tcpWorks.Store(true)
+		device.checkAllConnect(t, "tcp works", last.settings.H1CarrierRetryMaxDelay+30*time.Second)
+	})
+}
+
 // A transport that is held has its h1 claim. The others used to wait for that one to
 // show whether tcp works, which it does not for as long as it is held, and those
 // without memory had no connection.

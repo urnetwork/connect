@@ -740,6 +740,74 @@ func TestATransportThatIsHeldDoesNotKeepOthersFromLookingForTcp(t *testing.T) {
 	}
 }
 
+// Extenders carry two transports, none is connected without one, and what is left is
+// less than an h1 claim. A new transport begins to wait for its first claim. It has no
+// runner yet that could look for tcp, so one of the two looks for it, and is woken for
+// that. The two take turns, with the pauses of any other: a new transport does not make
+// the phone look for tcp more often. Once tcp is proven one leaves its extender. When
+// the new one no longer waits the search is over. It used to wait for as long as the
+// two were connected.
+func TestAnExtendersTransportLooksForTcpForANewOne(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 0, 0)
+	first, second := self.extended[0].claim, self.extended[1].claim
+	if probe, _ := first.startProbe(time.Hour, 3*time.Hour); probe != nil {
+		t.Fatal("a transport looks for tcp, and nobody waits")
+	}
+	added := newLeaseTestTransports(t, self.budget, 1)[0]
+	notify := self.budget.CapacityNotify()
+	if added.ask() {
+		t.Fatalf("memory for every transport: %+v", self.budget.Stats())
+	}
+	if !isWoken(notify) {
+		t.Error("a new transport waits, and those that could look for tcp are not woken")
+	}
+	notify = self.budget.CapacityNotify()
+	if added.ask() || isWoken(notify) {
+		t.Errorf("a new transport that waits asks again, and has the memory or wakes the others: %+v", self.budget.Stats())
+	}
+	probe, _ := first.startProbe(time.Hour, 3*time.Hour)
+	if probe == nil {
+		t.Fatalf("a new transport waits, and none looks for tcp: %+v", self.budget.Stats())
+	}
+	if probe, _ := second.startProbe(time.Hour, 3*time.Hour); probe != nil {
+		t.Fatal("two transports look for tcp")
+	}
+	self.budget.endProbe(probe)
+	for _, claim := range []*platformTransportBudgetReservation{first, second} {
+		if probe, delay := claim.startProbe(time.Hour, 3*time.Hour); probe != nil || delay <= time.Hour-time.Minute || time.Hour < delay {
+			t.Fatalf("the next look for tcp is due in %s, want %s", delay, time.Hour)
+		}
+	}
+	self.budget.root.mutex.Lock()
+	self.budget.probeTime = time.Now()
+	self.budget.root.mutex.Unlock()
+	if probe, _ = second.startProbe(time.Hour, 3*time.Hour); probe == nil {
+		t.Fatal("none looks for tcp after the pause")
+	}
+	self.budget.proveByProbe(probe)
+	if over, _ := self.budget.isProbeOver(probe); over {
+		t.Error("the search is over while the new transport waits")
+	}
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Errorf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	} else {
+		moving[0].claim.endMove()
+	}
+	added.claim.stopWaiting()
+	if over, _ := self.budget.isProbeOver(probe); !over {
+		t.Error("nobody waits, and the search goes on")
+	}
+	first.setDisconnected()
+	first.noteDial(true)
+	if over, _ := self.budget.isProbeOver(probe); over {
+		t.Error("the search is over while a transport dials")
+	}
+	first.park()
+	if over, _ := self.budget.isProbeOver(probe); !over {
+		t.Error("the only transport that is not connected is held, and the search goes on")
+	}
+}
+
 // Whether the budget woke those that watch it since they took notify.
 func isWoken(notify <-chan struct{}) bool {
 	select {

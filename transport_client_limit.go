@@ -329,12 +329,12 @@ func (self *PlatformTransport) runConnectionWatch(
 }
 
 // The same for a connection that may also end for a move off its extender: when
-// leaves says so, which is asked now and after each notify. Nil for one that
+// leaves says so, which is asked now and after each of its waits. Nil for one that
 // never does.
 func (self *PlatformTransport) runConnectionWatchUntilLeaves(
 	handleCtx context.Context,
 	kick <-chan struct{},
-	leaves func() (leaves bool, notify <-chan struct{}),
+	leaves func() (leaves bool, wait connectionLeaveWait),
 	closeConnection func(reason string),
 ) {
 	for {
@@ -354,10 +354,10 @@ func (self *PlatformTransport) runConnectionWatchUntilLeaves(
 			closeConnection(connectionCloseClientLimit)
 			return
 		}
-		var leaveNotify <-chan struct{}
+		var leaveWait connectionLeaveWait
 		if leaves != nil {
 			var leavesNow bool
-			if leavesNow, leaveNotify = leaves(); leavesNow {
+			if leavesNow, leaveWait = leaves(); leavesNow {
 				self.log.Infof("[t]tcp works: closing the extender's connection for a direct dial\n")
 				closeConnection(connectionCloseExtenderMove)
 				return
@@ -380,7 +380,8 @@ func (self *PlatformTransport) runConnectionWatchUntilLeaves(
 			return
 		case <-heldNotify:
 		case <-clientLimitNotify:
-		case <-leaveNotify:
+		case <-leaveWait.capacity:
+		case <-leaveWait.due:
 		}
 	}
 }
