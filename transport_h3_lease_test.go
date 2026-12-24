@@ -390,6 +390,8 @@ type leaseTestDeviceOptions struct {
 	holdsRoutes bool
 	// PlatformTransportSettings.h1ClaimedForTest
 	h1Claimed func()
+	// PlatformTransportSettings.afterRoutesRemovedForTest
+	routesRemoved func()
 }
 
 // Runs the test on such a phone.
@@ -504,6 +506,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		device.budget.SetWithheld(ByteCount(options.withheldCount)*settings.H1MemoryReservationByteCount(), options.withheldCount)
 		settings.Log = NewNoopLogger()
 		settings.h1ClaimedForTest = options.h1Claimed
+		settings.afterRoutesRemovedForTest = options.routesRemoved
 		settings.EnableH1Plus = false
 		settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2}
 		settings.QuicTlsConfig = &tls.Config{RootCAs: certificate.roots}
@@ -814,6 +817,68 @@ func TestH3CarriesATransportUntilItsH1ConnectionHasItsRoutes(t *testing.T) {
 			device.checkConnectionsKept(t)
 		})
 	}
+}
+
+// A transport came over from h3 to h1 without an extender, and h3 is still there for
+// a while when the h1 connection is lost. In the moment in which that one has no more
+// routes and is not over yet, another transport asks for memory. It does not get that
+// of h3, which carries the transport again. It used to, since the h1 connection still
+// counted, and the transport lost both at once.
+func TestH3CarriesATransportOnceItsH1ConnectionHasNoRoutes(t *testing.T) {
+	var device *leaseTestDevice
+	var asks atomic.Pointer[carrierRoomTestTransport]
+	asked := false
+	runLeaseTestDevice(t, leaseTestDeviceOptions{
+		transportCount: 1,
+		noExtender:     true,
+		routesRemoved: func() {
+			other := asks.Load()
+			if other == nil || asked {
+				return
+			}
+			asked = true
+			lease := device.transports[0].h3BudgetReservation
+			if availableModes, _ := device.transports[0].modesAvailable(); !lease.IsAcquired() || !availableModes[TransportModeH3] {
+				t.Errorf("h3 is not there beside the h1 connection: %+v", device.budget.Stats())
+			}
+			if other.ask() {
+				t.Errorf("there is memory for the other transport: %+v", device.budget.Stats())
+			}
+			select {
+			case <-lease.PreemptNotify():
+				t.Error("h3 is all that the transport has, and another one gets its memory")
+			default:
+			}
+		},
+	}, func(t *testing.T, phone *leaseTestDevice) {
+		device = phone
+		device.wait(t, "h3 carries the transport", time.Minute, func() bool {
+			connectedCount, _ := device.connections()
+			return connectedCount == 1
+		})
+		transport := device.transports[0]
+		waiting := newCarrierRoomTestTransport(device.budget, "other", PlatformTransportBudgetPriorityForeground)
+		if !waiting.ask() || !waiting.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+			t.Fatalf("the other transport has no h1, or keeps it: %+v", device.budget.Stats())
+		}
+		waiting.claim.noteDial(true)
+		device.directLifeNanos.Store(int64(2 * transport.settings.H1DirectProofTimeout))
+		device.tcpWorks.Store(true)
+		device.wait(t, "h1 connects the transport", time.Minute, func() bool { return device.h1Count() == 1 })
+		device.directLifeNanos.Store(0)
+		time.Sleep(transport.settings.H1DirectProofTimeout + time.Second)
+		// what the transport has is all of the budget
+		stats := device.budget.Stats()
+		device.budget.SetWithheld(stats.TotalByteCount-stats.UsedByteCount, 0)
+		asks.Store(waiting)
+		time.Sleep(transport.settings.H1DirectProofTimeout)
+		synctest.Wait()
+		if !asked {
+			t.Error("the h1 connection was not lost")
+		}
+		waiting.claim.Release()
+		device.checkConnectionsKept(t)
+	})
 }
 
 // h3 carries as many of 12 transports as have room, and the phone moves to a

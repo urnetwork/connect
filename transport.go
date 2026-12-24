@@ -4042,6 +4042,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.notePlacementDialConnected(moveAttempt, dialRelayed, dialOverrideIp)
 
 			defer func() {
+				// before the routes go: h3 may carry the transport beside this
+				// connection, and is all that it has from then on
+				h1Claim.endDirectProof()
 				self.setRegistered(false)
 				releaseH1ConnectionStats()
 				releaseRelayedConnection()
