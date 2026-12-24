@@ -51269,7 +51269,7 @@ components:
           type: integer
           format: int64
         web:
-          description: What Stripe sells, one entry a term, before tax. A term that is not here is not for sale.
+          description: What Stripe sells, one entry a term. Nothing is added to these prices at the checkout. A term that is not here is not for sale.
           type: array
           items:
             type: object
@@ -51467,7 +51467,7 @@ components:
               type: integer
               format: int64
             amount_now:
-              description: What is charged now, tax included, in the currency's minor unit.
+              description: What is charged now, in all, in the currency's minor unit.
               type: integer
               format: int64
             currency:
