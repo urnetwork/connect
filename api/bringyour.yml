@@ -50171,17 +50171,27 @@ components:
           type: boolean
         grace_kind:
           description: |
-            A fall to Community inside its grace (§20.7; owner decision 816):
-            `lapse` (a payment lapsed: 90 days, its mail deposits landing within
-            the paid limit) or `chosen` (a chosen downgrade: 30 days). The
-            hosted store is read-only meanwhile, and paying or upgrading
-            restores everything. Absent outside a grace.
+            Why the network's hosted copies end (§20.7; owner decisions 816 and
+            1188): `lapse` (a payment lapsed and the network fell to Community:
+            90 days, its mail deposits landing within the paid limit), `chosen`
+            (a chosen downgrade to Community: 30 days) or `change` (a Pro
+            network that now keeps its own storage: 90 days). The hosted store
+            is read-only meanwhile. Paying or upgrading ends a `lapse` or a
+            `chosen` and restores everything. Renewing Pro leaves a `change` as
+            it is; a plan with hosted storage ends it.
+
+            Only hosted copies that a plan included, and nobody is charged for,
+            have a grace, and only once the network has moved its storage to
+            its own devices. A store charged on credits has none: when the
+            balance can't pay for it, it becomes read-only, and it is kept for
+            as long as it can't be moved. Absent outside a grace.
           type: string
-          enum: [lapse, chosen]
+          enum: [lapse, chosen, change]
         grace_end_time:
           description: |
-            When the hosted copies are deleted, from which an Owner's devices
-            count the days left; present only with `grace_kind`.
+            When the hosted copies that the network has moved away from are
+            deleted, from which an Owner's devices count the days left; present
+            only with `grace_kind`.
           type: string
           format: date-time
         stored_byte_count:
@@ -50191,6 +50201,21 @@ components:
             Absent when zero.
           type: integer
           format: int64
+        storage_hosted:
+          description: |
+            Whether the network's log and files are on URnetwork's servers
+            (true) or on its own devices (false). `tier` alone does not tell.
+            Absent when the server does not say, which never means its own.
+          type: boolean
+        storage_rule:
+          description: |
+            Why, for a plan that includes no hosted storage: `local_store` (the
+            network keeps its storage on its own devices) or `stays`
+            (URnetwork's servers already held its log and files, and they stay
+            there, in full use, until the person moves them). Absent on a plan
+            with hosted storage, and when the server does not say.
+          type: string
+          enum: [local_store, stays]
     DnsRecordUpsert:
       type: object
       required: [name, type, values]
@@ -50643,8 +50668,9 @@ components:
           description: |
             The networks in a downgrade's grace, whatever
             `enforce_sidecar_limits` says (§20.7; owner decision 816): their
-            hosted stores are read-only. Absent from an older answer, which
-            reads as none.
+            hosted stores are read-only. A network that has not moved its
+            storage to its own devices is never among them, nor one charged for
+            it on credits. Absent from an older answer, which reads as none.
           type: array
           items:
             $ref: "#/components/schemas/InternalGateNetworkGrace"
@@ -50654,7 +50680,7 @@ components:
         payload: `storage`, limit 0, the hosted count, upgrade true.
         `mail_refusal` is a mail deposit's: absent for a lapse while the hosted
         count is under the paid limit it fell from, that limit's refusal past
-        it, and the same as `refusal` for a chosen downgrade.
+        it, and the same as `refusal` for the other two kinds.
       type: object
       required: [network_id, end_time, refusal]
       properties:
@@ -50662,11 +50688,11 @@ components:
           type: string
           format: uuid
         kind:
-          description: "`lapse` or `chosen`; absent while the market has not given the reason, read as a lapse."
+          description: "`lapse`, `chosen` or `change`, as `QuotaLimits.grace_kind` has them; absent while the market has not given the reason, read as a lapse."
           type: string
-          enum: [lapse, chosen]
+          enum: [lapse, chosen, change]
         end_time:
-          description: When the hosted copies are deleted.
+          description: When the hosted copies that the network has moved away from are deleted.
           type: string
           format: date-time
         refusal:
