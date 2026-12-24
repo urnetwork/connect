@@ -452,6 +452,64 @@ func TestReplacedReceiveSequenceClaimsItsMemoryAtTheHandover(t *testing.T) {
 	}
 }
 
+// A protocol message counts its memory itself. Kept for the newer sequence, it is
+// not counted a second time.
+func TestReplacedReceiveSequenceCountsAKeptProtocolMessageOnce(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		budget := NewTransferMemoryBudget(mib(1))
+		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			settings.EncryptionSettings.Mode = EncryptionModeOff
+			if side == 1 {
+				settings.ReceiveBufferSettings.ReceiveQueueBudget = budget
+				settings.ReceiveBufferSettings.ReceiveQueueRetainedByteAccounting = true
+			}
+		})
+		release := p.holdReceiver()
+		func() {
+			defer p.close()
+			defer release()
+			p.send("held")
+			synctest.Wait()
+			p.restartSender()
+			counted := func() ByteCount {
+				return budget.CountedByteCount() - p.clients[1].receiveDecodeCountedByteCount
+			}
+			before := counted()
+			report, err := ProtoMarshal(&protocol.QueuedOpeningOwned{SequenceId: NewId().Bytes(), OpeningOrdinal: 7, GenerationId: NewId().Bytes()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			acknowledged := make(chan error, 1)
+			if !p.clients[0].SendWithTimeout(&protocol.Frame{MessageType: protocol.MessageType_TransferQueuedOpeningOwned, MessageBytes: report},
+				p.ids[1], func(err error) { acknowledged <- err; p.signal() }, -1) {
+				t.Fatal("the report was refused")
+			}
+			synctest.Wait()
+			ownByteCounts := func() (byteCounts []ByteCount) {
+				buffer := p.clients[1].receiveBuffer
+				buffer.mutex.Lock()
+				defer buffer.mutex.Unlock()
+				for _, successor := range buffer.receiveSuccessors {
+					for _, kept := range successor.packs {
+						byteCounts = append(byteCounts, ByteCount(kept.receivePack.decodedOwner.countedByteCount))
+					}
+				}
+				return byteCounts
+			}()
+			if len(ownByteCounts) != 1 || ownByteCounts[0] <= 0 || counted()-before != ownByteCounts[0] {
+				t.Fatalf("kept messages that count %v bytes themselves count %d in all, want one, counted once", ownByteCounts, counted()-before)
+			}
+			release()
+			if err := p.waitResult("the kept report", acknowledged); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		if counted, used := budget.CountedByteCount(), budget.UsedByteCount(); counted != 0 || used != 0 {
+			t.Fatalf("%d bytes counted and %d used, want none", counted, used)
+		}
+	})
+}
+
 // The older sequence ends and nothing follows it: every message kept goes back
 // to the pool, with what was counted for it.
 func TestReplacedReceiveSequenceReturnsWhatItKept(t *testing.T) {

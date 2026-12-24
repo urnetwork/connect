@@ -57,8 +57,10 @@ const (
 	// storage adds8; the fixed256 wrapper cache retains the same pool count.
 	immediateDecodeWrapperStateByteCount = 16
 	// The two per-item Immediate flags extend the existing eight-byte flag
-	// run across one aligned word. The retained item is 600 bytes without first-DATA reservations.
+	// run across one aligned word. The retained item is 592 bytes without first-DATA reservations.
 	immediateSendItemPolicyStateByteCount = 8
+	// The item's places in the queue's two heaps share one word.
+	queuePositionSavedByteCount = 8
 )
 
 func TestLandingStructsMatchMergedLessTheDeferState(t *testing.T) {
@@ -77,14 +79,14 @@ func TestLandingStructsMatchMergedLessTheDeferState(t *testing.T) {
 		)
 	}
 	want := uintptr(
-		mergedSendItemByteCount + deferStateByteCount + lanePositionStateByteCount + pacingWireStateByteCount + pacingBurstStateByteCount + retainedBudgetOwnerByteCount + immediateSendItemPolicyStateByteCount)
+		mergedSendItemByteCount + deferStateByteCount + lanePositionStateByteCount + pacingWireStateByteCount + pacingBurstStateByteCount + retainedBudgetOwnerByteCount + immediateSendItemPolicyStateByteCount - queuePositionSavedByteCount)
 	if got := unsafe.Sizeof(sendItem{}); got != want {
 		t.Errorf(
 			"sendItem is %d bytes, want merged's %d plus %d for the deferred retransmit's own state "+
 				"and %d for the lane position it last looked at, plus %d for paced wire bytes and actual write time "+
-				"and %d for the actual burst epoch plus %d for the lifetime budget owner plus %d for aligned Immediate flags; "+
+				"and %d for the actual burst epoch plus %d for the lifetime budget owner plus %d for aligned Immediate flags, less %d for the shorter queue positions; "+
 				"anything else means a removed mechanism left a field behind",
-			got, mergedSendItemByteCount, deferStateByteCount, lanePositionStateByteCount, pacingWireStateByteCount, pacingBurstStateByteCount, retainedBudgetOwnerByteCount, immediateSendItemPolicyStateByteCount,
+			got, mergedSendItemByteCount, deferStateByteCount, lanePositionStateByteCount, pacingWireStateByteCount, pacingBurstStateByteCount, retainedBudgetOwnerByteCount, immediateSendItemPolicyStateByteCount, queuePositionSavedByteCount,
 		)
 	}
 }

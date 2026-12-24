@@ -63,10 +63,15 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 		return false, false
 	}
 	// Protocol ownership is bounded by its sequence/lifecycle state, not by
-	// application-memory permission. A mixed or ambiguous Pack stays DATA.
+	// application-memory permission: it is counted (countReceiveMemory). A mixed
+	// or ambiguous Pack stays DATA.
 	if scan.loanSafe && !scan.compatibility && scan.protocolFrameCount == scan.frameCount &&
 		(!scan.contractFrameSet || scan.contractFrameType == int32(protocol.MessageType_TransferContract)) {
-		return unmarshalOwnedTransferFrame(carrier, decoded, decodePath), false
+		if !unmarshalOwnedTransferFrame(carrier, decoded, decodePath) {
+			return false, false
+		}
+		decoded.packOwner.countReceiveMemory(self.settings.ReceiveBufferSettings.ReceiveQueueBudget, scan.retainedByteCount)
+		return true, false
 	}
 	if !decrypted {
 		role, companion = sequenceTlsRoleServer, false

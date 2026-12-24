@@ -3,6 +3,8 @@
 // used by ingress. Pending identities are intrusive in live owners, not history.
 package connect
 
+import "math"
+
 // Exact owned decoding is enabled by the established retained RX setting.
 // Standalone legacy/floor callers keep their existing admission contract.
 func (self *ReceiveBufferSettings) ownsDecodedReceiveMemory() bool {
@@ -327,6 +329,21 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 	self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)
 	root.admissionLock.Unlock()
 	return true
+}
+
+// Counts what a protocol Pack holds, until its owner is released. It takes no
+// admission, so it is never refused (TransferMemoryBudget.Count).
+func (self *decodedPackOwner) countReceiveMemory(budget *TransferMemoryBudget, byteCount ByteCount) {
+	if self == nil || budget == nil {
+		return
+	}
+	self.countedBudget, self.countedByteCount = budget, uint32(min(byteCount, math.MaxUint32))
+	budget.Count(ByteCount(self.countedByteCount))
+}
+
+func (self *decodedPackOwner) uncountReceiveMemory() {
+	self.countedBudget.Uncount(ByteCount(self.countedByteCount))
+	self.countedBudget, self.countedByteCount = nil, 0
 }
 
 // Returning roots precedes this release. A refused decode may return its exact
