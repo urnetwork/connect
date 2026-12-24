@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -210,12 +211,28 @@ func TestDohClosedConnectionsLeaveTheSavedAnswersTheirRoom(t *testing.T) {
 		settings.CacheMaxByteCount = 64 * 1024
 	})
 	t.Cleanup(cache.Close)
-	for index := range answerCount {
-		dohCacheTargetTestResolve(t, cache, fmt.Sprintf("saved-%03d.example", index))
-	}
+	// stored as a lookup stores them, but with no lookup: one gives its charge
+	// back a moment after its answer, and the room is read below
+	func() {
+		cache.stateLock.Lock()
+		defer cache.stateLock.Unlock()
+		now := time.Now()
+		for index := range answerCount {
+			cache.storeLocked(NewDohKey("A", fmt.Sprintf("saved-%03d.example", index)), &DohResult{
+				Time: now,
+				AddrExpirations: map[netip.Addr]time.Time{
+					netip.AddrFrom4([4]byte{198, 18, 0, byte(index)}): now.Add(time.Hour),
+					netip.AddrFrom4([4]byte{198, 18, 1, byte(index)}): now.Add(time.Hour),
+				},
+			}, now)
+		}
+	}()
 	savedCount, savedByteCount := dohCacheTargetTestCached(cache)
 	if keptByteCount := dohCacheKeptByteCount(64*1024, target.Capacity()); savedCount != answerCount || savedByteCount <= keptByteCount {
 		t.Fatalf("%d answers of %d bytes are saved, expected %d answers and more than the %d bytes that stay in any case", savedCount, savedByteCount, answerCount, keptByteCount)
+	}
+	if used, expected := target.Used(), connCount*dohConnReserveByteCount+savedByteCount; used != expected {
+		t.Fatalf("%d bytes are counted, expected the open connections and the saved answers alone, %d", used, expected)
 	}
 	otherByteCount := target.Available()
 	target.Charge(otherByteCount)
