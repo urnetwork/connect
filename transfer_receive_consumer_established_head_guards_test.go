@@ -80,6 +80,7 @@ func newEstablishedHeadGuardFixtureWithShape(t *testing.T, shape string, copies 
 	queue.lifetimeBudget = true
 	sequence := &ReceiveSequence{ctx: ctx, source: path.SourceMask(), sequenceId: scan.sequenceId,
 		receiveQueue: queue, receiveBufferSettings: settings, nextSequenceNumber: scan.sequenceNumber,
+		ackWindow:   newSequenceAckWindow(),
 		transferKey: TransferKey{ForceStream: scan.forceStream, CompanionContract: scan.companionContract, LogicalLane: scan.logicalLane}}
 	sequence.holdPromise.ingressFloor = scan.sequenceNumber
 	sequence.holdPromise.establishedContract = true

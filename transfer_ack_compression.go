@@ -231,6 +231,24 @@ func (self *sequenceAckWindow) Update(ack sequenceAck) {
 	}
 }
 
+// Gives the newest cumulative answer again if it covers the message of ack, and
+// reports whether it does. Any goroutine may call it.
+func (self *sequenceAckWindow) repeatHead(ack sequenceAck) bool {
+	covered := func() bool {
+		self.ackLock.Lock()
+		defer self.ackLock.Unlock()
+		if !self.hasHeadAck || self.headAck.sequenceNumber < ack.sequenceNumber {
+			return false
+		}
+		self.updateWithLock(ack, 0)
+		return true
+	}()
+	if covered && self.afterUpdateForTest != nil {
+		self.afterUpdateForTest()
+	}
+	return covered
+}
+
 // Publishes first deliveries that became cumulative progress at one instant:
 // one callback's batch, or a receipt run secured by one completion. apply runs
 // with ackLock held and may only call updateDeliveredWithLock, once per

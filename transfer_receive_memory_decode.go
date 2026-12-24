@@ -108,6 +108,9 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 		owner = self.receiveBuffer.takeReceiveFreshOpeningOwnerInSession(scan, role, companion, decrypted)
 	}
 	if owner == nil {
+		if sequence != nil && sequence.repeatAnswer(scan, decrypted) {
+			return false, true
+		}
 		if sequence != nil {
 			sequence.requestReceiveMemoryPressure(scan, decrypted)
 		}
