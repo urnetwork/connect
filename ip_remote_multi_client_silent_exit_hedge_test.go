@@ -430,16 +430,28 @@ func TestSilentExitHedgeKeepsASlowFirstExit(t *testing.T) {
 }
 
 // An exit that answers the device's first connection is never hedged, however
-// long the device stays without user traffic to its host.
+// long the device stays without user traffic to its host. The answer comes just
+// before the hedge is due, so the client's last SYN is recent then, and only
+// the answer keeps the window at one exit.
 func TestSilentExitHedgeAddsNothingOnceAFlowWasAnswered(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		providers, stats := newSilentExitTestProviders(), NewColdStartStats()
+		hold := newReraceProviderHold()
+		for i := range providers.specs {
+			providers.specs[i].providerHold = hold
+		}
 		h, generator := newSilentExitTestHarness(t, providers, &coldHoldTestHost{}, NewSilentExitHedgeBudgetWithDefaults(), stats)
 		h.waitForExits(1)
 		h.sleep(time.Second)
-		if _, _, ok := h.connect(reraceFlow(4, 0, 42103)); !ok {
-			t.Fatal("the first connection never completed")
+		hold.set(true)
+		slow := DefaultMultiClientSettings().SilentExitHedgeTimeout - 500*time.Millisecond
+		time.AfterFunc(slow, func() {
+			hold.set(false)
+		})
+		synCount, elapsed, ok := h.connect(reraceFlow(4, 0, 42103))
+		if !ok || synCount != 3 || elapsed < slow || slow+reraceSettle < elapsed {
+			t.Fatalf("the first connection completed %t after SYN %d and %s, want after SYN 3 and %s", ok, synCount, elapsed, slow)
 		}
 		// a later connection the exit loses is not the device's first
 		providers.setAll(true)
