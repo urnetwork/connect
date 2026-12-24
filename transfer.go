@@ -617,7 +617,8 @@ type TransferKey struct {
 	EncryptionCompanion bool
 	// LogicalLane is the bounded receiver-visible ordering lane. Zero is the
 	// legacy/control lane; values 1..8 are accepted only after capability
-	// negotiation and are reproduced on replies.
+	// negotiation and are reproduced on replies, except a provider's returns,
+	// whose lane is the provider's own choice.
 	LogicalLane uint32
 }
 
@@ -7112,11 +7113,10 @@ func (self *SendBuffer) selectLogicalLane(sendPack *SendPack) uint32 {
 		return lane
 	}
 	if sendPack.logicalLaneExplicit {
-		// The reply key decides. A provider's return carries the client's
-		// whole transfer key with only the companion bit changed, so a client
-		// at lane zero pins every return to lane zero whatever the provider's
-		// own count is, and the scheduling key below is never consulted
-		// (THROUGHPUTFIX §30.2).
+		// The transfer key states a data lane, and this send reproduces it. A
+		// provider's return never does: its reply key states no lane
+		// (providerReplyTransferKey), so the provider's own count and the
+		// scheduling key below decide (THROUGHPUTFIX §30.2).
 		return observe(
 			"explicit reply key",
 			0,
