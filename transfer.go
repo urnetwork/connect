@@ -14340,6 +14340,12 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			// ordered delivery. Decide before deriving the wire identity.
 			item.deliverImmediately = false
 		}
+		if item.deliverImmediately && self.sendContractFrameDue && aheadContract == nil {
+			// This Pack brings the contract the stream changes to, and keeps
+			// its place in it. A receiver that takes it out of its place can
+			// go on counting the data behind it on the last contract.
+			item.deliverImmediately = false
+		}
 		if item.deliverImmediately {
 			messageId = immediateMessageId(self.client.ClientId(), self.sequenceId, sequenceNumber)
 		}
@@ -18748,8 +18754,12 @@ type ReceiveSequence struct {
 
 	receiveBufferSettings *ReceiveBufferSettings
 
-	openReceiveContracts      map[Id]*sequenceContract
-	receiveContract           *sequenceContract
+	openReceiveContracts map[Id]*sequenceContract
+	receiveContract      *sequenceContract
+	// a contract read from an announcement ahead of its turn, and the
+	// announcement's number (transfer_receive_announced_contract.go)
+	earlyContractId           Id
+	earlyContractNumber       uint64
 	forwardingAnswer          atomic.Pointer[streamForwardingAnswer]
 	contractWriterAlias       TransferPath
 	removeContractWriterAlias func()
@@ -18765,6 +18775,8 @@ type ReceiveSequence struct {
 	// whether the exit reports a final rather than a checkpoint for the
 	// current contract
 	closeCurrentContract bool
+	// whether the exit reports finals alone, because the other party is gone
+	closeAllContracts bool
 	// set once the manager owns every exit report; a later request uses that
 	// manager's pending report order to finalize the contract
 	closeRequestsTaken bool
@@ -19560,6 +19572,9 @@ func (self *ReceiveSequence) Run() {
 		closeCurrentContract := self.takeCloseRequests()
 		for _, receiveContract := range self.openReceiveContracts {
 			if self.receiveContract != receiveContract {
+				if self.exitAnnouncedContract(receiveContract) {
+					continue
+				}
 				if receiveContract.unackedByteCount != 0 {
 					self.log.Infof("[r]%s<-%s s(%s) close contract with unacked =  %d\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, receiveContract.unackedByteCount)
 				}
@@ -20799,6 +20814,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		self.workerPack, self.workerItem = nil, item
 	}
 
+	self.readAnnouncedContract(item)
 	if handled, accepted := self.tryReceiveImmediate(item); handled {
 		return accepted, nil
 	}
@@ -21714,73 +21730,77 @@ func (self *ReceiveSequence) deliverEncryptedControlFrames(frames []*protocol.Fr
 	return passthrough
 }
 
-func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
-	if item.contractFrame == nil {
-		return nil
+// Checks a contract's bytes for this sequence and reads them. It has no other
+// effect: the caller decides what a failure means. The message is nil when the
+// bytes are not a contract at all.
+func (self *ReceiveSequence) verifyReceiveContract(contractFrame *protocol.Frame) (*protocol.Contract, *sequenceContract, error) {
+	contract := &protocol.Contract{}
+	if err := ProtoUnmarshal(contractFrame.MessageBytes, contract); err != nil {
+		return nil, nil, err
 	}
-
-	var contract protocol.Contract
-	err := ProtoUnmarshal(item.contractFrame.MessageBytes, &contract)
-	if err != nil {
-		self.rejectRetransmits = true
-		// bad message
-		// close sequence
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.badMessage(item.messageByteCount)
-		})
-		return err
-	}
-
 	// check the hmac with the local provider secret key
 	if !self.client.ContractManager().Verify(
 		contract.StoredContractHmac,
 		contract.StoredContractBytes,
 		contract.ProvideMode) {
+		return contract, nil, errReceiveContractVerification
+	}
+	receiveContract, err := newSequenceContract(
+		self.log,
+		"r",
+		contract,
+		self.receiveBufferSettings.MinMessageByteCount,
+		1.0,
+	)
+	if err != nil {
+		return contract, nil, err
+	}
+	receiveContract.platformClock = self.client.PlatformClock()
+	if receiveContract.path.SourceId != self.source.SourceId ||
+		receiveContract.path.DestinationId != self.client.ClientId() {
+		return contract, nil, errReceiveContractPath
+	}
+	receiveContract.verifiedReceiveProof = sha256.Sum256(contractFrame.MessageBytes)
+	receiveContract.verifiedReceiveProofSet = true
+	return contract, receiveContract, nil
+}
+
+func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
+	if item.contractFrame == nil {
+		return nil
+	}
+
+	contract, nextReceiveContract, err := self.verifyReceiveContract(item.contractFrame)
+	if err != nil {
 		self.rejectRetransmits = true
-		self.log.Errorf("[r]%s<-%s s(%s) exit contract verification failed (%s)\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, contract.ProvideMode)
-		// Close only a stream authenticated by the last verified contract. The
-		// callback source is a local mask, and the failing bytes are untrusted;
-		// neither may name a stream to tear down.
-		verifiedStreamId := receiveContractStreamId(
-			self.source,
-			self.client.ClientId(),
-			self.receiveContract,
-		)
-		if self.client.streamManager != nil && verifiedStreamId != (Id{}) {
-			self.client.streamManager.streamBuffer.CloseStream(verifiedStreamId)
+		if contract == nil {
+			// bad message
+			// close sequence
+			self.peerAudit.Update(func(a *PeerAudit) {
+				a.badMessage(item.messageByteCount)
+			})
+			return err
+		}
+		if errors.Is(err, errReceiveContractVerification) {
+			self.log.Errorf("[r]%s<-%s s(%s) exit contract verification failed (%s)\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, contract.ProvideMode)
+			// Close only a stream authenticated by the last verified contract. The
+			// callback source is a local mask, and the failing bytes are untrusted;
+			// neither may name a stream to tear down.
+			verifiedStreamId := receiveContractStreamId(
+				self.source,
+				self.client.ClientId(),
+				self.receiveContract,
+			)
+			if self.client.streamManager != nil && verifiedStreamId != (Id{}) {
+				self.client.streamManager.streamBuffer.CloseStream(verifiedStreamId)
+			}
 		}
 		// bad contract
 		// close sequence
 		self.peerAudit.Update(func(a *PeerAudit) {
 			a.badContract()
 		})
-		return errors.New("Contract verification failed.")
-	}
-
-	nextReceiveContract, err := newSequenceContract(
-		self.log,
-		"r",
-		&contract,
-		self.receiveBufferSettings.MinMessageByteCount,
-		1.0,
-	)
-	if err != nil {
-		self.rejectRetransmits = true
-		// bad contract
-		// close sequence
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.badContract()
-		})
 		return err
-	}
-	nextReceiveContract.platformClock = self.client.PlatformClock()
-	if nextReceiveContract.path.SourceId != self.source.SourceId ||
-		nextReceiveContract.path.DestinationId != self.client.ClientId() {
-		self.rejectRetransmits = true
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.badContract()
-		})
-		return errors.New("Contract path does not match receive path.")
 	}
 	// A valid signature cannot extend its signed admission deadline. Late
 	// traffic is refused without treating an ordinary expiry as a trust fault.
@@ -21792,9 +21812,6 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 		}
 		return errContractExpired
 	}
-
-	nextReceiveContract.verifiedReceiveProof = sha256.Sum256(item.contractFrame.MessageBytes)
-	nextReceiveContract.verifiedReceiveProofSet = true
 
 	// THROUGHPUTFIX §39.1. An announced successor is verified exactly as an
 	// opening contract is — the same hmac, the same path check above — and
@@ -21884,6 +21901,11 @@ func (self *ReceiveSequence) registerContractAhead(
 		}
 		return nil
 	}
+	if aheadReceiveContract.contractId == self.earlyContractId {
+		// read ahead of this turn, and finished with since then
+		return nil
+	}
+	aheadReceiveContract.announced = true
 	self.openReceiveContracts[aheadReceiveContract.contractId] = aheadReceiveContract
 	self.contractHolders.hold(aheadReceiveContract.contractId, self)
 	aheadReceiveContract.statsEntry = self.client.ContractManager().registerContractStats(
@@ -21914,6 +21936,7 @@ func (self *ReceiveSequence) setContract(nextReceiveContract *sequenceContract) 
 		}
 		// switch to the current contract
 		superseded := self.receiveContract
+		receiveContract.announced = false
 		self.receiveContract = receiveContract
 		self.updateContractWriterAlias()
 		// A contract announced ahead reaches this path rather than the one
@@ -22288,6 +22311,9 @@ type sequenceContract struct {
 
 	ackedByteCount   ByteCount
 	unackedByteCount ByteCount
+	// Receive side only: the sender announced the contract and has not made it
+	// current here. Whatever ends this sequence, the sender can go on with it.
+	announced bool
 	// Timed-out sends remain unacknowledged for reporting, but no longer
 	// own a retransmission that could keep an obsolete contract open.
 	abandonedByteCount ByteCount

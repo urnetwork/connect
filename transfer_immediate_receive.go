@@ -160,6 +160,11 @@ func (self *ReceiveSequence) immediateContract(item *receiveItem) (*sequenceCont
 	if contract == nil || contract.expired() {
 		return nil, false
 	}
+	if item.contractFrame != nil && contract != self.receiveContract {
+		// It brings the contract the stream changes to. Its turn makes that
+		// contract current, for the data behind it, which names none.
+		return nil, false
+	}
 	if item.contractFrame != nil && (item.contractFrame.MessageType != protocol.MessageType_TransferContract ||
 		!contract.verifiedReceiveProofSet || sha256.Sum256(item.contractFrame.MessageBytes) != contract.verifiedReceiveProof) {
 		return nil, false
@@ -322,7 +327,8 @@ func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
 
 // Called after ordinary identity decoding, and before reorder/Head mutation.
 // A future unknown contract is not registered here: its Pack is received in
-// order, once ordered authority exists. So is one that finds no room for early
+// order, once ordered authority exists or its announcement has arrived
+// (readAnnouncedContract). So is one that finds no room for early
 // delivery (receiveImmediateInOrder), one its contract cannot pay for, and a
 // copy of one that is held.
 func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool) {
@@ -332,7 +338,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	if item.sequenceNumber == math.MaxUint64 || item.messageId != immediateMessageId(self.source.SourceId, self.sequenceId, item.sequenceNumber) {
 		return true, false
 	}
-	if self.session != nil && (item.unwrapped && self.session.RequireEncryption() || !self.session.admitInboundApplication()) {
+	if !self.sessionAdmitsEarly(item) {
 		return true, false
 	}
 	if item.sequenceNumber < self.nextSequenceNumber {
