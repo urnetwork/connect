@@ -133,9 +133,9 @@ func TestClientRefusedSendReturnsItsEnvelope(t *testing.T) {
 // Root cause: a sequence whose route is stalled holds its whole admission of
 // Packs, and nothing of a no-acknowledgement one was counted: 21 of them held
 // 57 KiB of pool roots and envelopes against a charge of 0. Pinned: each
-// admitted Pack counts its envelope and its frames with their pool roots, the
-// admissions' own ledger bytes do not move, and all of it is given back once
-// the route takes the Packs.
+// admitted Pack counts its envelope and its frames with their pool roots, as the
+// heap sizes them, the admissions' own ledger bytes do not move, and all of it
+// is given back once the route takes the Packs.
 func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := NewTransferMemoryBudget(mib(8))
@@ -159,8 +159,8 @@ func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
 				break
 			}
 			queuedCount += 1
-			want += ByteCount(unsafe.Sizeof(SendPack{})) + ByteCount(unsafe.Sizeof(protocol.Frame{})) +
-				MessagePoolRootByteCount(frame.MessageBytes)
+			want += HeapObjectByteCount(int(unsafe.Sizeof(SendPack{}))) + HeapObjectByteCount(int(unsafe.Sizeof(protocol.Frame{}))) +
+				HeapObjectByteCount(int(MessagePoolRootByteCount(frame.MessageBytes))+MessagePoolMetaByteCount)
 			synctest.Wait()
 		}
 		if queuedCount < 2 {

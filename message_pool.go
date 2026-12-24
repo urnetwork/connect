@@ -1205,6 +1205,17 @@ func MessagePoolRootByteCount(message []byte) ByteCount {
 	}
 }
 
+// messageHeapByteCount is what MessagePoolRootByteCount charges as the heap
+// sizes it: a pooled root with its metadata, an unpooled slice at its visible
+// length.
+func messageHeapByteCount(message []byte) ByteCount {
+	rootByteCount := MessagePoolRootByteCount(message)
+	if rootByteCount+MessagePoolMetaByteCount == ByteCount(cap(message)) {
+		rootByteCount += MessagePoolMetaByteCount
+	}
+	return HeapObjectByteCount(int(rootByteCount))
+}
+
 // This local scheduling hint is set only by the send owner, after optional
 // encryption and before route publication. It never enters the wire format.
 // Small no-ack messages and explicit ACKs may overtake a bulk FIFO: neither
