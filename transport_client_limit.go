@@ -308,6 +308,7 @@ const (
 	connectionCloseNetworkChange = "network change"
 	connectionCloseHeld          = "held"
 	connectionCloseClientLimit   = "client limit"
+	connectionCloseExtenderMove  = "direct connection"
 )
 
 // runConnectionWatch closes a live connection on a network change kick, so the
@@ -322,6 +323,18 @@ const (
 func (self *PlatformTransport) runConnectionWatch(
 	handleCtx context.Context,
 	kick <-chan struct{},
+	closeConnection func(reason string),
+) {
+	self.runConnectionWatchUntilLeaves(handleCtx, kick, nil, closeConnection)
+}
+
+// The same for a connection that may also end for a move off its extender: when
+// leaves says so, which is asked now and after each of its waits. Nil for one that
+// never does.
+func (self *PlatformTransport) runConnectionWatchUntilLeaves(
+	handleCtx context.Context,
+	kick <-chan struct{},
+	leaves func() (leaves bool, wait connectionLeaveWait),
 	closeConnection func(reason string),
 ) {
 	for {
@@ -341,6 +354,15 @@ func (self *PlatformTransport) runConnectionWatch(
 			closeConnection(connectionCloseClientLimit)
 			return
 		}
+		var leaveWait connectionLeaveWait
+		if leaves != nil {
+			var leavesNow bool
+			if leavesNow, leaveWait = leaves(); leavesNow {
+				self.log.Infof("[t]tcp works: closing the extender's connection for a direct dial\n")
+				closeConnection(connectionCloseExtenderMove)
+				return
+			}
+		}
 		if self.settings.connectionWatchWaitForTest != nil {
 			self.settings.connectionWatchWaitForTest(self)
 		}
@@ -358,6 +380,9 @@ func (self *PlatformTransport) runConnectionWatch(
 			return
 		case <-heldNotify:
 		case <-clientLimitNotify:
+		case <-leaveWait.capacity:
+		case <-leaveWait.extenders:
+		case <-leaveWait.due:
 		}
 	}
 }

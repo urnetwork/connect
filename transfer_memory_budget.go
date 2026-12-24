@@ -117,6 +117,10 @@ type TransferMemoryBudget struct {
 	// How many of reserveWaiters wait in turn (tryReserveOrQueueInTurn), under
 	// the admissionLock.
 	inTurnWaiterCount int
+	// Closed when work of the tree is refused memory or has to wait for it, for
+	// the holders that give their own back then (tryReserveSpare). Nil without
+	// one. Only the admission root keeps it, under its admissionLock.
+	spareRefused chan struct{}
 	// The shares carved out of the budget for work that takes turns of its own
 	// (newTransferMemoryBudgetTurnShareWithParent): their reservations do not
 	// hold the budget's turn (turnByteCountWithLock). Weak, so a share its owner
@@ -514,6 +518,7 @@ func (self *TransferMemoryBudget) fitsUnderWithLock(byteCount ByteCount, leaveBy
 		}
 		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load() + leaveByteCount
 		if total < byteCount || total-byteCount < used {
+			self.admissionRoot().endSparesWithLock()
 			return false
 		}
 	}
@@ -556,6 +561,7 @@ func (self *TransferMemoryBudget) tryReserveAlone(byteCount ByteCount) bool {
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
 	if 0 < root.inTurnWaiterCount || 0 < root.turnByteCountWithLock() {
+		root.endSparesWithLock()
 		return false
 	}
 	return self.tryReserveWithLock(byteCount)
@@ -572,6 +578,7 @@ func (self *TransferMemoryBudget) tryReserveTurnOrQueue(byteCount ByteCount, bes
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
 	if byteCount < 0 || 0 < root.inTurnWaiterCount || besideByteCount < root.turnByteCountWithLock() {
+		root.endSparesWithLock()
 		return false, nil
 	}
 	if self.tryReserveWithLock(byteCount) {
@@ -700,12 +707,46 @@ func (self *TransferMemoryBudget) tryReserveOrQueueTurn(byteCount ByteCount, inT
 // root's admissionLock held.
 func (self *TransferMemoryBudget) queueWithLock(byteCount ByteCount, inTurn bool) *transferMemoryReserveWaiter {
 	root := self.admissionRoot()
+	root.endSparesWithLock()
 	waiter := &transferMemoryReserveWaiter{budget: self, byteCount: byteCount, ready: make(chan struct{}), inTurn: inTurn}
 	root.reserveWaiters = append(root.reserveWaiters, waiter)
 	if inTurn {
 		root.inTurnWaiterCount += 1
 	}
 	return waiter
+}
+
+// As TryReserve, for work that nobody is to wait for: refused while anyone waits,
+// and the caller gives byteCount back at once when refused closes, which is when
+// other work of the tree is refused memory or has to wait for it.
+func (self *TransferMemoryBudget) tryReserveSpare(byteCount ByteCount) (refused <-chan struct{}, reserved bool) {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if 0 < len(root.reserveWaiters) {
+		return nil, false
+	}
+	// its own refusal asks no holder for memory
+	refusedNotify := root.spareRefused
+	root.spareRefused = nil
+	reserved = self.tryReserveWithLock(byteCount)
+	root.spareRefused = refusedNotify
+	if !reserved {
+		return nil, false
+	}
+	if root.spareRefused == nil {
+		root.spareRefused = make(chan struct{})
+	}
+	return root.spareRefused, true
+}
+
+// Asks the holders of tryReserveSpare for their memory. Called on the admission
+// root with its admissionLock held.
+func (self *TransferMemoryBudget) endSparesWithLock() {
+	if self.spareRefused != nil {
+		close(self.spareRefused)
+		self.spareRefused = nil
+	}
 }
 
 // As TryReserve, but not past a waiter in turn (tryReserveOrQueueInTurn).
