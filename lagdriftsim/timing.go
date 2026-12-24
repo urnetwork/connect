@@ -4,12 +4,12 @@ package lagdriftsim
 // are wall-clock durations on a machine its workers, and anything else, share,
 // so a fit that waits for a core counts its wait. Once the study is done, the
 // fits it sampled are run again one at a time on one thread, and each is
-// measured by the CPU time the process spent on it.
+// measured by the CPU time the process spent on it (processCpu, a file per kind
+// of system).
 
 import (
 	"runtime"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/urnetwork/connect/lagdrift"
@@ -17,15 +17,6 @@ import (
 
 // The CPU time of each sampled fit, sorted, per kind.
 type fitTimes [fitKinds][]time.Duration
-
-// The process's CPU time so far, user and system.
-func processCpu() time.Duration {
-	var usage syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
-		return 0
-	}
-	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
-}
 
 // Runs the samples again, one at a time with one P, and measures each.
 func timeFits(samples [fitKinds][]fitSample) fitTimes {
