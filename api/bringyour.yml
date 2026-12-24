@@ -49399,6 +49399,16 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AbuseStatusAction"
+        internet_mail_time_ms:
+          description: |
+            When the network may first send mail to addresses outside it, in
+            milliseconds since the epoch, while only time is in the way: the
+            network's first 7 days, and the first 24 hours after its mail was
+            turned on. Sending also needs `verified`. Absent when the network
+            may send already, when something else stops it, and from a server
+            that does not say.
+          type: integer
+          format: int64
     AbuseStatusAction:
       type: object
       required: [action_id, case_id, category, kind, target, review_state, create_time_ms, until_time_ms]
