@@ -6833,10 +6833,12 @@ paths:
       tags: [Other]
       summary: Contact sales about Services
       description: |
-        Send a Services inquiry, about embedding URnetwork or any custom use of
-        it, to the URnetwork team. This is the endpoint behind the Services
-        page form, and it needs no authentication. Requests are rate limited
-        per source address.
+        Send a Services inquiry to the URnetwork team: about embedding
+        URnetwork, setting up a team's network, a self-hosted install, or
+        anything else. `inquiry_type` says which. This is the endpoint behind
+        the Services page form, and it needs no authentication. Requests are
+        rate limited per source address, for all kinds together. An inquiry
+        that lacks something its kind needs is answered with `error`.
       operationId: servicesContactSales
       security: []
       parameters:
@@ -33160,9 +33162,21 @@ components:
         - name
         - email
         - company
-        - monthly_active_users
-        - monthly_data_budget_byte_count
       properties:
+        inquiry_type:
+          description: |
+            What the inquiry is about. Absent, it is `embed`.
+            - `embed`: URnetwork in a product. Needs `monthly_active_users` and
+              `monthly_data_budget_byte_count`.
+            - `team_network`: a team's own network. Needs `team_size` or
+              `message`.
+            - `self_hosted`: a self-hosted or offline install. Needs `message`.
+            - `other`: anything else. Needs `message`.
+
+            A field that another kind asks for is ignored.
+          type: string
+          enum: [embed, team_network, self_hosted, other]
+          default: embed
         name:
           type: string
         email:
@@ -33171,17 +33185,34 @@ components:
         company:
           type: string
         monthly_active_users:
-          description: Expected monthly active users of the embedded or custom deployment.
+          description: For `embed`, the expected monthly active users of the embedded or custom deployment.
           type: integer
           minimum: 1
         monthly_data_budget_byte_count:
-          description: Expected total monthly data budget, in bytes.
+          description: For `embed`, the expected total monthly data budget, in bytes.
           type: integer
           format: int64
           minimum: 0
-        message:
-          description: Optional notes about the use case.
+        team_size:
+          description: For `team_network`, how many people are on the team, in the sender's words, on one line.
           type: string
+          maxLength: 64
+        machine_locations:
+          description: For `team_network`, where the team's machines are.
+          type: string
+          maxLength: 1000
+        online_services:
+          description: For `team_network`, what should be online.
+          type: string
+          maxLength: 1000
+        current_tools:
+          description: For `team_network`, what the team uses today.
+          type: string
+          maxLength: 1000
+        message:
+          description: Notes about the use case, or what is needed. Optional for `embed`.
+          type: string
+          maxLength: 4000
 
     ServicesContactSalesResult:
       type: object
@@ -41923,7 +41954,7 @@ components:
 
     ComputePlan:
       type: object
-      required: [plan, name, month_nano_usd]
+      required: [plan, name]
       properties:
         plan:
           type: string
@@ -41931,9 +41962,21 @@ components:
         name:
           type: string
         month_nano_usd:
+          description: |
+            The plan's price a month. Zero is `community` alone, which is free.
+            Any other plan without this field has no price right now.
           type: integer
           format: int64
         year_nano_usd:
+          description: The plan's price a year. Absent where it isn't sold by the year.
+          type: integer
+          format: int64
+        included_seats:
+          description: For `team`, the seats its price a month covers.
+          type: integer
+          format: int64
+        seat_month_nano_usd:
+          description: For `team`, the price a month of each further seat.
           type: integer
           format: int64
         tier:
@@ -42069,6 +42112,7 @@ components:
         - provider
         - model
         - provider_model_id
+        - name
         - community_build
         - input_nano_usd
         - cached_nano_usd
@@ -42091,6 +42135,9 @@ components:
         model:
           type: string
         provider_model_id:
+          type: string
+        name:
+          description: The model's name as the apps show it, such as "Qwen4 35B A3B".
           type: string
         community_build:
           type: boolean
