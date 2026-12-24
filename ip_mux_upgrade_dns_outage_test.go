@@ -17,6 +17,10 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+// The longest a name may wait once the tunnel is back. Our own bound, not one
+// of a system's resolver.
+const dnsOutageAnswerBound = 10 * time.Second
+
 // The tunnel as the connects of the tun's stack meet it. A connect sends its
 // syn at once and then 1, 3, 7, 15 and 31s after, as the stack does (gVisor
 // doubles its first timeout of 1s, and no setting of the tun caps it): a syn
@@ -236,4 +240,117 @@ func TestDohPathCapSeesAnAnswerThatArrivesAsItStartsToWait(t *testing.T) {
 	if timeout != 4*time.Second || proven != nil {
 		t.Fatalf("cap %v, waits %v, want the 4s that apply since the answer", timeout, proven != nil)
 	}
+}
+
+// Root cause: a connect that waits for the tunnel sends its syns ever further
+// apart, and none for the last 15s of its 30, so a lookup found a tunnel that
+// was back only up to 15s later. Pinned, for a tunnel that is away for every
+// whole number of seconds up to 48: a name asked as it goes away is answered
+// within dnsOutageAnswerBound of its return, over no more connects at once
+// than the two servers a lookup asks.
+func TestDnsNameIsAnsweredSoonAfterTheTunnelIsBack(t *testing.T) {
+	// one bubble for every outage, so that each reports
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		for awaySeconds := 1; awaySeconds <= 48; awaySeconds += 1 {
+			func() {
+				path := &dnsOutagePath{}
+				harness := newDnsOutageMux(t, path, dnsFailoverServerA, dnsFailoverServerB, dnsFailoverServerC, dnsFailoverServerD)
+				defer harness.close()
+				harness.send("page-000.example", dnsmessage.TypeA, 0x0d01)
+				synctest.Wait()
+				if _, ok := harness.answeredAfter(0x0d01, time.Now()); !ok {
+					t.Fatal("the tunnel did not answer before it went away")
+				}
+				// past the warm lease: the tunnel is cold
+				time.Sleep(31 * time.Second)
+
+				path.leave()
+				synctest.Wait()
+				path.takeDials()
+				harness.send("page-001.example", dnsmessage.TypeA, 0x0d02)
+				// back between two seconds, so no syn leaves at that instant
+				away := time.Duration(awaySeconds)*time.Second + 10*time.Millisecond
+				time.Sleep(away)
+				path.comeBack()
+				backTime := time.Now()
+				time.Sleep(dnsOutageAnswerBound)
+				synctest.Wait()
+				if elapsed, ok := harness.answeredAfter(0x0d02, backTime); !ok {
+					t.Errorf("away %v: no answer within %v of the tunnel's return", away, dnsOutageAnswerBound)
+				} else if elapsed < 0 {
+					t.Errorf("away %v: answered %v before the tunnel's return", away, -elapsed)
+				}
+				if _, mostDialing, _ := path.takeDials(); 2 < mostDialing {
+					t.Errorf("away %v: %d connects at once, want at most the two servers of a lookup", away, mostDialing)
+				}
+			}()
+		}
+	})
+}
+
+// Guard: a cold tunnel may also be one that has become slow, whose connect
+// outlasts every try that a fresh start would give it, so one of a name's
+// connects is a single one. Pinned: the tunnel answered, had no question for
+// 31s and is slow now, and a name comes when its connect and handshake are
+// through, with two servers and with one.
+func TestDnsNameIsAnsweredOverATunnelThatBecameVerySlow(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		for _, servers := range [][]string{{dnsFailoverServerA, dnsFailoverServerB}, {dnsFailoverServerA}} {
+			for _, slow := range []struct {
+				connectTime   time.Duration
+				handshakeTime time.Duration
+			}{
+				{8500 * time.Millisecond, 0},
+				{9 * time.Second, 7 * time.Second},
+				{20 * time.Second, 0},
+				{29 * time.Second, 0},
+			} {
+				func() {
+					path := &dnsOutagePath{}
+					harness := newDnsOutageMux(t, path, servers...)
+					defer harness.close()
+					harness.send("page-000.example", dnsmessage.TypeA, 0x0e01)
+					synctest.Wait()
+					if _, ok := harness.answeredAfter(0x0e01, time.Now()); !ok {
+						t.Fatal("the tunnel did not answer before it became slow")
+					}
+					time.Sleep(31 * time.Second)
+
+					path.leave()
+					path.comeBack()
+					path.slow(slow.connectTime, slow.handshakeTime)
+					synctest.Wait()
+					startTime := time.Now()
+					harness.send("page-001.example", dnsmessage.TypeA, 0x0e02)
+					time.Sleep(time.Minute)
+					synctest.Wait()
+					want := slow.connectTime + slow.handshakeTime
+					if elapsed, ok := harness.answeredAfter(0x0e02, startTime); !ok || elapsed != want {
+						t.Errorf("%d servers, a connect of %v and a handshake of %v: answered %v after %v, want after %v",
+							len(servers), slow.connectTime, slow.handshakeTime, ok, elapsed, want)
+					}
+				}()
+			}
+		}
+	})
+}
+
+// Guard: the first connect's dial, through a tunnel that is still forming, is
+// one try: a connect that takes 20s is waited for and used.
+func TestDnsFirstConnectWaitsForItsOneConnect(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		path := &dnsOutagePath{connectTime: 20 * time.Second}
+		harness := newDnsOutageMux(t, path, dnsFailoverServerA)
+		defer harness.close()
+		startTime := time.Now()
+		harness.send("page-000.example", dnsmessage.TypeA, 0x0f01)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if elapsed, ok := harness.answeredAfter(0x0f01, startTime); !ok || elapsed != 20*time.Second {
+			t.Fatalf("answered %v after %v, want after the 20s its connect takes", ok, elapsed)
+		}
+		if _, mostDialing, synCount := path.takeDials(); mostDialing != 1 || synCount != 1 {
+			t.Fatalf("%d connects at once and %d syns, want one of each", mostDialing, synCount)
+		}
+	})
 }

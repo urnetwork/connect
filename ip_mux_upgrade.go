@@ -149,6 +149,18 @@ type DnsUpgradeSettings struct {
 	DohTlsTimeout           time.Duration
 	DohHttp2ReadIdleTimeout time.Duration
 	DohHttp2PingTimeout     time.Duration
+	// The tries of an in-tunnel DoH connect that starts while the tunnel DoH
+	// is cold on a network where it has answered (DohSettings.DohDialTries):
+	// after the warm lease passed, or after failures, as through an outage.
+	// One connect over the whole time sends its syns 1, 2, 4 and 8s apart and
+	// then none for its last 15s, so names waited up to 15s after the tunnel
+	// was back; these keep them 7s apart at most. Together they are the tun's
+	// dial timeout, and the last, the longest, lets a slow tunnel's connect
+	// through. Of the two connects of a lookup only one is made of them; the
+	// other is one try, for a tunnel whose connect takes longer
+	// (DohSettings.DohDialTries). A first connect has one try. Read live.
+	// Empty: one try always.
+	ColdDohDialTries []time.Duration
 	// The tunnel DoH's request slots (DohSettings.MaxConcurrentHttpRequests,
 	// and twice as many resolutions): what the MemoryTarget's capacity allows
 	// over a request's reservation, at least DohHttpConcurrencyFloor, which
@@ -432,6 +444,10 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			DohTlsTimeout:           8 * time.Second,
 			DohHttp2ReadIdleTimeout: 10 * time.Second,
 			DohHttp2PingTimeout:     5 * time.Second,
+			// a try's syns go out 0, 1, 3 and 7s after its start: the next
+			// try starts 1s after the last of them, and the third has what
+			// is left of the tun's 30s
+			ColdDohDialTries: []time.Duration{8 * time.Second, 8 * time.Second, 14 * time.Second},
 			// a browser asks A, AAAA and HTTPS for several names in parallel,
 			// and a page of news has 250 names: at 12 requests a round trip,
 			// ten without the hedges' slots, its questions alone took 7.5 s at
@@ -1126,6 +1142,15 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 			}
 		}
 		return 0
+	}
+	// a dial of a cold tunnel that has carried answers before waits for it in
+	// several tries, whose syns stay close together, so it connects soon after
+	// the tunnel is back
+	dohSettings.DohDialTries = func() []time.Duration {
+		if settings := self.settings.Load(); settings != nil && settings.Dns != nil && self.tunnelDohColdAfterAnswer() {
+			return settings.Dns.ColdDohDialTries
+		}
+		return nil
 	}
 	// an attempt or dial that started without a cap is held to the warm caps
 	// from the path's next answer
@@ -1908,6 +1933,14 @@ func (self *UpgradeMux) tunnelDohNetworkChanged() bool {
 	generation := self.tunnelDohGeneration.Load()
 	return self.tunnelDohNetworkChangeGeneration.Load() == generation &&
 		self.tunnelDohProvenGeneration.Load() != generation
+}
+
+// tunnelDohColdAfterAnswer reports whether the tunnel DoH is cold though the
+// current generation has answered: the warm lease passed, or resolutions
+// failed in a row. The tunnel did form on this network, so a dial waits for
+// one that may be back at any moment (DnsUpgradeSettings.ColdDohDialTries).
+func (self *UpgradeMux) tunnelDohColdAfterAnswer() bool {
+	return self.tunnelDohProvenGeneration.Load() == self.tunnelDohGeneration.Load() && self.tunnelDohCold()
 }
 
 // The live warm lease and cold failure count (DnsUpgradeSettings.WarmLease

@@ -442,6 +442,19 @@ type DohSettings struct {
 	// Zero or negative, or nil, leaves the dial to the dialer's timeout,
 	// until the path answers (DohPathProven).
 	DohDialCap func() time.Duration
+	// DohDialTries reports the tries of a remote DoH connection's dial that
+	// starts now: how long each waits for its connect before the next replaces
+	// it, one at a time, on the same server. A tcp stack sends an unanswered
+	// syn again after twice the wait each time, so a long dial soon sends
+	// hardly any, and misses a path that is back for many seconds; a new try
+	// sends its syns close together again. The last try is the longest a
+	// connect may take, and a path whose connect takes longer needs one try
+	// with the dialer's own timeout. So of the dials that wait at the same time
+	// half are made of the tries (dohDialTurns). The UpgradeMux reports
+	// DnsUpgradeSettings.ColdDohDialTries while its tunnel DoH is cold on a
+	// network that has answered, and none otherwise. None, or nil, makes every
+	// dial one try.
+	DohDialTries func() []time.Duration
 	// DohPathProven returns a context that ends at the path's next answer. A
 	// fan-out or dial that starts while no cap applies waits for a path that
 	// may carry nothing yet; once the path has answered another one, it is
@@ -1795,8 +1808,9 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// (localClient) must never be redeemed through the tunnel (remoteClient) — ticket reuse
 	// across paths would let the DoH server link the host address with the tunnel egress.
 	// Within a path, resumption saves a handshake round trip on every re-dial.
-	// the remote dials take the owner's dial cap (DohSettings.DohDialCap)
-	remoteDialContext := dohCappedDialContext(settings, settings.DialContext)
+	// the remote dials take the owner's dial cap
+	// (DohSettings.DohDialCap) and, without one, its tries (DohDialTries)
+	remoteDialContext := dohCappedDialContext(settings, dohRetriedDialContext(settings.DohDialTries, settings.DialContext))
 	// one count of the named handshakes and their nameless retries for both
 	// paths (net_http_doh_tls_name.go)
 	tlsNameCounts := &dohTlsNameCounts{}
@@ -1919,6 +1933,99 @@ func dohCappedDialContext(settings *DohSettings, dial DialContextFunction) DialC
 		}
 		return conn, err
 	}
+}
+
+// A dial made of the tries the owner reports at its start
+// (DohSettings.DohDialTries), one after another; with none, or a nil
+// dialTries, the dial itself. Only a try's own end starts the next: a dial
+// that fails, as on a refusal, has failed. While tries are reported, some dials
+// are still the dial itself (dohDialTurns). The turn is the path's, not a
+// server's: the next lookup asks other servers.
+func dohRetriedDialContext(dialTries func() []time.Duration, dial DialContextFunction) DialContextFunction {
+	if dialTries == nil {
+		return dial
+	}
+	turns := &dohDialTurns{}
+	return func(ctx context.Context, network string, address string) (net.Conn, error) {
+		tries := dialTries()
+		if len(tries) == 0 {
+			turns.reset()
+			return dial(ctx, network, address)
+		}
+		inTries := turns.start()
+		var conn net.Conn
+		var err error
+		defer func() {
+			turns.end(inTries, err == nil)
+		}()
+		if !inTries {
+			conn, err = dial(ctx, network, address)
+			return conn, err
+		}
+		for _, tryTimeout := range tries {
+			ended := func() bool {
+				tryCtx, tryCancel := context.WithTimeout(ctx, tryTimeout)
+				defer tryCancel()
+				conn, err = dial(tryCtx, network, address)
+				return err != nil && tryCtx.Err() != nil
+			}()
+			if !ended || ctx.Err() != nil {
+				break
+			}
+		}
+		return conn, err
+	}
+}
+
+// Which dials of a cold path are made of tries, and which are one connect
+// (dohRetriedDialContext). The tries find a path that is back, the one connect
+// crosses a path whose connect takes longer than a try, and nothing tells
+// which of the two the path is. So of the dials that wait at the same time, as
+// the two of a lookup do, half are of each kind. One that waits alone is of the
+// other kind than the last, and one connect after the path carried one: it then
+// costs a slow path nothing.
+// Safe for concurrent use.
+type dohDialTurns struct {
+	stateLock sync.Mutex
+	// the waiting dials of each kind
+	triesCount int
+	oneCount   int
+	// the last dial that started was one connect
+	oneLast bool
+}
+
+// Reports whether the dial that starts is made of tries; end it with end.
+func (self *dohDialTurns) start() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	inTries := self.triesCount < self.oneCount || self.triesCount == self.oneCount && self.oneLast
+	if inTries {
+		self.triesCount += 1
+	} else {
+		self.oneCount += 1
+	}
+	self.oneLast = !inTries
+	return inTries
+}
+
+func (self *dohDialTurns) end(inTries bool, connected bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if inTries {
+		self.triesCount -= 1
+	} else {
+		self.oneCount -= 1
+	}
+	if connected {
+		self.oneLast = false
+	}
+}
+
+// The path carries answers: its next cold dial is one connect.
+func (self *dohDialTurns) reset() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.oneLast = false
 }
 
 // The cap that applies now (DohSettings.DohRequestCap or DohDialCap), or zero
