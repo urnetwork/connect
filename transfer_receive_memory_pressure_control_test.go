@@ -223,3 +223,105 @@ func TestReceiveHeldMessageIsAcknowledgedBelowATcpAcknowledgement(t *testing.T) 
 		f.requireDelivered(deliveredCount + 4*8 + 1)
 	})
 }
+
+// Every arrangement of three held messages: data or a TCP acknowledgement, each told
+// to the sender or not. Which ones go, by the pressure of the next message and by
+// the promise to a missing one, against the rule written down once more: from the
+// latest on, a control message not told of stays and is passed, anything told of
+// ends the search, and where the data before that is too little, all stay.
+func TestReceiveWhichHeldMessagesGiveWay(t *testing.T) {
+	const placeCount = 3
+	dropped, none := 0, 0
+	for _, nextPackets := range []int{2, 4, 7} {
+		for code := range 1 << (2 * placeCount) {
+			for _, promise := range []bool{false, true} {
+				testReceiveControl(t, func(f *receiveControlFixture) {
+					next := f.send(1, nextPackets)
+					type place struct {
+						number        uint64
+						control, told bool
+						cost          ByteCount
+					}
+					places := []place{}
+					for index := range placeCount {
+						kind := code >> (2 * index) & 3
+						at := place{control: kind&1 != 0, told: kind&2 != 0}
+						var message *windowRoundFrame
+						if at.control {
+							message = f.sendTcpAcknowledgement(2 + index)
+						} else {
+							message = f.send(2+index, 2)
+							at.cost = f.cost(message)
+						}
+						f.hold(message, at.cost)
+						at.number = message.pack.SequenceNumber
+						if held := f.held(message); held.committed || held.noBudget != at.control || held.QueueByteCount() != at.cost {
+							t.Fatalf("premise: message %d: told of %t, takes no memory %t, %d bytes", at.number, held.committed, held.noBudget, held.QueueByteCount())
+						}
+						places = append(places, at)
+					}
+					sequence := f.receiveSequence()
+					items := sequence.receiveQueue.AscendingItems(nil)
+					for index, at := range places {
+						items[index].committed = at.told
+					}
+					if f.root.Available() != 0 || len(items) != placeCount {
+						t.Fatalf("premise: %d bytes free, %d held", f.root.Available(), len(items))
+					}
+					first, need, credit := 0, f.cost(next), ByteCount(0)
+					if promise {
+						// the first is the one to be told of, the others may pay
+						first = 1
+						if limit, ok := sequence.receiveHeldHeadRepairLimit(items[0]); ok {
+							need = addReceiveQueueByteCount(need, limit)
+						}
+					}
+					stay, going, freed := []uint64{}, []uint64{}, ByteCount(0)
+					for index := placeCount - 1; first <= index && freed < need; index-- {
+						at := places[index]
+						if at.told {
+							break
+						}
+						if !at.control {
+							going, freed = append(going, at.number), freed+at.cost
+						}
+					}
+					if freed < need {
+						going = nil
+						none++
+					}
+					for _, at := range places {
+						if !slices.Contains(going, at.number) {
+							stay = append(stay, at.number)
+						}
+					}
+					used := f.root.UsedByteCount()
+					if promise {
+						tail := items[1:]
+						count := sequence.reclaimHeldTail(tail, items[0], f.cost(next), &credit)
+						left := []uint64{places[0].number}
+						for _, item := range tail[:len(tail)-count] {
+							left = append(left, item.sequenceNumber)
+						}
+						if !slices.Equal(left, stay) || credit != freed && count != 0 {
+							t.Errorf("promise, places %v: the list keeps %v, not %v; %d bytes freed, not %d", places, left, stay, credit, freed)
+						}
+						sequence.releaseHoldCredit(credit)
+					} else {
+						f.forward(next, f.receiverIn)
+					}
+					if used < f.root.UsedByteCount() {
+						t.Errorf("places %v: the use of the root rose from %d to %d", places, used, f.root.UsedByteCount())
+					}
+					if held := f.heldNumbers(); !slices.Equal(held, stay) {
+						t.Errorf("promise %t, next of %d packets, places %v: %v are held, not %v", promise, nextPackets, places, held, stay)
+					}
+					dropped += len(going)
+				})
+			}
+		}
+	}
+	if dropped == 0 || none == 0 {
+		t.Error("premise: nothing gave way, or always enough")
+	}
+}
