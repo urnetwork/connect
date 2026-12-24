@@ -495,6 +495,9 @@ func (self *PlatformTransportBudget) stopMovesLocked(minDelay time.Duration, max
 			claim.carrierByteCount = candidate.move.leftCarrierByteCount
 		}
 	}
+	for candidate := range self.reservations {
+		candidate.chooseRoomLocked()
+	}
 	self.notifyChangedLocked()
 }
 

@@ -328,12 +328,13 @@ func (self *platformTransportBudgetReservation) dropCarrierRoom() {
 }
 
 // From now on this h1 claim, which waits for a carrier's room, is admitted without
-// one too, unless it is the next one for the room.
+// one too, unless it is the next one for the room. One that waits for h1 alone by a
+// proof is too, should the proof end before it is admitted.
 func (self *platformTransportBudgetReservation) acceptDirect() {
 	budget := self.budget
 	budget.root.mutex.Lock()
 	defer budget.root.mutex.Unlock()
-	if !self.closed && !self.acquired && 0 < self.carrierByteCount {
+	if !self.closed && !self.acquired && (0 < self.carrierByteCount || self.move.goesDirect) {
 		self.acceptsDirect = true
 		self.chooseRoomLocked()
 	}

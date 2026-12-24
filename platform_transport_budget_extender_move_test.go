@@ -819,6 +819,29 @@ func TestAProofEndsTheWaitOfTheNextForAnExtendersMemory(t *testing.T) {
 	}
 }
 
+// tcp is proven, and a transport waits for h1 alone when the delay after which it
+// also dials without its extender is over. Then the direct connection is lost soon,
+// and the transport waits for its extender again, but not for that alone: it still
+// takes the memory for h1. It used to wait for both until its extender's turn, and
+// did not dial for as long as others had that memory.
+func TestATransportStillDialsDirectlyWhenAProofEnds(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 1)
+	waiting := self.waiting[0]
+	self.direct[0].claim.proveDirect()
+	if waiting.ask() || !waiting.claim.goesDirect() {
+		t.Fatalf("tcp is proven, and the transport does not wait for h1 alone: %+v", self.budget.Stats())
+	}
+	waiting.claim.acceptDirect()
+	self.direct[0].claim.stopMoves(time.Minute, 10*time.Minute)
+	if waiting.claim.goesDirect() {
+		t.Fatal("the proof still counts")
+	}
+	self.addMemory(1)
+	if !waiting.ask() {
+		t.Errorf("there is memory for h1 alone, and the transport does not have it: %+v", self.budget.Stats())
+	}
+}
+
 // A proof makes a transport that waits for its extender's carrier dial without it,
 // once. When that dial fails while the proof stands, the transport waits for the
 // carrier again, and the next proof is worth another dial.
