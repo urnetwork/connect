@@ -1470,6 +1470,16 @@ func (self *Tun) dialUdp(laddr *tcpip.FullAddress, raddr *tcpip.FullAddress, pro
 	return conn, nil
 }
 
+// A TCP endpoint that can space its new writes by the round trip and window it
+// measures, which only our gvisor can (../gvisor). It is asked for rather than
+// called on the endpoint's type, because go ignores a dependency's replace
+// lines: a module that requires a published connect builds it with the public
+// gvisor, whose connections send unpaced. That our own builds have it is what
+// TestFramedTunDialIsPaced holds.
+type carrierPacingEndpoint interface {
+	EnableCarrierPacing()
+}
+
 // safe to call from multiple goroutines
 func (self *Tun) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
 	stagger := self.settings.DialRaceTimeout
@@ -1494,7 +1504,9 @@ func (self *Tun) DialContext(ctx context.Context, network string, address string
 		self.dialContext,
 	)
 	if tcpConn, ok := conn.(*TunTcpConn); framed && ok {
-		tcpConn.endpoint.(*tcp.Endpoint).EnableCarrierPacing()
+		if endpoint, ok := tcpConn.endpoint.(carrierPacingEndpoint); ok {
+			endpoint.EnableCarrierPacing()
+		}
 	}
 	return conn, err
 }
