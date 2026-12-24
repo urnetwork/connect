@@ -394,14 +394,16 @@ func (self *platformTransportBudgetReservation) setCarrierRoom(set func(claim *p
 }
 
 // Marks this h1 claim or Auto h3 lease as one its owner waits for, or no longer
-// does.
-func (self *platformTransportBudgetReservation) setWaitingLocked(waiting bool) {
+// does. Returns whether that is new.
+func (self *platformTransportBudgetReservation) setWaitingLocked(waiting bool) (changed bool) {
 	if self.class != platformTransportBudgetH1 && self.class != platformTransportBudgetH3Auto {
 		return
 	}
+	changed = self.waiting != waiting
 	for claim := self; claim != nil; claim = claim.parent {
 		claim.waiting = waiting
 	}
+	return
 }
 
 // Ends the owner's wait for this h1 claim, which stays pending.

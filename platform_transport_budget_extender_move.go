@@ -251,6 +251,17 @@ func (self *platformTransportBudgetReservation) startMove() bool {
 	return true
 }
 
+// The claim was not admitted, and it is new that its owner waits for it: one that
+// waits already wakes nobody when it asks again, or those that wait would wake each
+// other in turn. Transports leave their extenders only for one that waits, so those
+// that extenders carry are to look again when tcp is proven by now. Later the proof
+// wakes them.
+func (self *platformTransportBudgetReservation) wakeMovesLocked() {
+	if self.class == platformTransportBudgetH1 && self.budget.isDirectProvenLocked() {
+		self.budget.notifyCarrierRulesLocked()
+	}
+}
+
 // Whether an extender carries the transport of this h1 claim, it may dial without
 // one, and it is not the only connected transport.
 func (self *platformTransportBudgetReservation) canMoveLocked() bool {
@@ -468,7 +479,11 @@ func (self *platformTransportBudgetReservation) endMoveTrial() {
 func (self *platformTransportBudgetReservation) endMove() {
 	self.budget.root.mutex.Lock()
 	defer self.budget.root.mutex.Unlock()
-	self.move.moving = false
+	if self.move.moving {
+		self.move.moving = false
+		// another one may move now
+		self.budget.notifyCarrierRulesLocked()
+	}
 }
 
 // A direct connection has lasted for H1MoveTrialTimeout: tcp works for good. A

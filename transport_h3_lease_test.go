@@ -385,6 +385,8 @@ type leaseTestDeviceOptions struct {
 	extenderOnlyLast  bool
 	// the transports have no h3
 	h1Only bool
+	// how many of the transports are held before they start, the last ones
+	heldCount int
 	// sets what works before the transports start
 	start func(device *leaseTestDevice)
 	// no transport has an extender
@@ -569,6 +571,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			transportSettings.SendRouteObserver = func(_ Transport, _ Route, connected bool) {
 				device.noteConnection(i, connected)
 			}
+			transportSettings.StartDisabled = options.transportCount-options.heldCount <= i
 			if options.holdsRoutes {
 				transportSettings.TransportGenerator = func() (Transport, Transport) {
 					device.holdRoutes(ctx)

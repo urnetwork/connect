@@ -237,6 +237,140 @@ func TestEveryTransportConnectsBesideExtendersOfBothKinds(t *testing.T) {
 	}
 }
 
+// What became of the last transport before the phone was quiet.
+type lastTransportStart int
+
+const (
+	// it never started
+	lastTransportIsNew lastTransportStart = iota
+	// it was held while it waited for its claim
+	lastTransportWaited
+)
+
+// tcp works, all transports but one are connected, some of them through their
+// extenders, and nothing happens on the phone for hours. Then the last one may connect
+// too.
+func runLastTransportOnAQuietPhone(t *testing.T, start lastTransportStart, phones ...leaseTestDeviceOptions) {
+	for _, options := range phones {
+		if start == lastTransportIsNew {
+			options.heldCount = 1
+		}
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			what := fmt.Sprintf("%d transports, extender over tcp: %t", options.transportCount, options.tcpExtender)
+			last := device.transports[options.transportCount-1]
+			device.h3Blocked.Store(true)
+			device.extenderWorks.Store(true)
+			device.directDialNanos.Store(int64(500 * time.Millisecond))
+			time.Sleep(5 * time.Minute)
+			if start == lastTransportWaited {
+				waitingIndex := -1
+				device.wait(t, what+": one waits", 5*time.Minute, func() bool {
+					waitingIndex = slices.IndexFunc(device.transports, func(transport *PlatformTransport) bool {
+						return !transport.h1BudgetReservation.IsAcquired()
+					})
+					return 0 <= waitingIndex
+				})
+				last = device.transports[waitingIndex]
+				last.SetEnabled(false)
+			}
+			device.tcpWorks.Store(true)
+			time.Sleep(6 * time.Hour)
+			connectedCount, _ := device.connections()
+			stats := device.budget.Stats()
+			if connectedCount != options.transportCount-1 || last.h1BudgetReservation.IsAcquired() {
+				t.Fatalf("%s: %d are connected, want all but one, and that one without its h1 claim: %+v", what, connectedCount, stats)
+			}
+			if last.settings.H1MemoryReservationByteCount() <= stats.TotalByteCount-stats.WithheldByteCount-stats.UsedByteCount {
+				t.Fatalf("%s: there is memory for it as it is: %+v", what, stats)
+			}
+			last.SetEnabled(true)
+			device.checkAllConnect(t, what, 30*time.Second)
+		})
+	}
+}
+
+// A new transport has the memory when others leave their extenders. They do, within the
+// seconds that their direct connections take to prove tcp. They used to be asleep, and
+// it had no connection until something else woke them.
+func TestANewTransportConnectsOnAQuietPhone(t *testing.T) {
+	runLastTransportOnAQuietPhone(t, lastTransportIsNew,
+		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12},
+		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true},
+		leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true},
+	)
+}
+
+// The same for one that was held while it waited, and begins to wait again.
+func TestATransportThatWasHeldWhileItWaitedConnectsOnAQuietPhone(t *testing.T) {
+	runLastTransportOnAQuietPhone(t, lastTransportWaited,
+		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12},
+		leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, tcpExtender: true},
+		leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2, tcpExtender: true},
+	)
+}
+
+// How often the budget wakes those that watch it within the duration. When they wake
+// each other without end the duration does not pass.
+func (self *leaseTestDevice) wakes(t *testing.T, duration time.Duration) (wakeCount int) {
+	t.Helper()
+	for end := time.After(duration); ; wakeCount += 1 {
+		if 10000 < wakeCount {
+			t.Fatalf("the phone is woken without end: %+v", self.budget.Stats())
+		}
+		select {
+		case <-self.budget.CapacityNotify():
+		case <-end:
+			return
+		}
+	}
+}
+
+// Extenders carry transports that may use nothing else, others are connected without
+// one, and the rest waits: nobody can make room for them. tcp is proven, so one that
+// begins to wait wakes the others. Those that wait are not admitted then either, and do
+// not wake each other in turn. The phone sleeps for the hour, and one more that begins
+// to wait wakes it a few times and no more: each wake costs it battery.
+func TestAFullPhoneOnWhichTransportsWaitSleeps(t *testing.T) {
+	for _, tcpExtender := range []bool{false, true} {
+		options := leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, extenderOnlyCount: 9, heldCount: 1, tcpExtender: tcpExtender}
+		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
+			waits := func() (waitingCount int, proven bool) {
+				device.budget.root.mutex.Lock()
+				defer device.budget.root.mutex.Unlock()
+				for claim := range device.budget.reservations {
+					if claim.class == platformTransportBudgetH1 && claim.waiting {
+						waitingCount += 1
+					}
+				}
+				return waitingCount, device.budget.isDirectProvenLocked()
+			}
+			device.h3Blocked.Store(true)
+			device.tcpWorks.Store(true)
+			// before the extenders have room for no more than their own
+			device.wait(t, "the two that may dial without an extender connect", time.Minute, func() bool {
+				return device.h1Count() == 2
+			})
+			device.extenderWorks.Store(true)
+			device.wakes(t, 20*time.Minute)
+			waitingCount, proven := waits()
+			if waitingCount == 0 || !proven {
+				t.Fatalf("extender over tcp %t: %d transports wait, and tcp is proven %t: %+v", tcpExtender, waitingCount, proven, device.budget.Stats())
+			}
+			quietWakeCount := device.wakes(t, time.Hour)
+			go device.transports[options.transportCount-1].SetEnabled(true)
+			wakeCount := device.wakes(t, time.Hour)
+			lastWaitingCount, _ := waits()
+			t.Logf("extender over tcp %t: %d transports wait, and the phone is woken %d times in an hour, and %d times in the next one, with %d that wait", tcpExtender, waitingCount, quietWakeCount, wakeCount, lastWaitingCount)
+			if lastWaitingCount != waitingCount+1 {
+				t.Errorf("extender over tcp %t: %d transports wait after one more may connect, want %d: %+v", tcpExtender, lastWaitingCount, waitingCount+1, device.budget.Stats())
+			}
+			if 0 < quietWakeCount || 5 < wakeCount {
+				t.Errorf("extender over tcp %t: a phone on which nobody can connect is woken %d times in an hour, want none, and %d times when one more begins to wait, want at most 5", tcpExtender, quietWakeCount, wakeCount)
+			}
+		})
+	}
+}
+
 // How many stops of the moves begin within the duration, when each begins as soon as
 // the last one is over.
 func maxMoveStopCount(settings *PlatformTransportSettings, duration time.Duration) (count int) {

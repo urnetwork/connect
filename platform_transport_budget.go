@@ -1069,7 +1069,7 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 			budget.root.mutex.Unlock()
 			return true
 		}
-		self.setWaitingLocked(true)
+		waitsNow := self.setWaitingLocked(true)
 		if self.canAcquireHierarchyLocked() {
 			for claim := self; claim != nil; claim = claim.parent {
 				_, usesHandoff := claim.admissionLocked()
@@ -1081,6 +1081,9 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 		}
 		self.requestPreemptionLocked(false)
 		budget.root.endClosingClaimsLocked()
+		if waitsNow {
+			self.wakeMovesLocked()
+		}
 		notify := budget.root.notify
 		budget.root.mutex.Unlock()
 
@@ -1149,11 +1152,14 @@ func (self *platformTransportBudgetAdmissionWait) passLocked() {
 	root := budget.root
 	admitted := false
 	if self.ctx.Err() == nil && !reservation.closed && !reservation.acquired {
-		reservation.setWaitingLocked(true)
+		waitsNow := reservation.setWaitingLocked(true)
 		if !reservation.canAcquireHierarchyLocked() {
 			reservation.requestPreemptionLocked(false)
 			root.endClosingClaimsLocked()
 			root.admissionWaits[self] = true
+			if waitsNow {
+				reservation.wakeMovesLocked()
+			}
 			return
 		}
 		for claim := reservation; claim != nil; claim = claim.parent {
@@ -1308,7 +1314,7 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 	if self.acquired {
 		return true, false, budget.root.notify
 	}
-	self.setWaitingLocked(true)
+	waitsNow := self.setWaitingLocked(true)
 	self.chooseRoomLocked()
 	if self.canAcquireHierarchyLocked() {
 		for claim := self; claim != nil; claim = claim.parent {
@@ -1329,6 +1335,9 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 		if deferred {
 			budget.notifyChangedLocked()
 		}
+	}
+	if waitsNow {
+		self.wakeMovesLocked()
 	}
 	return false, preempting, budget.root.notify
 }

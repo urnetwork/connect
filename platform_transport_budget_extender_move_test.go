@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -710,6 +711,84 @@ func TestATransportLooksForTcpOnlyWhenOthersCanLeaveTheirExtenders(t *testing.T)
 		if probe, _ := waiting.claim.startProbe(time.Second, time.Minute); (probe != nil) != canLeave {
 			t.Fatalf("others can leave their extenders %t, and the transport looks for tcp %t", canLeave, probe != nil)
 		}
+	}
+}
+
+// Whether the budget woke those that watch it since they took notify.
+func isWoken(notify <-chan struct{}) bool {
+	select {
+	case <-notify:
+		return true
+	default:
+		return false
+	}
+}
+
+// An extender carries two transports, a third is connected without one and has proven
+// tcp, and nobody waits, so none leaves its extender. Then a fourth begins to wait, in
+// each of the ways to wait for a claim. The memory of one carrier is what it needs, and
+// the two are woken to see that. They used to sleep until something else happened, and
+// on a quiet phone the fourth had no connection for as long. A claim that waits already
+// wakes nobody when it asks again.
+func TestAClaimThatBeginsToWaitWakesThoseThatCanLeaveTheirExtenders(t *testing.T) {
+	for _, waits := range []struct {
+		what  string
+		start func(ctx context.Context, late *leaseTestTransport)
+	}{
+		{what: "TryAcquireOrPreempt", start: func(_ context.Context, late *leaseTestTransport) { late.ask() }},
+		{what: "Acquire", start: func(ctx context.Context, late *leaseTestTransport) { go late.claim.Acquire(ctx) }},
+		{what: "whenAdmitted", start: func(ctx context.Context, late *leaseTestTransport) { late.claim.whenAdmitted(ctx, func() {}) }},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer synctest.Wait()
+			defer cancel()
+			self := newMoveTestBudget(t, 2, 1, 1)
+			late := self.waiting[0]
+			late.claim.dropCarrierRoom()
+			late.claim.stopWaiting()
+			self.direct[0].claim.proveDirect()
+			if moving := self.startMoves(); 0 < len(moving) {
+				t.Fatalf("%s: %d transports leave their extenders, and nobody waits: %+v", waits.what, len(moving), self.budget.Stats())
+			}
+			notify := self.budget.CapacityNotify()
+			waits.start(ctx, late)
+			synctest.Wait()
+			if late.claim.IsAcquired() {
+				t.Fatalf("%s: memory for every transport: %+v", waits.what, self.budget.Stats())
+			}
+			if !isWoken(notify) {
+				t.Errorf("%s: a transport begins to wait, and those that could leave their extenders for it are not woken", waits.what)
+			}
+			notify = self.budget.CapacityNotify()
+			if late.ask() || isWoken(notify) {
+				t.Errorf("%s: a transport that waits asks again, and has the memory or wakes the others: %+v", waits.what, self.budget.Stats())
+			}
+			if moving := self.startMoves(); len(moving) != 1 {
+				t.Errorf("%s: %d transports leave their extenders, want 1: %+v", waits.what, len(moving), self.budget.Stats())
+			}
+		})
+	}
+}
+
+// One of two transports leaves its extender for one that waits, and the other one stays
+// for as long, since one leaves at a time. The dial of the first is called off, and the
+// other one is woken and leaves.
+func TestAMoveThatIsCalledOffWakesTheOthers(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 1, 1)
+	self.direct[0].claim.proveDirect()
+	self.ask()
+	moving := self.startMoves()
+	if len(moving) != 1 || 0 < len(self.startMoves()) {
+		t.Fatalf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	notify := self.budget.CapacityNotify()
+	moving[0].claim.endMove()
+	if !isWoken(notify) {
+		t.Error("the only transport that was leaving its extender does not, and nobody is woken")
+	}
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Errorf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
 	}
 }
 
