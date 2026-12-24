@@ -217,6 +217,7 @@ func TestTheTunStackResolvesTheDrawnMaximum(t *testing.T) {
 			settings.TcpSendBuffer,
 			settings.TcpMaxRto,
 			settings.TcpMinRto,
+			nil,
 		)
 
 		var receive tcpip.TCPReceiveBufferSizeRangeOption

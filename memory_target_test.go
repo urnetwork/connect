@@ -348,3 +348,37 @@ func TestMemoryTargetConcurrentReclaimsGiveWayOnce(t *testing.T) {
 		}
 	})
 }
+
+// Bytes counted beside a target are in its count and in no one's room: a full
+// target stays as full as it was, and nothing gives way to them.
+func TestMemoryTargetCountsBesideItsRoom(t *testing.T) {
+	target := NewMemoryTarget(kib(64))
+	reclaimCount := 0
+	defer target.AddReclaimer(func(byteCount ByteCount) ByteCount {
+		reclaimCount += 1
+		return 0
+	})()
+	target.Charge(kib(48))
+	target.CountBeside(kib(32))
+	target.GiveWay()
+	if used := target.Used(); used != kib(80) {
+		t.Fatalf("%d bytes are counted, expected %d", used, kib(80))
+	}
+	if available := target.Available(); available != kib(16) {
+		t.Fatalf("%d bytes are available, expected %d", available, kib(16))
+	}
+	if !target.TryReserve(kib(16)) {
+		t.Fatal("the room left was not given")
+	}
+	if reclaimCount != 0 {
+		t.Fatalf("retained state was asked to give way %d times", reclaimCount)
+	}
+	target.ReleaseBeside(kib(32))
+	target.Release(kib(64))
+	if used := target.Used(); used != 0 {
+		t.Fatalf("%d bytes are still counted", used)
+	}
+	var none *MemoryTarget
+	none.CountBeside(1)
+	none.ReleaseBeside(1)
+}

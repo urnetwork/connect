@@ -249,6 +249,10 @@ type TunSettings struct {
 	// amortizing per-segment dispatch, endpoint enqueue, and ack generation.
 	// Tun.Write is unaffected.
 	TcpGro bool
+
+	// The clock of the tun's stack: its tcp timers run on it. nil, as in
+	// production, is the host's clock.
+	testingClock tcpip.Clock
 }
 
 // TcpBufferRange is a gVisor TCP buffer auto-tuning range in bytes.
@@ -267,6 +271,7 @@ func newTunStack(
 	tcpSend TcpBufferRange,
 	tcpMaxRto time.Duration,
 	tcpMinRto time.Duration,
+	clock tcpip.Clock,
 ) *stack.Stack {
 	opts := stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
@@ -287,6 +292,7 @@ func newTunStack(
 		},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		HandleLocal:        true,
+		Clock:              clock,
 	}
 	s := stack.New(opts)
 
@@ -959,6 +965,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		settings.TcpSendBuffer,
 		settings.TcpMaxRto,
 		settings.TcpMinRto,
+		settings.testingClock,
 	)
 
 	// v4 first: consumers that predate dual stack read the tun's address
@@ -1760,7 +1767,8 @@ func udpDialAddr(addrs []netip.Addr) netip.Addr {
 // without an accessor the gonet adapter does not provide.
 type TunTcpConn struct {
 	*gonet.TCPConn
-	endpoint tcpip.Endpoint
+	endpoint    tcpip.Endpoint
+	waiterQueue *waiter.Queue
 }
 
 // TcpInfo reads the stack's TCP info for this connection.
@@ -1781,6 +1789,40 @@ func (self *TunTcpConn) TcpInfo() (tcpip.TCPInfoOption, error) {
 func (self *TunTcpConn) CloseWithReset() error {
 	self.endpoint.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true})
 	return self.TCPConn.Close()
+}
+
+// AfterRelease runs f once, when the stack has let go of the connection's
+// socket: at once after a reset, and after a Close when the other side has
+// answered the FIN and the socket's wait after it is over, when the stack gave
+// up, or when the tun closed. A closed socket holds memory until then, for the
+// owner's count. f runs inside the stack's own notification, so it must not
+// block, nor use the connection.
+func (self *TunTcpConn) AfterRelease(f func()) {
+	var releaseOnce sync.Once
+	releaseWhenGone := func() {
+		// the stack reports a hang-up at the start of TIME-WAIT too, through
+		// which it still holds the socket
+		switch tcp.EndpointState(self.endpoint.State()) {
+		case tcp.StateClose, tcp.StateError:
+			releaseOnce.Do(f)
+		}
+	}
+	entry := waiter.NewFunctionEntry(waiter.EventHUp, func(waiter.EventMask) {
+		releaseWhenGone()
+	})
+	self.waiterQueue.EventRegister(&entry)
+	// it may have gone before the entry was there
+	releaseWhenGone()
+}
+
+// Runs f when the socket of a closed conn holds no memory of this process any
+// more: at once for the host's own sockets, which the kernel keeps.
+func afterConnRelease(conn net.Conn, f func()) {
+	if tcpConn, ok := conn.(interface{ AfterRelease(f func()) }); ok {
+		tcpConn.AfterRelease(f)
+		return
+	}
+	f()
 }
 
 // A connection that can end with a reset (TunTcpConn).
@@ -1840,8 +1882,9 @@ func (self *Tun) dialTcp(
 		}
 	}
 	return &TunTcpConn{
-		TCPConn:  gonet.NewTCPConn(wq, ep),
-		endpoint: ep,
+		TCPConn:     gonet.NewTCPConn(wq, ep),
+		endpoint:    ep,
+		waiterQueue: wq,
 	}, nil
 }
 
