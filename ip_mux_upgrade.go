@@ -105,8 +105,10 @@ type DnsUpgradeSettings struct {
 	// answer served stale is a failed resolution. Non-positive: failures
 	// never make it cold.
 	ColdFailureCount int
-	// The waits before an A/AAAA flight retries an attempt that failed before
-	// any deadline, one retry per entry: each retry rebuilds a full server
+	// The waits before a flight retries an attempt that failed before any
+	// deadline (for HTTPS and the other raw types, one that reached no
+	// server, and only while no question waits for its pipeline), one retry
+	// per entry: each retry rebuilds a full server
 	// fan-out, and once the pipeline retires the clients' own retransmits
 	// start a fresh one anyway, so a long schedule only holds pipeline
 	// memory. An attempt the warm cap ended is retried at once and uses
@@ -778,6 +780,10 @@ type UpgradeMux struct {
 	// (MaxWaitingQueries, startWaitingDnsFlights). None waits while fewer than
 	// MaxInflightQueries run. Guarded by inflightLock.
 	waitingQuestions []dnsWaitingQuestion
+	// the HTTPS and other raw questions that keep their pipeline while they
+	// wait for their next try, oldest first (pauseRawDnsFlight): each is closed
+	// when its question must give it to one that waits. Guarded by inflightLock.
+	pausedQuestions []chan struct{}
 	// what the questions in flight count in their dns memory targets: the
 	// flights' charges (dnsFlight.reservedByteCount) and the TCP/53
 	// connections'. Guarded by inflightLock.
@@ -2868,6 +2874,11 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 		}
 		memoryTarget.Count(dnsResponderReserveByteCount)
 		self.inflightChargeByteCount += dnsResponderReserveByteCount
+		if last := len(self.pausedQuestions) - 1; 0 <= last {
+			// its pipeline would do nothing for longest
+			close(self.pausedQuestions[last])
+			self.pausedQuestions = self.pausedQuestions[:last]
+		}
 		self.waitingQuestions = append(self.waitingQuestions, dnsWaitingQuestion{
 			key: key,
 			flight: &dnsFlight{
@@ -2888,6 +2899,41 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 	}
 	self.inflight[key] = fl
 	return fl, false, memoryTarget
+}
+
+// Waits for the next try of a question that no server was reached for, and reports
+// whether it may be made: not once ctx is done, nor once another question waits for
+// a pipeline, which this one then gives up at once. A browser can do without the
+// HTTPS record, not without the address.
+func (self *UpgradeMux) pauseRawDnsFlight(ctx context.Context, timeout time.Duration) bool {
+	giveWay := make(chan struct{})
+	paused := func() bool {
+		self.inflightLock.Lock()
+		defer self.inflightLock.Unlock()
+		if 0 < len(self.waitingQuestions) {
+			return false
+		}
+		self.pausedQuestions = append(self.pausedQuestions, giveWay)
+		return true
+	}()
+	if !paused {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-giveWay:
+	case <-ctx.Done():
+	}
+	self.inflightLock.Lock()
+	defer self.inflightLock.Unlock()
+	index := slices.Index(self.pausedQuestions, giveWay)
+	if index < 0 {
+		return false
+	}
+	self.pausedQuestions = slices.Delete(self.pausedQuestions, index, index+1)
+	return ctx.Err() == nil
 }
 
 // The questions that may resolve at once and those that may wait for them
@@ -3943,27 +3989,46 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 // (activeTunnelDohCache), attempt by attempt, until it gets a fresh usable
 // response or ctx is done. An attempt the warm cap ended
 // (dohForwardResult.capped) is retried at once through the servers its stall
-// did not demote, as resolveTunnelDoh retries; an attempt that failed before
-// any deadline ends it, as a raw forward always has. A response only stale is
-// returned when nothing fresher comes. primary reports whether the returned
-// response's attempt went to the resolver rather than the failover.
+// did not demote, as resolveTunnelDoh retries, and one that reached no server
+// (dohForwardResult.unreached) after DnsUpgradeSettings.RetryBackoffs, one retry
+// per entry, as an address question is, but only while no other question waits for
+// its pipeline (pauseRawDnsFlight). Either asks the servers that have not
+// failed the question first (dohFailedServers). A server's response that is no
+// answer ends it when none stalled: some domains' servers fail every HTTPS
+// question, and a browser waits for that failure before it opens the page. A
+// response only stale is returned when nothing fresher comes. primary reports
+// whether the returned response's attempt went to the resolver rather than the
+// failover.
 func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.Type, domain string) (dohForwardResult, bool) {
+	var retryBackoffs []time.Duration
+	if dns := self.settings.Load().Dns; dns != nil {
+		retryBackoffs = dns.RetryBackoffs
+	}
+	retryCount := 0
 	var result dohForwardResult
 	primary := true
 	var staleResult dohForwardResult
 	stalePrimary := true
+	attemptCtx := withDohFailedServers(ctx)
 	for {
 		// paces the capped retries: an attempt shorter than this cannot spin
 		reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
 		var doh *DohCache
 		doh, primary = self.activeTunnelDohCache()
-		result = doh.forward(ctx, qType, domain)
+		result = doh.forward(attemptCtx, qType, domain)
 		if result.usable && !result.stale {
 			return result, primary
 		}
 		if result.stale {
 			staleResult = result
 			stalePrimary = primary
+		}
+		if result.unreached && !result.capped && retryCount < len(retryBackoffs) {
+			retryCount += 1
+			if self.pauseRawDnsFlight(ctx, retryBackoffs[retryCount-1]) {
+				continue
+			}
+			break
 		}
 		if !result.capped || ctx.Err() != nil {
 			break
