@@ -407,6 +407,10 @@ func (self *ReceiveSequence) takeCloseRequests() bool {
 	if self.receiveContract != nil && self.closeContractIds[self.receiveContract.contractId] {
 		closeCurrentContract = true
 	}
+	if self.closeContractIds[self.earlyContractId] {
+		// finished with, so the exit reports it like the others
+		self.earlyContractId = Id{}
+	}
 	self.closeContractIds = nil
 	return closeCurrentContract
 }
