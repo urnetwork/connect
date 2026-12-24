@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 // A future original can actually time out and be rewritten before the real
 // cumulative prefix ACK makes it current. Its old backoff is not proof that
 // the current owner is still queued on the reliable carrier.
@@ -74,6 +72,8 @@ func TestPublicRetriedCurrentKeepsEarlierDeadlineWithoutReusingPrefixAck(t *test
 				send := settings.SendBufferSettings
 				send.ProgressObserver = progress
 				send.ResendQueueBudget = tx
+				// the budgets count queue bytes alone, without sequence envelopes
+				send.SequenceMemoryByteCount = 0
 				send.ResendQueueRetainedByteAccounting = true
 				send.ResendQueueMinByteCount = 0
 				send.ResendQueueMaxByteCount = leafBytes
