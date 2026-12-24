@@ -28085,8 +28085,9 @@ paths:
         Turns mail on for the caller's network: its mail row and its zone's
         mail records, the wildcard MX included, in one write, after which
         mxedge routes the network's mail host. The body is empty. Calling it
-        again changes nothing and answers the first time. Mail does not need a
-        verified network to be turned on; only internet sending and MTA-STS do.
+        again changes nothing and answers the first time, until mail is turned
+        off. Mail does not need a verified network to be turned on; only
+        internet sending and MTA-STS do.
         503 with Retry-After while the server does not serve mail yet, while
         mail is not open to the network, or while the zone cannot be written;
         403 while the network's zone is suspended.
@@ -28104,6 +28105,43 @@ paths:
           description: The network's zone is suspended.
         "503":
           description: Mail is not served, not open to the network, or its zone cannot be written now.
+
+  /mail/disable:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Turn mail off for the caller's network
+      description: |
+        Turns mail off for the whole network, in one write: its mail row, its
+        direct MX, and its zone's mail records, whose MX becomes the null MX
+        that refuses mail to every address at once. SPF and DMARC then let
+        nobody send as the network. The addresses, the stored mail and each
+        device's published keys stay, so POST /mail/enable makes the same
+        addresses receive again. A custom domain's own MX is in its owner's
+        DNS and stays as it is there. The body is empty. The caller is a
+        person: the owner of a personal network, or an Owner or Admin of a
+        Team, with the network credential or a one-command admin token for
+        this command. A client token, an API key and an app's token are
+        refused, and so is every caller while the network's zone is suspended,
+        403 with nothing changed. disabled is false where mail was off already.
+        409 while the same one-command token still runs; 503 with Retry-After
+        while the server does not serve mail yet or the zone cannot be written.
+      operationId: mailDisable
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailDisableResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The command this one-command token names is still running.
+        "503":
+          description: Mail is not served, or the zone cannot be written now.
 
   /mail/status:
     get:
@@ -49237,9 +49275,16 @@ components:
       required: [enabled_time]
       properties:
         enabled_time:
-          description: When mail was first turned on for the network, in Unix milliseconds. Sending to the internet opens 24 hours after it.
+          description: When mail was turned on for the network, in Unix milliseconds, a new time after mail was off. Sending to the internet opens 24 hours after it.
           type: integer
           format: int64
+    MailDisableResult:
+      type: object
+      required: [disabled]
+      properties:
+        disabled:
+          description: This call turned mail off. False where it was off already.
+          type: boolean
     MailStatus:
       type: object
       required: [enabled, storage_full, spent, direct_mx, strict_domains]
