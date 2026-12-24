@@ -428,3 +428,134 @@ func TestFifoRepairKeepsARoundWithinTheAdvertisedWindow(t *testing.T) {
 		f.requireComplete(2 + 16)
 	})
 }
+
+// Carries each frame half a round trip after it was written, until count
+// refused messages are acknowledged. The receiver has room for one message a
+// round trip and refuses every other. Returns how long it took and how many
+// copies were refused.
+func (self *fifoRepairRoundFixture) carryToRoomForOne(count int) (time.Duration, int) {
+	self.t.Helper()
+	type crossing struct {
+		frame *windowRoundFrame
+		due   time.Time
+	}
+	var packs, answers []crossing
+	started, full, refused := time.Now(), time.Time{}, 0
+	for self.ackedCount != 3+2+count {
+		if time.Minute < time.Since(started) {
+			self.t.Fatalf("%d of %d messages acknowledged after a minute", self.ackedCount-3, 2+count)
+		}
+		synctest.Wait()
+		now := time.Now()
+		due := now.Add(fifoRepairRoundTrip / 2)
+		for len(self.senderOut) != 0 {
+			packs = append(packs, crossing{self.take(self.senderOut), due})
+		}
+		for len(self.receiverOut) != 0 {
+			answers = append(answers, crossing{self.take(self.receiverOut), due})
+		}
+		for len(packs) != 0 && !now.Before(packs[0].due) {
+			frame := packs[0].frame
+			packs = packs[1:]
+			if frame.pack != nil && len(frame.pack.Frames) != 0 {
+				if now.Before(full) {
+					refused++
+					self.drop(frame)
+					continue
+				}
+				full = now.Add(fifoRepairRoundTrip * 9 / 10)
+			}
+			self.forward(frame, self.receiverIn)
+		}
+		for len(answers) != 0 && !now.Before(answers[0].due) {
+			self.forward(answers[0].frame, self.senderIn)
+			answers = answers[1:]
+		}
+		time.Sleep(time.Millisecond)
+	}
+	self.requireComplete(2 + count)
+	return time.Since(started), refused
+}
+
+// A receiver whose memory is nearly full takes one message a round trip. One
+// message at a time brings the other fifteen of a refused flight in fifteen
+// round trips. Before the fix the sender tried two after each one, and needed
+// two more round trips each time to find that the second was refused: the
+// flight took ten round trips longer.
+func TestFifoRepairFillsAReceiverWithRoomForOneMessageEachRoundTrip(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.refusedFlightBehindProgress(16)
+		took, refused := f.carryToRoomForOne(16)
+		if refused == 0 {
+			t.Fatal("premise: the sender never tried two messages")
+		}
+		if limit := 15 * fifoRepairRoundTrip * 11 / 10; limit < took {
+			t.Fatalf("the sender needed %s for 15 messages; one a round trip takes %s", took, 15*fifoRepairRoundTrip)
+		}
+	})
+}
+
+// Each attempt at two messages costs such a receiver a copy that it refuses.
+// Before the fix every third message was refused and written once more.
+func TestFifoRepairSeldomWritesTwoToAReceiverWithRoomForOneMessage(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.refusedFlightBehindProgress(16)
+		if _, refused := f.carryToRoomForOne(16); refused == 0 || 16/8 < refused {
+			t.Fatalf("the receiver refused %d copies of 16 messages; want at least one attempt and at most one in eight", refused)
+		}
+	})
+}
+
+// The receiver refuses one message of two and then has room again. The sender
+// tries two after four more single messages. They are delivered, so the rounds
+// grow as they did before, also after a larger one of them failed.
+func TestFifoRepairRoundsGrowAgainAfterAFailedPair(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		f := newFifoRepairRoundFixture(t)
+		f.refusedFlightBehindProgress(18)
+		f.requireRounds(f.numbers(1, 1))
+		if pair := f.carry(func(number uint64) bool { return number == f.first+3 }); !slices.Equal(pair, f.numbers(2, 2)) {
+			t.Fatalf("premise: the second round brought %v", pair)
+		}
+		f.requireRounds(f.numbers(3, 1), f.numbers(4, 1), f.numbers(5, 1), f.numbers(6, 1), f.numbers(7, 1), f.numbers(8, 2))
+		if four := f.carry(func(number uint64) bool { return number == f.first+13 }); !slices.Equal(four, f.numbers(10, 4)) {
+			t.Fatalf("premise: the round after two delivered messages brought %v", four)
+		}
+		f.requireRounds(f.numbers(13, 1), f.numbers(14, 1), f.numbers(15, 2), f.numbers(17, 1))
+		f.requireComplete(2 + 18)
+	})
+}
+
+// On a slow connection the answers of a round follow each other at a distance.
+// The second is most of a round trip behind the first here. Its message was
+// delivered, so the sender does not write it once more.
+func TestFifoRepairWaitsForTheNextAnswerOfASlowConnection(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		writes := &fifoRepairWrites{}
+		f := newFifoRepairRoundFixture(t, writes.observe)
+		f.refusedFlightBehindProgress(4)
+		f.requireRounds(f.numbers(1, 1))
+		// how long the connection needs for a message
+		message := fifoRepairRoundTrip * 7 / 10
+		pair := []*windowRoundFrame{f.takePack(f.first + 2), f.takePack(f.first + 3)}
+		time.Sleep(fifoRepairRoundTrip)
+		for index, frame := range pair {
+			time.Sleep(message)
+			f.forward(frame, f.receiverIn)
+			f.carryAnswers(nil)
+			if at := writes.of(f.first + 2 + uint64(index)); len(at) != 2 {
+				t.Fatalf("message %d of the round was written %d times; want the original and one copy", index+1, len(at))
+			}
+		}
+	})
+}

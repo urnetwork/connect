@@ -1064,7 +1064,12 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		DeferTimeoutResendWhileCumulativeProgress: true,
 		TimeoutResendDeferLimit:                   2,
 		// Bound proof work independently of NoBudget retained cardinality.
-		FifoRepairMaxItems:       256,
+		FifoRepairMaxItems: 256,
+		// A receiver with room for one message a round trip is slowed by less
+		// than a tenth; with room for more, four are a short delay.
+		FifoRepairSinglesAfterFailedPair:    4,
+		FifoRepairMaxSinglesAfterFailedPair: 16,
+
 		SequenceBufferSize:       bufferSize,
 		AckBufferSize:            bufferSize,
 		MinMessageByteCount:      ByteCount(1),
@@ -6372,6 +6377,12 @@ type SendBufferSettings struct {
 	// retain only the original single-successor proof scope.
 	// Settings are immutable after SendBuffer construction.
 	FifoRepairMaxItems int
+	// After a repair round of two messages failed, the next one waits until
+	// FifoRepairSinglesAfterFailedPair single messages were delivered. Each
+	// further failure doubles that, up to FifoRepairMaxSinglesAfterFailedPair.
+	// Zero tries two again after the next one.
+	FifoRepairSinglesAfterFailedPair    int
+	FifoRepairMaxSinglesAfterFailedPair int
 	// UnreliableFloorSingleFlight keeps at most one message in flight on an
 	// unreliable carrier whose flight limit has collapsed to its floor after
 	// repeated loss, while a reliable carrier takes everything else. The lossy
@@ -16349,7 +16360,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			// A retried owner instead caps its inherited backoff at that interval,
 			// preserving an already earlier firing.
 			at := self.lastCumulativeAckTime
-			probeAt := at.Add(self.rttWindow.probeRtt(at))
+			probeAt := at.Add(self.fifoRepairProbeInterval(head, at))
 			if head.sendCount > 1 && head.resendTime.Before(probeAt) {
 				probeAt = head.resendTime
 			}
