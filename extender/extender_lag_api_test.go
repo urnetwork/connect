@@ -411,6 +411,8 @@ type lagTestSession struct {
 	writeLock sync.Mutex
 	pongDelay atomic.Int64
 	dropPongs atomic.Bool
+	// while set, runs before the browser answers a ping, which holds what follows it
+	beforePong atomic.Pointer[func()]
 	// while set, the browser's answer to the extender's close waits for this to close
 	closeAnswerHold atomic.Pointer[chan struct{}]
 
@@ -458,6 +460,9 @@ func (self *lagApiFixture) openSessionWithSetup(
 	conn.SetPingHandler(func(appData string) error {
 		if session.dropPongs.Load() {
 			return nil
+		}
+		if beforePong := session.beforePong.Load(); beforePong != nil {
+			(*beforePong)()
 		}
 		if delay := time.Duration(session.pongDelay.Load()); 0 < delay {
 			go func() {
@@ -1902,11 +1907,13 @@ func TestLagApiReportOnClose(t *testing.T) {
 // the loop can write into a close already sent, which load's back to back pings
 // make likely on a busy host. That is still the browser closing. Here the extender's
 // answer goes out and the browser's own close frame waits, which holds the session
-// in that window until the loop has tried to ping through it.
+// in that window until the loop has tried to ping through it. The loop waits for a
+// pong while the answer goes out, so its next ping is the first one after it.
 func TestLagApiReportsABrowserCloseTheLoopWritesInto(t *testing.T) {
 	fixture := newLagApiFixture(t, nil)
 	fixture.setTimings(func(timings *lagApiTimings) {
-		timings.pingLost = 100 * time.Millisecond
+		// the pong held below is late, not lost
+		timings.pingLost = time.Minute
 	})
 	session := fixture.openHelloSession(fixture.ticket(nil))
 	closeAnswerRelease := make(chan struct{})
@@ -1935,6 +1942,21 @@ func TestLagApiReportsABrowserCloseTheLoopWritesInto(t *testing.T) {
 	if serverSession == nil {
 		t.Fatal("the session is not open")
 	}
+
+	pingArrived := make(chan struct{})
+	pongRelease := make(chan struct{})
+	releasePong := sync.OnceFunc(func() { close(pongRelease) })
+	defer releasePong()
+	holdPong := sync.OnceFunc(func() {
+		close(pingArrived)
+		<-pongRelease
+	})
+	session.beforePong.Store(&holdPong)
+	select {
+	case <-pingArrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop did not ping")
+	}
 	err := serverSession.conn.WriteControl(
 		websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
@@ -1943,8 +1965,12 @@ func TestLagApiReportsABrowserCloseTheLoopWritesInto(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// a ping that begins from here finds the close sent, whatever was in flight
+	// the ping in flight is the one whose pong is held; the next one finds the close sent
 	inFlightAtClose := serverSession.inFlight.Load()
+	if inFlightAtClose == nil {
+		t.Fatal("the loop does not wait for the held pong")
+	}
+	releasePong()
 	waitFor(t, func() bool {
 		inFlight := serverSession.inFlight.Load()
 		return serverSession.ctx.Err() != nil || (inFlight != nil && inFlight != inFlightAtClose)
