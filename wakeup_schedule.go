@@ -2,6 +2,7 @@ package connect
 
 import (
 	mathrand "math/rand/v2"
+	"sync/atomic"
 	"time"
 )
 
@@ -66,8 +67,15 @@ func wakeupOffset(jitter time.Duration) time.Duration {
 // is a timer heap modify (server CPUOPT2.md §9).
 //
 // Instants compare by their monotonic readings, which stop with the clock while
-// a phone is suspended, never by wall-clock nanoseconds. One goroutine owns a
-// pacer.
+// a phone is suspended, never by wall-clock nanoseconds. So does the timer, and
+// the peer's own limit does not: on a phone that naps, five to ten seconds awake
+// can be a minute at the peer, which closes the connection. With
+// watchHostSleep, a sleep the detector notices brings the ping forward to
+// sleepTimeout after the last write, sleep counted. That costs at most one ping
+// per sleep, at a moment the host is awake anyway, and none on a host that
+// does not sleep.
+//
+// One goroutine owns a pacer; only noticeHostSleep is for others.
 type pingPacer struct {
 	timer   *time.Timer
 	timeout time.Duration
@@ -75,31 +83,68 @@ type pingPacer struct {
 	epoch         time.Duration
 	offset        time.Duration
 	lastWriteTime time.Time
+	// the host's clock, time.Now outside package tests
+	now func() time.Time
 	// nil outside package tests
 	armForTest func()
+
+	// what tells of the host's sleeps, nil for none
+	sleepDetector *SchedulerPauseDetector
+	// the longest the last write may lie back, sleep counted, once the host
+	// has slept since it
+	sleepTimeout time.Duration
+	// the host slept since the last write
+	slept bool
+	// a sleep the owner has not looked at yet
+	sleepNoticed atomic.Bool
 }
 
-// Creates the pacer of a writer whose last write was at now, its timer armed
-// for the first ping.
+// Creates the pacer of a writer whose last write was just now, its timer armed
+// for the first ping. A nil now is time.Now.
 func newPingPacer(
 	timeout time.Duration,
 	epoch time.Duration,
 	offset time.Duration,
-	now time.Time,
+	now func() time.Time,
 	armForTest func(),
 ) *pingPacer {
+	if now == nil {
+		now = time.Now
+	}
 	pacer := &pingPacer{
 		timeout:       timeout,
 		epoch:         epoch,
 		offset:        offset,
-		lastWriteTime: now,
+		lastWriteTime: now(),
+		now:           now,
 		armForTest:    armForTest,
 	}
-	pacer.timer = time.NewTimer(pacer.due().Sub(now))
+	pacer.timer = time.NewTimer(pacer.due().Sub(pacer.lastWriteTime))
 	if armForTest != nil {
 		armForTest()
 	}
 	return pacer
+}
+
+// Has the detector tell the pacer of the host's sleeps until stop. A nil
+// detector or a non-positive timeout tells it of none.
+func (self *pingPacer) watchHostSleep(detector *SchedulerPauseDetector, timeout time.Duration) {
+	if detector == nil || timeout <= 0 {
+		return
+	}
+	self.sleepDetector = detector
+	self.sleepTimeout = timeout
+	detector.subscribePacer(self)
+}
+
+// Tells the owner that the host slept, by firing its timer: the owner then
+// looks at the clock. A timer of the owner's own, rather than one channel for
+// every writer in its select, since a host that runs thousands of writers would
+// have each of their selects lock that channel. Safe for concurrent use with
+// the owner, and never blocks.
+func (self *pingPacer) noticeHostSleep() {
+	self.sleepNoticed.Store(true)
+	self.timer.Reset(0)
 }
 
 // The instant the last write makes the next ping due.
@@ -107,36 +152,58 @@ func (self *pingPacer) due() time.Time {
 	return wakeupTimeWithOffset(self.lastWriteTime.Add(self.timeout), self.epoch, self.offset)
 }
 
+// How long after now the ping is due, not positive when it is.
+func (self *pingPacer) wait(now time.Time) time.Duration {
+	wait := self.due().Sub(now)
+	if self.slept {
+		wait = min(wait, self.sleepTimeout-hostElapsed(self.lastWriteTime, now))
+	}
+	return wait
+}
+
 // Re-arms the timer for the due instant.
-func (self *pingPacer) arm(now time.Time) {
-	self.timer.Reset(self.due().Sub(now))
+func (self *pingPacer) arm(wait time.Duration) {
+	self.timer.Reset(wait)
 	if self.armForTest != nil {
 		self.armForTest()
 	}
+	if self.sleepNoticed.Load() {
+		// a notice whose own reset this one may have undone
+		self.timer.Reset(0)
+	}
 }
 
-// Notes a write that ended at now. The timer is left as it is.
-func (self *pingPacer) wrote(now time.Time) {
-	self.lastWriteTime = now
+// Notes a write that ended just now. The timer is left as it is.
+func (self *pingPacer) wrote() {
+	self.lastWriteTime = self.now()
+	self.slept = false
 }
 
-// Takes a fire of the timer at now. True when the ping is due; otherwise the
-// timer is re-armed for the instant the writes since moved it to.
-func (self *pingPacer) fired(now time.Time) bool {
-	if now.Before(self.due()) {
-		self.arm(now)
+// Takes a fire of the timer. True when the ping is due; otherwise the timer is
+// re-armed for the instant that the writes since, or a sleep, moved it to.
+func (self *pingPacer) fired() bool {
+	// before the clock is read, so that the reading counts the sleep noticed
+	if self.sleepNoticed.Swap(false) {
+		self.slept = true
+	}
+	if wait := self.wait(self.now()); 0 < wait {
+		self.arm(wait)
 		return false
 	}
 	return true
 }
 
-// Notes a ping that ended at now and arms the timer for the next.
-func (self *pingPacer) pinged(now time.Time) {
-	self.lastWriteTime = now
-	self.arm(now)
+// Notes a ping that ended just now and arms the timer for the next.
+func (self *pingPacer) pinged() {
+	self.wrote()
+	self.arm(self.wait(self.lastWriteTime))
 }
 
 // Stops the timer when the writer exits.
 func (self *pingPacer) stop() {
+	if self.sleepDetector != nil {
+		// first, since a notice resets the timer
+		self.sleepDetector.unsubscribePacer(self)
+	}
 	self.timer.Stop()
 }
