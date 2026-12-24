@@ -126,6 +126,10 @@ type refusedMessages struct {
 	roomAt time.Time
 	// How often in a row, until an asked message is taken.
 	refusalCount uint8
+	// The last one refused when it was the next in order. Held messages gave way
+	// to it then, or none will.
+	refusedNextNumber uint64
+	refusedNextSet    bool
 	// when the last asked copy came
 	answeredAt time.Time
 	// When the last two copies came that nobody asked for, the latest first, and
@@ -275,6 +279,9 @@ func (self *ReceiveSequence) noteRefused(messageId Id, sequenceNumber uint64, re
 			self.refused.Store(list)
 		}
 		list.unwrapped = unwrapped
+		if next {
+			list.refusedNextNumber, list.refusedNextSet = sequenceNumber, true
+		}
 		index, found := slices.BinarySearchFunc(list.messages, sequenceNumber, refusedMessage.compareSequenceNumber)
 		if found {
 			message := &list.messages[index]
@@ -402,13 +409,13 @@ func (self *refusedMessages) refusedWait() time.Duration {
 }
 
 // When a message may be asked for again. One whose copy found no room: after
-// refusedWait, or a round trip once there is new room. One whose copy has not
-// come: once that is long overdue, counted from the last copy that came, for on
-// a slow link they come one behind the other.
-func (self *refusedMessages) askAgainTime(message *refusedMessage) time.Time {
+// refusedWait, or a round trip once there is new room, or room kept for it. One
+// whose copy has not come: once that is long overdue, counted from the last copy
+// that came, for on a slow link they come one behind the other.
+func (self *refusedMessages) askAgainTime(message *refusedMessage, kept bool) time.Time {
 	askedAt := self.timeOf(message)
 	if message.marks&refusedAgain != 0 {
-		if self.refusedRoomSet {
+		if self.refusedRoomSet && !kept {
 			return askedAt.Add(self.refusedWait())
 		}
 		return askedAt.Add(self.wait())
@@ -494,9 +501,10 @@ func (self *ReceiveSequence) repairedBelow(boundary uint64) uint64 {
 }
 
 // Root lock held. Whether there is room for a copy of the message, beside what
-// this sequence has already paid for; and whether it is the next in order and
-// later ones this sequence holds may give way to it.
-func (self *ReceiveSequence) refusedFitsWithLock(message refusedMessage, room refusedRoom, comingByteCount ByteCount) (fits bool, givesWay bool) {
+// this sequence has already paid for. kept: held messages gave way to this very
+// one, and it fits into what they left. givesWay: it is the next in order, and
+// held ones may give way to it. That shows when it is refused, so not once it was.
+func (self *ReceiveSequence) refusedFitsWithLock(list *refusedMessages, message refusedMessage, room refusedRoom, comingByteCount ByteCount) (fits bool, kept bool, givesWay bool) {
 	byteCount := message.retainedByteCount()
 	loan, pressureLoan := self.receiveMemoryLoansWithLock(message.messageId, message.sequenceNumber, byteCount)
 	next := message.sequenceNumber == self.holdPromise.ingressFloor
@@ -507,7 +515,9 @@ func (self *ReceiveSequence) refusedFitsWithLock(message refusedMessage, room re
 	}
 	// the size is rounded up to 1 KiB
 	remainder := byteCount - loan - pressureLoan
-	return remainder < 1024 || remainder <= roomByteCount, next && self.receiveHoldsBeyondWithLock(message.sequenceNumber)
+	return remainder < 1024 || remainder <= roomByteCount, 0 < pressureLoan && remainder < 1024,
+		next && !(list.refusedNextSet && list.refusedNextNumber == message.sequenceNumber) &&
+			self.receiveHoldsBeyondWithLock(message.sequenceNumber)
 }
 
 // The sender of this sequence as a peer this client sends to; nil without an
@@ -627,7 +637,8 @@ func (self *ReceiveSequence) lookAtRefusedSoon(now time.Time) {
 
 // The messages to ask for now, for the acknowledgement worker alone: from the
 // delivery point on, as many as there is room for, each once a round trip. While
-// there is no room, none is asked for that was not before. With room for a few,
+// there is no room, none is asked for that was not before, but the next in order
+// where held messages gave way to it, and once where they may. With room for a few,
 // while no other sequence misses any, only the run from the next one on is. They
 // are put into asks up to its capacity; when that is full, the next look is due at
 // once. unwrapped: ask in plaintext.
@@ -692,7 +703,7 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 	comingByteCount := lists.comingWithLock(list, now)
 	root.admissionLock.Lock()
 	room := self.refusedRoomWithLock(list, comingByteCount)
-	fits, givesWay := self.refusedFitsWithLock(*first, room, comingByteCount)
+	fits, kept, givesWay := self.refusedFitsWithLock(list, *first, room, comingByteCount)
 	root.admissionLock.Unlock()
 	if list.refusedRoomSet && list.refusedRoomByteCount+costByteCount <= room.most() && list.refusedWait() <= now.Sub(list.roomAt) {
 		list.refusedRoomSet, list.roomAt, list.askCount = false, now, refusedAskMaxCount
@@ -706,9 +717,9 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 	// a run from the next one on needs no more than the room of one.
 	few := len(lists.lists) == 1 && list.fewFit(room)
 	if !fits {
-		// Nothing but the first: where held messages give way to it, or where
+		// Nothing but the first: where held messages may give way to it, or where
 		// it was asked for so long ago that its ask or its copy may be lost.
-		if !givesWay && (!first.asked() || now.Before(list.timeOf(first).Add(refusedAskMaxWait))) {
+		if !givesWay && (!first.asked() || first.marks&refusedAgain != 0 || now.Before(list.timeOf(first).Add(refusedAskMaxWait))) {
 			list.lookAt = lookAt
 			list.comingCount, list.comingByteCount = 0, 0
 			return nil, false
@@ -764,7 +775,7 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 			message.at, message.marks = list.milliseconds(now), refusedAsked|refusedRepeated
 		}
 		if message.asked() {
-			if again := list.askAgainTime(message); now.Before(again) {
+			if again := list.askAgainTime(message, kept && number == next); now.Before(again) {
 				if again.Before(lookAt) {
 					lookAt = again
 				}
@@ -784,7 +795,7 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 		message.at = list.milliseconds(now)
 		message.askCount = min(message.askCount, 1<<8-2) + 1
 		message.marks = message.marks&^refusedAgain | refusedAsked
-		list.comingWithLock(message, run, list.askAgainTime(message))
+		list.comingWithLock(message, run, list.askAgainTime(message, false))
 		asks = append(asks, *message)
 	}
 	list.lookAt = lookAt

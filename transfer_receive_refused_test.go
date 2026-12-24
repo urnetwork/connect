@@ -1254,6 +1254,255 @@ func TestReceiveRefusedHeldMessageGivingWayIsAskedFor(t *testing.T) {
 	})
 }
 
+// The memory stays full: other owners take what becomes free. The next message in
+// order was refused, and a later one the receiver holds gave way to it. Its sender
+// is the only one, and no other message fits. The receiver asks for that one, and
+// has it a round trip later. So it does for each one after it, never for one
+// further on. A single one gives way as well, though the receiver then holds none.
+func TestReceiveRefusedNextMessageIsAskedForAtFullMemory(t *testing.T) {
+	for _, missingCount := range []int{3, 1} {
+		testReceiveRefused(t, func(f *receiveRefusedFixture) {
+			messages := []*windowRoundFrame{}
+			for slot := 1; slot <= 2*missingCount+1; slot++ {
+				messages = append(messages, f.send(slot, 8))
+			}
+			f.leave(ByteCount(missingCount) * f.cost(messages[0]))
+			for _, message := range messages[missingCount : 2*missingCount] {
+				f.forward(message, f.receiverIn)
+			}
+			if held := f.receiveSequence().receiveQueue.Len(); held != missingCount || f.root.Available() != 0 {
+				t.Fatalf("premise: %d messages held, %d bytes free", held, f.root.Available())
+			}
+			evicted, refusals := f.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount, f.refusals()
+			// The last one is refused first: the receiver has just looked when the
+			// next one is, so a held one has given way by its next look.
+			f.forward(messages[2*missingCount], f.receiverIn)
+			for _, message := range messages[:missingCount] {
+				f.forward(message, f.receiverIn)
+			}
+			evicted = f.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount - evicted
+			if refused := f.refusals() - refusals; evicted != 1 || refused != uint64(missingCount+1) {
+				t.Fatalf("premise: the full root refused %d of %d messages, %d let go", refused, missingCount+1, evicted)
+			}
+			for index, next := range messages[:missingCount] {
+				// No held message has given way to the later ones yet: their first
+				// copy is refused and makes one.
+				maxAskCount := 1 + min(index, 1)
+				askCount, deliveredCount := 0, f.deliveredCount
+				for look := 0; look < 10*maxAskCount && f.deliveredCount == deliveredCount; look++ {
+					f.pass(refusedAskLookInterval)
+					numbers, asks := f.asks(messages)
+					for len(f.senderOut) != 0 {
+						f.drop(f.take(f.senderOut))
+					}
+					if len(numbers) == 0 {
+						continue
+					}
+					if !slices.Equal(numbers, []uint64{next.pack.SequenceNumber}) {
+						t.Fatalf("with message %d next the receiver asked for %v", next.pack.SequenceNumber, numbers)
+					}
+					askCount++
+					f.forward(asks[0], f.senderIn)
+					for len(f.senderOut) != 0 {
+						f.forward(f.take(f.senderOut), f.receiverIn)
+					}
+				}
+				if delivered := f.deliveredCount - deliveredCount; delivered != 8 || maxAskCount < askCount {
+					t.Fatalf("message %d was asked for %d times, %d of its packets were delivered", next.pack.SequenceNumber, askCount, delivered)
+				}
+				f.fillTo(f.filledBytes + f.root.Available())
+			}
+		})
+	}
+}
+
+// The memory is full, and several copies in a row were refused. The next message is
+// asked for, refused, and a held one gives way to it. That room is its own, so the
+// receiver asks for it again a round trip after, not as late as while there is none.
+// A copy may be lost on the way, the refused one or the one there is room for. Then
+// it is asked for again once it is overdue.
+func TestReceiveRefusedNextMessageIsAskedForAgainWhereAHeldOneGaveWay(t *testing.T) {
+	for _, lost := range []string{"none", "the first copy", "the second copy"} {
+		t.Run(lost, func(t *testing.T) {
+			testReceiveRefused(t, func(f *receiveRefusedFixture) {
+				testReceiveRefusedNextMessageIsAskedForAgain(t, f, lost)
+			})
+		})
+	}
+}
+
+func testReceiveRefusedNextMessageIsAskedForAgain(t *testing.T, f *receiveRefusedFixture, lost string) {
+	messages := []*windowRoundFrame{}
+	for slot := 1; slot <= 4; slot++ {
+		messages = append(messages, f.send(slot, 8))
+	}
+	f.leave(2 * f.cost(messages[0]))
+	for _, index := range []int{2, 3, 0, 1} {
+		f.forward(messages[index], f.receiverIn)
+	}
+	askNext := func(next *windowRoundFrame, wait time.Duration, lose bool) {
+		t.Helper()
+		start := time.Now()
+		for {
+			f.pass(refusedAskLookInterval)
+			numbers, asks := f.asks(messages)
+			for len(f.senderOut) != 0 {
+				f.drop(f.take(f.senderOut))
+			}
+			if len(numbers) != 0 {
+				if !slices.Equal(numbers, f.numbers([]*windowRoundFrame{next})) {
+					t.Fatalf("with message %d next the receiver asked for %v", next.pack.SequenceNumber, numbers)
+				}
+				f.forward(asks[0], f.senderIn)
+				break
+			}
+			if wait <= time.Since(start) {
+				t.Fatalf("message %d was not asked for within %v", next.pack.SequenceNumber, time.Since(start))
+			}
+		}
+		for len(f.senderOut) != 0 {
+			copied := f.take(f.senderOut)
+			if lose {
+				f.drop(copied)
+			} else {
+				f.forward(copied, f.receiverIn)
+			}
+		}
+	}
+	deliveredCount := f.deliveredCount
+	askNext(messages[0], refusedAskLookInterval, false)
+	if f.deliveredCount != deliveredCount+8 {
+		t.Fatal("premise: the first message was not delivered")
+	}
+	f.fillTo(f.filledBytes + f.root.Available())
+	sequence, lists := f.receiveSequence(), &f.root.refusedMessages
+	lists.stateLock.Lock()
+	sequence.refused.Load().refusalCount = refusedAskMaxShift
+	lists.stateLock.Unlock()
+
+	next, refusals := messages[1], f.refusals()
+	if lost == "the first copy" {
+		askNext(next, refusedAskLookInterval, true)
+		askNext(next, refusedAskMaxWait, false)
+	} else {
+		askNext(next, refusedAskLookInterval, false)
+	}
+	if f.refusals() != refusals+1 || sequence.receiveQueue.Len() != 0 {
+		t.Fatalf("premise: the copy of the next message was refused %d times, %d held", f.refusals()-refusals, sequence.receiveQueue.Len())
+	}
+	deliveredCount = f.deliveredCount
+	if lost == "the second copy" {
+		askNext(next, f.wait(), true)
+		askNext(next, refusedAskMaxWait, false)
+	} else {
+		askNext(next, f.wait(), false)
+	}
+	if delivered := f.deliveredCount - deliveredCount; delivered != 8 {
+		t.Fatalf("after a held message gave way to the next one, %d of its packets were delivered", delivered)
+	}
+}
+
+// The memory is full, and no held message gives way to the next one, for it brings
+// a contract the receiver has yet to check. The receiver asks for it once, to find
+// out, and leaves it to its sender's timer then. When there is room, it asks for it
+// at its next look.
+func TestReceiveRefusedNextMessageNoneGivesWayToIsAskedForOnce(t *testing.T) {
+	testReceiveRefused(t, func(f *receiveRefusedFixture) {
+		before, next := f.send(1, 8), f.send(2, 8)
+		slot := 3
+		for ; next.pack.ContractFrame == nil; slot++ {
+			if slot == 1000 {
+				t.Fatal("premise: the sender wrote no second contract")
+			}
+			f.forward(before, f.receiverIn)
+			f.acknowledge()
+			before, next = next, f.send(slot, 8)
+		}
+		messages := []*windowRoundFrame{before, next, f.send(slot, 8), f.send(slot+1, 8)}
+		nextByteCount := f.cost(next)
+		f.leave(2 * f.cost(messages[2]))
+		for _, index := range []int{2, 3, 0, 1} {
+			f.forward(messages[index], f.receiverIn)
+		}
+		deliveredCount, refusals := f.deliveredCount, f.refusals()
+		// what the receiver asked for within looks, each ask answered at once
+		asked := func(looks int) (numbers []uint64) {
+			for range looks {
+				f.pass(refusedAskLookInterval)
+				number, asks := f.asks(messages)
+				for len(f.senderOut) != 0 {
+					f.drop(f.take(f.senderOut))
+				}
+				for _, ask := range asks {
+					f.forward(ask, f.senderIn)
+					for len(f.senderOut) != 0 {
+						f.forward(f.take(f.senderOut), f.receiverIn)
+					}
+				}
+				numbers = append(numbers, number...)
+			}
+			return numbers
+		}
+		if numbers := asked(1); !slices.Equal(numbers, f.numbers(messages[:1])) || f.deliveredCount != deliveredCount+8 {
+			t.Fatalf("premise: the receiver asked for %v", numbers)
+		}
+		f.fillTo(f.filledBytes + f.root.Available())
+		held := f.receiveSequence().receiveQueue.Len()
+		if numbers := asked(100); !slices.Equal(numbers, f.numbers(messages[1:2])) || f.refusals() != refusals+1 ||
+			held == 0 || f.receiveSequence().receiveQueue.Len() != held {
+			t.Fatalf("at full memory the receiver asked for %v, %d copies were refused, %d of %d messages are still held",
+				numbers, f.refusals()-refusals, f.receiveSequence().receiveQueue.Len(), held)
+		}
+		deliveredCount = f.deliveredCount
+		// the list knows its size to 1 KiB
+		f.fillTo(f.filledBytes - nextByteCount - 1024)
+		if numbers := asked(1); len(numbers) == 0 || numbers[0] != next.pack.SequenceNumber || f.deliveredCount < deliveredCount+8 {
+			t.Fatalf("with room for the next message the receiver asked for %v, %d packets were delivered", numbers, f.deliveredCount-deliveredCount)
+		}
+	})
+}
+
+// The memory is full, and the sender's own copies come one behind the other, that of
+// the next message in order last. It is refused, and a held message gives way to it.
+// The receiver does not wait for it as for the next of those copies, but asks for it
+// at its next look.
+func TestReceiveRefusedNextMessageIsAskedForWhileCopiesArrive(t *testing.T) {
+	testReceiveRefused(t, func(f *receiveRefusedFixture) {
+		const missingCount = 3
+		messages, copies := []*windowRoundFrame{}, []*windowRoundFrame{}
+		for slot := 1; slot <= 2*missingCount; slot++ {
+			message := f.send(slot, 8)
+			copied := &windowRoundFrame{bytes: MessagePoolCopy(message.bytes), pack: message.pack}
+			f.heldFrames = append(f.heldFrames, copied)
+			messages, copies = append(messages, message), append(copies, copied)
+		}
+		f.leave(0)
+		for _, message := range messages[:missingCount] {
+			f.forward(message, f.receiverIn)
+		}
+		// its sender's early repeat is over, and the receiver has just looked
+		f.pass(time.Second)
+		f.pass(time.Until(f.receiveSequence().refusedLookTime()))
+		f.leave(missingCount * f.cost(messages[missingCount]))
+		for _, message := range messages[missingCount:] {
+			f.forward(message, f.receiverIn)
+		}
+		evicted, refusals := f.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount, f.refusals()
+		for _, copied := range []*windowRoundFrame{copies[1], copies[2], copies[0]} {
+			f.pass(time.Millisecond)
+			f.forward(copied, f.receiverIn)
+		}
+		evicted = f.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount - evicted
+		if refused := f.refusals() - refusals; evicted != 1 || refused != missingCount {
+			t.Fatalf("premise: the full root refused %d of %d copies, %d let go", refused, missingCount, evicted)
+		}
+		f.pass(refusedAskInterval)
+		if numbers, _ := f.asks(messages); !slices.Equal(numbers, f.numbers(messages[:1])) {
+			t.Fatalf("for the next message in order the receiver asked for %v", numbers)
+		}
+	})
+}
+
 // The receiver holds as many messages as it may, and an earlier one arrives. It
 // lets go of the latest it holds, and asks for that one again.
 func TestReceiveRefusedHeldMessageOverTheLimitIsAskedFor(t *testing.T) {
