@@ -472,6 +472,92 @@ func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {
 	}
 }
 
+// Two transports have left their extenders, one after the other, and both lose their
+// direct connections soon. There is memory for one of them to return, and it does.
+// The other one follows once there is memory for it too. The budget keeps memory for
+// both, and each used to leave the other's free, so that none returned.
+func TestTransportsThatReturnToTheirExtendersDoNotWaitForEachOther(t *testing.T) {
+	self := newMoveTestBudget(t, 2, 1, 4)
+	self.direct[0].claim.proveDirect()
+	moved := []*leaseTestTransport{}
+	for range 2 {
+		moving := self.startMoves()
+		if len(moving) != 1 {
+			t.Fatalf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+		}
+		moving[0].leaveExtender()
+		moving[0].claim.setConnected(false)
+		moving[0].claim.proveDirect()
+		moved = append(moved, moving[0])
+		self.ask()
+	}
+	if len(self.waiting) != 0 {
+		t.Fatalf("no memory for the one that waited: %+v", self.budget.Stats())
+	}
+	moved[0].claim.stopMoves()
+	for _, transport := range moved {
+		transport.claim.setDisconnected()
+		if !transport.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+			t.Fatalf("%s keeps its claim: %+v", transport.name, self.budget.Stats())
+		}
+	}
+	returned := func(closeCount int) (count int) {
+		for range closeCount {
+			self.direct[0].claim.Release()
+			self.direct = self.direct[1:]
+		}
+		for range 2 {
+			for _, transport := range moved {
+				if !transport.claim.IsAcquired() {
+					transport.ask()
+				}
+			}
+		}
+		for _, transport := range moved {
+			if transport.claim.IsAcquired() {
+				count += 1
+			}
+		}
+		return
+	}
+	if count := returned(1); count != 1 {
+		t.Fatalf("%d transports return to their extenders, want 1: %+v", count, self.budget.Stats())
+	}
+	if count := returned(3); count != 2 {
+		t.Fatalf("%d transports have returned to their extenders, want both: %+v", count, self.budget.Stats())
+	}
+	for _, transport := range moved {
+		transport.connect(t)
+	}
+}
+
+// A transport that is to return to its extender closes. The budget keeps no memory
+// for it any more, and another transport has it.
+func TestATransportThatClosesGivesBackTheMemoryForItsWayBack(t *testing.T) {
+	self := newMoveTestBudget(t, 1, 1, 1)
+	moved := self.extended[0]
+	self.direct[0].claim.proveDirect()
+	if moving := self.startMoves(); len(moving) != 1 {
+		t.Fatalf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	moved.leaveExtender()
+	moved.claim.setConnected(false)
+	moved.claim.setDisconnected()
+	moved.claim.stopMoves()
+	if !moved.claim.giveBackForCarrier(carrierRoomTestCarrierByteCount, false) {
+		t.Fatalf("the transport that is to return keeps its claim: %+v", self.budget.Stats())
+	}
+	waiting := self.waiting[0]
+	if waiting.ask() {
+		t.Fatalf("another transport has the memory: %+v", self.budget.Stats())
+	}
+	moved.claim.Release()
+	if !waiting.ask() {
+		t.Fatalf("the memory of a closed transport is still kept: %+v", self.budget.Stats())
+	}
+	waiting.connect(t)
+}
+
 // A transport has left its extender, and the direct connection is lost soon. The
 // budget keeps the memory for its way back. Another transport waits for the same
 // memory, and is before it in the queue. The one that the memory is kept for has it

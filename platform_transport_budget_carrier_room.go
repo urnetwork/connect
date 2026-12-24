@@ -422,11 +422,14 @@ func (self *platformTransportBudgetReservation) keptCarrierRoomLocked() (byteCou
 	if self.budget.carrierClaimCount == 0 {
 		return
 	}
+	// one that is to return itself waits for none of the others, but for the room
+	// that one of them has by now
+	returns := 0 < self.returnRoomLocked()
 	for candidate := range self.budget.reservations {
 		if candidate == self || candidate == self.carrierOf {
 			continue
 		}
-		if returnByteCount := candidate.returnRoomLocked(); 0 < returnByteCount {
+		if returnByteCount := candidate.returnRoomLocked(); !returns && 0 < returnByteCount {
 			// an h3 lease leaves the memory free for an h1 claim that waits
 			// (pendingH1CapacityLocked)
 			if self.class != platformTransportBudgetH3Auto || !candidate.waiting {
