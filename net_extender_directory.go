@@ -2,6 +2,7 @@ package connect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -2611,7 +2612,7 @@ func (self *ExtenderDirectory) compareCandidateWithLock(
 		}
 		return 1
 	}
-	return strings.Compare(a.ip.String(), b.ip.String())
+	return compareIpText(a.ip, b.ip)
 }
 
 // The unheld addresses of one family whose identity is one of the retained
@@ -2671,6 +2672,16 @@ func (self *ExtenderDirectory) usableAddressesWithLock(
 		addresses = append(addresses, address)
 	}
 	return addresses
+}
+
+// The order of the texts of two valid addresses, strings.Compare of their
+// String, without making them: a sort compares each address many times.
+func compareIpText(a netip.Addr, b netip.Addr) int {
+	// the longest text of an address without a zone; a longer one is made
+	// on the heap
+	const maxIpTextByteCount = len("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+	var aText, bText [maxIpTextByteCount]byte
+	return bytes.Compare(a.AppendTo(aText[:0]), b.AppendTo(bText[:0]))
 }
 
 // The verified-first rule every candidate order starts with.
@@ -2807,7 +2818,7 @@ func (self *ExtenderDirectory) ProbeCandidates(
 		if a.consecutiveFailureCount != b.consecutiveFailureCount {
 			return a.consecutiveFailureCount - b.consecutiveFailureCount
 		}
-		return strings.Compare(a.ip.String(), b.ip.String())
+		return compareIpText(a.ip, b.ip)
 	})
 
 	candidates := []*ExtenderCandidate{}
@@ -3421,7 +3432,7 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 				return 1
 			}
 		}
-		return strings.Compare(a.ip.String(), b.ip.String())
+		return compareIpText(a.ip, b.ip)
 	})
 	for _, address := range evictable {
 		if len(self.ipAddresses) <= self.settings.MaxAddressCount {
