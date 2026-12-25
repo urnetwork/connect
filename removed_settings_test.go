@@ -25,15 +25,24 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		{settings: ContractManagerSettings{}, names: []string{"LegacyCreateContract", "TrackUsedContracts"}},
 		// the audits of a peer, which the platform never read
 		{settings: ClientSettings{}, names: []string{"SendPeerAudits"}},
-		// and the growth of a full H1 queue
+		{settings: ReceiveBufferSettings{}, names: []string{"MaxPeerAuditDuration"}},
+		// the growth of a full H1 queue
 		{settings: ReceiveBufferSettings{}, names: []string{
-			"MaxPeerAuditDuration",
 			"H1SequenceBufferAdaptiveMaxSize",
 			"H1SequenceBufferAdaptiveStepSize",
 			"H1SequenceBufferAdaptiveSaturationThreshold",
 			"H1SequenceBufferAdaptiveSaturationWindow",
 			"H1SequenceBufferAdaptiveMaxByteCount",
 			"H1SequenceBufferAdaptiveStepByteCount",
+		}},
+		// a faster acknowledgement of an upload that starts or recovers;
+		// SteadyAckEverySegments acknowledges at every window
+		{settings: TcpBufferSettings{}, names: []string{
+			"QuickackEverySegments",
+			"StartQuickackByteCount",
+			"RecoveryQuickackByteBound",
+			"QuickackImmediateSegmentCount",
+			"QuiescenceBound",
 		}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)

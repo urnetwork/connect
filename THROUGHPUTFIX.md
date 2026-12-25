@@ -2385,6 +2385,9 @@ per compression interval after the timeout, which is row K3's reading.
 
 ## 26. Design: acknowledgements that follow the peer's recovery instead of the timer
 
+Removed: this phase was built, never turned on, and its code and tests are
+gone. The steady cadence of §45.2 acknowledges by segments at every window.
+
 Written before the confirming campaign, 2026-09-13. §25 established the
 structure; this is the remedy developed to the point where the test
 stream can build to it. Nothing here chooses a constant.
