@@ -1,8 +1,9 @@
 // A receiver low on memory refuses messages, and lets go of held ones it has not
-// acknowledged. Their sender learns nothing of it and sends each again on a timer
-// of its own, seconds later, so a download can stand still long after there is
-// room again. This file remembers which messages those were and asks for them
-// again as room appears, the next one in order first.
+// acknowledged. While its worker is busy, a full queue in front of it refuses some too.
+// Their sender learns nothing of it and sends each again on a timer of its own, seconds
+// later, so a download can stand still long after there is room again. This file
+// remembers which messages those were and asks for them again as room appears, the next
+// one in order first.
 //
 // An ask is one acknowledgement that names a message as received and, in the same
 // frame, as given up again: what an eviction tells the sender, which then makes
@@ -21,6 +22,7 @@
 package connect
 
 import (
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -130,6 +132,10 @@ type refusedMessages struct {
 	// to it then, or none will.
 	refusedNextNumber uint64
 	refusedNextSet    bool
+	// How many messages the queue in front of the worker takes, once it refused one of
+	// these; zero before. No more are asked for at once than it has places for. That does
+	// no harm to those refused for their memory, so it stays as long as the list.
+	queueLimit int64
 	// when the last asked copy came
 	answeredAt time.Time
 	// When the last two copies came that nobody asked for, the latest first, and
@@ -237,6 +243,34 @@ func (self *ReceiveSequence) noteRefusedPack(scan receiveMemoryPackScan, decrypt
 	self.noteRefused(scan.messageId, scan.sequenceNumber, scan.retainedByteCount, !decrypted)
 }
 
+// A message with memory, but without a place in the queue in front of the worker.
+func (self *ReceiveSequence) noteRefusedAtQueue(receivePack *ReceivePack) {
+	if receivePack.Pack == nil || receivePack.Pack.Nack || !receivePack.receiveMemoryOwned {
+		return
+	}
+	item := &receivePack.decodedOwner.receiveItem
+	self.noteRefusedBy(item.messageId, item.sequenceNumber, item.QueueByteCount(), receivePack.Unwrapped, receivePack)
+}
+
+// What is free of the budget that all queues share.
+func (self *ReceiveSequence) packQueueRoomByteCount() ByteCount {
+	budget := self.receiveBufferSettings.PackQueueBudget
+	if budget == nil {
+		return math.MaxInt64
+	}
+	return budget.receiveQuotaAvailable(receiveMemoryQuotaStop(budget, self.receiveQueue.budget))
+}
+
+// Root lock held. Whether this sequence has another copy of the message.
+func (self *ReceiveSequence) hasCopyWithLock(sequenceNumber uint64, receivePack *ReceivePack) bool {
+	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+		if pack != receivePack && pack.decodedOwner.receiveItem.sequenceNumber == sequenceNumber {
+			return true
+		}
+	}
+	return false
+}
+
 // A held message let go of before it was acknowledged is as missing as one
 // refused.
 func (self *ReceiveSequence) noteRefusedItem(item *receiveItem) {
@@ -246,6 +280,12 @@ func (self *ReceiveSequence) noteRefusedItem(item *receiveItem) {
 }
 
 func (self *ReceiveSequence) noteRefused(messageId Id, sequenceNumber uint64, retainedByteCount ByteCount, unwrapped bool) {
+	self.noteRefusedBy(messageId, sequenceNumber, retainedByteCount, unwrapped, nil)
+}
+
+// queued: the message itself where the queue refused it, nil where its memory was
+// missing.
+func (self *ReceiveSequence) noteRefusedBy(messageId Id, sequenceNumber uint64, retainedByteCount ByteCount, unwrapped bool, queued *ReceivePack) {
 	root := self.refusedMessageRoot()
 	if root == nil {
 		return
@@ -256,7 +296,9 @@ func (self *ReceiveSequence) noteRefused(messageId Id, sequenceNumber uint64, re
 		}
 	}
 	root.admissionLock.Lock()
-	passed := self.holdPromise.closed || sequenceNumber < self.holdPromise.ingressFloor
+	// A copy of a message that waits for the worker leaves nothing missing.
+	passed := self.holdPromise.closed || sequenceNumber < self.holdPromise.ingressFloor ||
+		queued != nil && self.hasCopyWithLock(sequenceNumber, queued)
 	next := sequenceNumber == self.holdPromise.ingressFloor
 	boundary := self.promisedBoundaryWithLock()
 	root.admissionLock.Unlock()
@@ -279,7 +321,12 @@ func (self *ReceiveSequence) noteRefused(messageId Id, sequenceNumber uint64, re
 			self.refused.Store(list)
 		}
 		list.unwrapped = unwrapped
-		if next {
+		if queued != nil {
+			list.queueLimit = self.packQueueBaseLimit
+			if queued.TransportType == TransportTypeH1 {
+				list.queueLimit = self.packQueueH1Limit
+			}
+		} else if next {
 			list.refusedNextNumber, list.refusedNextSet = sequenceNumber, true
 		}
 		index, found := slices.BinarySearchFunc(list.messages, sequenceNumber, refusedMessage.compareSequenceNumber)
@@ -299,10 +346,13 @@ func (self *ReceiveSequence) noteRefused(messageId Id, sequenceNumber uint64, re
 			list.answeredAt = now
 			comingCount := list.comingCount
 			list.comingCount, list.comingByteCount = max(0, comingCount-1), max(0, list.comingByteCount-message.retainedByteCount())
-			comingByteCount := lists.comingWithLock(list, now)
-			root.admissionLock.Lock()
-			list.refusedRoomByteCount, list.refusedRoomSet = self.refusedRoomWithLock(list, comingByteCount).most(), true
-			root.admissionLock.Unlock()
+			if queued == nil {
+				// A queue has places again without any new memory.
+				comingByteCount := lists.comingWithLock(list, now)
+				root.admissionLock.Lock()
+				list.refusedRoomByteCount, list.refusedRoomSet = self.refusedRoomWithLock(list, comingByteCount).most(), true
+				root.admissionLock.Unlock()
+			}
 			if list.wait() <= now.Sub(list.halvedAt) {
 				list.askCount, list.halvedAt = min(list.askCount, comingCount)/2, now
 				list.refusalCount = min(list.refusalCount+1, refusedAskMaxShift)
@@ -711,6 +761,16 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 	list.askCount = min(refusedAskMaxCount, max(1, list.askCount))
 	lookAt := now.Add(min(refusedAskLookInterval, list.wait()))
 	askCount := list.askCount
+	if 0 < list.queueLimit {
+		// While the queue is full, only the next one in order is: all others wait for it,
+		// and there may be a place when its copy comes.
+		places := min(list.queueLimit-self.packQueueCount.Load(), int64(self.packQueueRoomByteCount()/costByteCount))
+		if places < 1 && first.sequenceNumber != next {
+			list.lookAt = lookAt
+			return nil, false
+		}
+		askCount = min(askCount, int(max(1, places)))
+	}
 	// Room for a few is soon gone again. Copies that find it taken cost a download
 	// that is alone more than the others bring, so its sender keeps its own timing.
 	// But an ask starts that timer again, so what was asked for once still is. And
