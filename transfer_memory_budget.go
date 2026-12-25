@@ -504,7 +504,9 @@ func (self *TransferMemoryBudget) tryReserveLeavingWithLock(byteCount ByteCount,
 // every retransmission while its owners kept the root full: the hold of the
 // sequence itself, which drains only through it, or others, such as the
 // envelopes of open send sequences. Admission takes at most one
-// such head at a sequence's delivery point, and a sequence's run at most
+// such head at a sequence's delivery point, at a provider also those that the
+// sender names as its next (receivesNextWithLock), of which an honest one has one
+// at a time, and a sequence's run at most
 // ReceiveBufferSettings.ReceiveHeadRunMaxByteCount; the nominal totals and this
 // budget's own total still bound them all. Caller holds the admission root's
 // lock.
