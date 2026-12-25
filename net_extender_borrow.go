@@ -53,6 +53,9 @@ var (
 	borrowDomainsOnce      sync.Once
 	borrowDomainsStateLock sync.Mutex
 	borrowDomainsValues    []string
+	// the manifest of the bundled global list (net_extender_borrow_manifest.go),
+	// nil without one and while a test's names stand in for the bundled ones
+	borrowManifestValue *extenderBorrowManifest
 	// the files the country lists are read from: the embedded resources, unless
 	// a test installed others
 	borrowCountryResources fs.FS = extenderBorrowResources
@@ -74,10 +77,12 @@ func BorrowDomains() []string {
 		if borrowDomainList, err := decodeSpoofDomainListFile(extenderBorrowResources, BorrowResourcePath("")); err == nil {
 			borrowDomains = borrowDomainList.domains()
 		}
+		manifest := readExtenderBorrowManifestFile(extenderBorrowResources, BorrowResourcePath(""), borrowDomains)
 		borrowDomainsStateLock.Lock()
 		defer borrowDomainsStateLock.Unlock()
 		if borrowDomainsValues == nil {
 			borrowDomainsValues = borrowDomains
+			borrowManifestValue = manifest
 		}
 	})
 	borrowDomainsStateLock.Lock()
@@ -94,12 +99,15 @@ func setBorrowDomainsForTest(borrowDomains []string) func() {
 	borrowDomainsStateLock.Lock()
 	defer borrowDomainsStateLock.Unlock()
 	previousBorrowDomains := borrowDomainsValues
+	previousBorrowManifest := borrowManifestValue
 	borrowDomainsValues = slices.Clone(borrowDomains)
+	borrowManifestValue = nil
 	borrowDomainsGeneration += 1
 	return func() {
 		borrowDomainsStateLock.Lock()
 		defer borrowDomainsStateLock.Unlock()
 		borrowDomainsValues = previousBorrowDomains
+		borrowManifestValue = previousBorrowManifest
 		borrowDomainsGeneration += 1
 	}
 }
@@ -148,6 +156,25 @@ func countryBorrowDomains(countryCode string) []string {
 		borrowCountryDomainsValues[countryCode] = borrowDomains
 	}
 	return slices.Clone(borrowDomains)
+}
+
+// The bundled global list with its manifest.
+func bundledBorrowList() *ExtenderBorrowList {
+	BorrowDomains()
+	borrowDomainsStateLock.Lock()
+	defer borrowDomainsStateLock.Unlock()
+	return newExtenderBorrowList("", borrowDomainsValues, borrowManifestValue)
+}
+
+// A country's bundled list with its manifest. The code is already normalized.
+func bundledCountryBorrowList(countryCode string) *ExtenderBorrowList {
+	names := countryBorrowDomains(countryCode)
+	resources := func() fs.FS {
+		borrowDomainsStateLock.Lock()
+		defer borrowDomainsStateLock.Unlock()
+		return borrowCountryResources
+	}()
+	return newExtenderBorrowList(countryCode, names, readExtenderBorrowManifestFile(resources, BorrowResourcePath(countryCode), names))
 }
 
 // Installs other files in place of the embedded country lists and returns the
