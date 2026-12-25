@@ -1064,9 +1064,8 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		WindowQualityRemeasureInterval: 5 * time.Second,
 		// zero preserves the behavior of every tree before THROUGHPUTFIX §27;
 		// the lane campaign sets it
-		LaneFloorByteCount:         0,
-		DeferTimeoutResendBackoff:  true,
-		ReliableLaneProvenRecovery: false,
+		LaneFloorByteCount:        0,
+		DeferTimeoutResendBackoff: true,
 		// Acknowledged traffic moves to the next contract at 0.9 of the signed
 		// size. The last tenth is headroom that no-acknowledgement Packs ride
 		// while the successor's acknowledged introduction is in flight
@@ -2388,17 +2387,8 @@ type ClientSendRecoveryStatsSnapshot struct {
 	// saw, read beside the carrier-change writes.
 	SelectiveGapWritesOfDeferredItems [gapHoleCarrierCount]uint64
 	RouteGenerationChangeCount        uint64
-	// LaneProbeWriteCount is how many retransmits were written as a silent
-	// reliable lane's single probe, LaneProbeRideCount how many items rode
-	// behind one instead of being rewritten themselves, and
-	// LaneProvenTimeoutWriteCount how many were written because the item's
-	// own route had acknowledged past it, which is an endpoint drop. Probes
-	// also count in TimeoutResendWriteCount, so a campaign's total recovery
-	// writes sees them (FLIGHTGATEFIX §27.4).
-	// LaneHeadPromotionCount is how many times an acknowledgement moved a
-	// lane's new oldest unacknowledged item forward to one probe round trip,
-	// which is the interval a dropped batch then drains at, one position per
-	// promotion (FLIGHTGATEFIX §34.3).
+	// LaneProbeWriteCount, LaneProbeRideCount, LaneProvenTimeoutWriteCount and
+	// LaneHeadPromotionCount are always 0; they stay for their readers.
 	LaneProbeWriteCount         uint64
 	LaneProbeRideCount          uint64
 	LaneProvenTimeoutWriteCount uint64
@@ -2602,10 +2592,6 @@ type Client struct {
 	timeoutResendWithRecentCumulativeProgress   atomic.Uint64
 	selectiveGapWritesOfDeferredItems           [gapHoleCarrierCount]atomic.Uint64
 	routeGenerationChangeCount                  atomic.Uint64
-	laneProbeWriteCount                         atomic.Uint64
-	laneProbeRideCount                          atomic.Uint64
-	laneHeadPromotionCount                      atomic.Uint64
-	laneProvenTimeoutWriteCount                 atomic.Uint64
 	routeUnacknowledgedNanos                    atomic.Uint64
 	routeRetainedItemCount                      atomic.Uint64
 	reliableLaneLongestAckGapNanos              atomic.Uint64
@@ -3098,10 +3084,6 @@ func (self *Client) SendRecoveryStats() ClientSendRecoveryStatsSnapshot {
 			self.selectiveGapWritesOfDeferredItems[gapHoleCarrierUnreliable].Load(),
 		},
 		RouteGenerationChangeCount:  self.routeGenerationChangeCount.Load(),
-		LaneProbeWriteCount:         self.laneProbeWriteCount.Load(),
-		LaneProbeRideCount:          self.laneProbeRideCount.Load(),
-		LaneHeadPromotionCount:      self.laneHeadPromotionCount.Load(),
-		LaneProvenTimeoutWriteCount: self.laneProvenTimeoutWriteCount.Load(),
 		RouteUnacknowledgedDuration: time.Duration(self.routeUnacknowledgedNanos.Load()),
 		RouteRetainedItemCount:      self.routeRetainedItemCount.Load(),
 		ReliableLaneLongestAckGap: time.Duration(
@@ -3291,16 +3273,7 @@ const laneAckSlotCount = 8
 type laneAckSlot struct {
 	route                      Route
 	highestAckedSequenceNumber uint64
-	// highestSentSequenceNumber is the newest item this route has carried,
-	// which with the oldest-outstanding test identifies a lane's one tail
-	// (FLIGHTGATEFIX §29.3).
-	highestSentSequenceNumber uint64
-	// lastAckNanos is when this route last acknowledged anything. It, and
-	// not the sequence's cumulative clock, decides whether the route is
-	// draining: on a mixed route a relay whose head is stuck while
-	// direct-lane acknowledgements keep the cumulative ack moving must read
-	// as silent and be probed, not deferred to its limit and written
-	// (FLIGHTGATEFIX §27.3).
+	// lastAckNanos is when this route last acknowledged anything.
 	lastAckNanos int64
 	set          bool
 }
@@ -3355,8 +3328,7 @@ func (self *SendSequence) observeLaneAck(item *sendItem, at time.Time) {
 
 // laneSlotFor finds or assigns this route's slot, or -1 when the table is
 // full, which a snapshot with more than laneAckSlotCount carriers would
-// reach; the rule then falls back to counting every later acknowledgement,
-// which is merged's behaviour.
+// reach.
 func (self *SendSequence) laneSlotFor(route Route) int {
 	if route == nil {
 		return -1
@@ -3394,49 +3366,6 @@ func (self *SendSequence) laneHighestAcked(route Route) (uint64, bool) {
 		}
 	}
 	return 0, false
-}
-
-// observeLaneSend records that this route has now carried up to at least
-// this sequence number, which with the oldest-outstanding test identifies
-// a lane's one tail (FLIGHTGATEFIX §29.3).
-func (self *SendSequence) observeLaneSend(item *sendItem) {
-	if item == nil || item.carrierRoute == nil {
-		return
-	}
-	if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
-		if self.laneAcks[slot].highestSentSequenceNumber < item.sequenceNumber {
-			self.laneAcks[slot].highestSentSequenceNumber = item.sequenceNumber
-		}
-	}
-}
-
-// laneHighestSent reports the newest sequence number this route carried.
-func (self *SendSequence) laneHighestSent(route Route) (uint64, bool) {
-	if route == nil {
-		return 0, false
-	}
-	for index := range self.laneAcks {
-		slot := &self.laneAcks[index]
-		if slot.set && slot.route == route {
-			return slot.highestSentSequenceNumber, true
-		}
-	}
-	return 0, false
-}
-
-// laneLoneTail reports whether this item is the only thing outstanding on
-// its route: the oldest outstanding on it and the newest it carried. A
-// lane has exactly one such item, so a probe conditioned on it cannot
-// storm however deep the window (FLIGHTGATEFIX §29.3).
-func (self *SendSequence) laneLoneTail(item *sendItem) bool {
-	if !self.laneProvenRecovery(item) {
-		return false
-	}
-	if highest, ok := self.laneHighestSent(item.carrierRoute); !ok ||
-		highest != item.sequenceNumber {
-		return false
-	}
-	return self.laneOldestOutstanding(item.carrierRoute) == item
 }
 
 // observeRouteStall records how long the route carrying the oldest
@@ -3496,161 +3425,6 @@ func (self *SendSequence) laneLastAck(route Route) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-// laneTimerVerdict is what a reliable-carried item's timer firing means,
-// read from its own route's clocks (FLIGHTGATEFIX §32.4).
-type laneTimerVerdict int
-
-const (
-	// the rule is off, or the item is not reliable-carried
-	laneTimerNotApplicable laneTimerVerdict = iota
-	// the route delivered something sent after this item, so this item was
-	// dropped at an endpoint
-	laneTimerEndpointDrop
-	// something below this item was acknowledged on its own lane since this
-	// item last looked: on a FIFO lane the lane is draining toward it and it
-	// is next, so re-arm with backoff
-	laneTimerDraining
-	// nothing on this item's lane has moved since it last looked: if it is
-	// the lane's oldest unacknowledged item it is written, otherwise it
-	// rides that head
-	laneTimerSilent
-)
-
-// laneTimerVerdictFor reads this item's own lane and its position in it.
-//
-// §32 established that an alive-but-slow lane and a stalled one are not
-// separable by any test on a gap: the scaled round trip, the item's own
-// interval and progress since the last deferral each reproduced the failure
-// at a queue step larger than the threshold. §34.2 then showed why the
-// answer that replaced them, re-arming any firing that no later same-lane
-// acknowledgement had proven, wedges. That proof is a chain: a later
-// same-lane item has to exist, be delivered, and have its acknowledgement
-// credited to this lane. The receiver's own queue drops break every link at
-// once, because an arrival above a hole it cannot queue is dropped
-// unacknowledged, so an item whose successors were all dropped is deferred
-// forever with nothing but silence to read.
-//
-// §34.3 keeps the estimate as the pacer and decides by position, which no
-// drop can destroy. It is the item's own lane throughout, never the route as
-// a whole and never a window: any acknowledgement anywhere on a busy route
-// satisfies a route-level test while this item's own position goes
-// unexamined, which is the same error in a new place.
-func (self *SendSequence) laneTimerVerdictFor(item *sendItem) laneTimerVerdict {
-	if !self.laneProvenRecovery(item) {
-		return laneTimerNotApplicable
-	}
-	highest, acked := self.laneHighestAcked(item.carrierRoute)
-
-	// 1. anything acknowledged above this item, ever. Either it was
-	// delivered and its own acknowledgement was lost, or it was dropped;
-	// either way it is written, a duplicate into a live lane at worst.
-	if acked && item.sequenceNumber < highest {
-		return laneTimerEndpointDrop
-	}
-
-	// 2. anything acknowledged below it since it last looked. On a FIFO lane
-	// the lane is draining toward it and it is next, so it waits. This is a
-	// fact about position rather than a test on a gap: a lane whose
-	// acknowledgements are arbitrarily slow still satisfies it, which is why
-	// it holds where every threshold failed. An item that has never looked
-	// has everything to look at, so its first firing on a lane that has
-	// acknowledged anything is one free deferral.
-	if acked && item.laneAckedAtLastFiring < highest {
-		return laneTimerDraining
-	}
-
-	// 3. nothing on this lane has moved since it last looked.
-	return laneTimerSilent
-}
-
-// laneProvenRecovery reports whether this sequence reads a reliable lane's
-// silence by lane. A hole the direct lane carried keeps merged's rule
-// either way, since that lane does not retransmit below Transfer.
-func (self *SendSequence) laneProvenRecovery(item *sendItem) bool {
-	return self.sendBufferSettings.ReliableLaneProvenRecovery &&
-		item != nil && item.carrierRoute != nil && !item.carrierChanged &&
-		item.reliableCarrierObserved && !item.unreliableFlightTracked
-}
-
-// laneOldestOutstanding reports the oldest item still awaiting
-// acknowledgement on this route, which is the only item a silent lane
-// probes.
-func (self *SendSequence) laneOldestOutstanding(route Route) *sendItem {
-	for _, item := range self.sendItems {
-		if item == nil || item.selectiveAcked || item.carrierChanged {
-			continue
-		}
-		if item.carrierRoute == route {
-			return item
-		}
-	}
-	return nil
-}
-
-// promoteLaneHeads brings the new oldest unacknowledged item of each named
-// lane forward to one probe round trip from now, and tells it where its lane
-// has got to (FLIGHTGATEFIX §34.3).
-//
-// The two halves are one act: the item is told what the lane has
-// acknowledged and asked to look again in a round trip. If nothing further
-// moves in that round trip, rule 2 no longer holds and rule 3 writes it,
-// because it is its lane's oldest unacknowledged item. So a batch the
-// receiver dropped drains at one round trip per item: each write is
-// acknowledged, and that acknowledgement promotes the next position. A lane
-// that is really draining answers within the round trip instead, and the
-// item is acknowledged and gone before its promoted firing arrives, so the
-// drain writes nothing.
-//
-// An acknowledgement promotes only after a retransmit. That separates a
-// batch being dragged forward one write at a time from a lane making its own
-// forward progress: in the first the acknowledgement exists because the
-// sender wrote the position again, and the next position needs the same
-// treatment; in the second the lane delivered on the first write and the
-// next position is owed rule 2's free deferral, which is M4's profile and
-// where promoting regardless writes an item on a lane that is answering. The
-// test is the acknowledged item's send count, which counts its own timer's
-// writes; a position the scoreboard recovered instead is not promoted, and
-// does not need to be, since the scoreboard writes every position it proves
-// in one round.
-// A head rewritten onto a different carrier also leaves this lane's
-// outstanding set. Promote its successor at that transition: the changed
-// carrier makes the head's eventual acknowledgement ambiguous, so it can no
-// longer promote through lane acknowledgement evidence. This schedules one
-// probe without crediting either lane with delivery.
-//
-// The firing is set to the round trip in both directions, never only pulled
-// in. A new lane head has usually been riding the old one and carries that
-// head's firing time, which is stale the moment the head is acknowledged:
-// left alone it fires almost at once, is given rule 2's free deferral for
-// an acknowledgement it has just been shown, and waits out a doubled
-// backoff. Measured on a drain of seven dropped positions that alternated,
-// a round trip for one position and up to eight seconds for the next.
-// Setting the firing outright is also what makes the drain write nothing:
-// a lane delivering faster than a round trip acknowledges the head before
-// the firing it was given.
-//
-// The probe round trip is the scaled minimum rather than the mean: this is
-// the interval in which a live lane must answer, and one deep queue must not
-// turn it into the multi-second retransmit timeout it precedes.
-func (self *SendSequence) promoteLaneHeads(lanes uint32, at time.Time) {
-	promoteTime := at.Add(self.rttWindow.probeRtt(at))
-	for index := range self.laneAcks {
-		if lanes&(uint32(1)<<uint(index)) == 0 {
-			continue
-		}
-		slot := &self.laneAcks[index]
-		head := self.laneOldestOutstanding(slot.route)
-		if head == nil || !self.laneProvenRecovery(head) {
-			continue
-		}
-		if !self.setResendTimeIfRetained(head, promoteTime) {
-			continue
-		}
-		head.laneAckedAtLastFiring = slot.highestAckedSequenceNumber
-		self.client.laneHeadPromotionCount.Add(1)
-	}
 }
 
 // gapHoleCarrier indexes a recovery counter by the lane that carried the
@@ -6444,27 +6218,6 @@ type SendBufferSettings struct {
 	// flows make the window several times deeper, so every firing costs
 	// that much more, which is why only that workload shows it.
 	DeferTimeoutResendBackoff bool
-	// ReliableLaneProvenRecovery reads a reliable lane's silence as a lane
-	// event rather than as one per item (FLIGHTGATEFIX §26.2). A reliable
-	// carrier retransmits below Transfer, so an item unacknowledged while
-	// later items on the same route are acknowledged was dropped at an
-	// endpoint, and one unacknowledged while nothing later on that route is
-	// acknowledged is queued or stalled, never lost. So gap recovery of a
-	// reliable-carried hole counts only later acknowledgements from its own
-	// route, with no time grace, and a timer firing on a route that has
-	// acknowledged nothing past the item probes the route's oldest
-	// outstanding item and holds the rest behind it.
-	//
-	// Off by default, and the staging flip was attempted and withdrawn. With
-	// it on, TestSendSequenceQueueInflatedRelayRttDoesNotFireWholeWindowTimeouts
-	// fails two runs in eight under the race detector and none in four with
-	// it off: on a single reliable lane whose acknowledgement delay has grown
-	// past its own scaled round trip, the silent verdict of §27.3 fires a
-	// probe where §13.5 would defer, which is M4's contract. The lagging mean
-	// is the same one §22 and §25 identified, and using the item's own
-	// interval as the window does not close it either. The setting stays so
-	// the flip is one boolean once that is resolved.
-	ReliableLaneProvenRecovery bool
 	// ResendQueueBudget, when set, is a byte budget shared across sequences
 	// (typically all clients of one device): resend queue bytes above the
 	// floor reserve from it, and admission pauses above the floor while it
@@ -10295,21 +10048,9 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 	}
 
 	selectiveAckCount := 0
-	// §26.2: acknowledgements counted per carrier route, so a hole the
-	// reliable lane carried is proven only by later acknowledgements from
-	// its own route. A reliable carrier retransmits below Transfer, so an
-	// acknowledgement that overtook this hole on another lane says nothing
-	// about it.
-	laneAckCounts := [laneAckSlotCount]int{}
-	laneRuleActive := self.sendBufferSettings.ReliableLaneProvenRecovery
 	for _, item := range self.sendItems {
 		if item != nil && item.selectiveAcked {
 			selectiveAckCount += 1
-			if laneRuleActive && !item.carrierChanged {
-				if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
-					laneAckCounts[slot] += 1
-				}
-			}
 		}
 	}
 
@@ -10329,11 +10070,6 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 		}
 		if item.selectiveAcked {
 			remainingSelectiveAckCount -= 1
-			if laneRuleActive && !item.carrierChanged {
-				if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
-					laneAckCounts[slot] -= 1
-				}
-			}
 			continue
 		}
 		if gapItem == nil {
@@ -10357,66 +10093,10 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 		lateNotLost := self.flightController != nil && self.flightController.limited &&
 			item.reliableCarrierObserved && !item.unreliableFlightTracked &&
 			currentTime.Before(item.sendTime.Add(self.rttWindow.ScaledRtt()))
-		// §26.2: a hole the reliable lane carried is proven by later
-		// acknowledgements from its own route and by nothing else, and needs
-		// no time grace, because the lane's own acknowledgements say whether
-		// it was dropped at an endpoint or is merely queued behind.
-		provingAckCount := remainingSelectiveAckCount
-		laneLoneTail := false
-		if laneRuleActive && self.laneProvenRecovery(item) {
-			lateNotLost = false
-			provingAckCount = 0
-			if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
-				provingAckCount = laneAckCounts[slot]
-			}
-			// §29.3: the information to tell a dropped tail from a stalled
-			// one exists at neither end, but the response does not need it,
-			// because a lane has exactly one tail. A hole that is its route's
-			// only outstanding item, with three later acknowledgements from
-			// any lane, is probed at the window's minimum rather than waiting
-			// for the head probe: the probe is written p2p-first, so with
-			// room in the direct flight it heals through the direct lane, and
-			// with none it costs one duplicate. The probe round trip never
-			// exceeds the scaled round trip, so this is never later than
-			// merged's own timer and is earlier whenever the relay's minimum
-			// is under its mean.
-			laneLoneTail = provingAckCount < threshold &&
-				threshold <= remainingSelectiveAckCount &&
-				self.laneLoneTail(item)
-		}
-		if laneLoneTail && item.ackTailProbeCount < self.sendBufferSettings.AckTailProbeLimit {
-			probeTime := item.sendTime.Add(self.rttWindow.probeRtt(currentTime))
-			if probeTime.Before(currentTime) {
-				probeTime = currentTime
-			}
-			if probeTime.Before(item.resendTime) {
-				item.ackTailProbeCount += 1
-				self.selectiveGapRecoveryActive = true
-				reschedule(item, probeTime, sendRecoveryAckTailProbe)
-			}
-			continue
-		}
-		if laneRuleActive && 0 < provingAckCount && provingAckCount < threshold &&
-			item.recoveryKind == sendRecoveryNone && !item.selectiveGapRecovered &&
-			self.laneProvenRecovery(item) {
-			// §32.4: a hole its own lane has acknowledged past is an
-			// endpoint drop, and its timer writes it at the next firing
-			// (row 9: at most one interval past the proof). The
-			// unconditional re-arm above must not stretch that interval,
-			// so a proof below the gap rule's threshold schedules the
-			// firing at the proof plus one interval when the item's
-			// backed-off timer is later. The interval is the protection
-			// §30.3 names: time for a hole below to fill and this item's
-			// cumulative coverage to arrive.
-			provenTime := currentTime.Add(self.resendIntervalForItem(item, 0))
-			if provenTime.Before(item.resendTime) {
-				reschedule(item, provenTime, sendRecoveryNone)
-			}
-		}
 		if 0 < threshold && gapRecoveryCount < burstSize && !lateNotLost &&
 			!item.selectiveGapRecovered &&
 			(item.ackTailProbeCount == 0 || item.recoveryKind != sendRecoveryNone) &&
-			self.selectiveAckGapThresholdFor(item, threshold) <= provingAckCount {
+			self.selectiveAckGapThresholdFor(item, threshold) <= remainingSelectiveAckCount {
 			item.selectiveGapRecovered = true
 			self.selectiveGapRecoveryActive = true
 			// New proof can accelerate recovery, but cannot postpone an
@@ -14989,22 +14669,12 @@ func (self *SendSequence) observeCarrierWrite(
 	if self.retainedSilenceStart.IsZero() {
 		self.retainedSilenceStart = time.Now()
 	}
-	departedLane := uint32(0)
 	if item.carrierRoute != nil && item.carrierRoute != disposition.route {
-		// A changed-carrier item no longer owns its old lane's probe. Read
-		// that ownership before changing the route or setting the exclusion.
-		if self.laneProvenRecovery(item) && self.laneOldestOutstanding(item.carrierRoute) == item {
-			if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
-				departedLane = uint32(1) << uint(slot)
-			}
-		}
 		item.carrierChanged = true
 	}
 	item.carrierRoute = disposition.route
-	self.observeLaneSend(item)
-	if departedLane != 0 {
-		self.promoteLaneHeads(departedLane, time.Now())
-	}
+	// a route takes its acknowledgement slot with its first write
+	self.laneSlotFor(item.carrierRoute)
 	if !disposition.unreliable {
 		if disposition.reliable && !item.unreliableCarrierObserved {
 			item.reliableCarrierObserved = true
@@ -16171,10 +15841,6 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			self.releaseUnreliableFlight(item)
 		}
 		ackTime := time.Now()
-		// §34.3: whether this item was its lane's oldest unacknowledged has
-		// to be read before it is marked, because that is what the mark
-		// changes.
-		laneHeadAcked := self.laneOldestOutstanding(item.carrierRoute) == item
 		self.observeLaneAck(item, ackTime)
 		self.observeReliableLaneAck(item, ackTime)
 		self.keepEarlyResendOwnTime(item)
@@ -16184,11 +15850,6 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		item.selectiveAcked = true
 		self.forgetFifoRepairItem(item)
 		self.addResendItem(item)
-		if laneHeadAcked && !item.carrierChanged && 1 < item.sendCount {
-			if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
-				self.promoteLaneHeads(uint32(1)<<uint(slot), ackTime)
-			}
-		}
 		return
 	}
 
@@ -16216,10 +15877,6 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	serviceByteCount := ByteCount(0)
 	serviceCredit := windowServiceAckCredit{}
 	firstSentAtNanos := int64(math.MaxInt64)
-	// §34.3: an acknowledgement is cumulative, so every lane it touches has
-	// had its oldest unacknowledged item acknowledged. Collect those lanes
-	// and promote their new heads once the acknowledged prefix is gone.
-	promoteLanes := uint32(0)
 	// Resolve each exact optional result before ordinary cumulative delivery
 	// retires any retained original. Unrelated progress pays no extra lookup.
 	if len(immediateBoundary) == 1 && immediateBoundary[0].connectedRaceReset != 0 {
@@ -16287,13 +15944,6 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		self.observeLaneAck(implicitItem, ackTime)
 		self.observeReliableLaneAck(implicitItem, ackTime)
 		self.observeFifoRepairDelivery(implicitItem)
-		if 1 < implicitItem.sendCount && implicitItem.carrierRoute != nil && !implicitItem.carrierChanged {
-			// Any recovered item in the prefix advances its lane. An earlier
-			// original write must not hide it; the mask deduplicates promotion.
-			if slot := self.laneSlotFor(implicitItem.carrierRoute); 0 <= slot {
-				promoteLanes |= uint32(1) << uint(slot)
-			}
-		}
 		if !implicitItem.selectiveAcked {
 			self.observeItemAck(implicitItem)
 			self.releaseUnreliableFlight(implicitItem)
@@ -16335,10 +15985,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		// every older live owner has actually been acknowledged.
 		self.scheduleAckTimeoutHead(ackTime)
 	}
-	if promoteLanes != 0 {
-		self.promoteLaneHeads(promoteLanes, ackTime)
-	}
-	if i > 0 && len(self.sendItems) > 0 && !earlyAnswer && !self.sendBufferSettings.ReliableLaneProvenRecovery {
+	if i > 0 && len(self.sendItems) > 0 && !earlyAnswer {
 		head := self.sendItems[0]
 		if head.sequenceNumber == ackSequenceNumber+1 && !head.selectiveAcked &&
 			(head.deferralOutstanding || head.sendCount > 1) && head.recoveryKind == sendRecoveryNone &&
@@ -17320,16 +16967,6 @@ type sendItem struct {
 	// carrierRoute is the route of the newest successful write, any carrier;
 	// acknowledgement progress is reported per route from it (M6 watchdog).
 	carrierRoute Route
-	// laneAckedAtLastFiring is the highest sequence number this item's own
-	// lane had acknowledged when this item last looked, which is its timer's
-	// last firing or the promotion that moved that firing forward. The next
-	// firing asks whether anything below it has moved since. §34.5 expected
-	// the per-route slots to carry this and they cannot: "since X's last
-	// firing" is per item and per position, and a slot holds one number for
-	// the whole lane. It sits against the 8-byte fields at the end of the
-	// struct, so the item grows by its own 8 bytes and no padding
-	// (FLIGHTGATEFIX §34.3).
-	laneAckedAtLastFiring uint64
 	// timeoutDeferCount is how many RTOs of this item were deferred while the
 	// cumulative ack kept advancing (§13.5), and timeoutDeferAckTime is the
 	// cumulative ack the last deferral saw: the next one requires the ack to

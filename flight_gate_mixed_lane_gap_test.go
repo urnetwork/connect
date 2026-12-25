@@ -235,9 +235,6 @@ type mixedLaneOptions struct {
 	// (2.75 to 2.9 s without a cumulative advance) (FLIGHTGATEFIX §25.1).
 	slowStallAfter time.Duration
 	slowStallFor   time.Duration
-	// reliableLaneProvenRecovery turns on FLIGHTGATEFIX §26.2's lane rule,
-	// off in the landed tree.
-	reliableLaneProvenRecovery bool
 	// fastFlightMessageLimit bounds what the direct lane's unreliable flight
 	// admits, so a test can vary the healing rate the flight allows
 	// (FLIGHTGATEFIX §29.4). Zero keeps the carrier's own limit.
@@ -351,8 +348,6 @@ func newMixedLaneHarnessWithOptions(
 			options.deferTimeoutResend
 		settings.SendBufferSettings.DeferTimeoutResendBackoff =
 			!options.deferTimeoutResendBackoffOff
-		settings.SendBufferSettings.ReliableLaneProvenRecovery =
-			options.reliableLaneProvenRecovery
 		if 0 < options.receiveQueueMaxByteCount {
 			settings.ReceiveBufferSettings.ReceiveQueueMaxByteCount =
 				options.receiveQueueMaxByteCount

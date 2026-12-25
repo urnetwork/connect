@@ -43,11 +43,10 @@ type earlyResendState struct {
 
 // The item was written for the first time. A lane that has no round trip opens with it
 // when nothing else is on the way. With ApplicationPacing an extra copy would change the
-// pace of the other messages, and with ReliableLaneProvenRecovery its answer would write
-// the next one later than the answer to a timer's write. So there is none with either.
+// pace of the other messages, so there is none.
 func (self *SendSequence) observeEarlyResendWrite(item *sendItem) {
 	if self.windowPacer.service == nil || self.sendBufferSettings.EarlyResendRttScale <= 0 || self.sendBufferSettings.ApplicationPacing ||
-		self.sendBufferSettings.ReliableLaneProvenRecovery || self.rttWindow.Estimate().Sampled() {
+		self.rttWindow.Estimate().Sampled() {
 		return
 	}
 	state := &self.earlyResend

@@ -1046,15 +1046,11 @@ func TestEarlyResendNotByDefault(t *testing.T) {
 	}
 }
 
-// The contract and the request of a new lane are lost, and extra copies are turned off, the
-// lane is paced, or it takes its silence as one event of the whole lane and writes only
-// the oldest message, so the request waits for the contract.
+// The contract and the request of a new lane are lost, and extra copies are turned off or
+// the lane is paced.
 func TestEarlyResendNotWhenOff(t *testing.T) {
 	paced := func(receiver bool, settings *ClientSettings) {
 		settings.SendBufferSettings.ApplicationPacing = true
-	}
-	laneProven := func(receiver bool, settings *ClientSettings) {
-		settings.SendBufferSettings.ReliableLaneProvenRecovery = true
 	}
 	for _, mode := range []struct {
 		configure func(bool, *ClientSettings)
@@ -1062,7 +1058,6 @@ func TestEarlyResendNotWhenOff(t *testing.T) {
 	}{
 		{configure: withoutEarlyResend, again: 2 * time.Second},
 		{configure: paced, again: 2 * time.Second},
-		{configure: laneProven, again: 4140 * time.Millisecond},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			assertMessagePoolOwnership(t)

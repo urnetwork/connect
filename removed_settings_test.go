@@ -62,6 +62,8 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		{settings: SendBufferSettings{}, names: []string{"ReliableTimerUsesDeviation"}},
 		// a bound on what a reliable carrier may hold, from what it delivered
 		{settings: SendBufferSettings{}, names: []string{"ReliableAdmissionBoundedByDelivery"}},
+		// a recovery that read a reliable carrier's silence as one event
+		{settings: SendBufferSettings{}, names: []string{"ReliableLaneProvenRecovery"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {
