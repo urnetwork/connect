@@ -240,7 +240,7 @@ func TestReceiveMemoryPressureCreditReturnsUntilAdoption(t *testing.T) {
 	}
 	sequence.memoryPressure = receiveMemoryPressure{active: receiveMemoryPressureRequest{messageId: id, sequenceNumber: 1, queueByteCount: receivePressureTestCost},
 		activeSet: true, ready: true, reservedByteCount: receivePressureTestCost}
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, receivePressureTestCost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, receivePressureTestCost, false)
 	if owner == nil {
 		t.Fatal("exact retry could not use full-root credit")
 	}
@@ -249,11 +249,11 @@ func TestReceiveMemoryPressureCreditReturnsUntilAdoption(t *testing.T) {
 			owner.release()
 		}
 	}()
-	if other := buffer.takeReceiveMemoryOwner(sequence, id, 1, receivePressureTestCost); other != nil {
+	if other := buffer.takeReceiveMemoryOwner(sequence, id, 1, receivePressureTestCost, false); other != nil {
 		other.release()
 		t.Fatal("duplicate spent escrow twice")
 	}
-	if other := buffer.takeReceiveMemoryOwner(nil, NewId(), 1, receivePressureTestCost); other != nil {
+	if other := buffer.takeReceiveMemoryOwner(nil, NewId(), 1, receivePressureTestCost, false); other != nil {
 		other.release()
 		t.Fatal("foreign owner stole escrow")
 	}
@@ -262,7 +262,7 @@ func TestReceiveMemoryPressureCreditReturnsUntilAdoption(t *testing.T) {
 	if sequence.memoryPressure.reservedByteCount != receivePressureTestCost || root.UsedByteCount() != receivePressureTestCost || sequence.memoryPressure.owner != nil {
 		t.Fatal("pre-adoption return lost exact reserved identity")
 	}
-	owner = buffer.takeReceiveMemoryOwner(sequence, id, 1, receivePressureTestCost)
+	owner = buffer.takeReceiveMemoryOwner(sequence, id, 1, receivePressureTestCost, false)
 	if owner == nil {
 		t.Fatal("second exact retry could not reuse returned credit")
 	}
@@ -372,7 +372,7 @@ func TestReceiveMemoryPressurePackRefusalRestoresExactRetry(t *testing.T) {
 		t.Fatal("escrow setup")
 	}
 	sequence.memoryPressure = receiveMemoryPressure{active: receiveMemoryPressureRequest{messageId: id, sequenceNumber: scan.sequenceNumber, queueByteCount: cost}, activeSet: true, ready: true, reservedByteCount: cost}
-	foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 0, cost)
+	foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 0, cost, false)
 	if foreign == nil {
 		t.Fatal("foreign physical owner setup")
 	}
@@ -523,14 +523,14 @@ func TestReceiveMemoryPressureRetryCostAndGrowthStayConserved(t *testing.T) {
 	sequence.memoryPressure = receiveMemoryPressure{active: receiveMemoryPressureRequest{messageId: id, sequenceNumber: 1, queueByteCount: cost},
 		activeSet: true, ready: true, reservedByteCount: cost}
 	before := root.Stats()
-	if excess := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost+1); excess != nil {
+	if excess := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost+1, false); excess != nil {
 		excess.release()
 		t.Fatal("unfunded larger retry acquired an owner")
 	}
 	if root.Stats() != before || sequence.memoryPressure.reservedByteCount != cost || sequence.memoryPressure.owner != nil {
 		t.Fatal("failed retry deficit partially consumed credit")
 	}
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost/2)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost/2, false)
 	if owner == nil {
 		t.Fatal("smaller exact retry failed")
 	}
@@ -552,7 +552,7 @@ func TestReceiveMemoryPressureRetryCostAndGrowthStayConserved(t *testing.T) {
 	if sequence.memoryPressure.reservedByteCount != cost || sequence.memoryPressure.borrowedByteCount != 0 || sequence.memoryPressure.owner != nil || root.Stats() != before {
 		t.Fatal("decode/prepay return did not restore exact combined credit")
 	}
-	owner = buffer.takeReceiveMemoryOwner(sequence, id, 1, cost/2)
+	owner = buffer.takeReceiveMemoryOwner(sequence, id, 1, cost/2, false)
 	if owner == nil {
 		t.Fatal("smaller adoption retry failed")
 	}
@@ -582,7 +582,7 @@ func TestReceiveMemoryPressureAndPrefixLoansRemainDisjoint(t *testing.T) {
 	}
 	sequence.settleHoldPromise(true, 3, cost)
 	sequence.memoryPressure = receiveMemoryPressure{active: receiveMemoryPressureRequest{messageId: id, sequenceNumber: 1, queueByteCount: cost}, activeSet: true, ready: true, reservedByteCount: cost}
-	foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 9, cost)
+	foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 9, cost, false)
 	if foreign == nil {
 		t.Fatal("competing owner setup")
 	}
@@ -592,7 +592,7 @@ func TestReceiveMemoryPressureAndPrefixLoansRemainDisjoint(t *testing.T) {
 		}
 	}()
 	before := root.Stats()
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost+cost/2)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost+cost/2, false)
 	if owner == nil {
 		t.Fatal("mixed-credit original could not enter the full root")
 	}
@@ -613,7 +613,7 @@ func TestReceiveMemoryPressureAndPrefixLoansRemainDisjoint(t *testing.T) {
 		sequence.holdPromise.reservedByteCount != cost || sequence.holdPromise.ingressLoanByteCount != 0 || root.Stats() != before {
 		t.Fatal("mixed pre-adoption return did not restore both disjoint portions once")
 	}
-	owner = buffer.takeReceiveMemoryOwner(sequence, id, 1, 2*cost)
+	owner = buffer.takeReceiveMemoryOwner(sequence, id, 1, 2*cost, false)
 	if owner == nil {
 		t.Fatal("restored mixed credit could not retry")
 	}

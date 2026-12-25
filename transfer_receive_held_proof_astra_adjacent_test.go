@@ -716,7 +716,7 @@ func TestReceiveHeldProofAdjacentPartialCommitSettlesActualBoundary(t *testing.T
 			MessagePoolReturn(wire)
 			t.Fatal("controlled original failed structural preflight")
 		}
-		owner := buffer.takeReceiveMemoryOwner(sequence, scan.messageId, number, scan.retainedByteCount)
+		owner := buffer.takeReceiveMemoryOwner(sequence, scan.messageId, number, scan.retainedByteCount, false)
 		if owner == nil {
 			MessagePoolReturn(wire)
 			t.Fatal("controlled original has no physical backing")

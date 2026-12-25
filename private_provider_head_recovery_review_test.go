@@ -128,7 +128,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	if self.owner != nil {
 		self.t.Fatal("review fixture attempted two live copies")
 	}
-	owner := self.buffer.takeReceiveMemoryOwner(self.sequence, self.scan.messageId, self.scan.sequenceNumber, self.scan.retainedByteCount)
+	owner := self.buffer.takeReceiveMemoryOwner(self.sequence, self.scan.messageId, self.scan.sequenceNumber, self.scan.retainedByteCount, false)
 	if owner == nil {
 		self.t.Fatal("promised provider C did not fit its paid RX portions")
 	}
@@ -429,7 +429,7 @@ func TestPrivateProviderRecoveryDuplicateCannotOccupyChild(t *testing.T) {
 	f := newPrivateProviderHeadRecoveryReviewFixture(t, false, false)
 	original := f.take()
 	f.release(f.rx, f.scan.retainedByteCount)
-	duplicate := f.buffer.takeReceiveMemoryOwner(f.sequence, f.scan.messageId, f.scan.sequenceNumber, f.scan.retainedByteCount)
+	duplicate := f.buffer.takeReceiveMemoryOwner(f.sequence, f.scan.messageId, f.scan.sequenceNumber, f.scan.retainedByteCount, false)
 	if duplicate == nil {
 		t.Fatal("fresh RX capacity did not pay a duplicate decode")
 	}
