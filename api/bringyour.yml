@@ -21733,10 +21733,10 @@ components:
           description: |
             The caller's variant per experiment surface, keyed by surface
             (`offer.in_app`, `email.sequence`, `offer.intro_step`,
-            `offer.final_screen`, `offer.email`, `offer.account`,
-            `email.<step>`, `cadence`). Only running experiments appear. A
-            network keeps its variant for the life of an experiment
-            (hash(network_id, experiment_id), server-side). The variant
+            `offer.final_screen`, `offer.email`, `email.<step>`). Only
+            running experiments appear. A network keeps its variant for the
+            life of an experiment (hash(network_id, experiment_id),
+            server-side). The variant
             `holdout` on `offer.in_app` means: show the regular plan picker,
             no offer screen, do not issue the offer in-app. Stamp the
             surface's experiment_id/variant on `offer.screen.shown`.
