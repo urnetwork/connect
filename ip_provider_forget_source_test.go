@@ -10,7 +10,24 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
+
+// The platform's answers come after a round trip. A sequence asks for its first
+// contract when it starts and again when it needs it; the second joins the first
+// while that one is under way.
+type contractRoundTripOob struct {
+	*contractRetryOob
+	roundTripTime time.Duration
+}
+
+func (self *contractRoundTripOob) SendControl(frames []*protocol.Frame, callback OobResultFunction) {
+	go func() {
+		time.Sleep(self.roundTripTime)
+		self.contractRetryOob.SendControl(frames, callback)
+	}()
+}
 
 // Tells the exit of count clients, one after the other, that they are gone, and
 // lets it clean up each before the next.
@@ -195,8 +212,11 @@ func TestNoteStaysUntilItsClientIsCleanedUp(t *testing.T) {
 func TestGoneClientsThatGoOnSendingAskOnceForEachNote(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		oob := &contractRetryOob{clientId: NewId(), answer: func(int) contractRetryAnswer { return contractRetryReliability }}
-		client := newContractRetryTestClient(t, oob, contractRetryTestSettings())
+		oob := &contractRoundTripOob{
+			contractRetryOob: &contractRetryOob{clientId: NewId(), answer: func(int) contractRetryAnswer { return contractRetryReliability }},
+			roundTripTime:    50 * time.Millisecond,
+		}
+		client := newContractTestClientWithOob(t, oob.clientId, oob, contractRetryTestSettings())
 		var replaced atomic.Int32
 		provider := newNatProviderMemory(t, client, newNatProviderMemoryNat(t, NewTransferMemoryBudget(mib(2))),
 			func(settings *RemoteUserNatProviderSettings) {
@@ -224,6 +244,7 @@ func TestGoneClientsThatGoOnSendingAskOnceForEachNote(t *testing.T) {
 		for round := range 3 {
 			for index, sourceId := range goneIds {
 				<-startUnreachableProviderReturn(t, provider, sourceId)
+				time.Sleep(4 * oob.roundTripTime)
 				synctest.Wait()
 				sentCount += 1
 				if count := questionCount(); sentCount < count {
