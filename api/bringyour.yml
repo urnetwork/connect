@@ -23125,6 +23125,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkStorageMoveResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: The store is unavailable.
     post:
@@ -23155,7 +23157,11 @@ paths:
         "400":
           description: A state the server does not know, or counts that cannot be.
         "403":
-          description: The caller is no bound device.
+          description: |
+            The caller is no bound device.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
 
   /network/team-billing:
     get:
