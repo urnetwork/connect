@@ -2498,10 +2498,6 @@ type Client struct {
 	// test builds by hand, which judges on the device clock.
 	platformClock *PlatformClock
 
-	// Path round trip and delivery shared by every sequence to a destination
-	// (transfer_window_latency.go).
-	pathLatencyLock sync.Mutex
-	pathLatencies   map[Id]*pathLatencyState
 	// When a frame from each peer last arrived, a monotonicTime (an
 	// *atomic.Int64 by peer Id), for a client that follows peer progress
 	// (transfer_peer_progress.go). Written by the receive pump.
@@ -6366,12 +6362,6 @@ type SendBufferSettings struct {
 	// SelectiveAckGapBurstSize. Non-positive, or not below
 	// SelectiveAckGapThreshold, keeps SelectiveAckGapThreshold.
 	PeerNetworkChangeGapThreshold int
-	// WindowLatencyBudget bounds the admitted window to twice what the
-	// destination delivers within its path round trip plus this budget, so a
-	// window grown on a queue-inflated round trip cannot stand as queue
-	// (transfer_window_latency.go). Zero, the default, disables the bound;
-	// 50ms held a provider's downloads near 250ms of queue.
-	WindowLatencyBudget time.Duration
 	// Bounds distinct missing Packs released from one selective-ACK snapshot.
 	// Zero disables gap recovery even when the threshold is configured.
 	SelectiveAckGapBurstSize int
@@ -15725,21 +15715,21 @@ type SendWindowEstimate struct {
 // is taken on it too.
 func (self *SendSequence) sendWindowEstimate(now time.Time) SendWindowEstimate {
 	now = self.client.feedbackTime(now)
-	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now))
+	return self.reasonResendBudgetBound(self.estimateSendWindow(now, true, false))
 }
 
 // Report current evidence without allowing a statistics consumer to change
 // which service rate a later physical drain probe will preserve.
 func (self *SendSequence) sendWindowSnapshot(now time.Time) SendWindowEstimate {
 	now = self.client.feedbackTime(now)
-	return self.reasonResendBudgetBound(self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false))
+	return self.reasonResendBudgetBound(self.estimateSendWindow(now, false, false))
 }
 
 // A generation-bound H1-only write uses physical pacing evidence even when
 // the aggregate route set must retain mixed-carrier window and group bounds.
 func (self *SendSequence) sendWindowPacingEstimate(now time.Time) SendWindowEstimate {
 	now = self.client.feedbackTime(now)
-	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now))
+	return self.reasonResendBudgetBound(self.estimateSendWindow(now, true, true))
 }
 
 // A sequence the shared resend budget alone holds names the budget as its
@@ -15998,7 +15988,6 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 	// first ACK. Read that evidence before the local cold-window decision.
 	adjustedRoundTrip, receiverResidence, receiverSampled := self.receiverWindowTiming(now)
 	roundTrip := self.rttWindow.estimate(now)
-	pathRoundTrip := self.observePathRoundTripAt(roundTrip.Min, roundTrip.MinSampleAt, now, retainService)
 	if !roundTrip.Sampled() && !receiverSampled {
 		estimate.Reason = "no round trip samples"
 		return estimate
@@ -16021,15 +16010,6 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 		// A measured receiver queue/application wait still occupies flight.
 		// Pinned per-sample compression reserves only residence not observed.
 		estimate.WindowRoundTrip = receiverResidence
-	}
-	// A queue-inflated round trip would size the window from its own queue.
-	if 0 < pathRoundTrip {
-		if pathRoundTrip < estimate.RoundTrip {
-			estimate.RoundTrip = pathRoundTrip
-		}
-		if limit := pathRoundTrip + estimate.AckCompressTimeout + self.sendBufferSettings.WindowLatencyBudget; limit < estimate.WindowRoundTrip {
-			estimate.WindowRoundTrip = limit
-		}
 	}
 	estimate.SampleCount = self.deliveredSampleCount()
 	// The cadence and the standalone horizon size from the same receiver

@@ -48,6 +48,8 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 			"QuickackImmediateSegmentCount",
 			"QuiescenceBound",
 		}},
+		// a bound on the window from a path round trip kept by time
+		{settings: SendBufferSettings{}, names: []string{"WindowLatencyBudget"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {
