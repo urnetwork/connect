@@ -52566,12 +52566,24 @@ components:
           description: Where the network's authorization log is.
           type: string
           enum: [devices, hosted]
+        log_client_id:
+          description: The device that holds the log, once it reserved its move and told of it.
+          type: string
+          format: uuid
+        log_device_name:
+          type: string
+        log_phone:
+          type: boolean
         files:
           description: Whether a device may send its next repo; `unpaid` and `credit` say what is missing.
           type: string
           enum: [unpaid, credit, go]
         need_nano_usd:
           description: The credit that what is stored now lacks.
+          type: integer
+          format: int64
+        included_byte_count:
+          description: What the plan stores without credit, in bytes. -1 is no end.
           type: integer
           format: int64
         month_nano_usd_per_gb:
