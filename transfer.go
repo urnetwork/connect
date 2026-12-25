@@ -19581,6 +19581,7 @@ func (self *ReceiveSequence) Pack(receivePack *ReceivePack, timeout time.Duratio
 		}
 	}
 	if timeout == 0 {
+		self.noteRefusedAtQueue(receivePack)
 		return false, nil
 	}
 
