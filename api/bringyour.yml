@@ -19280,6 +19280,57 @@ paths:
             Retry-After:
               $ref: "#/components/headers/GkmRetryAfter"
 
+  /gkm/repos/{repo_id}/holder:
+    servers:
+      - url: https://gkm.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Whether another device has a repo's keys
+      description: |
+        A `GkmHolderReply`: whether a device of the network other than the
+        caller and `without` was given a generation of the repo's keys, or made
+        one, and the first such device found. Nothing of a key is in it. A live
+        Delegation and the recovery key of the caller's member count too, and
+        name no device. An Owner's own device asks it before it goes on without
+        a lost device that brought the repo. Needs `r`, `rw` or `admin`.
+      operationId: gkmRepoHolder
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: without
+          in: query
+          required: false
+          description: A device that doesn't count, its sidecar id as 32 lowercase hexadecimal digits.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The answer.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: The query is malformed.
+        "403":
+          description: Out of scope, or the caller is no Owner's own device.
+        "404":
+          description: The repository is unplaced.
+        "503":
+          description: |
+            gkm cannot answer now, or it can't tell: the repo has more
+            generations than it looks through. No body.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/GkmRetryAfter"
+
   /gkm/repos/{repo_id}/migrate:
     servers:
       - url: https://gkm.bringyour.com
@@ -53936,6 +53987,10 @@ components:
             required: [migration_id, client_id, device_name, phone, state, waits_for, repo_count, moved_repo_count, byte_count, moved_byte_count, heard_at, lost, lost_changes]
             properties:
               migration_id:
+                description: The move's id. The device's own sidecar_id where it told of no move, because it was lost before its person agreed there.
+                type: string
+                format: uuid
+              sidecar_id:
                 type: string
                 format: uuid
               client_id:
@@ -53997,6 +54052,35 @@ components:
           description: What the plan stores without credit, in bytes. -1 is no end.
           type: integer
           format: int64
+        now:
+          description: The server's clock, in Unix milliseconds. Given with devices alone.
+          type: integer
+          format: int64
+        devices:
+          description: |
+            When the server last heard from each of the network's devices. Given
+            to an Owner's own device alone, while the network's log names a
+            device whose storage has still to come.
+          type: array
+          items:
+            type: object
+            required: [sidecar_id, client_id, device_name, phone, heard_at]
+            properties:
+              sidecar_id:
+                type: string
+                format: uuid
+              client_id:
+                type: string
+                format: uuid
+              device_name:
+                description: As the person named the device. Text alone.
+                type: string
+              phone:
+                type: boolean
+              heard_at:
+                description: Now for a connected device, in Unix milliseconds.
+                type: integer
+                format: int64
         month_nano_usd_per_gb:
           description: The price of 1,000,000,000 bytes a month above what is included.
           type: integer
