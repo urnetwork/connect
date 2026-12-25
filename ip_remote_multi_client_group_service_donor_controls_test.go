@@ -98,7 +98,7 @@ func TestPrivateGroupDonorUdpKeepsExistingAdoption(t *testing.T) {
 	fresh := newMultiClientChannelUpdate(parent.ctx, path)
 	defer fresh.Close()
 	parent.stateLock.Lock()
-	adopted := parent.adoptAffinityClientWithLock(fresh, donor, old.client.loadSelection())
+	adopted := parent.adoptAffinityClientWithLock(fresh, donor, old.client.loadSelection(), false)
 	parent.stateLock.Unlock()
 	if !adopted || fresh.client.Load() != donor || old.client.Load() != donor {
 		t.Fatal("TCP-only service guard changed UDP adoption")

@@ -159,6 +159,16 @@ func (self *multiClientChannel) judgedWithLock() bool {
 	return !self.lastHealthyTime.IsZero() || !self.lastUnhealthyTime.IsZero()
 }
 
+// Whether the exit has delivered something and has no verdict yet. A site is
+// placed on such an exit too, by its DNS answer or its open connections: until the
+// verdict its connections would be raced one by one, and not over an exit that
+// only the DNS connection was offered (withUncheckedExits).
+//
+// called with stateLock
+func (self *multiClientChannel) answersUnjudgedWithLock() bool {
+	return !self.judgedWithLock() && !self.lastReceiveTimeWithLock().IsZero()
+}
+
 // The parent routing lock is held. Carrier availability is a separate fresh
 // snapshot, taken before the channel lock to preserve RouteManager lock order.
 // Warning, health and terminal-error state serialize with the actual store;
@@ -167,6 +177,7 @@ func (self *RemoteUserNatMultiClient) adoptAffinityClientWithLock(
 	update *multiClientChannelUpdate,
 	client *multiClientChannel,
 	selection *multiClientAffinitySelection,
+	followsSite bool,
 ) bool {
 	if client == nil {
 		return false
@@ -184,7 +195,8 @@ func (self *RemoteUserNatMultiClient) adoptAffinityClientWithLock(
 	}
 	client.stateLock.Lock()
 	defer client.stateLock.Unlock()
-	if client.IsDone() || client.serviceRefreshReservation.Load() != nil || !client.healthy || client.endErr != nil || client.warning || client.quarantined ||
+	if client.IsDone() || client.serviceRefreshReservation.Load() != nil ||
+		!client.healthy && !(followsSite && client.answersUnjudgedWithLock()) || client.endErr != nil || client.warning || client.quarantined ||
 		update.ipPath != nil && !client.supportsIpPath(update.ipPath) {
 		return false
 	}
@@ -208,6 +220,7 @@ func (self *RemoteUserNatMultiClient) adoptAffinityClientWithLock(
 	// Initial inheritance has no race candidate. Hold its channel claim until
 	// parent bookkeeping publishes this real selected flow after the first send.
 	client.serviceRefreshRaceReferences.Add(1)
+	update.followsSite = followsSite
 	update.inheritAffinityClient(client, selection)
 	update.transferServiceRefreshBindingWithLock(client)
 	return true

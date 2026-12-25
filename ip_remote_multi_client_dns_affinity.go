@@ -300,7 +300,7 @@ func (self *RemoteUserNatMultiClient) inheritOpenSiteExitWithLock(
 		}
 		open.noteAddressWithLock(ipPath)
 	}
-	return open.newest != nil && self.adoptAffinityClientWithLock(update, open.newest.client, open.newest)
+	return open.newest != nil && self.adoptAffinityClientWithLock(update, open.newest.client, open.newest, true)
 }
 
 // siteConnectionSearch finds the exit of the newest open connection among those
@@ -364,7 +364,8 @@ func (self *siteConnectionSearch) noteGroup6WithLock(group Ip6Path, destinationI
 }
 
 func (self *siteConnectionSearch) noteWithLock(flow *multiClientChannelUpdate, joinTime time.Time, destinationIp net.IP) {
-	if flow == nil || destinationIp != nil && !flow.ipPath.DestinationIp.Equal(destinationIp) {
+	// a DNS connection of the tunnel is no site's
+	if flow == nil || flow.dnsConnection || destinationIp != nil && !flow.ipPath.DestinationIp.Equal(destinationIp) {
 		return
 	}
 	answered := flow.receivedInbound.Load()
@@ -495,7 +496,7 @@ func (self *RemoteUserNatMultiClient) inheritDnsExitHintWithLock(
 				return true
 			}
 		}
-		return self.adoptAffinityClientWithLock(update, hint.client, hint.selection)
+		return self.adoptAffinityClientWithLock(update, hint.client, hint.selection, true)
 	}
 	if destinationAddr, ok := ipAssocAddr(ipPath.DestinationIp); ok {
 		if hint, found := self.dnsAddressExitHints[destinationAddr]; found {
