@@ -44,6 +44,10 @@ const extenderLeafValidFor = 30 * 24 * time.Hour
 // Cached leaves, evicting the least recently used.
 const extenderLeafCacheCount = 1024
 
+// The longest name whose leaf is cached: the most bytes a dns name has as text,
+// without its last dot (RFC 1035 2.3.4).
+const extenderLeafCacheNameByteCount = 253
+
 // Subject organization of the leaf issued for a handshake that carried no sni,
 // which is what a dial presents while the spoof list is empty (A10). A leaf
 // needs some identity, and there is no name to derive one from: the extender
@@ -134,7 +138,8 @@ func (self *extenderCertificates) SignProbeCosign(cosignBytes []byte) []byte {
 	return ed25519.Sign(self.identityPrivateKey, cosignBytes)
 }
 
-// The tls callback for every carrier. A name is issued once and reused.
+// The tls callback for every carrier. A name is issued once and reused, unless
+// it is longer than a dns name: that leaf is for its one handshake.
 func (self *extenderCertificates) GetCertificate(clientHello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if self.certificateHandler != nil {
 		self.certificateHandler(clientHello.ServerName)
@@ -160,6 +165,9 @@ func (self *extenderCertificates) certificateForServerName(serverName string) (*
 	certificate, err := self.issue(serverName)
 	if err != nil {
 		return nil, err
+	}
+	if extenderLeafCacheNameByteCount < len(serverName) {
+		return certificate, nil
 	}
 
 	self.stateLock.Lock()
