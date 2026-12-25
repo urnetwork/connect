@@ -13732,12 +13732,13 @@ func (self *multiClientChannelUpdate) commitSequenceGroupForClient(sendPacketGro
 				}
 			}
 		}
-		self.updateSequenceWithLock(sendPacket)
+		// a written packet's bytes are gone
+		self.updateSequenceWithLock(sendPacket, sendPacket.ipPath.TcpPayloadByteCount)
 	}
 }
 
 // Must be called with stateLock.
-func (self *multiClientChannelUpdate) updateSequenceWithLock(sendPacket *parsedPacket) {
+func (self *multiClientChannelUpdate) updateSequenceWithLock(sendPacket *parsedPacket, payloadByteCounts ...int) {
 	self.sequenceAdmissionAck = sendPacket.ipPath.AckSequenceNumber
 	self.sequenceAdmissionWindow = sendPacket.ipPath.TcpWindowSize
 	self.sequenceAdmissionStateSeen = true
@@ -13753,17 +13754,14 @@ func (self *multiClientChannelUpdate) updateSequenceWithLock(sendPacket *parsedP
 		now = time.Now()
 	}
 	self.sequenceTime = monotonicTimeOf(now)
-	self.updateMaterializedSequenceWithLock(sendPacket)
+	self.updateMaterializedSequenceWithLock(sendPacket, payloadByteCounts...)
 }
 
 // Retained range publication changes coverage only. Performance and the
 // positive hold clock describe successful admission, before serialization.
 func (self *multiClientChannelUpdate) updateMaterializedSequenceWithLock(sendPacket *parsedPacket, payloadByteCounts ...int) {
 	ipPath := sendPacket.ipPath
-	payloadByteCount := len(sendPacket.payload)
-	if len(payloadByteCounts) != 0 {
-		payloadByteCount = payloadByteCounts[0]
-	}
+	payloadByteCount := sendPacket.payloadByteCount(payloadByteCounts)
 	sendPacket.collapseAdmission.materializeTcpRecoveryWithLock(sendPacket, payloadByteCount)
 	update := self.sequencePacketCount == 0
 
@@ -14549,6 +14547,9 @@ const (
 	// A packet of the mux's internal tun, which carries the tunnel's DNS
 	// connections (transfer_tunnel_packs.go).
 	groupMarkTunnel
+	// The group counts what it holds (countHeld). Its sender sets it before the
+	// group is queued, and clears it when the queue refuses the group after all.
+	groupMarkCounted
 )
 
 // Reports whether the group is a measurement (groupMarkMeasurement).
@@ -22784,7 +22785,7 @@ func sendMultiClientGroupRaceAttempt(
 		admissionObservations: sendPacketGroup.admissionObservations,
 		collapseAdmission:     sendPacketGroup.collapseAdmission,
 		synRetry:              sendPacketGroup.synRetry,
-		marks:                 sendPacketGroup.marks,
+		marks:                 sendPacketGroup.marks &^ groupMarkCounted,
 	}
 	sharedGroup.affinityTransition.Store(sendPacketGroup.affinityTransition.Load())
 	sharedGroup.affinitySynReuse = sendPacketGroup.affinitySynReuse
@@ -22994,6 +22995,11 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 			timeout,
 			opts...,
 		)
+	}
+	if !success {
+		// no callback follows a refusal
+		sendPacketGroup.uncountHeld()
+		sendPacketGroup.marks &^= groupMarkCounted
 	}
 	if err != nil || !success {
 		self.addSendAbandonedGroup(sendPacketGroup)

@@ -121,6 +121,51 @@ func TestPacketGroupsStayWithinTheBoundUnderARootCut(t *testing.T) {
 	requireReadyOffersWithinTheBound(t, true)
 }
 
+// Large packet groups come first and smaller ones after them, one sequence after
+// another. What a large group holds until its acknowledgement was not in its share
+// after the write, so the shares stayed within the allowance, and what was held did
+// not.
+func TestLargePacketGroupsStayWithinTheBoundUnderARootCut(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	for _, largeCount := range []int{16, 32} {
+		synctest.Test(t, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			const exitCount = 40
+			self := newLaneShareFixture(t, exitCount, mib(16), mib(1), readyOfferSettings(16))
+			self.cutToWhatStays()
+			rest := self.root.HeldByteCount()
+			large, refused := false, false
+			for exit := range exitCount {
+				letIn := false
+				for _, packetCount := range []int{largeCount, 12, 8, 3, 1} {
+					payloadByteCount := 1240
+					if packetCount == 1 {
+						payloadByteCount = 120
+					}
+					letIn = self.offerGroup(exit, exit, payloadByteCount, packetCount, 0)
+					synctest.Wait()
+					if letIn {
+						large = large || packetCount == largeCount
+						break
+					}
+				}
+				refused = refused || !letIn
+			}
+			if !large || !refused {
+				t.Fatal("premise: a large group is let in, and at the end not even a small one")
+			}
+			if held := self.root.HeldByteCount() - rest; nextMessageAllowanceByteCount < held {
+				t.Errorf("groups of up to %d packets hold %d past the cut, want at most %d", largeCount, held, nextMessageAllowanceByteCount)
+			}
+			self.carry()
+			if held := self.root.HeldByteCount(); held != rest {
+				t.Errorf("%d are still held past the limit after everything was acknowledged", held-rest)
+			}
+			self.requireNoShare()
+		})
+	}
+}
+
 // The root is cut while forty sequences have nothing to do, so none of them
 // knows, and each takes a group in: no offer had to ask for a share. Together
 // they would hold several times the allowance. Each group now takes its share
@@ -211,6 +256,84 @@ func TestPacketGroupKeepsItsShareUntilItIsWritten(t *testing.T) {
 		}
 		self.requireNoShare()
 	})
+}
+
+// Loses what each side has written by now: the exit has the message and the phone
+// does not have its acknowledgement.
+func (self *laneShareFixture) loseAcknowledgements() {
+	synctest.Wait()
+	for _, exit := range self.exits {
+		for len(exit.receiverOut) != 0 {
+			exit.senderIn <- <-exit.receiverOut
+		}
+		synctest.Wait()
+		for len(exit.senderOut) != 0 {
+			MessagePoolReturn(<-exit.senderOut)
+		}
+	}
+	synctest.Wait()
+}
+
+// A packet group stays in memory until its message is acknowledged, and its part
+// of the share ended when the message was written: other sequences took that part
+// again, and together they held more than the allowance. Its share is now what it
+// holds past the cut, for as long as it holds it: while its message is written
+// again and again, and when only the first of its packets found room. Every end
+// gives it back.
+func TestPacketGroupKeepsItsShareUntilItIsAcknowledged(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	most := DefaultSendBufferChunkSettings().H1KnownMaxFrames
+	for _, ending := range []struct {
+		name string
+		run  func(self *laneShareFixture)
+	}{
+		{"it is acknowledged", func(self *laneShareFixture) { self.carry() }},
+		{"it is not acknowledged in time", func(self *laneShareFixture) { time.Sleep(10 * time.Minute) }},
+		{"its client closes", func(self *laneShareFixture) {
+			self.exits[0].receiver.Cancel()
+			self.exits[0].receiver.Close()
+		}},
+	} {
+		for _, packetCount := range []int{1, most, most + 4} {
+			synctest.Test(t, func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				self := newLaneShareFixture(t, 1, mib(4), kib(400), readyOfferSettings(most))
+				self.cutToWhatStays()
+				_, laneZero := self.open(0)
+				rest := self.root.HeldByteCount()
+				if !self.offerGroup(0, 0, 1240, packetCount, 0) {
+					t.Fatal("premise: the group was not let in past the cut")
+				}
+				synctest.Wait()
+				first, _ := self.nextMessageShare()
+				if held := self.root.HeldByteCount() - rest; held <= 0 || first != held {
+					t.Errorf("%d packets hold %d past the cut and have a share of %d", packetCount, held, first)
+				}
+				for again := range uint64(3) {
+					self.loseAcknowledgements()
+					for wait := 0; laneZero.resendWriteCount.Load() <= again; wait++ {
+						if wait == 60 {
+							t.Fatal("premise: the message was not written again")
+						}
+						time.Sleep(time.Second)
+						synctest.Wait()
+					}
+					// writing again can only free memory here
+					share, _ := self.nextMessageShare()
+					if held := self.root.HeldByteCount() - rest; held <= 0 || share < held || share != first {
+						t.Errorf("%d packets that are written again hold %d past the cut and have a share of %d, after %d",
+							packetCount, held, share, first)
+					}
+				}
+				ending.run(self)
+				synctest.Wait()
+				if held := self.root.HeldByteCount(); rest < held {
+					t.Errorf("%d packets still hold %d when %s", packetCount, held-rest, ending.name)
+				}
+				self.requireNoShare()
+			})
+		}
+	}
 }
 
 // The first message of a sequence under a cut root: it has no route writer yet,

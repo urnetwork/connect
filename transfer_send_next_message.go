@@ -234,6 +234,34 @@ func (self *TransferMemoryBudget) tryPassNextMessage(byteCount ByteCount, queued
 	return true
 }
 
+// The message of a packet group past a root cut is written, and its share is from
+// now on what it holds until its acknowledgement. The group is held as long, not
+// only while its Pack is queued, so its part of the share goes from claim to turn:
+// all but the queuedByteCount of the Pack alone. The message itself had the most
+// it could need, and keeps the byteCount it settled for.
+func (self *TransferMemoryBudget) keepNextMessage(byteCount ByteCount, queuedByteCount ByteCount, turn *nextMessageTurn, claim *nextMessageClaim) {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	turns := &root.nextMessages
+	passed, counted := turn.passedByteCount, turn.countedByteCount
+	turns.endWithLock(turn)
+	turn.passedByteCount, turn.countedByteCount = min(passed, byteCount), min(counted, byteCount)
+	if claim.budget != nil {
+		groupByteCount := claim.queuedByteCount - queuedByteCount
+		claim.queuedByteCount -= groupByteCount
+		turns.countedByteCount -= groupByteCount
+		turn.countedByteCount += groupByteCount
+	}
+	turns.passedByteCount += turn.passedByteCount
+	turns.countedByteCount += turn.countedByteCount
+	// see tryReserveNextMessage
+	shrunk := turn.passedByteCount < passed && 0 < len(turns.waiting)
+	root.admissionLock.Unlock()
+	if shrunk {
+		self.notifyCapacityChanged()
+	}
+}
+
 // The sequence needs no turn: its message is acknowledged, or it has nothing
 // to send, or room below the limit, or ended.
 func (self *TransferMemoryBudget) endNextMessage(turn *nextMessageTurn) {
@@ -366,7 +394,11 @@ func (self *SendSequence) reserveNextRawGroup(pack *SendPack) bool {
 		self.resendMemoryGrant = 0
 	}
 	budget.endNextMessage(&self.nextMessageTurn)
-	if !budget.tryPassNextMessage(need, pack.queuedByteCount, &self.nextMessageTurn, &pack.nextMessageClaim) {
+	queuedByteCount := pack.queuedByteCount
+	if group, ok := pack.ackTarget.(*parsedPacketGroup); ok && group.countsHeld() {
+		queuedByteCount += group.heldByteCount()
+	}
+	if !budget.tryPassNextMessage(need, queuedByteCount, &self.nextMessageTurn, &pack.nextMessageClaim) {
 		return false
 	}
 	self.resendMemoryGrant = need
