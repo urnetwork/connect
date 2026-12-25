@@ -6,6 +6,7 @@ package connect
 
 import (
 	"bytes"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -637,6 +638,52 @@ func (self *nativeDuplicateAckFixture) fillLane(sequence *SendSequence) (release
 		for range taken {
 			sequence.protocolAdmission.release(sendSchedulingKey{})
 		}
+	}
+}
+
+// With the real exit: an app with a small window has received all it allowed, and the
+// lane refuses its last acknowledgements, one or two together. The app has nothing more
+// to say. The download goes on once the lane has room, before any timer of the exit.
+func TestNativeFullWindowOpensAfterRefusedAcks(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	const windowByteCount = 8 // two of the fixture's segments
+	for _, ackCount := range []uint32{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newNativeDuplicateAckFixtureWithWindow(t, false, windowByteCount)
+			defer f.close()
+			f.consumer.stateLock.Lock()
+			base := f.consumer.next
+			f.consumer.stateLock.Unlock()
+			var writer sync.WaitGroup
+			writer.Go(func() { f.origin.Write(make([]byte, 8*windowByteCount)) })
+			requireReceived := func(want uint32) {
+				synctest.Wait()
+				f.consumer.stateLock.Lock()
+				defer f.consumer.stateLock.Unlock()
+				if count := f.consumer.next - base; count != want {
+					t.Fatalf("group of %d: the app received %d bytes, want %d", ackCount, count, want)
+				}
+			}
+			requireReceived(windowByteCount)
+			release := f.fillLane(f.lane())
+			packets := [][]byte{}
+			for later := ackCount; 0 < later; later-- {
+				ack := base + windowByteCount - 4*(later-1)
+				packets = append(packets, MessagePoolCopy(groupRecoveryPacket(f.initial+1, ack, windowByteCount, tcpFlagAck, nil)))
+			}
+			if count := f.parent.SendNativePacketBatch(SourceId(f.sender.ClientId()), protocol.ProvideMode_Network, packets, 0); count != 0 {
+				t.Fatalf("the full lane took %d acknowledgements", count)
+			}
+			requireReceived(windowByteCount)
+			roomTime := time.Now()
+			release()
+			requireReceived(2 * windowByteCount)
+			if wait := time.Since(roomTime); wait != 0 {
+				t.Fatalf("group of %d: the download went on after %v", ackCount, wait)
+			}
+			f.origin.Close()
+			writer.Wait()
+		})
 	}
 }
 
