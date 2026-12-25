@@ -9083,10 +9083,17 @@ type RemoteUserNatProvider struct {
 	// sourceLifecycles contains only active healthy sources and permanent
 	// terminal tombstones. Healthy entries disappear at their final admission;
 	// terminal entries never expire or evict within this provider generation.
-	sourceLifecycles            map[Id]*providerSourceLifecycle
-	terminalSourceCount         int
-	sourceLifecycleClosed       bool
-	sourceLifecycleSaturated    bool
+	// The two kinds are bounded apart (sourcePlacesTakenWithLock).
+	sourceLifecycles    map[Id]*providerSourceLifecycle
+	terminalSourceCount int
+	// the healthy sources and those whose release is in progress
+	sourcePlaceCount      int
+	sourceLifecycleClosed bool
+	// noted once and for good; the owner replaces this generation
+	sourceLifecycleSaturated bool
+	// a source found every place taken since one last came free, so the next
+	// that does wakes those who wait (wakeSourcePlaceWaiters)
+	sourcePlaceMissed           bool
 	sourceRetirementOwnerId     uint64
 	sourceRetirementNotify      chan struct{}
 	sourceRetirementHead        *providerSourceLifecycle
@@ -9408,13 +9415,76 @@ func (self *RemoteUserNatProvider) runSourceRetirementWorker() {
 	}
 }
 
+// Whether every place for a healthy source is taken. A tombstone takes none:
+// its source never comes back, so it must not crowd out those who do. The two
+// kinds are bounded apart.
+func (self *RemoteUserNatProvider) sourcePlacesTakenWithLock() bool {
+	return self.sourceLifecycleMaxCount() <= self.sourcePlaceCount
+}
+
+// Gives back a source's place: when its last producer finishes, when a verdict
+// makes it a tombstone, or, if it is being released, when that ends, so no more
+// release workers run than there are places. Returns what wakeSourcePlaceWaiters
+// takes.
+func (self *RemoteUserNatProvider) freeSourcePlaceWithLock() (missed bool) {
+	self.sourcePlaceCount -= 1
+	return self.takeSourcePlaceMissedWithLock()
+}
+
+// Whether only a place is missing to admit the source, noted as
+// acquireSourceLifecycleOrFull notes it.
+func (self *RemoteUserNatProvider) missSourcePlace(sourceId Id) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
+		self.sourceLifecycles[sourceId] != nil || !self.sourcePlacesTakenWithLock() {
+		return false
+	}
+	self.sourcePlaceMissed = true
+	return true
+}
+
+// Wakes who found every place taken, once one came free or none will again:
+// the reliable frames deferred on either workspace's edge
+// (deferReliableFrame), and the paused datagram readers (prepareReturnRead).
+// Both subscribe before they try. Called without stateLock, with what
+// takeSourcePlaceMissedWithLock said under it.
+func (self *RemoteUserNatProvider) wakeSourcePlaceWaiters(missed bool) {
+	if !missed {
+		return
+	}
+	if self.ingressMemory != nil {
+		self.ingressMemory.notifyCapacityChanged()
+	}
+	if self.ingressControlMemory != nil {
+		self.ingressControlMemory.notifyCapacityChanged()
+	}
+	self.localUserNat.providerReturnCapacity.notify()
+}
+
+// Takes the note that a source found every place taken. A source that had a
+// place and gives it back noted nothing itself, so it does not wake itself.
+func (self *RemoteUserNatProvider) takeSourcePlaceMissedWithLock() bool {
+	missed := self.sourcePlaceMissed
+	self.sourcePlaceMissed = false
+	return missed
+}
+
+// As acquireSourceLifecycleOrFull, for a caller that has nothing to wait with.
+func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *providerSourceLifecycle {
+	sourceLifecycle, _ := self.acquireSourceLifecycleOrFull(sourceId)
+	return sourceLifecycle
+}
+
 // Admits one exact source operation against the terminal verdict boundary.
 // The provider lock remains held through the gate admission, so a concurrent
 // Reliability status either observes this producer or wins first and rejects
-// it. Healthy entries at the concurrent cap recover when producers finish.
-func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *providerSourceLifecycle {
+// it. full says that only a place was missing: healthy sources have them all,
+// and one comes free when a source's last producer finishes. That is a moment
+// and never noted for good.
+func (self *RemoteUserNatProvider) acquireSourceLifecycleOrFull(sourceId Id) (admittedLifecycle *providerSourceLifecycle, full bool) {
 	if sourceId == (Id{}) {
-		return nil
+		return nil, false
 	}
 	if self.beforeSourceAdmissionForTest != nil {
 		self.beforeSourceAdmissionForTest(sourceId)
@@ -9422,39 +9492,33 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 	self.stateLock.Lock()
 	if self.sourceLifecycleClosed {
 		self.stateLock.Unlock()
-		return nil
+		return nil, false
 	}
 	if self.sourceLifecycles == nil {
 		self.sourceLifecycles = map[Id]*providerSourceLifecycle{}
 	}
 	sourceLifecycle := self.sourceLifecycles[sourceId]
 	if sourceLifecycle == nil {
-		if self.sourceLifecycleSaturated ||
-			self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
-			if self.memoryBudget() != nil && !self.sourceLifecycleSaturated {
-				self.sourceLifecycleSaturated = true
-				callback := self.settings.SourceLifecycleSaturated
-				self.retainSaturationCallbackWithLock(callback)
-				self.stateLock.Unlock()
-				if callback != nil {
-					go self.runSaturationCallback(callback)
-				}
-				return nil
-			}
+		if self.sourceLifecycleSaturated {
 			self.stateLock.Unlock()
-			return nil
+			return nil, false
+		}
+		if self.sourcePlacesTakenWithLock() {
+			self.sourcePlaceMissed = true
+			self.stateLock.Unlock()
+			return nil, true
 		}
 		sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
 	}
 	admitted := sourceLifecycle.admissions.start()
 	self.stateLock.Unlock()
 	if !admitted {
-		return nil
+		return nil, false
 	}
 	if self.afterSourceAdmissionForTest != nil {
 		self.afterSourceAdmissionForTest(sourceId)
 	}
-	return sourceLifecycle
+	return sourceLifecycle, false
 }
 
 // A new healthy generation for the source, indexed. The caller checked the
@@ -9469,6 +9533,7 @@ func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id) *prov
 		evidence:   self.sourceAckEvidenceWithLock(sourceId),
 	}
 	self.sourceLifecycles[sourceId] = sourceLifecycle
+	self.sourcePlaceCount += 1
 	return sourceLifecycle
 }
 
@@ -9481,6 +9546,7 @@ func (self *RemoteUserNatProvider) releaseSourceLifecycle(
 	if sourceLifecycle == nil {
 		return
 	}
+	missed := false
 	self.stateLock.Lock()
 	idle := sourceLifecycle.admissions.finishAndIdle()
 	// An unreachable-source worker owns its closed, nonterminal generation
@@ -9490,14 +9556,17 @@ func (self *RemoteUserNatProvider) releaseSourceLifecycle(
 		self.sourceLifecycles[sourceId] == sourceLifecycle {
 		delete(self.sourceLifecycles, sourceId)
 		sourceLifecycle.cancel()
+		missed = self.freeSourcePlaceWithLock()
 	}
 	self.stateLock.Unlock()
+	self.wakeSourcePlaceWaiters(missed)
 }
 
 // Receives one status on the provider-owned inline callback. Exact Reliability closes
 // only the source gate and context synchronously; all protocol cancellation
 // and joins run on a tracked source worker, so a stuck source cannot stall
-// later status delivery.
+// later status delivery. The verdict always finds room, so it is never lost; see
+// sourcePlacesTakenWithLock.
 func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	if status == nil || status.Error == nil ||
 		*status.Error != protocol.ContractError_Reliability {
@@ -9514,6 +9583,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	var saturationCallback func()
 	wakeRetirement := false
 	notifySaturated := false
+	missed := false
 	self.stateLock.Lock()
 	if !self.sourceLifecycleClosed {
 		if self.sourceLifecycles == nil {
@@ -9521,12 +9591,8 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 		}
 		sourceLifecycle = self.sourceLifecycles[sourceId]
 		if sourceLifecycle == nil {
-			if self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
-				if !self.sourceLifecycleSaturated {
-					self.sourceLifecycleSaturated = true
-					notifySaturated = true
-				}
-			} else {
+			// a saturated generation admits no unknown source anyway
+			if !self.sourceLifecycleSaturated {
 				sourceCtx, cancel := context.WithCancel(self.ctx)
 				sourceLifecycle = &providerSourceLifecycle{
 					sourceId:   sourceId,
@@ -9545,6 +9611,9 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			self.terminalSourceCount += 1
 			sourceLifecycle.admissions.close()
 			sourceLifecycle.cancel()
+			if !self.unreachableSourceReleases[sourceId] {
+				missed = self.freeSourcePlaceWithLock()
+			}
 		} else {
 			sourceLifecycle = nil
 		}
@@ -9552,6 +9621,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			self.sourceLifecycleMaxCount() <= self.terminalSourceCount {
 			self.sourceLifecycleSaturated = true
 			notifySaturated = true
+			missed = self.takeSourcePlaceMissedWithLock() || missed
 		}
 		if sourceLifecycle != nil {
 			if self.sourceRetirementNotify == nil {
@@ -9576,6 +9646,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	if wakeRetirement {
 		self.wakeSourceRetirementWorkers()
 	}
+	self.wakeSourcePlaceWaiters(missed)
 	if saturationCallback != nil {
 		// Ownership transfers to the external provider owner. This callback
 		// may need the owner's state lock while that owner is synchronously
@@ -9684,6 +9755,7 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 		defer self.unreachableSourceReleaseWorkers.Done()
 		ownerId := self.retireUnreachableSource(sourceId, sourceLifecycle)
 		keepOwner := false
+		missed := false
 		self.stateLock.Lock()
 		delete(self.unreachableSourceReleases, sourceId)
 		if sourceLifecycle.terminal {
@@ -9695,14 +9767,17 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 				self.unreachableTerminalOwnerIds = append(self.unreachableTerminalOwnerIds, ownerId)
 				keepOwner = true
 			}
+			missed = self.freeSourcePlaceWithLock()
 		} else if self.sourceLifecycles[sourceId] == sourceLifecycle {
 			// a later Reliability status finds no generation and retires anew
 			delete(self.sourceLifecycles, sourceId)
+			missed = self.freeSourcePlaceWithLock()
 		}
 		self.stateLock.Unlock()
 		if ownerId != 0 && !keepOwner {
 			self.localUserNat.releaseSourceRetirementOwner(ownerId)
 		}
+		self.wakeSourcePlaceWaiters(missed)
 		if self.afterUnreachableSourceReleaseForTest != nil {
 			self.afterUnreachableSourceReleaseForTest(sourceId)
 		}
@@ -9803,7 +9878,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		sourceLifecycle := self.sourceLifecycles[sourceId]
 		if sourceLifecycle == nil {
 			if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
-				self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
+				self.sourcePlacesTakenWithLock() {
 				continue
 			}
 			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
@@ -10129,7 +10204,7 @@ func (self *RemoteUserNatProvider) enqueueReturnItem(item *providerReturnItem) b
 	return self.enqueueReturnItemForSource(item, nil)
 }
 
-// A prepaid callback pins its exact source before waiting for workspace. Its
+// A prepaid callback pins its exact source once it holds its workspace. Its
 // outer lease keeps that generation mapped; this item retains it directly
 // through the same gate, without selecting a newer source by identity.
 // Borrows the callback's lease; the item owns only its successful added retain.
@@ -11503,18 +11578,20 @@ func (self *RemoteUserNatProvider) ClientReceive(source TransferPath, frames []*
 }
 
 // Ordinary DATA admission retains its callback workspace. Validated protocol
-// callbacks hold the same lifecycle gate without a packet-byte claim.
-func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, frames []*protocol.Frame, peer Peer) bool {
+// callbacks hold the same lifecycle gate without a packet-byte claim. full says
+// that only a place among the healthy sources was missing
+// (acquireSourceLifecycleOrFull); the frames are then untouched.
+func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, frames []*protocol.Frame, peer Peer) (admitted bool, full bool) {
 	// receive functions should be non-blocking
 	// clients should manage their own congestion protocols on top to avoid overflowing the sequence queues
 	if source.IsControlSource() {
 		self.retireDisconnectedSenders(frames)
-		return true
+		return true, false
 	}
 	source = source.LocalMask()
-	sourceLifecycle := self.acquireSourceLifecycle(source.SourceId)
+	sourceLifecycle, full := self.acquireSourceLifecycleOrFull(source.SourceId)
 	if sourceLifecycle == nil {
-		return false
+		return false, full
 	}
 	defer self.releaseSourceLifecycle(source.SourceId, sourceLifecycle)
 	transferKey := peer.TransferKey
@@ -11844,7 +11921,7 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 			c()
 		}
 	}
-	return true
+	return true, false
 }
 
 // RequestClose is safe from an inline stats callback. Cancellation schedules
