@@ -65,6 +65,16 @@ func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, room na
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
 }
 
+// Whether reserveNatFlowMemory has room for the claim now, by a look that takes
+// no lock.
+func natFlowMemoryFits(budget *TransferMemoryBudget, bytes ByteCount, room natFlowRoom) bool {
+	if budget == nil {
+		return true
+	}
+	own := budget.liveTotalByteCount() - budget.usedByteCount.Load() - budget.quotaByteCount.Load()
+	return bytes+room.progressByteCount <= budget.Available() && bytes+room.ledgerByteCount() <= own
+}
+
 // The mtu of a nat's TCP flows, 0 without their settings.
 func natTcpMtu(settings *LocalUserNatSettings) int {
 	if settings == nil || settings.TcpBufferSettings == nil {

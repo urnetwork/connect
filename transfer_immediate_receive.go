@@ -291,6 +291,23 @@ func (self *receiveImmediateHistory) secures(number uint64) bool {
 	return false
 }
 
+// Whether the ranges held take a part of the history's places, 1/divisor of them
+// or more. Nil holds none.
+func (self *receiveImmediateHistory) filled(divisor int) bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	count := 0
+	for index := range self.maxRanges {
+		if span := self.ranges[index]; span != nil && (span.pending || span.secured) {
+			count++
+		}
+	}
+	return self.maxRanges <= count*divisor
+}
+
 func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
