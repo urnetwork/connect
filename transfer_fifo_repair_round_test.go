@@ -31,6 +31,22 @@ type fifoRepairRoundFixture struct {
 // The warm rounds leave a round trip sample and an acknowledged contract.
 func newFifoRepairRoundFixture(t *testing.T, configure ...func(receiver bool, settings *ClientSettings)) *fifoRepairRoundFixture {
 	t.Helper()
+	self := newUnusedFifoRepairRoundFixture(t, configure...)
+	for range 3 {
+		self.send(1, 1)
+		if numbers := self.carry(nil); len(numbers) == 0 {
+			t.Fatal("a warm message was not written")
+		}
+	}
+	if self.deliveredCount != 3 || self.ackedCount != 3 {
+		t.Fatalf("the warm rounds delivered %d and acknowledged %d of 3 messages", self.deliveredCount, self.ackedCount)
+	}
+	return self
+}
+
+// The same before its first message.
+func newUnusedFifoRepairRoundFixture(t *testing.T, configure ...func(receiver bool, settings *ClientSettings)) *fifoRepairRoundFixture {
+	t.Helper()
 	root := NewTransferMemoryBudget(mib(8))
 	self := &fifoRepairRoundFixture{rx: NewTransferMemoryBudgetWithParent(mib(4), root)}
 	layout := consumerPaidPackByteLayout{label: "fifo-repair-round", leafBytes: mib(4), rootBytes: mib(8), countLimit: 256, byteLimit: mib(4)}
@@ -45,15 +61,6 @@ func newFifoRepairRoundFixture(t *testing.T, configure ...func(receiver bool, se
 				change(receiver, settings)
 			}
 		})
-	for range 3 {
-		self.send(1, 1)
-		if numbers := self.carry(nil); len(numbers) == 0 {
-			t.Fatal("a warm message was not written")
-		}
-	}
-	if self.deliveredCount != 3 || self.ackedCount != 3 {
-		t.Fatalf("the warm rounds delivered %d and acknowledged %d of 3 messages", self.deliveredCount, self.ackedCount)
-	}
 	return self
 }
 

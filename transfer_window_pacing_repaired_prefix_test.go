@@ -137,6 +137,8 @@ func runFifoRepairPrefixCausality(t *testing.T, c fifoRepairPrefixCase) {
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		settings.SendBufferSettings.WindowSizing = WindowSizingFromDelivery
 		settings.SendBufferSettings.ApplyWindowSizing()
+		// the message is watched at its own time
+		settings.SendBufferSettings.EarlyResendRttScale = 0
 		if c.failedWrite {
 			// A full owned route refuses the actual retry immediately. This is
 			// deterministic failure injection, not a shortened recovery clock.
