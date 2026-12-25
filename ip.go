@@ -3358,8 +3358,10 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		// An ended buffer opens no flow: its shared flows' lifecycle worker
 		// removes every flow under this lock once the context ends and then
 		// stops, so no one would remove one opened after, nor give back its
-		// claim. The send shard may still hand over a packet after the end.
+		// claim. The send shard may still hand over a packet after the end, and a
+		// datagram waiting for this lock may outlive its buffer.
 		if self.ctx.Err() != nil {
+			admissionErr = errors.New("Done.")
 			return nil
 		}
 
@@ -3370,12 +3372,6 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			} else {
 				self.removeSequenceWithLock(bufferId, sequence)
 			}
-		}
-
-		// A datagram waiting for this lock may have outlived its buffer.
-		if self.ctx.Err() != nil {
-			admissionErr = errors.New("Done.")
-			return nil
 		}
 
 		// a foreign flow goes before a local one when the hook takes shares
