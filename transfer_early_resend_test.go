@@ -47,7 +47,12 @@ type earlyResendMessage struct {
 
 func newEarlyResendFixture(t *testing.T, roundTrip time.Duration, configure ...func(receiver bool, settings *ClientSettings)) *earlyResendFixture {
 	t.Helper()
-	self := startEarlyResendFixture(newFifoRepairRoundFixture(t, configure...), roundTrip)
+	configure = append([]func(receiver bool, settings *ClientSettings){withEarlyResend}, configure...)
+	return restEarlyResendFixture(startEarlyResendFixture(newFifoRepairRoundFixture(t, configure...), roundTrip))
+}
+
+func restEarlyResendFixture(self *earlyResendFixture) *earlyResendFixture {
+	self.t.Helper()
 	// the lane's window forgets the round trips of the warm rounds
 	self.rest()
 	self.request(0, 0)
@@ -70,6 +75,10 @@ func startEarlyResendFixture(fixture *fifoRepairRoundFixture, roundTrip time.Dur
 // An exit of an earlier version doesn't tell how long it kept a message.
 func withoutAckTiming(receiver bool, settings *ClientSettings) {
 	settings.ReceiveBufferSettings.SuppressAckTimingAdvertisement = true
+}
+
+func withEarlyResend(receiver bool, settings *ClientSettings) {
+	settings.SendBufferSettings.EarlyResendRttScale = 2.0
 }
 
 func withoutEarlyResend(receiver bool, settings *ClientSettings) {
@@ -1006,7 +1015,7 @@ func TestEarlyResendNotAgainForAnAsk(t *testing.T) {
 func TestEarlyResendNotBeforeTheFirstAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		f := startEarlyResendFixture(newUnusedFifoRepairRoundFixture(t), 140*time.Millisecond)
+		f := startEarlyResendFixture(newUnusedFifoRepairRoundFixture(t, withEarlyResend), 140*time.Millisecond)
 		f.loseContracts(0, 1)
 		sent := f.request(0, 1)
 		f.requireWrites(f.contracts[0], 0, 2*time.Second)
@@ -1015,6 +1024,26 @@ func TestEarlyResendNotBeforeTheFirstAnswer(t *testing.T) {
 		f.rest()
 		f.requireWrites(f.request(0, 1), 0, 300*time.Millisecond)
 	})
+}
+
+// A request after a rest is lost. With the default settings it is written again only at its
+// own time, as with extra copies turned off.
+func TestEarlyResendNotByDefault(t *testing.T) {
+	for _, mode := range []struct {
+		configure []func(bool, *ClientSettings)
+		again     time.Duration
+	}{
+		{configure: []func(bool, *ClientSettings){withEarlyResend}, again: 300 * time.Millisecond},
+		{configure: []func(bool, *ClientSettings){withoutEarlyResend}, again: 2 * time.Second},
+		{again: 2 * time.Second},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			f := restEarlyResendFixture(startEarlyResendFixture(newFifoRepairRoundFixture(t, mode.configure...), 140*time.Millisecond))
+			f.rest()
+			f.requireWrites(f.request(0, 1), 0, mode.again)
+		})
+	}
 }
 
 // The contract and the request of a new lane are lost, and extra copies are turned off, the

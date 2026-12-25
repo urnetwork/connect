@@ -4,6 +4,7 @@
 // from the same destination over a relayed H1 connection, on any lane, shows about how
 // long one takes. So each message that such a lane was given is written once more when
 // it is the oldest and an answer like that would be here.
+// SendBufferSettings.EarlyResendRttScale turns this on.
 //
 // That copy is extra, and the message is written at each of its own times too. The copy
 // leaves the message as it is: its frame, its timer, its round trip and what counts its
