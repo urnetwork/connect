@@ -8880,6 +8880,9 @@ type providerSourceLifecycle struct {
 	cancel     context.CancelFunc
 	admissions *lifecycleAdmission
 	terminal   bool
+	// Whether it holds one of the places, or only what a return brought with its
+	// workspace (acquireReturnSourceLifecycle). Guarded by the provider's lock.
+	placed bool
 	// Terminal lifecycles are their own pending cleanup nodes, so the status
 	// path allocates no second capacity-sized queue.
 	retirementNext *providerSourceLifecycle
@@ -9086,8 +9089,10 @@ type RemoteUserNatProvider struct {
 	// The two kinds are bounded apart (sourcePlacesTakenWithLock).
 	sourceLifecycles    map[Id]*providerSourceLifecycle
 	terminalSourceCount int
-	// the healthy sources and those whose release is in progress
+	// the healthy sources and those whose release is in progress, by what they
+	// hold (providerSourceLifecycle.placed)
 	sourcePlaceCount      int
+	returnPlaceCount      int
 	sourceLifecycleClosed bool
 	// noted once and for good; the owner replaces this generation
 	sourceLifecycleSaturated bool
@@ -9281,7 +9286,7 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 	userNatProvider.fixedMemoryOwners.Store(1)
 	userNatProvider.smtpIngressGuard.settings = settings.SmtpGuardSettings
 	if memory.budget != nil {
-		userNatProvider.tcpReturnMemory = NewTransferMemoryBudget(kib(64))
+		userNatProvider.tcpReturnMemory = NewTransferMemoryBudget(natProviderTcpReturnBytes)
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)
 		userNatProvider.ingressMemory = NewTransferMemoryBudget(natProviderIngressBytes)
 		userNatProvider.smtpIngressGuard.memoryBudget = memory.budget
@@ -9425,10 +9430,21 @@ func (self *RemoteUserNatProvider) sourcePlacesTakenWithLock() bool {
 // Gives back a source's place: when its last producer finishes, when a verdict
 // makes it a tombstone, or, if it is being released, when that ends, so no more
 // release workers run than there are places. Returns what wakeSourcePlaceWaiters
-// takes.
-func (self *RemoteUserNatProvider) freeSourcePlaceWithLock() (missed bool) {
+// takes. Nobody waits for what a return brought.
+func (self *RemoteUserNatProvider) freeSourcePlaceWithLock(sourceLifecycle *providerSourceLifecycle) (missed bool) {
+	if !sourceLifecycle.placed {
+		self.returnPlaceCount -= 1
+		return false
+	}
 	self.sourcePlaceCount -= 1
 	return self.takeSourcePlaceMissedWithLock()
+}
+
+// Whether what the source sends needs a place: it has no entry, or one that its
+// return brought. One that is ending refuses it with a place, too.
+func (self *RemoteUserNatProvider) needsSourcePlaceWithLock(sourceId Id, sourceLifecycle *providerSourceLifecycle) bool {
+	return sourceLifecycle == nil ||
+		!sourceLifecycle.placed && !sourceLifecycle.terminal && !self.unreachableSourceReleases[sourceId]
 }
 
 // Whether only a place is missing to admit the source, noted as
@@ -9437,7 +9453,7 @@ func (self *RemoteUserNatProvider) missSourcePlace(sourceId Id) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
-		self.sourceLifecycles[sourceId] != nil || !self.sourcePlacesTakenWithLock() {
+		!self.needsSourcePlaceWithLock(sourceId, self.sourceLifecycles[sourceId]) || !self.sourcePlacesTakenWithLock() {
 		return false
 	}
 	self.sourcePlaceMissed = true
@@ -9483,6 +9499,19 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 // and one comes free when a source's last producer finishes. That is a moment
 // and never noted for good.
 func (self *RemoteUserNatProvider) acquireSourceLifecycleOrFull(sourceId Id) (admittedLifecycle *providerSourceLifecycle, full bool) {
+	return self.admitSourceLifecycle(sourceId, false)
+}
+
+// As acquireSourceLifecycle, for a return that holds a workspace. If every place
+// is taken it brings its own, so a download goes on beside however many others
+// upload. There are as many of these as workspaces, also while a source that
+// holds one is being released. What the source sends still needs a place.
+func (self *RemoteUserNatProvider) acquireReturnSourceLifecycle(sourceId Id) *providerSourceLifecycle {
+	sourceLifecycle, _ := self.admitSourceLifecycle(sourceId, true)
+	return sourceLifecycle
+}
+
+func (self *RemoteUserNatProvider) admitSourceLifecycle(sourceId Id, holdsWorkspace bool) (admittedLifecycle *providerSourceLifecycle, full bool) {
 	if sourceId == (Id{}) {
 		return nil, false
 	}
@@ -9498,17 +9527,24 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycleOrFull(sourceId Id) (ad
 		self.sourceLifecycles = map[Id]*providerSourceLifecycle{}
 	}
 	sourceLifecycle := self.sourceLifecycles[sourceId]
-	if sourceLifecycle == nil {
-		if self.sourceLifecycleSaturated {
+	if sourceLifecycle == nil || !holdsWorkspace && self.needsSourcePlaceWithLock(sourceId, sourceLifecycle) {
+		taken := self.sourcePlacesTakenWithLock()
+		if self.sourceLifecycleSaturated && (taken || sourceLifecycle == nil) {
 			self.stateLock.Unlock()
 			return nil, false
 		}
-		if self.sourcePlacesTakenWithLock() {
+		if taken && !(holdsWorkspace && self.returnPlaceCount < natProviderReturnPlaceLimit) {
 			self.sourcePlaceMissed = true
 			self.stateLock.Unlock()
 			return nil, true
 		}
-		sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
+		if sourceLifecycle == nil {
+			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId, !taken)
+		} else {
+			sourceLifecycle.placed = true
+			self.returnPlaceCount -= 1
+			self.sourcePlaceCount += 1
+		}
 	}
 	admitted := sourceLifecycle.admissions.start()
 	self.stateLock.Unlock()
@@ -9521,9 +9557,9 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycleOrFull(sourceId Id) (ad
 	return sourceLifecycle, false
 }
 
-// A new healthy generation for the source, indexed. The caller checked the
-// closed, saturated and count bounds.
-func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id) *providerSourceLifecycle {
+// A new healthy generation for the source, indexed, with a place or with what a
+// return brought. The caller checked the closed, saturated and count bounds.
+func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id, placed bool) *providerSourceLifecycle {
 	sourceCtx, cancel := context.WithCancel(self.ctx)
 	sourceLifecycle := &providerSourceLifecycle{
 		sourceId:   sourceId,
@@ -9531,9 +9567,14 @@ func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id) *prov
 		cancel:     cancel,
 		admissions: newLifecycleAdmission(),
 		evidence:   self.sourceAckEvidenceWithLock(sourceId),
+		placed:     placed,
 	}
 	self.sourceLifecycles[sourceId] = sourceLifecycle
-	self.sourcePlaceCount += 1
+	if placed {
+		self.sourcePlaceCount += 1
+	} else {
+		self.returnPlaceCount += 1
+	}
 	return sourceLifecycle
 }
 
@@ -9556,7 +9597,7 @@ func (self *RemoteUserNatProvider) releaseSourceLifecycle(
 		self.sourceLifecycles[sourceId] == sourceLifecycle {
 		delete(self.sourceLifecycles, sourceId)
 		sourceLifecycle.cancel()
-		missed = self.freeSourcePlaceWithLock()
+		missed = self.freeSourcePlaceWithLock(sourceLifecycle)
 	}
 	self.stateLock.Unlock()
 	self.wakeSourcePlaceWaiters(missed)
@@ -9612,7 +9653,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			sourceLifecycle.admissions.close()
 			sourceLifecycle.cancel()
 			if !self.unreachableSourceReleases[sourceId] {
-				missed = self.freeSourcePlaceWithLock()
+				missed = self.freeSourcePlaceWithLock(sourceLifecycle)
 			}
 		} else {
 			sourceLifecycle = nil
@@ -9767,11 +9808,11 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 				self.unreachableTerminalOwnerIds = append(self.unreachableTerminalOwnerIds, ownerId)
 				keepOwner = true
 			}
-			missed = self.freeSourcePlaceWithLock()
+			missed = self.freeSourcePlaceWithLock(sourceLifecycle)
 		} else if self.sourceLifecycles[sourceId] == sourceLifecycle {
 			// a later Reliability status finds no generation and retires anew
 			delete(self.sourceLifecycles, sourceId)
-			missed = self.freeSourcePlaceWithLock()
+			missed = self.freeSourcePlaceWithLock(sourceLifecycle)
 		}
 		self.stateLock.Unlock()
 		if ownerId != 0 && !keepOwner {
@@ -9881,7 +9922,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 				self.sourcePlacesTakenWithLock() {
 				continue
 			}
-			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
+			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId, true)
 		}
 		if self.beginUnreachableSourceReleaseWithLock(sourceId, sourceLifecycle) {
 			releaseSourceIds = append(releaseSourceIds, sourceId)
