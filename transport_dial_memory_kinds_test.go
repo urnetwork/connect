@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -86,9 +87,11 @@ type dialMemoryTestLine struct {
 	// how long a dial may wait after a network change before it asks for memory
 	strategySettings *ClientStrategySettings
 	transports       []*PlatformTransport
+	ends             map[string]func()
+
+	stateLock sync.Mutex
 	// the dials that were given their memory, in that order
 	admitted []string
-	ends     map[string]func()
 }
 
 func newDialMemoryTestLine(t *testing.T, ledgerByteCount ByteCount) *dialMemoryTestLine {
@@ -108,7 +111,7 @@ func (self *dialMemoryTestLine) join(name string, mode TransportMode) {
 	go func() {
 		release, wait := transport.waitDialMemory(self.t.Context(), mode)
 		if wait == dialWaitElapsed {
-			self.admitted = append(self.admitted, name)
+			self.admit(name)
 			select {
 			case <-ended:
 			case <-self.t.Context().Done():
@@ -133,10 +136,24 @@ func (self *dialMemoryTestLine) end(name string) {
 	synctest.Wait()
 }
 
+// Notes that the dial was given its memory. The dials do so each on its own goroutine.
+func (self *dialMemoryTestLine) admit(name string) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.admitted = append(self.admitted, name)
+}
+
+// A copy of the dials that were given their memory so far.
+func (self *dialMemoryTestLine) admittedNames() []string {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return slices.Clone(self.admitted)
+}
+
 func (self *dialMemoryTestLine) wantAdmitted(what string, names ...string) {
 	self.t.Helper()
-	if !slices.Equal(self.admitted, names) {
-		self.t.Fatalf("%s: the dials with memory were %v, want %v", what, self.admitted, names)
+	if admitted := self.admittedNames(); !slices.Equal(admitted, names) {
+		self.t.Fatalf("%s: the dials with memory were %v, want %v", what, admitted, names)
 	}
 }
 
