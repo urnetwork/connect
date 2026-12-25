@@ -9,8 +9,7 @@ import (
 )
 
 func (peer Peer) deliveryReceipt() *receiveDeliveryReceipt {
-	receipt, _ := peer.delivery.(*receiveDeliveryReceipt)
-	return receipt
+	return peer.delivery
 }
 
 // Reliable-provider retained accounting prepays the future packet owner as a
@@ -201,11 +200,11 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 		if item.immediateReceipt != nil {
 			q = self.immediateDeliveryQueue
 		}
-		count := int(item.deliverFrameCount)
-		if !item.deliverFrameCountSet {
+		count := int(item.deliverFrameCount) - 1
+		if count < 0 {
 			count = len(item.frames)
 		}
-		if count < 0 || count > len(frames)-offset {
+		if count > len(frames)-offset {
 			panic("invalid receive delivery frame boundary")
 		}
 		appFrames := frames[offset : offset+count]
