@@ -3,6 +3,7 @@ package connect
 import (
 	"errors"
 	"sync/atomic"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -197,6 +198,40 @@ type providerReliablePacket struct {
 	prepaid bool
 	// Bind retries without retaining the retired sequence's socket/flow graph.
 	tcpGeneration <-chan struct{}
+	// Since when a connect waits for room, and what looks at it again when its
+	// time is over (waitForRoom); nil before it waits.
+	waitingNanos int64
+	waitingTimer *time.Timer
+}
+
+// How long a connect that finds no room is held for some, and behind how many
+// separate ranges of messages delivered early (receiveImmediateHistory), as a
+// part of what the history holds. The messages behind a held one stay without a
+// cumulative receipt, so it is held for a moment only.
+const (
+	providerOpeningHoldTime         = 1 * time.Second
+	providerOpeningHoldRangeDivisor = 2
+)
+
+// What an attempt that found no room returns. The packet waits, but a connect
+// not for long: the provider then drops it, which secures its receipt, and its
+// app sends it again.
+func (owner *providerReliablePacket) waitForRoom() receiveDeliveryAttempt {
+	var path IpPath
+	if _, err := parseIpPathWithPayloadBorrowed(owner.packet, &path); err != nil || !path.Syn || path.Ack || path.Rst {
+		return receiveDeliveryWaiting
+	}
+	queue := owner.peer.deliveryReceipt().queue
+	now := monotonicNanos()
+	if owner.waitingTimer == nil {
+		owner.waitingNanos = now
+		owner.waitingTimer = time.AfterFunc(providerOpeningHoldTime, queue.notify)
+	}
+	if now-owner.waitingNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(providerOpeningHoldRangeDivisor) {
+		return receiveDeliveryWaiting
+	}
+	owner.provider.localUserNat.flowCounters.tcp.openingDropped()
+	return receiveDeliverySecured
 }
 
 func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer Peer,
@@ -214,6 +249,9 @@ func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer
 		self.localUserNat.reliableCapacity.subscribe, owner.enterNat, func() {
 			MessagePoolReturn(owner.packet)
 			owner.packet = nil
+			if owner.waitingTimer != nil {
+				owner.waitingTimer.Stop()
+			}
 			owner.credit.release()
 			owner.memory.release()
 			self.releaseSourceLifecycle(source.SourceId, lifecycle)
@@ -252,6 +290,9 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, owner.packet)
 	if !protocolOnly && owner.memory.budget == nil && nat.settings.MemoryBudget != nil {
 		if result, taken := owner.takeNatMemory(); !taken {
+			if result == receiveDeliveryWaiting {
+				return owner.waitForRoom()
+			}
 			return result
 		}
 	}
@@ -408,6 +449,8 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 	// whether the packet gave its charge back to wait for its nat's ledger
 	// (natFlowUploads)
 	waitingForReturnChunk := false
+	// what a connect that found no room needs, zero for any other packet
+	waitingFlowByteCount := ByteCount(0)
 	finalAttempt := func() receiveDeliveryAttempt {
 		if !owner.alive() {
 			return receiveDeliveryRejected
@@ -432,6 +475,12 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 				return receiveDeliveryRejected
 			}
 			waitingForReturnChunk = false
+		}
+		settings := owner.provider.localUserNat.settings.TcpBufferSettings
+		if 0 < waitingFlowByteCount && !natFlowMemoryFits(settings.flowLedger(), waitingFlowByteCount, settings.flowRoom()) {
+			// whatever is given back anywhere under the ledger's root wakes it,
+			// and a try builds the flow's settings anew
+			return owner.waitForRoom()
 		}
 		accepted, err := attempt()
 		if accepted {
@@ -459,7 +508,10 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			owner.traceFinalRejection(&tcp, err)
 			return receiveDeliveryRejected
 		}
-		return receiveDeliveryWaiting
+		if tcp.syn && !tcp.ack && !tcp.rst && waitingFlowByteCount == 0 {
+			waitingFlowByteCount = natTcpFlowMemoryByteCount(settings)
+		}
+		return owner.waitForRoom()
 	}
 	// Healthy final admission stays on the existing NAT worker. Only actual
 	// queue pressure installs a retry edge in the ReceiveSequence slow path.
