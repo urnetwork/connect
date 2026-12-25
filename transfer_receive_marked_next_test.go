@@ -735,3 +735,88 @@ func TestDeviceMessagesTakeNothingMorePastTheLimit(t *testing.T) {
 		}
 	}
 }
+
+// Memory lacks a part of a message, and the room that its sequence keeps for a missing
+// one gives that part. All of a marked message counts, and one that the allowance
+// refuses leaves the kept room as it was. The expected message counts nothing. Once the
+// message returned and its sequence ended, nothing is held in any of the budgets.
+func TestMarkedMessagesPaidFromTheKeptRoomCount(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, test := range []struct {
+		name         string
+		provider     bool
+		number       uint64
+		allowance    func(own ByteCount, whole ByteCount) ByteCount
+		taken, grown bool
+	}{
+		{"at a provider, room for the whole message", true, 3, func(own ByteCount, whole ByteCount) ByteCount { return whole }, true, true},
+		{"at a provider, a byte less", true, 3, func(own ByteCount, whole ByteCount) ByteCount { return whole - 1 }, true, false},
+		{"at a provider, a byte less than its own room", true, 3, func(own ByteCount, whole ByteCount) ByteCount { return own - 1 }, false, false},
+		{"at a provider, the expected message", true, 1, func(own ByteCount, whole ByteCount) ByteCount { return 0 }, true, true},
+		{"on a device, room for the whole message", false, 3, func(own ByteCount, whole ByteCount) ByteCount { return whole }, true, true},
+		{"on a device, a byte less", false, 3, func(own ByteCount, whole ByteCount) ByteCount { return whole - 1 }, false, false},
+		{"on a device, the expected message", false, 1, func(own ByteCount, whole ByteCount) ByteCount { return 0 }, true, true},
+	} {
+		marked := test.number != 1
+		sizes := newMarkedNextFixture(t, test.provider)
+		owner := sizes.take(test.number, marked)
+		if owner == nil {
+			t.Fatalf("%s: premise: a message was refused with all budgets empty", test.name)
+		}
+		own := owner.receiveItem.QueueByteCount()
+		if !sizes.grow(owner) {
+			t.Fatalf("%s: premise: a message is incomplete with all budgets empty", test.name)
+		}
+		whole := owner.receiveItem.QueueByteCount()
+		sizes.giveBack()
+
+		f := newMarkedNextFixture(t, test.provider)
+		f.sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount = test.allowance(own, whole)
+		part := own / 4
+		kept := 2 * part
+		f.sequence.settleHoldPromise(true, 1<<20, kept)
+		ordinary := fillBudgetForTest(t, f.rx, 0)
+		beside := fillBudgetForTest(t, f.root, own-part)
+		check := func(step string, taken bool, bytes ByteCount) {
+			t.Helper()
+			if taken {
+				kept -= part
+			}
+			counted := bytes
+			if !marked {
+				counted = 0
+			}
+			if promise := &f.sequence.holdPromise; promise.reservedByteCount != kept || f.recovery.UsedByteCount() != bytes || f.headRun() != counted {
+				t.Errorf("%s, %s: %d bytes are kept, %d are in the recovery budget and %d count, want %d, %d and %d",
+					test.name, step, promise.reservedByteCount, f.recovery.UsedByteCount(), f.headRun(), kept, bytes, counted)
+			}
+		}
+		if owner = f.take(test.number, marked); (owner != nil) != test.taken {
+			t.Errorf("%s: the message came in %t, want %t", test.name, owner != nil, test.taken)
+		} else if owner == nil {
+			check("refused", false, 0)
+		} else {
+			check("taken", true, own)
+			if own < whole {
+				f.root.Release(whole - own - part)
+				beside -= whole - own - part
+				if grown := f.grow(owner); grown != test.grown {
+					t.Errorf("%s: the message is complete %t, want %t", test.name, grown, test.grown)
+				} else if grown {
+					check("complete", true, whole)
+				} else {
+					check("incomplete", false, own)
+				}
+			}
+		}
+		f.giveBack()
+		f.rx.Release(ordinary)
+		f.root.Release(beside)
+		f.sequence.releaseHoldPromise()
+		if f.headRun() != 0 || f.recovery.UsedByteCount() != 0 || f.rx.UsedByteCount() != 0 || f.root.UsedByteCount() != 0 ||
+			f.rx.keptRoomCount != 0 || f.root.keptRoomCount != 0 {
+			t.Errorf("%s: after the end %d bytes count, the recovery budget holds %d, the ordinary one %d and the root %d, %d and %d sequences keep room",
+				test.name, f.headRun(), f.recovery.UsedByteCount(), f.rx.UsedByteCount(), f.root.UsedByteCount(), f.rx.keptRoomCount, f.root.keptRoomCount)
+		}
+	}
+}
