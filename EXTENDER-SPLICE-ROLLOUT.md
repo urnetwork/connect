@@ -35,8 +35,7 @@ Status update 2026-12-25: a bundled list carries its manifest in its own resourc
 maximum age, the revalidation interval, and the versions that select each staged or
 retiring name. `EncodeExtenderBorrowListResource` writes it. A list whose manifest is
 missing, of a later format, or without a measurement from an extender's own place is
-unmeasured: Phase A can use it, and no client claims the capability from it. The
-bundled list is still empty.
+unmeasured: Phase A can use it, and no client claims the capability from it.
 
 ## Controls
 
@@ -50,7 +49,7 @@ Per-extender (connect `extender.ExtenderSettings`, set by the provider role):
 | `CamouflageSpliceGate func() bool` | extra admission gate; splice runs only while it returns true. The role wires it to the safe-flip rule (below). |
 | `CamouflageBorrowNames` | the role-start-verified borrowed names this extender splices to. Empty ⇒ no coverage. |
 | `ExtenderCamouflageSpliceMaxCount` (256), `...MaxPerTarget` (32) | per-extender concurrent-splice caps. |
-| `...SpliceMaxPerTargetPerHour` (240), `...SpliceMaxClientByteCount` (32 KiB), `...SpliceMaxDuration` (2m) | what one extender may cost one borrowed site: splices begun in an hour, bytes one visitor can send, and the length of one splice. A hello over a site's bound is refused, and one hello is tried on at most three sites. |
+| `...SpliceMaxPerTargetPerHour` (240), `...SpliceMaxClientByteCount` (32 KiB), `...SpliceMaxDuration` (2m) | what one extender may cost one borrowed site: splices begun in an hour, bytes one visitor can send, and the length of one splice. A hello over a bound, these or the concurrent ones, ends without an answer, and one hello is tried on at most three sites. |
 | `ExtenderCamouflageTimeWindow` (2m), `...ReplayTagCount` (65536), `...HelloMaxByteCount` (16 KiB) | the hello time window, the replay cache size, the peek byte bound. Preserve these. |
 
 Role options (added 2026-11-02). `connectctl extender`, for operator hosts, takes

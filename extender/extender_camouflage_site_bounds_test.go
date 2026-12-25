@@ -177,6 +177,44 @@ func TestExtenderCamouflageSpliceOverASitesBoundReachesNoOtherSite(t *testing.T)
 	}
 }
 
+// A hello over any of the bounds is ended without an answer.
+func TestExtenderCamouflageSpliceOverABoundEndsWithoutAnAnswer(t *testing.T) {
+	cases := map[string]func(settings *ExtenderSettings){
+		"in all":      func(settings *ExtenderSettings) { settings.ExtenderCamouflageSpliceMaxCount = 1 },
+		"to one site": func(settings *ExtenderSettings) { settings.ExtenderCamouflageSpliceMaxPerTarget = 1 },
+		"in one hour": func(settings *ExtenderSettings) { settings.ExtenderCamouflageSpliceMaxPerTargetPerHour = 1 },
+	}
+	for label, bound := range cases {
+		t.Run(label, func(t *testing.T) {
+			recorder := &spliceDialRecorder{}
+			fixture := newExtenderFixture(t, "127.0.0.1", spliceBoundsSettings(mustSeed(t), []string{"only.example"}, recorder.dial, bound))
+			if !fixture.server.camouflage.beginSplice("only.example") {
+				t.Fatal("the first splice was refused")
+			}
+			defer fixture.server.camouflage.endSplice("only.example")
+			conn, err := net.Dial("tcp", fixture.authority(fixture.tcpPort))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(30 * time.Second))
+			if _, err := conn.Write(rawUnauthenticatedHelloRecord(t, "only.example")); err != nil {
+				t.Fatal(err)
+			}
+			answerByteCount, err := io.Copy(io.Discard, conn)
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				t.Fatal("the connection was left open")
+			}
+			if answerByteCount != 0 {
+				t.Fatalf("the hello was answered with %d bytes", answerByteCount)
+			}
+			if dialed := recorder.dialedNames(); len(dialed) != 0 {
+				t.Fatalf("dialed %v over a bound", dialed)
+			}
+		})
+	}
+}
+
 // One hello dials at most a few sites when none can be reached, its own first.
 func TestExtenderCamouflageSpliceTriesFewSitesForOneHello(t *testing.T) {
 	names := []string{}

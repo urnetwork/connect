@@ -276,12 +276,13 @@ func (self *ExtenderServer) camouflageDemultiplex(ctx context.Context, conn net.
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeSpliceFallbackTerminated)
 			return newConnWithInitialBytes(conn, readBytes, ""), false, false
 		default:
-			// a per-target or total cap refused this hello while other
-			// connections are being spliced (P3): a working bound, not a
-			// coverage failure, so it is the ordinary terminate.
+			// a bound refused this hello (P3): a working bound, not a coverage
+			// failure. The connection ends here without an answer, and counts
+			// with the terminated ones.
+			conn.Close()
 			self.camouflageTerminatedCount.Add(1)
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeTerminated)
-			return newConnWithInitialBytes(conn, readBytes, ""), false, false
+			return nil, false, true
 		}
 	}
 	self.camouflageTerminatedCount.Add(1)
@@ -375,10 +376,10 @@ func (self *extenderCamouflage) preferredEphemeral(parsed *utls.PubClientHelloMs
 }
 
 // splice relays an unauthenticated hello to the real borrowed site (P3). It
-// returns true when the connection was spliced and false when none of the
-// candidate borrowed sites was reachable or a cap refused the splice, in which
-// case the caller terminates the connection instead. A spliced byte is never
-// added to the O1 relay counters (P10).
+// owns the connection only when it was spliced. When none of the candidate
+// borrowed sites was reachable the caller terminates the connection instead, and
+// when a cap refused the splice the caller ends it. A spliced byte is never added
+// to the O1 relay counters (P10).
 func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn, initialBytes []byte, serverName string) extenderCamouflageSpliceResult {
 	targets := self.spliceTargets(serverName)
 	if len(targets) == 0 {
@@ -386,7 +387,6 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 		return extenderCamouflageSpliceNoTarget
 	}
 	network := forwardNetwork(clientConn.RemoteAddr().String())
-	dialAttempted := false
 	for _, target := range targets {
 		// the per-target and total caps are reserved before the dial, so a
 		// refusal never opens a connection to the site (P3). it ends the hello,
@@ -401,7 +401,6 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 			}
 			self.endSplice(target)
 			self.server.camouflageSpliceDialFailedCount.Add(1)
-			dialAttempted = true
 			// a borrowed site the extender cannot reach falls to another
 			// reachable borrowed target of the same family (P3)
 			continue
@@ -415,14 +414,8 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 		self.endSplice(target)
 		return extenderCamouflageSpliced
 	}
-	if dialAttempted {
-		// a reachable target was tried and failed: no splice target succeeded,
-		// the degraded fallback of §3.3
-		return extenderCamouflageSpliceNoTarget
-	}
-	// every candidate was refused by a cap before any dial: a working bound,
-	// since other connections hold those slots and are being spliced
-	return extenderCamouflageSpliceCapRefused
+	// every target was tried and none was reachable: the degraded fallback of §3.3
+	return extenderCamouflageSpliceNoTarget
 }
 
 // What a splice attempt came to (§3.3): spliced, refused by a bound (other
@@ -470,8 +463,10 @@ type extenderCamouflageTargetHour struct {
 	count int
 }
 
-// Counts a splice into its target's hour, false when the hour is full. A target
-// keeps its hour when a pass drops and restores its name.
+// Counts a splice into its target's hour, false when the hour is full. The hour
+// is a fixed one from the target's first splice, so up to twice the count can
+// fall around its end. A target keeps its hour when a pass drops and restores
+// its name.
 func (self *extenderCamouflage) takeTargetHourWithLock(target string, now time.Time) bool {
 	maxCount := self.settings.ExtenderCamouflageSpliceMaxPerTargetPerHour
 	if maxCount <= 0 {

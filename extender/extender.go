@@ -407,13 +407,14 @@ type ExtenderSettings struct {
 	ExtenderCamouflageHelloMaxByteCount int
 	// The total concurrent splices and the per-target concurrent splices (P3),
 	// so no one borrowed site is hammered. A splice over either bound is refused
-	// and the connection is terminated instead. <= 0 disables each.
+	// and the connection ends without an answer. <= 0 disables each.
 	ExtenderCamouflageSpliceMaxCount     int
 	ExtenderCamouflageSpliceMaxPerTarget int
 	// What one extender may cost one borrowed site beyond that (P3): the splices
 	// it begins to the site in an hour, the bytes one visitor can send the site
 	// through it (its hello included), and how long one splice lasts. The site's
-	// answers keep the ProxyMaxResponseByteCount bound. <= 0 disables each.
+	// answers keep the ProxyMaxResponseByteCount bound. A hello over the hourly
+	// bound ends like one over the bounds above. <= 0 disables each.
 	ExtenderCamouflageSpliceMaxPerTargetPerHour int
 	ExtenderCamouflageSpliceMaxClientByteCount  int64
 	ExtenderCamouflageSpliceMaxDuration         time.Duration
