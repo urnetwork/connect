@@ -29161,9 +29161,11 @@ paths:
         Turns mail on for the caller's network: its mail row and its zone's
         mail records, the wildcard MX included, in one write, after which
         mxedge routes the network's mail host. The body is empty. Calling it
-        again changes nothing and answers the first time, until mail is turned
-        off. Mail does not need a verified network to be turned on; only
-        internet sending and MTA-STS do.
+        again changes nothing and answers the first time. Mail does not need a
+        verified network to be turned on; only internet sending and MTA-STS
+        do. Once somebody turned mail off with POST /mail/disable, no device
+        turns it on: 403 with the code mail_turned_off, until
+        POST /mail/enable-again.
         503 with Retry-After while the server does not serve mail yet, while
         mail is not open to the network, or while the zone cannot be written;
         403 while the network's zone is suspended.
@@ -29179,10 +29181,45 @@ paths:
                 $ref: "#/components/schemas/MailEnableResult"
         "403":
           description: |
-            The network's zone is suspended.
+            Mail was turned off for the whole network (code
+            mail_turned_off), or the network's zone is suspended.
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
+        "503":
+          description: Mail is not served, not open to the network, or its zone cannot be written now.
+
+  /mail/enable-again:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Turn mail on again for the caller's network
+      description: |
+        Turns mail on for the whole network after POST /mail/disable, in the
+        same write as POST /mail/enable, so the same addresses receive again.
+        The body is empty. The caller is a person, as at POST /mail/disable:
+        the owner of a personal network, or an Owner or Admin of a Team, with
+        the network credential or a one-command admin token for this command.
+        A client token, an API key and an app's token are refused, and so is
+        every caller while the network's zone is suspended, 403 with nothing
+        changed. Where mail is on already it changes nothing and answers when
+        it was turned on. 409 while the same one-command token still runs; 503
+        with Retry-After while the server does not serve mail yet, while mail
+        is not open to the network, or while the zone cannot be written.
+      operationId: mailEnableAgain
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailEnableResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          description: The command this one-command token names is still running.
         "503":
           description: Mail is not served, not open to the network, or its zone cannot be written now.
 
@@ -29196,8 +29233,8 @@ paths:
         direct MX, and its zone's mail records, whose MX becomes the null MX
         that refuses mail to every address at once. SPF and DMARC then let
         nobody send as the network. The addresses, the stored mail and each
-        device's published keys stay, so POST /mail/enable makes the same
-        addresses receive again. A custom domain's own MX is in its owner's
+        device's published keys stay, so POST /mail/enable-again makes the
+        same addresses receive again. A custom domain's own MX is in its owner's
         DNS and stays as it is there. The body is empty. The caller is a
         person: the owner of a personal network, or an Owner or Admin of a
         Team, with the network credential or a one-command admin token for
