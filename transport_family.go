@@ -2185,13 +2185,13 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 	plain := func(_ context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
 		return packetConn, nil
 	}
-	translated := func(mode PacketTranslationMode, tld []byte) h3PacketConnWrapper {
-		return func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
+	translated := func(mode PacketTranslationMode, tldDial *dnsTldDial) h3PacketConnWrapper {
+		return tldDial.wrap(func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
 			if err := attemptCtx.Err(); err != nil {
 				return nil, err
 			}
 			ptSettings, _ := boundedQuicPacketTranslationSettings()
-			ptSettings.DnsTlds = [][]byte{tld}
+			ptSettings.DnsTlds = [][]byte{tldDial.tld}
 			claim, preadmitted := attemptCtx.Value(h3TranslationReservationContextKey{}).(*platformTransportBudgetReservation)
 			if !preadmitted {
 				var err error
@@ -2223,7 +2223,7 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 			}
 			return quicDialReceiveClockPacketConn(attemptCtx,
 				&extenderBudgetPacketConn{PacketConn: translation, reservation: claim}), nil
-		}
+		})
 	}
 	host, ports, err := self.h3CarrierDestination(ptMode, serverName)
 	if err != nil {
@@ -2244,27 +2244,32 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 		var wrap h3PacketConnWrapper = plain
 		switch ptMode {
 		case TransportModeH3Dns:
-			wrap = translated(PacketTranslationModeDns, self.randomDnsTld())
+			wrap = translated(PacketTranslationModeDns, self.nextDnsTld(dnsTldPathRelayedListener))
 		case TransportModeH3DnsPump:
-			wrap = translated(PacketTranslationModeDnsPump, self.randomDnsTld())
+			wrap = translated(PacketTranslationModeDnsPump, self.nextDnsTld(dnsTldPathRelayedListener))
 		}
 		return []*net.UDPAddr{extenderPlaceholderUDPAddr(ports[0])}, wrap, nil
 	}
 	switch ptMode {
 	case TransportModeH3Dns:
-		tld := self.randomDnsTld()
 		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports, resolve)
 		if err != nil {
 			return nil, nil, err
 		}
-		return udpAddrs, translated(PacketTranslationModeDns, tld), nil
+		return udpAddrs, translated(PacketTranslationModeDns, self.nextDnsTld(dnsTldPathListener)), nil
 	case TransportModeH3DnsPump:
-		tld := self.randomDnsTld()
-		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports, resolve)
+		tldDial := self.nextDnsTld(dnsTldPathListener)
+		lookupTime := time.Now()
+		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, dnsPumpHostForTld(host, tldDial.tld), ports, resolve)
 		if err != nil {
+			if ctx.Err() == nil {
+				// the pump host that goes with the tld has no address here:
+				// the next dial takes the other one
+				tldDial.unanswered(lookupTime)
+			}
 			return nil, nil, err
 		}
-		return udpAddrs, translated(PacketTranslationModeDnsPump, tld), nil
+		return udpAddrs, translated(PacketTranslationModeDnsPump, tldDial), nil
 	default:
 		// a move's targets, and a target a move left preferred, stand in for
 		// the resolved addresses on the platform's own port, but only while
@@ -2553,14 +2558,11 @@ func (self *PlatformTransport) dialH3(
 	return attempt, nil
 }
 
-// randomDnsTld picks the tld one dns carrier attempt encodes with:
-// DefaultDnsTld when the settings name none, as the alt whodis dialer falls
-// back (altDnsTld).
-func (self *PlatformTransport) randomDnsTld() []byte {
-	if len(self.settings.DnsTlds) == 0 {
-		return []byte(DefaultDnsTld)
-	}
-	return self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
+// nextDnsTld takes the tld one dns carrier dial encodes with, from the
+// settings' tlds in the strategy's order (transport_dns_tld.go), as the alt
+// whodis dialer does.
+func (self *PlatformTransport) nextDnsTld(path dnsTldPath) *dnsTldDial {
+	return self.clientStrategy.dnsTlds().next(path, self.settings.DnsTlds)
 }
 
 // extenderPlaceholderUDPAddr stands in for the address an extender dial does

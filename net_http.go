@@ -61,7 +61,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ExtenderInitialSampleTimeout: 2 * time.Second,
 
 		DohSettings: DefaultDohSettings(),
-		DnsTlds:     [][]byte{[]byte(DefaultDnsTld)},
+		DnsTlds:     DefaultDnsTlds(),
 
 		AltH3RaceStagger:          250 * time.Millisecond,
 		AltWhodisRaceStagger:      1 * time.Second,
@@ -71,6 +71,9 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		QuicUnansweredHandshakeCount:  4,
 		QuicUnansweredProbeTimeout:    2 * time.Minute,
 		QuicUnansweredProbeMaxTimeout: 30 * time.Minute,
+
+		DnsTldSilenceTimeout:    2 * time.Second,
+		DnsTldUnansweredTimeout: 10 * time.Minute,
 
 		HelloRetryTimeout:     5 * time.Second,
 		SerialRetryMinTimeout: 500 * time.Millisecond,
@@ -293,9 +296,10 @@ type ClientStrategySettings struct {
 	// is every space that has no alt deployment. A port here pins both
 	// carriers to it, which is what an in-process fixture wants.
 	AltUrl string
-	// The encoding tlds of the alt whodis dialer, one picked at random per
-	// dial. Empty takes `DefaultDnsTld`. Alt's whodis decodes both
-	// well-known tlds (DefaultDnsListenerTlds).
+	// The encoding tlds of the alt whodis dialer, in order: a dial takes the
+	// first that did not go unanswered on this network
+	// (transport_dns_tld.go). Empty takes DefaultDnsTlds. Alt's whodis decodes
+	// both well-known tlds (DefaultDnsListenerTlds).
 	DnsTlds [][]byte
 	// AltH3RaceStagger is the Happy Eyeballs delay between the candidate
 	// addresses of the alt h3 dialer (raceAltQuicDial): the next candidate
@@ -348,6 +352,19 @@ type ClientStrategySettings struct {
 	// handshakes an hour per path. At or below QuicUnansweredProbeTimeout the
 	// wait does not grow.
 	QuicUnansweredProbeMaxTimeout time.Duration
+
+	// How long a connection of a dns carrier hears nothing before its close
+	// counts its tld as unanswered (transport_dns_tld.go). Two seconds, as the
+	// carriers' races take an attempt for stalled (H3DnsRaceStallTimeout,
+	// AltWhodisRaceStallTimeout, ExtenderDnsRaceStallTimeout): a peer's first
+	// packets take about a round trip.
+	DnsTldSilenceTimeout time.Duration
+	// How long a tld that went unanswered waits behind the others before a
+	// dial takes it first again. Ten minutes: on a network that drops a tld's
+	// queries, one dial in that time finds it still dropped, and the others
+	// lose nothing; a network that starts to pass it without a network change
+	// gets it back soon. Non-positive takes the first tld every time.
+	DnsTldUnansweredTimeout time.Duration
 
 	DohSettings *DohSettings
 	// Refuses DoH servers other than the built-in ones, whatever path they
@@ -980,6 +997,14 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 		settings = &copied
 	}
 
+	// the dns carriers of the strategy, its extenders' too, share what they
+	// learn of their tlds. Copied, as the log above.
+	{
+		copied := *settings
+		copied.ConnectSettings.dnsTldOrder = newDnsTldOrder(settings)
+		settings = &copied
+	}
+
 	// create dialers to match settings
 	dialers := map[*clientDialer]bool{}
 
@@ -1264,6 +1289,7 @@ func (self *ClientStrategy) networkChanged() {
 	// the new network holds no mode yet: a transport waiting out a hold dials
 	// at once, as the kicks of the others do
 	self.h3PathHold.networkChanged()
+	self.dnsTlds().networkChanged()
 	self.CloseIdleConnections()
 }
 
