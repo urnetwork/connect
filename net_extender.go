@@ -567,6 +567,9 @@ func dialExtenderStream(
 	extenderDial *ExtenderDial,
 	extenderTlsConfig *tls.Config,
 ) (net.Conn, *protocol.ExtenderResponse, error) {
+	if !hostOpensSockets {
+		return nil, nil, errHostOpensNoSockets
+	}
 	if extenderConfig.Profile.ConnectMode == ExtenderConnectModeWebRtc {
 		// the webrtc carrier builds its own header: with no outer leaf to
 		// pin, it challenges the extender itself when the config names its

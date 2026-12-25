@@ -4741,6 +4741,11 @@ func (self *PlatformTransport) runH3(
 	if slowMultiple < 1 {
 		panic(fmt.Errorf("Bad slow multiple: %d", slowMultiple))
 	}
+	if !hostOpensSockets {
+		// a runner that returns ends the transport (startH3ModeGroup), whose h1 goes on
+		<-ctx.Done()
+		return
+	}
 	// what the runner does about connecting (transport_refusal_hold.go)
 	runner := self.runnerPhases.register()
 	defer runner.close()

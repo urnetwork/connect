@@ -337,6 +337,10 @@ func (self *clientTlsHandshaker) handshake(ctx context.Context, conn net.Conn, c
 		}
 		return tlsConn, nil
 	}
+	if !hostOpensSockets {
+		conn.Close()
+		return nil, errHostOpensNoSockets
+	}
 	spec, err := chromeClientHelloSpec(config.NextProtos)
 	if err != nil {
 		conn.Close()

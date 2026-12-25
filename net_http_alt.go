@@ -91,6 +91,9 @@ func newAltHttpClient(
 	settings *ClientStrategySettings,
 	whodis bool,
 ) *http.Client {
+	if !hostOpensSockets {
+		return &http.Client{Transport: hostWithoutSocketsTransport{}}
+	}
 	transport := &http3.Transport{
 		MaxResponseHeaderBytes: altMaxHeaderBytes,
 		// ServerName is left empty so http3 fills it from the request host,
@@ -392,6 +395,9 @@ func dialAltQuicAttempt(
 	quicConfig *quic.Config,
 	policy extenderQuicMemoryPolicy,
 ) (*h3DialAttempt, error) {
+	if !hostOpensSockets {
+		return nil, errHostOpensNoSockets
+	}
 	reservation, err := policy.acquire(ctx)
 	if err != nil {
 		return nil, err

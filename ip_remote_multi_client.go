@@ -3816,6 +3816,12 @@ func NewRemoteUserNatMultiClient(
 	provideMode protocol.ProvideMode,
 	settings *MultiClientSettings,
 ) *RemoteUserNatMultiClient {
+	if !hostOpensSockets && !settings.NeverRouteLocally {
+		// no route goes out of a page, so what a rule sends there is refused at once
+		pageSettings := *settings
+		pageSettings.NeverRouteLocally = true
+		settings = &pageSettings
+	}
 	cancelCtx, cancel := context.WithCancel(ctx)
 
 	log := loggerOrDefault(settings.Log)
