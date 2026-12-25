@@ -79,7 +79,7 @@ func startClosingCarrierTestNetwork(t *testing.T, cert tls.Certificate) (network
 		t.Fatal(err)
 	}
 	server := &http3.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		frame, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+		frame, err := ExtenderResponseFrame(DefaultExtenderFormatSettings(), &protocol.ExtenderResponse{})
 		if err != nil {
 			t.Error(err)
 			return

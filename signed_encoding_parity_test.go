@@ -461,7 +461,7 @@ func TestExtenderHeaderHmacMatchesVettedHmac(t *testing.T) {
 	parityRand := newVettedParityRand(t)
 	for range 100 {
 		secret := hex.EncodeToString(parityRand.bytes(1 + parityRand.IntN(100)))
-		headerBytes, err := extenderRequestHeaderBytes(&ExtenderConfig{Secret: secret}, &ExtenderDial{
+		headerBytes, err := extenderRequestHeaderBytes(DefaultExtenderFormatSettings(), &ExtenderConfig{Secret: secret}, &ExtenderDial{
 			DestinationHost: "destination.parity.example",
 			DestinationPort: 443,
 		})

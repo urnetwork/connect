@@ -1086,7 +1086,7 @@ func TestManagedStreamOpenChurnHoldsLiveSlotsUntilTeardown(t *testing.T) {
 		}
 	}
 
-	for index := 0; index < maxLiveStreamSequences; index += 1 {
+	for index := 0; index < streamBuffer.liveSequenceLimit; index += 1 {
 		openTerminal(index)
 	}
 	adjacentId := NewId()

@@ -195,7 +195,7 @@ func (self *testQuicVersionEndpoints) first(t *testing.T) *testQuicVersionPacket
 // get that stop to the client before the dial wrote its header, which fails
 // the dial with the request stream's cancellation, "context canceled".
 func readTestExtenderHeader(r *http.Request) bool {
-	if r.ContentLength < 0 || ExtenderMaxHeaderByteCount < r.ContentLength {
+	if r.ContentLength < 0 || int64(DefaultExtenderFormatSettings().MaxHeaderByteCount) < r.ContentLength {
 		return false
 	}
 	_, err := io.ReadFull(r.Body, make([]byte, r.ContentLength))

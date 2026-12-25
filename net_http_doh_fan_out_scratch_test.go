@@ -154,7 +154,7 @@ func TestServerStatsOrderIsSortSlices(t *testing.T) {
 			for i := range urls {
 				urls[i] = fmt.Sprintf("https://doh-%02d.example/dns-query", i)
 			}
-			stats := newServerStats()
+			stats := newServerStats(DefaultDohSettings())
 			draws := map[string]float64{}
 			for _, url := range urls {
 				// a few distinct draws, so keys tie

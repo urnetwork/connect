@@ -6754,7 +6754,13 @@ func (self *SendSequence) dropStaleHandshakeRecords(item *sendItem) error {
 		defer MessagePoolReturn(packBytes)
 		transferFrame.Frame.MessageBytes = packBytes
 	}
-	if !item.reserveFrameRewrite(ByteCount(proto.Size(&transferFrame)), len(pack.Frames), self.sendBufferSettings.ProtocolVersion < 2) {
+	// Only the head borrows the rewrite reserve, as in setHead. The rewritten
+	// frame is no larger than the one it replaces, so it seldom needs either.
+	var reserve *sendRewriteReserve
+	if 0 < len(self.sendItems) && self.sendItems[0] == item {
+		reserve = self.rewriteReserve.Load()
+	}
+	if !item.reserveFrameRewrite(reserve, ByteCount(proto.Size(&transferFrame))) {
 		return ErrSendPackNotAdmitted
 	}
 	transferFrameBytes, err := ProtoMarshal(&transferFrame)
