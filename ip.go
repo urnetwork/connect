@@ -6056,6 +6056,9 @@ type TcpSequence struct {
 	receiveAckCondOnce sync.Once
 	receiveAckCond     *sync.Cond
 	established        bool // guarded by ConnectionState.mutex
+	// The flow closed its upstream (closeUpstream in Run), whose reader then
+	// ends with a reset to the source. Set under ConnectionState.mutex.
+	upstreamClosed atomic.Bool
 	// When the quiet that a keepalive must follow began (monotonicNanos):
 	// the last answered keepalive, or the source's last segment of a single
 	// sequence number. Zero before either. Guarded by ConnectionState.mutex.
@@ -6844,7 +6847,8 @@ func (self *TcpSequence) Run() {
 	// half-closed the upstream; the upstream's EOF closes the download once
 	// the source has acknowledged its FIN and every byte before it. The flow
 	// goes on carrying the other direction until both have closed, and ends
-	// with the second. Each direction closes at most once.
+	// with the second. Each direction closes at most once. An upstream that
+	// fails or cannot half-close closes the upload too (closeUpstream).
 	var closedDirectionCount atomic.Int32
 	closeDirection := func() {
 		if closedDirectionCount.Add(1) == 2 {
@@ -6854,22 +6858,38 @@ func (self *TcpSequence) Run() {
 	// Set by the send loop before it closes `writePayloads` for the source's
 	// FIN, and read by the writer once it sees the close.
 	sourceFin := false
-	// The writer half-closes the upstream after the source's FIN. An upstream
-	// that cannot half-close is closed, which ends the flow as a full close.
-	halfCloseUpstream := func() bool {
+	// Closes an upstream that takes no more of the upload. Canceling the flow
+	// here would leave the source told nothing: instead the reader stops at
+	// once, resets the source behind what it has already returned, and so ends
+	// the flow. If the upstream's FIN was returned before, the flow ends once
+	// the source has acknowledged it.
+	closeUpstream := func() {
+		func() {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			// wakes a reader that waits for the source's window
+			self.upstreamClosed.Store(true)
+			receiveAckCond.Broadcast()
+		}()
+		socket.Close()
+	}
+	// Closes the upload after the source's FIN: the writer half-closes the
+	// upstream. An upstream that cannot half-close, or that has already failed,
+	// is closed. False when the flow ends for another reason.
+	closeUpload := func() bool {
 		if !sourceFin || self.ctx.Err() != nil {
 			return false
 		}
-		closeWriter, ok := socket.(interface{ CloseWrite() error })
-		if !ok {
-			return false
-		}
-		if err := closeWriter.CloseWrite(); err != nil {
+		if closeWriter, ok := socket.(interface{ CloseWrite() error }); ok {
+			err := closeWriter.CloseWrite()
+			if err == nil {
+				return true
+			}
 			if self.log.V(1).Enabled() {
 				self.log.Infof("[final]tcp half-close error = %s\n", err)
 			}
-			return false
 		}
+		closeUpstream()
 		return true
 	}
 
@@ -6887,11 +6907,11 @@ func (self *TcpSequence) Run() {
 				writePayload.memory.release()
 			}
 		}()
-		// Only a half-closed upstream leaves the flow running; every other end
-		// of the writer ends it.
-		halfClosed := false
+		// A closed upload leaves the flow to the reader, which tells the source
+		// how the flow ends; every other end of the writer ends it.
+		uploadClosed := false
 		defer func() {
-			if halfClosed {
+			if uploadClosed {
 				closeDirection()
 			} else {
 				self.cancel()
@@ -6911,7 +6931,7 @@ func (self *TcpSequence) Run() {
 				return
 			case writePayload, ok := <-writePayloads:
 				if !ok {
-					halfClosed = halfCloseUpstream()
+					uploadClosed = closeUpload()
 					return
 				}
 				batch = append(batch, writePayload)
@@ -6967,10 +6987,12 @@ func (self *TcpSequence) Run() {
 			clear(bufferStorage)
 			if err != nil {
 				// timeout or socket error
+				closeUpstream()
+				uploadClosed = true
 				return
 			}
 			if closed {
-				halfClosed = halfCloseUpstream()
+				uploadClosed = closeUpload()
 				return
 			}
 		}
@@ -7068,6 +7090,9 @@ func (self *TcpSequence) Run() {
 			for n == 0 && readDeadline.retry(readStart, err) {
 				n, err = socket.Read(buffer)
 			}
+			// some sockets read EOF once the flow has closed them, which is not
+			// the upstream's FIN
+			upstreamFin := err == io.EOF && !self.upstreamClosed.Load()
 
 			if err != nil {
 				if self.log.V(1).Enabled() {
@@ -7188,9 +7213,9 @@ func (self *TcpSequence) Run() {
 			}
 
 			if err != nil {
-				if err == io.EOF {
+				if upstreamFin {
 					// closed (FIN)
-					// propagate the FIN and close the sequence
+					// propagate the FIN and close the download
 					self.log.V(2).Infof("[final]FIN\n")
 					var finPacket []byte
 					var finErr error
