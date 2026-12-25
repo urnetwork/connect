@@ -254,6 +254,48 @@ func (self *parsedPacketGroup) heldByteCount() ByteCount {
 	return byteCount
 }
 
+// Reports whether the group counts what it holds itself (countHeld). The Pack
+// of a tracked race candidate or compacted group counts it while it waits, and
+// its first retained message then reserves it (sendGroupMemoryByteCount).
+// Never changes between an offer and the group's end.
+func (self *parsedPacketGroup) countsHeld() bool {
+	if self.completionClient == nil || len(self.packets) == 0 {
+		return false
+	}
+	flags := self.completionFlags.Load()
+	return flags&groupCompletionTracked == 0 ||
+		flags&(groupCompletionCandidate|groupCompletionCompactedMetadata) == 0
+}
+
+// Counts what the group holds besides its packets from when it is let into the
+// queue until nothing refers to it: through the write and the wait for the peer's
+// acknowledgement. The caller of a refused offer, or the last of the public
+// return, the terminal callback and the flow's claim gives it back
+// (uncountHeld), at the same size: only a refused group is compacted. One that is
+// written without the queue is over at once and is not counted.
+func (self *parsedPacketGroup) countHeld() {
+	// a sequence that ends meanwhile can hand it to the next one
+	if self.marks&groupMarkCounted == 0 {
+		self.marks |= groupMarkCounted
+		self.heldBudget().Count(self.heldByteCount())
+	}
+}
+
+func (self *parsedPacketGroup) uncountHeld() {
+	if self.marks&groupMarkCounted != 0 {
+		self.heldBudget().Uncount(self.heldByteCount())
+	}
+}
+
+// The budget of the exit the group was offered to, as its Pack's.
+func (self *parsedPacketGroup) heldBudget() *TransferMemoryBudget {
+	client := self.completionClient.client
+	if client == nil {
+		return nil
+	}
+	return client.settings.SendBufferSettings.ResendQueueBudget
+}
+
 // The serializer has already reserved this charge jointly with its item.
 // Splitting it changes ownership, never the parent's total or availability.
 func (self *parsedPacketGroup) retainGroupMemory(budget *TransferMemoryBudget, bytes ByteCount) {
@@ -951,7 +993,10 @@ func (self *parsedPacketGroup) sendAckResult(_ ByteCount, err error) {
 		return
 	}
 	defer func() {
-		self.completionFlags.Or(groupCompletionTerminal)
+		flags := self.completionFlags.Or(groupCompletionTerminal)
+		if flags&(groupCompletionTracked|groupCompletionReturned) == groupCompletionReturned {
+			self.uncountHeld()
+		}
 		self.releaseCollapseMemory()
 		self.releaseLoserReset()
 	}()
@@ -1007,8 +1052,8 @@ func (self *parsedPacketGroup) recordNativeAckPeerDataWithLock(update *multiClie
 // This defer is installed only after the stalled fast path. The caller still
 // owns refused packet buffers, and no callback or source reads their contents.
 func (self *parsedPacketGroup) finishGroupOffer() {
-	self.completionFlags.Or(groupCompletionReturned)
-	if self.completionFlags.Load()&groupCompletionTracked != 0 {
+	flags := self.completionFlags.Or(groupCompletionReturned)
+	if flags&groupCompletionTracked != 0 {
 		update := self.collapseAdmission.update
 		update.stateLock.Lock()
 		if self.completionFlags.Load()&groupCompletionAdmitted == 0 {
@@ -1022,6 +1067,9 @@ func (self *parsedPacketGroup) finishGroupOffer() {
 		// Untracked callbacks do not read the selection receipt. Their
 		// producer keeps its own exact local receipt through public return.
 		self.completionSelection = nil
+		if flags&groupCompletionTerminal != 0 {
+			self.uncountHeld()
+		}
 	}
 	self.releaseCollapseMemory()
 }
@@ -1051,6 +1099,9 @@ func (self *parsedPacketGroup) releaseCollapseMemory() {
 		return
 	}
 	self.completionSelection = nil
+	// the callback and the public return can both get here
+	counted := self.affinitySourceState&affinitySourceUncounted == 0
+	self.affinitySourceState |= affinitySourceUncounted
 	var budget *TransferMemoryBudget
 	var bytes ByteCount
 	if owner := self.collapseOwner; owner != nil {
@@ -1058,6 +1109,9 @@ func (self *parsedPacketGroup) releaseCollapseMemory() {
 		owner.budget, owner.budgetBytes = nil, 0
 	}
 	update.stateLock.Unlock()
+	if counted {
+		self.uncountHeld()
+	}
 	if budget != nil {
 		budget.Release(bytes)
 	}

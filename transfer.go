@@ -1534,20 +1534,38 @@ func (self *SendPack) releaseAdmission() {
 // Counts what an admitted Pack holds while it waits for its sequence, until
 // it gives up its slot (releaseAdmission), each object as the heap sizes it:
 // the envelope, the list of its frames, each frame with the pool root of its
-// message, and the group of packets it was made for. A stalled route holds a
+// message, and the group of packets it was made for, unless that counts itself
+// for as long as it lives (parsedPacketGroup.countHeld). A stalled route holds a
 // sequence's whole admission this way, and a no-acknowledgement Pack is
 // charged for nothing else. A Pack the fast path writes never waits and is not
 // counted. One whose sequence has no queue takes no slot: its bytes only count
 // in the share it takes past a root cut (reserveNextRawGroup). The caller owns
 // the Pack: this comes before its handoff.
 func (self *SendPack) countQueued() {
-	self.queuedByteCount = self.queuedMemoryByteCount()
+	self.queuedByteCount = self.ownMemoryByteCount()
+	if group, ok := self.ackTarget.(*parsedPacketGroup); ok {
+		if group.countsHeld() {
+			group.countHeld()
+		} else {
+			self.queuedByteCount += group.heldByteCount()
+		}
+	}
 	if self.admission != nil {
 		self.admission.memoryBudget.Count(self.queuedByteCount)
 	}
 }
 
+// What the Pack holds with its packet group, whichever of them counts it.
 func (self *SendPack) queuedMemoryByteCount() ByteCount {
+	byteCount := self.ownMemoryByteCount()
+	if group, ok := self.ackTarget.(*parsedPacketGroup); ok {
+		byteCount += group.heldByteCount()
+	}
+	return byteCount
+}
+
+// What the Pack holds without its packet group.
+func (self *SendPack) ownMemoryByteCount() ByteCount {
 	byteCount := HeapObjectByteCount(int(unsafe.Sizeof(*self))) +
 		HeapObjectByteCount(cap(self.Frames)*int(unsafe.Sizeof((*protocol.Frame)(nil))))
 	for _, frame := range self.frameList() {
@@ -1558,9 +1576,6 @@ func (self *SendPack) queuedMemoryByteCount() ByteCount {
 		if frame != &self.singleFrameValue {
 			byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*frame)))
 		}
-	}
-	if group, ok := self.ackTarget.(*parsedPacketGroup); ok {
-		byteCount += group.heldByteCount()
 	}
 	return byteCount
 }
@@ -10351,6 +10366,12 @@ func (self *SendSequence) processLogicalGroupChunk(
 	if !sendPack.Ack && self.client != nil {
 		self.client.sendNoAckWriteCount.Add(1)
 	}
+	// whether this is the message that passed a root cut, and what it keeps
+	nextMessage := self.nextMessageTurn.passed() && self.resendQueue.holdsNothing()
+	settledByteCount := ByteCount(0)
+	if nextMessage {
+		settledByteCount = item.settledMemoryByteCount(len(frames))
+	}
 	sendPack.groupFrameIndex = end
 	sendPack.serialized = end == len(sendPack.Frames)
 	ownPreparedItem = false
@@ -10358,6 +10379,10 @@ func (self *SendSequence) processLogicalGroupChunk(
 		frames, item, noAckSends, effectiveAck, false, sendPack.ForceUnwrapped,
 		sendPack.schedulingKey, nil, disposition, groupMemoryBytes,
 	)
+	if nextMessage {
+		self.resendQueue.budget.keepNextMessage(settledByteCount, sendPack.queuedByteCount,
+			&self.nextMessageTurn, &sendPack.nextMessageClaim)
+	}
 	if end < len(sendPack.Frames) {
 		return false, true, false
 	}

@@ -14532,6 +14532,9 @@ const (
 	// A packet of the mux's internal tun, which carries the tunnel's DNS
 	// connections (transfer_tunnel_packs.go).
 	groupMarkTunnel
+	// The group counts what it holds (countHeld). Its sender sets it before the
+	// group is queued, and clears it when the queue refuses the group after all.
+	groupMarkCounted
 )
 
 // Reports whether the group is a measurement (groupMarkMeasurement).
@@ -22767,7 +22770,7 @@ func sendMultiClientGroupRaceAttempt(
 		admissionObservations: sendPacketGroup.admissionObservations,
 		collapseAdmission:     sendPacketGroup.collapseAdmission,
 		synRetry:              sendPacketGroup.synRetry,
-		marks:                 sendPacketGroup.marks,
+		marks:                 sendPacketGroup.marks &^ groupMarkCounted,
 	}
 	sharedGroup.affinityTransition.Store(sendPacketGroup.affinityTransition.Load())
 	sharedGroup.affinitySynReuse = sendPacketGroup.affinitySynReuse
@@ -22977,6 +22980,11 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 			timeout,
 			opts...,
 		)
+	}
+	if !success {
+		// no callback follows a refusal
+		sendPacketGroup.uncountHeld()
+		sendPacketGroup.marks &^= groupMarkCounted
 	}
 	if err != nil || !success {
 		self.addSendAbandonedGroup(sendPacketGroup)

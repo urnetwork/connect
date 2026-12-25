@@ -15,6 +15,8 @@ const (
 	affinitySourceMaterialized
 	affinitySourceFailed
 	affinitySourceSettled
+	// the group gave back what it counted (parsedPacketGroup.countHeld)
+	affinitySourceUncounted
 )
 
 // The remote NAT key includes the authenticated source, not the channel object
