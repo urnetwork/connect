@@ -189,6 +189,27 @@ func TestNativeKeptAckOutlivesItsRefusedRepeat(t *testing.T) {
 	})
 }
 
+// The kept acknowledgement already has its place in the lane when a greater one is
+// refused, alone or with its repeats. The source discards the first as overtaken, and
+// the greater one still leaves, as often as the app said it.
+func TestNativeGreaterAckOutlivesTheOvertakenKeptOne(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, count := range []int{1, 4} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newNativeAckAfterRequestFixture(t)
+			opening, request := f.fillLane()
+			f.requireRefused(groupDispositionControlPacket(107, 9000, 4096, tcpFlagAck))
+			f.unpark()
+			if kept := f.keptCount(); kept != 0 || len(f.route) != 2 {
+				t.Fatalf("kept %d, written %d: the kept acknowledgement isn't in the lane behind the first", kept, len(f.route))
+			}
+			greater := repeatedNativeAck(groupDispositionControlPacket(107, 18000, 4096, tcpFlagAck), count)
+			f.requireRefused(greater...)
+			f.requireReceived(append([][]byte{opening, request}, greater...)...)
+		})
+	}
+}
+
 // The kept acknowledgement is about to get its place when another connection takes
 // it, and the app's next one is refused at that moment. A greater one is kept alone,
 // and a repeat with the first.
