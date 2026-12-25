@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -440,63 +441,90 @@ func newTestIcmpFlowBuffer(ctx context.Context, ipVersion int, settings *IcmpBuf
 	return buffer.send, icmpFlowBufferState(&buffer.IcmpBuffer)
 }
 
+// A datagram socket that takes every write and never reads one.
+type silentDatagramConn struct {
+	net.Conn
+}
+
+func (self *silentDatagramConn) Write(b []byte) (int, error) { return len(b), nil }
+
+// An echo backend that takes every request and never reads a reply.
+type silentEcho struct {
+	ctx context.Context
+}
+
+func (self *silentEcho) WriteEcho(time.Time, int, uint16, []byte) error { return nil }
+
+func (self *silentEcho) ReadEcho(time.Time) (uint16, []byte, error) {
+	<-self.ctx.Done()
+	return 0, nil, net.ErrClosed
+}
+
+func (self *silentEcho) Close() {}
+
 // TestUdpBufferFlowLimits exercises the per source (`UserLimit`) and
 // aggregate (`GlobalLimit`) udp flow caps: over-limit creates evict the
 // approximately idle-most sampled flow, the newest flows survive, and eager
 // removal keeps the flow map at the exact cap. Both families.
 func TestUdpBufferFlowLimits(t *testing.T) {
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-		sinkPort, closeSink := startUdpSink(t, ipVersion)
-		defer closeSink()
-
-		udpBufferSettings := DefaultUdpBufferSettingsWithBufferSize(8)
-		udpBufferSettings.UserLimit = 2
-		udpBufferSettings.GlobalLimit = 3
-
-		sendUdp, buffer := newTestUdpFlowBuffer(ctx, ipVersion, udpBufferSettings)
-		sourceIp, destinationIp := testFlowIps(ipVersion, 1)
-
-		send := func(source TransferPath, sourcePort uint16) {
-			t.Helper()
-			packet := MessagePoolGet(32)
-			parsed := &parsedUdp{
-				sourceIp:        sourceIp,
-				destinationIp:   destinationIp,
-				sourcePort:      sourcePort,
-				destinationPort: sinkPort,
-				payload:         packet[:4],
+			udpBufferSettings := DefaultUdpBufferSettingsWithBufferSize(8)
+			udpBufferSettings.UserLimit = 2
+			udpBufferSettings.GlobalLimit = 3
+			udpBufferSettings.DialContextSettings = &DialContextSettings{
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					socket, _ := net.Pipe()
+					return &silentDatagramConn{Conn: socket}, nil
+				},
 			}
-			if success, err := sendUdp(source, protocol.ProvideMode_Network, parsed, -1, packet); err != nil || !success {
-				MessagePoolReturn(packet)
-				t.Fatalf("udp send %d: success=%t err=%v", sourcePort, success, err)
+
+			sendUdp, buffer := newTestUdpFlowBuffer(ctx, ipVersion, udpBufferSettings)
+			sourceIp, destinationIp := testFlowIps(ipVersion, 1)
+
+			send := func(source TransferPath, sourcePort uint16) {
+				t.Helper()
+				packet := MessagePoolGet(32)
+				parsed := &parsedUdp{
+					sourceIp:        sourceIp,
+					destinationIp:   destinationIp,
+					sourcePort:      sourcePort,
+					destinationPort: 443,
+					payload:         packet[:4],
+				}
+				if success, err := sendUdp(source, protocol.ProvideMode_Network, parsed, -1, packet); err != nil || !success {
+					MessagePoolReturn(packet)
+					t.Fatalf("udp send %d: success=%t err=%v", sourcePort, success, err)
+				}
+				// keep the lru order deterministic: in the bubble this ends once the
+				// flow has opened its socket and written, each of which renews its age
+				time.Sleep(10 * time.Millisecond)
 			}
-			// keep the lru order deterministic
-			time.Sleep(10 * time.Millisecond)
-		}
 
-		sourceA := SourceId(NewId())
-		// two flows fill the per source limit
-		send(sourceA, 40001)
-		send(sourceA, 40002)
-		// the third and fourth evict the idle-most flow before their insert
-		send(sourceA, 40003)
-		send(sourceA, 40004)
-		pollUntil(t, 5*time.Second, "per source lru eviction", func() bool {
-			ports := buffer.keys()
-			return !ports[40001] && ports[40003] && ports[40004]
-		})
+			sourceA := SourceId(NewId())
+			// two flows fill the per source limit
+			send(sourceA, 40001)
+			send(sourceA, 40002)
+			// the third and fourth evict the idle-most flow before their insert
+			send(sourceA, 40003)
+			send(sourceA, 40004)
+			pollUntil(t, 5*time.Second, "per source lru eviction", func() bool {
+				ports := buffer.keys()
+				return !ports[40001] && ports[40003] && ports[40004]
+			})
 
-		// a second source pushes the aggregate over the global limit: the
-		// idle-most flows across all sources evict, the newest flows survive
-		sourceB := SourceId(NewId())
-		send(sourceB, 41001)
-		send(sourceB, 41002)
-		pollUntil(t, 5*time.Second, "global lru eviction", func() bool {
-			ports := buffer.keys()
-			return len(ports) <= udpBufferSettings.GlobalLimit && ports[41001] && ports[41002]
+			// a second source pushes the aggregate over the global limit: the
+			// idle-most flows across all sources evict, the newest flows survive
+			sourceB := SourceId(NewId())
+			send(sourceB, 41001)
+			send(sourceB, 41002)
+			pollUntil(t, 5*time.Second, "global lru eviction", func() bool {
+				ports := buffer.keys()
+				return len(ports) <= udpBufferSettings.GlobalLimit && ports[41001] && ports[41002]
+			})
 		})
 	})
 }
@@ -973,58 +1001,61 @@ func TestIpEgressTcp4MemoryBudget(t *testing.T) {
 // idle-most sampled flow and eager removal keeps the flow map at the cap.
 func TestIcmpBufferFlowLimits(t *testing.T) {
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
-		requireIcmpEgressVersion(t, ipVersion)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		icmpBufferSettings := DefaultIcmpBufferSettingsWithBufferSize(8)
-		icmpBufferSettings.UserLimit = 2
-		icmpBufferSettings.GlobalLimit = 3
-
-		sendIcmp, buffer := newTestIcmpFlowBuffer(ctx, ipVersion, icmpBufferSettings)
-		sourceIp, destinationIp := testFlowIps(ipVersion, 1)
-
-		send := func(source TransferPath, identifier uint16) {
-			t.Helper()
-			packet := MessagePoolGet(32)
-			parsed := &parsedIcmp{
-				sourceIp:       sourceIp,
-				destinationIp:  destinationIp,
-				echoRequest:    true,
-				identifier:     identifier,
-				sequenceNumber: 1,
-				ttl:            64,
-				payload:        packet[:4],
+			icmpBufferSettings := DefaultIcmpBufferSettingsWithBufferSize(8)
+			icmpBufferSettings.UserLimit = 2
+			icmpBufferSettings.GlobalLimit = 3
+			icmpBufferSettings.newEgressForTest = func(ctx context.Context, _ int, _ net.IP, _ *IcmpBufferSettings) (icmpEgress, error) {
+				return &silentEcho{ctx: ctx}, nil
 			}
-			if success, err := sendIcmp(source, protocol.ProvideMode_Network, parsed, -1, packet); err != nil || !success {
-				MessagePoolReturn(packet)
-				t.Fatalf("icmp send %d: success=%t err=%v", identifier, success, err)
+
+			sendIcmp, buffer := newTestIcmpFlowBuffer(ctx, ipVersion, icmpBufferSettings)
+			sourceIp, destinationIp := testFlowIps(ipVersion, 1)
+
+			send := func(source TransferPath, identifier uint16) {
+				t.Helper()
+				packet := MessagePoolGet(32)
+				parsed := &parsedIcmp{
+					sourceIp:       sourceIp,
+					destinationIp:  destinationIp,
+					echoRequest:    true,
+					identifier:     identifier,
+					sequenceNumber: 1,
+					ttl:            64,
+					payload:        packet[:4],
+				}
+				if success, err := sendIcmp(source, protocol.ProvideMode_Network, parsed, -1, packet); err != nil || !success {
+					MessagePoolReturn(packet)
+					t.Fatalf("icmp send %d: success=%t err=%v", identifier, success, err)
+				}
+				// as for udp
+				time.Sleep(10 * time.Millisecond)
 			}
-			// keep the lru order deterministic
-			time.Sleep(10 * time.Millisecond)
-		}
 
-		sourceA := SourceId(NewId())
-		// two flows fill the per source limit
-		send(sourceA, 40001)
-		send(sourceA, 40002)
-		// the third and fourth evict the idle-most flow before their insert
-		send(sourceA, 40003)
-		send(sourceA, 40004)
-		pollUntil(t, 5*time.Second, "per source lru eviction", func() bool {
-			ids := buffer.keys()
-			return !ids[40001] && ids[40003] && ids[40004]
-		})
+			sourceA := SourceId(NewId())
+			// two flows fill the per source limit
+			send(sourceA, 40001)
+			send(sourceA, 40002)
+			// the third and fourth evict the idle-most flow before their insert
+			send(sourceA, 40003)
+			send(sourceA, 40004)
+			pollUntil(t, 5*time.Second, "per source lru eviction", func() bool {
+				ids := buffer.keys()
+				return !ids[40001] && ids[40003] && ids[40004]
+			})
 
-		// a second source pushes the aggregate over the global limit: the
-		// idle-most flows across all sources evict, the newest flows survive
-		sourceB := SourceId(NewId())
-		send(sourceB, 41001)
-		send(sourceB, 41002)
-		pollUntil(t, 5*time.Second, "global lru eviction", func() bool {
-			ids := buffer.keys()
-			return len(ids) <= icmpBufferSettings.GlobalLimit && ids[41001] && ids[41002]
+			// a second source pushes the aggregate over the global limit: the
+			// idle-most flows across all sources evict, the newest flows survive
+			sourceB := SourceId(NewId())
+			send(sourceB, 41001)
+			send(sourceB, 41002)
+			pollUntil(t, 5*time.Second, "global lru eviction", func() bool {
+				ids := buffer.keys()
+				return len(ids) <= icmpBufferSettings.GlobalLimit && ids[41001] && ids[41002]
+			})
 		})
 	})
 }
