@@ -18088,8 +18088,11 @@ type ReceiveBufferSettings struct {
 	// delivers as its head does. The default, 256 KiB, passes about fourteen
 	// full H1 Packs (eight 1280-byte packets each) or all 64 single-packet
 	// Packs a round trip. A message above the delivery point that its sender marks as
-	// its next counts here too, at a provider with what its downstream owner takes.
-	// Values past 4 GiB act as 4 GiB. Nonpositive: only the exact head passes a root cut.
+	// its next counts here with all that it holds of ReceiveHeadRecoveryBudget, past a
+	// root cut or not, at a provider with what its downstream owner takes, so that
+	// budget has room for the next messages of the other sequences.
+	// Values past 4 GiB act as 4 GiB. Nonpositive: only the exact head passes a root
+	// cut, and no such message takes recovery memory.
 	ReceiveHeadRunMaxByteCount ByteCount
 	// What a sequence with an open gap leaves free of the memory it shares with
 	// the other sequences, the admission root of ReceiveQueueBudget: one part in
@@ -22632,9 +22635,10 @@ type receiveItem struct {
 	// Physical prepayment for an unbound opening; the worker supplies all
 	// proof authority and clears this ingress-only flag on adoption.
 	receiveFreshOpening bool
-	// Admitted or grown past a root cut in its sequence's head run. What it took
-	// there (countedByteCount) counts in receiveHoldPromise's headRunByteCount
-	// until it returns. Alive through both item rebuilds.
+	// In its sequence's head run: admitted past a root cut, or marked by its sender
+	// as its next. What it took there (countedByteCount) counts in
+	// receiveHoldPromise's headRunByteCount until it returns. Alive through both
+	// item rebuilds.
 	headRun bool
 }
 

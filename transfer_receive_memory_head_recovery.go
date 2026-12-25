@@ -7,7 +7,8 @@
 // does not refuse the exact next message of a sequence, its first one included, nor,
 // where the sequence holds later data and within ReceiveHeadRunMaxByteCount, the
 // consumer run just above it and a later message that its sender marks as its next, as
-// after the sequence started over (receivesNextWithLock).
+// after the sequence started over (receivesNextWithLock). Such a marked message keeps
+// within ReceiveHeadRunMaxByteCount below the limit as well.
 package connect
 
 import (
@@ -108,16 +109,20 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	// round trip. A message that its sender marks as its next is delivered as it
 	// arrives too, wherever its number is, and passes as the run does. All may
 	// fill the root up to its nominal total, the run and the marked ones together
-	// within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
-	run := false
+	// within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut. A marked one
+	// counts there without a cut as well, so that this budget has room for the next
+	// messages of the other sequences.
+	expected := scan.sequenceNumber == promise.ingressFloor
+	run := next && !expected
+	fits := expected || sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount)
+	if run && !fits {
+		return nil
+	}
 	if !budget.tryReserveWithLock(scan.retainedByteCount) {
-		if scan.sequenceNumber != promise.ingressFloor {
-			if !next && !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) ||
-				!sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) {
-				return nil
-			}
-			run = true
+		if !next && !consumerPrefix || !fits || !expected && !sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) {
+			return nil
 		}
+		run = !expected
 		if !budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
 			return nil
 		}
@@ -149,16 +154,16 @@ func (self *ReceiveSequence) repeatAnswer(scan receiveMemoryPackScan, decrypted 
 }
 
 // Root admission lock held. Whether byteCount more of the head run fits what
-// this sequence's run may hold past a root cut (ReceiveHeadRunMaxByteCount, at
-// most 4 GiB, so the run's count never overflows).
+// this sequence's run may hold (ReceiveHeadRunMaxByteCount, at most 4 GiB, so the
+// run's count never overflows).
 func (self *ReceiveSequence) receiveHeadRunFitsWithLock(byteCount ByteCount) bool {
 	limit := min(self.receiveBufferSettings.ReceiveHeadRunMaxByteCount, ByteCount(math.MaxUint32))
 	held := ByteCount(self.holdPromise.headRunByteCount)
 	return 0 < limit && 0 < byteCount && byteCount <= limit && held <= limit-byteCount
 }
 
-// Root admission lock held. Counts byteCount that item took past a root cut in this
-// sequence's head run, which it fits, until item's owner returns.
+// Root admission lock held. Counts byteCount that item took in this sequence's head
+// run, which it fits, until item's owner returns.
 func (self *ReceiveSequence) countHeadRunWithLock(item *receiveItem, byteCount ByteCount) {
 	item.headRun = true
 	item.countedByteCount += uint32(byteCount)
@@ -166,20 +171,18 @@ func (self *ReceiveSequence) countHeadRunWithLock(item *receiveItem, byteCount B
 }
 
 // Root admission lock held. Reserves byteCount more in the recovery budget for the
-// downstream owner of a provider's message that was admitted there. Past a root cut
-// only the next message of a held sequence takes it, as it was admitted: one above
-// the expected number within the head run.
+// downstream owner of a provider's message that was admitted there, one above the
+// expected number that its sender marks as its next within the head run. Past a root
+// cut only the next message of a held sequence takes it, as it was admitted.
 func (self *ReceiveSequence) growHeadRecoveryWithLock(item *receiveItem, byteCount ByteCount) bool {
 	budget := item.memoryBudget
-	if budget.tryReserveWithLock(byteCount) {
-		return true
-	}
-	if !self.receivesNextWithLock(item.sequenceNumber, item.head) ||
-		!self.receiveHoldsBeyondWithLock(item.sequenceNumber) {
+	next := self.receivesNextWithLock(item.sequenceNumber, item.head)
+	run := next && item.sequenceNumber != self.holdPromise.ingressFloor
+	if run && !self.receiveHeadRunFitsWithLock(byteCount) {
 		return false
 	}
-	run := item.sequenceNumber != self.holdPromise.ingressFloor
-	if run && !self.receiveHeadRunFitsWithLock(byteCount) || !budget.tryReserveHeadRecoveryWithLock(byteCount) {
+	if !budget.tryReserveWithLock(byteCount) && (!next ||
+		!self.receiveHoldsBeyondWithLock(item.sequenceNumber) || !budget.tryReserveHeadRecoveryWithLock(byteCount)) {
 		return false
 	}
 	if run {
@@ -408,8 +411,11 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// payment can reject a final footprint that fits the unchanged hard caps.
 	// This exact head drains its hold, so a root cut does not refuse it: the
 	// root admits up to its nominal total (tryReserveHeadRecoveryWithLock). One
-	// above the expected number takes what passes the cut within the head run.
-	pastCut := false
+	// above the expected number takes all that it holds within the head run.
+	run := item.sequenceNumber != promise.ingressFloor
+	if run && !self.receiveHeadRunFitsWithLock(full) {
+		return false
+	}
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
 		if current == budget {
@@ -420,11 +426,6 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 		if total < charge || total-charge < used {
 			return false
 		}
-		pastCut = pastCut || current.liveTotalByteCount()-used < charge
-	}
-	run := pastCut && item.sequenceNumber != promise.ingressFloor
-	if run && !self.receiveHeadRunFitsWithLock(growth) {
-		return false
 	}
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
@@ -449,7 +450,7 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	}
 	item.memoryBudget, item.queueByteCount = budget, full
 	if run {
-		self.countHeadRunWithLock(item, growth)
+		self.countHeadRunWithLock(item, full)
 	}
 	return true
 }

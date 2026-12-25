@@ -1,12 +1,14 @@
 // A message above the expected number that its sender marks as its next counts toward
-// the run allowance (ReceiveHeadRunMaxByteCount) where it passes a lowered limit, on a
-// receiving device as at a provider, and so does what its downstream owner takes there.
+// the run allowance (ReceiveHeadRunMaxByteCount) where the recovery budget pays for it,
+// past a lowered limit or not, on a receiving device as at a provider, and so does what
+// its downstream owner takes there.
 package connect
 
 import (
 	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 	"google.golang.org/protobuf/proto"
@@ -171,6 +173,217 @@ func TestDeviceMarkedMessagesPassALoweredLimitWithinTheRun(t *testing.T) {
 	}
 }
 
+// The receiver of the sender's lane.
+func (self *windowRoundFixture) laneSequence(lane uint32) *ReceiveSequence {
+	self.t.Helper()
+	synctest.Wait()
+	self.receiver.receiveBuffer.mutex.Lock()
+	defer self.receiver.receiveBuffer.mutex.Unlock()
+	for id, sequence := range self.receiver.receiveBuffer.receiveSequences {
+		if id.LogicalLane == lane && sequence.source.SourceId == self.sender.ClientId() {
+			return sequence
+		}
+	}
+	self.t.Fatalf("lane %d has no receiver", lane)
+	return nil
+}
+
+// Sends a small message on a lane and takes it from the wire. What opens the lane's
+// contract before it is carried over.
+func (self *missingRoomFixture) offeredOnLane(lane uint32) *windowRoundFrame {
+	self.t.Helper()
+	content := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: "a"})
+	if !self.sender.SendWithTimeout(content, self.receiver.ClientId(), func(error) {}, time.Second, TransferKey{LogicalLane: lane}) {
+		MessagePoolReturn(content.MessageBytes)
+		self.t.Fatal("the message was not sent")
+	}
+	for {
+		frame := self.take(self.senderOut)
+		if frame.pack == nil {
+			self.t.Fatal("the sender sent no message")
+		}
+		if frame.pack.LogicalLane != lane {
+			self.heldFrames = append(self.heldFrames, frame)
+		} else if len(frame.pack.Frames) != 0 && frame.pack.Frames[0].MessageType == protocol.MessageType_TestSimpleMessage {
+			return frame
+		} else {
+			self.forward(frame, self.receiverIn)
+			self.answer()
+		}
+	}
+}
+
+// Fills budget but for leave bytes and returns what it took.
+func fillBudgetForTest(t *testing.T, budget *TransferMemoryBudget, leave ByteCount) ByteCount {
+	t.Helper()
+	byteCount := budget.Available() - leave
+	if byteCount < 0 || !budget.TryReserve(byteCount) {
+		t.Fatalf("premise: the budget can't be filled, %d bytes are free and %d stay free", budget.Available(), leave)
+	}
+	return byteCount
+}
+
+// The ordinary budget is full, and no limit is lowered. While the worker of one lane
+// still has a message, marked ones of that lane come one after the other. They take at
+// most the allowance from the recovery budget, and the message that another lane waits
+// for finds its room there.
+func TestProviderMarkedMessagesLeaveRoomForAnotherLane(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const markedCount = 22
+		f := newMissingRoomFixture(t, 8)
+		receive := f.receiver.settings.ReceiveBufferSettings
+		rx, limit := receive.ReceiveQueueBudget, receive.ReceiveHeadRunMaxByteCount
+		recovery := NewTransferMemoryBudgetWithParent(limit+kib(48), f.root)
+		receive.ReceiveHeadRecoveryBudget = recovery
+		// as many messages of the new lane may wait for its worker as by default
+		receive.SequenceBufferSize = DefaultReceiveBufferSettings().SequenceBufferSize
+		f.forward(f.offeredOnLane(2), f.receiverIn)
+		f.answer()
+		sequence := f.laneSequence(2)
+		small := f.offeredOnLane(2)
+		f.drop(small)
+		expected, missing := f.naturalRetry(small), f.naturalRetry(f.front)
+		number := expected.pack.SequenceNumber
+		held := f.anotherMessage(expected, number+markedCount+1, false)
+		expected.pack.Frames = f.front.pack.Frames
+		headRun := func() ByteCount {
+			f.root.admissionLock.Lock()
+			defer f.root.admissionLock.Unlock()
+			return ByteCount(sequence.holdPromise.headRunByteCount)
+		}
+		if number != sequence.nextSequenceNumber {
+			t.Fatalf("premise: message %d, the sequence expects %d", number, sequence.nextSequenceNumber)
+		}
+
+		// there is only room for the later message of each lane itself
+		filled := fillBudgetForTest(t, rx, f.scanned(held).retainedByteCount)
+		f.forward(held, f.receiverIn)
+		filled += fillBudgetForTest(t, rx, 0)
+		rx.Release(f.behindRoom)
+		f.forward(f.behind, f.receiverIn)
+		filled += fillBudgetForTest(t, rx, 0) - f.behindRoom
+		if sequence.receiveQueue.Len() != 1 || f.laneSequence(0).receiveQueue.Len() != 1 || f.acknowledged() || recovery.UsedByteCount() != 0 {
+			t.Fatalf("premise: the lanes hold %d and %d messages, the recovery budget %d bytes",
+				sequence.receiveQueue.Len(), f.laneSequence(0).receiveQueue.Len(), recovery.UsedByteCount())
+		}
+
+		parked, release := false, make(chan struct{})
+		receive.receiveOwnerStageForTest = func(actual *ReceiveSequence, _ *decodedPackOwner, stage string) {
+			if actual == sequence && stage == "pack_released" && !parked {
+				parked = true
+				select {
+				case <-release:
+				case <-sequence.ctx.Done():
+				}
+			}
+		}
+		refusals := f.receiver.ReceiveStats().PackHandoffDecodeOwnerRefusalCount
+		cost := ByteCount(0)
+		for index := range uint64(markedCount) {
+			frame := f.anotherMessage(expected, number+1+index, true)
+			cost = f.scanned(frame).retainedByteCount
+			f.forward(frame, f.receiverIn)
+		}
+		used, counted, stats := recovery.UsedByteCount(), headRun(), f.receiver.ReceiveStats()
+		t.Logf("%d of %d marked messages of %d bytes were refused, the others took %d bytes of the recovery budget, %d of them counted",
+			stats.PackHandoffDecodeOwnerRefusalCount-refusals, markedCount, cost, used, counted)
+		if !parked || stats.PackHandoffFinalRefusalCount != 0 {
+			t.Fatalf("premise: the worker waits %t, there was no place before it for %d messages", parked, stats.PackHandoffFinalRefusalCount)
+		}
+		if limit < used || used != counted || used+cost <= limit {
+			t.Errorf("the marked messages took %d bytes of the recovery budget and %d count, want the most that fits %d", used, counted, limit)
+		}
+		f.forward(missing, f.receiverIn)
+		if !f.arrived() {
+			t.Errorf("the message that the other lane waits for was refused, the recovery budget has %d bytes free", recovery.Available())
+		}
+
+		rx.Release(filled)
+		close(release)
+		delivered := 0
+		for synctest.Wait(); len(f.tcp.sendItems) != 0; synctest.Wait() {
+			(<-f.tcp.sendItems).release()
+			delivered++
+		}
+		if delivered == 0 || headRun() != 0 || recovery.UsedByteCount() != 0 {
+			t.Errorf("after %d packets the recovery budget holds %d bytes and %d count, want none", delivered, recovery.UsedByteCount(), headRun())
+		}
+	})
+}
+
+// As the test above on a receiving device. The lane's expected message and the one
+// after it come first, and they count nothing.
+func TestDeviceMarkedMessagesLeaveRoomForAnotherLane(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const runCount, markedCount = 2, 22
+		root := NewTransferMemoryBudget(mib(4))
+		f := newReceiveRootCutFixtureUnder(t, root, root, func(receive *ReceiveBufferSettings) {
+			settings := DefaultReceiveBufferSettings()
+			receive.SequenceBufferSize, receive.H1SequenceBufferSize = settings.SequenceBufferSize, settings.H1SequenceBufferSize
+		})
+		opening := f.sendOnLane(2, 1, 0)
+		f.forward(opening, f.receiverIn)
+		f.acknowledge()
+		sequence := f.laneSequence(2)
+		limit := sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount
+		small := f.sendOnLane(2, 2, opening.pack.SequenceNumber)
+		f.drop(small)
+		lost, later := f.send(1, 8), f.send(2, 1)
+		f.drop(lost)
+		expected, missing := f.naturalRetry(small), f.naturalRetry(lost)
+		number := expected.pack.SequenceNumber
+		held := f.anotherMessage(expected, number+runCount+markedCount, false)
+		expected.pack.Frames = lost.pack.Frames
+		frames := []*windowRoundFrame{}
+		for index := range uint64(runCount + markedCount) {
+			frames = append(frames, f.anotherMessage(expected, number+index, runCount <= index))
+		}
+		cost := f.cost(frames[0])
+		if number != sequence.nextSequenceNumber || markedCount*cost < limit+4*cost || f.head.TotalByteCount() < limit+(runCount+1)*cost {
+			t.Fatalf("premise: message %d of %d bytes, the sequence expects %d", number, cost, sequence.nextSequenceNumber)
+		}
+
+		// there is only room for the later message of each lane itself
+		filled := ByteCount(0)
+		for _, message := range []*windowRoundFrame{held, later} {
+			filled += fillBudgetForTest(t, f.rx, 0)
+			room := f.cost(message)
+			f.rx.Release(room)
+			filled -= room
+			f.forward(message, f.receiverIn)
+		}
+		filled += fillBudgetForTest(t, f.rx, 0)
+		if sequence.receiveQueue.Len() != 1 || f.laneSequence(1).receiveQueue.Len() != 1 || f.head.UsedByteCount() != 0 {
+			t.Fatalf("premise: the lanes hold %d and %d messages, the recovery budget %d bytes",
+				sequence.receiveQueue.Len(), f.laneSequence(1).receiveQueue.Len(), f.head.UsedByteCount())
+		}
+
+		f.forwardRound(sequence, frames, func(admitted int) {
+			used, counted := f.head.UsedByteCount(), f.headRun(sequence)
+			t.Logf("%d of %d messages of %d bytes passed and took %d bytes of the recovery budget, %d of them counted", admitted, len(frames), cost, used, counted)
+			if count := f.receiver.ReceiveStats().PackHandoffFinalRefusalCount; count != 0 {
+				t.Fatalf("premise: there was no place before the worker for %d messages", count)
+			}
+			if marked := used - runCount*cost; limit < marked || marked != counted || marked+cost <= limit {
+				t.Errorf("the marked messages took %d bytes of the recovery budget and %d count, want the most that fits %d", marked, counted, limit)
+			}
+			refusals, delivered := f.refusals(), f.deliveredCount
+			f.forward(missing, f.receiverIn)
+			if f.refusals() != refusals || f.deliveredCount != delivered+8+1 {
+				t.Errorf("the message that the other lane waits for was refused, the recovery budget has %d bytes free", f.head.Available())
+			}
+			f.rx.Release(filled)
+		})
+		if f.headRun(sequence) != 0 || f.head.UsedByteCount() != 0 {
+			t.Errorf("the recovery budget holds %d bytes and %d count, want none", f.head.UsedByteCount(), f.headRun(sequence))
+		}
+	})
+}
+
 // A sequence without its worker, at a provider or on a receiving device. It expects
 // number 1 and holds one far above. Every message is decoded and prepaid by the real
 // functions.
@@ -193,28 +406,40 @@ func newMarkedNextFixture(t *testing.T, provider bool) *markedNextFixture {
 	settings.ReceiveHeadRecoveryBudget = NewTransferMemoryBudgetWithParent(mib(1), root)
 	settings.ReceiveQueueRetainedByteAccounting = true
 	settings.ReceiveHoldPolicy = ReceiveHoldCommittedPrefix
+	client := &Client{}
+	client.reliableProviderIngress.Store(provider)
+	t.Cleanup(func() {
+		if root.UsedByteCount() != 0 {
+			t.Errorf("%d bytes are left", root.UsedByteCount())
+		}
+	})
+	self := &markedNextFixture{t: t, root: root, rx: settings.ReceiveQueueBudget, recovery: settings.ReceiveHeadRecoveryBudget,
+		buffer: &ReceiveBuffer{client: client, receiveBufferSettings: settings}, frames: markedNextFrames(t, provider)}
+	return self.another()
+}
+
+// Another such sequence with the same budgets.
+func (self *markedNextFixture) another() *markedNextFixture {
+	settings := self.buffer.receiveBufferSettings
 	queue := newReceiveQueue(nil, 0)
 	queue.budget, queue.lifetimeBudget = settings.ReceiveQueueBudget, true
 	ctx, cancel := context.WithCancel(context.Background())
-	client := &Client{}
-	client.reliableProviderIngress.Store(provider)
-	self := &markedNextFixture{t: t, root: root, rx: settings.ReceiveQueueBudget, recovery: settings.ReceiveHeadRecoveryBudget,
-		buffer: &ReceiveBuffer{client: client, receiveBufferSettings: settings},
-		sequence: &ReceiveSequence{ctx: ctx, client: client, receiveQueue: queue, receiveBufferSettings: settings,
-			nextSequenceNumber: 1, receiveContract: &sequenceContract{}, closeNotify: make(chan struct{}, 1)},
-		path: TransferPath{SourceId: NewId(), DestinationId: NewId()}, sequenceId: NewId()}
-	self.frames = markedNextFrames(t, provider)
+	other := *self
+	other.owners = nil
+	other.sequence = &ReceiveSequence{ctx: ctx, client: self.buffer.client, receiveQueue: queue, receiveBufferSettings: settings,
+		nextSequenceNumber: 1, receiveContract: &sequenceContract{}, closeNotify: make(chan struct{}, 1)}
+	other.path, other.sequenceId = TransferPath{SourceId: NewId(), DestinationId: NewId()}, NewId()
 	// a promise without bytes, so that no message is paid from it
-	self.sequence.settleHoldPromise(true, 1<<20, 0)
-	t.Cleanup(func() {
+	other.sequence.settleHoldPromise(true, 1<<20, 0)
+	self.t.Cleanup(func() {
 		cancel()
-		self.giveBack()
-		self.sequence.releaseHoldPromise()
-		if self.root.UsedByteCount() != 0 || self.sequence.hasReceiveIngress() {
-			t.Errorf("%d bytes are left", self.root.UsedByteCount())
+		other.giveBack()
+		other.sequence.releaseHoldPromise()
+		if other.sequence.hasReceiveIngress() {
+			self.t.Error("a message is left")
 		}
 	})
-	return self
+	return &other
 }
 
 // Two packets of a connection, to a provider or from one.
@@ -327,8 +552,8 @@ func TestMarkedMessagesTakeTheirWholeRoomFromTheRun(t *testing.T) {
 	moved.Release(bytes)
 }
 
-// Messages that were admitted before the limit was lowered take the room of their
-// downstream owners past it, and that counts as well.
+// Messages that were admitted before the limit was lowered move to the recovery budget
+// for the room of their downstream owners, and count there with all that they hold.
 func TestMarkedMessagesAdmittedBeforeTheCutGrowWithinTheRun(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	f := newMarkedNextFixture(t, true)
@@ -340,20 +565,20 @@ func TestMarkedMessagesAdmittedBeforeTheCutGrowWithinTheRun(t *testing.T) {
 	}
 	before := f.root.UsedByteCount()
 	f.root.SetTotalByteCount(before)
-	complete, growth := 0, ByteCount(0)
+	complete, most := 0, ByteCount(0)
 	for _, owner := range f.owners {
 		held := owner.receiveItem.QueueByteCount()
 		if f.grow(owner) {
 			complete++
-			growth = max(growth, owner.receiveItem.QueueByteCount()-held)
+			most = max(most, owner.receiveItem.QueueByteCount())
 		} else if owner.receiveItem.memoryBudget != f.rx || owner.receiveItem.QueueByteCount() != held || owner.receiveItem.headRun {
 			t.Error("a refused message changed what it holds")
 		}
 	}
-	used := f.root.UsedByteCount() - before
-	t.Logf("%d of %d messages took up to %d bytes more, %d bytes are past the limit", complete, len(f.owners), growth, used)
-	if complete == 0 || limit < used || used != f.headRun() || used+growth <= limit {
-		t.Errorf("the marked messages took %d bytes past the lowered limit and %d count, want the most that fits %d", used, f.headRun(), limit)
+	used, past := f.recovery.UsedByteCount(), f.root.UsedByteCount()-before
+	t.Logf("%d of %d messages moved with up to %d bytes, %d bytes in all and %d past the limit", complete, len(f.owners), most, used, past)
+	if complete == 0 || limit < used || used != f.headRun() || used+most <= limit || past <= 0 {
+		t.Errorf("the marked messages hold %d bytes of the recovery budget and %d count, want the most that fits %d", used, f.headRun(), limit)
 	}
 	f.giveBack()
 	if f.headRun() != 0 || f.root.UsedByteCount() != 0 {
@@ -361,47 +586,70 @@ func TestMarkedMessagesAdmittedBeforeTheCutGrowWithinTheRun(t *testing.T) {
 	}
 }
 
-// Under its limit nothing counts: neither in the ordinary budget, nor beside a full one,
-// nor where a message moves over from it for its downstream owner.
-func TestMarkedMessagesUnderTheLimitCountNothing(t *testing.T) {
+// Without a lowered limit marked messages count nothing in the ordinary budget. They do
+// where the recovery budget pays for them: beside a full ordinary one, or moved there
+// for their downstream owners. The expected message of another sequence, and what its
+// downstream owner takes, then still find room.
+func TestMarkedMessagesTakeTheRecoveryBudgetWithinTheRun(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	for _, scope := range []string{"ordinary", "full before", "full after"} {
-		f := newMarkedNextFixture(t, true)
+	for _, test := range []struct {
+		name                   string
+		provider, full, filled bool
+	}{
+		{"at a provider, room in the ordinary budget", true, false, false},
+		{"at a provider, a full ordinary budget", true, true, false},
+		{"at a provider, an ordinary budget full after them", true, false, true},
+		{"on a device, room in the ordinary budget", false, false, false},
+		{"on a device, a full ordinary budget", false, true, false},
+	} {
+		f := newMarkedNextFixture(t, test.provider)
+		limit := f.sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount
+		f.recovery.SetTotalByteCount(limit + kib(16))
 		filled := ByteCount(0)
-		fill := func() {
-			filled = f.rx.Available()
-			if !f.rx.TryReserve(filled) {
-				t.Fatal("premise: the ordinary budget can't be filled")
+		if test.full {
+			filled += fillBudgetForTest(t, f.rx, 0)
+		}
+		complete, most := 0, ByteCount(0)
+		grow := func(owner *decodedPackOwner) {
+			if f.grow(owner) {
+				complete++
+				most = max(most, owner.receiveItem.QueueByteCount())
 			}
 		}
-		if scope == "full before" {
-			fill()
-		}
-		for number := uint64(3); number < 3+2*32; number += 2 {
-			if f.take(number, true) == nil {
-				t.Fatalf("%s: message %d was refused under the limit", scope, number)
+		for number := uint64(3); number < 3+2*64; number += 2 {
+			if owner := f.take(number, true); owner != nil && !test.filled {
+				grow(owner)
 			}
 		}
-		if scope == "full after" {
-			fill()
-		}
-		for _, owner := range f.owners {
-			if !f.grow(owner) || (owner.receiveItem.memoryBudget == f.recovery) != (scope != "ordinary") {
-				t.Fatalf("%s: message %d didn't get the room of its downstream owner", scope, owner.receiveItem.sequenceNumber)
-			}
-			// what it moved over from is free again, and stays taken
-			if scope == "full after" {
-				free := f.rx.Available()
-				if !f.rx.TryReserve(free) {
-					t.Fatal("premise: the ordinary budget can't be kept full")
-				}
-				filled += free
+		if test.filled {
+			filled += fillBudgetForTest(t, f.rx, 0)
+			for _, owner := range f.owners {
+				grow(owner)
+				// what it moved over from is free again, and stays taken
+				filled += fillBudgetForTest(t, f.rx, 0)
 			}
 		}
-		if f.headRun() != 0 {
-			t.Errorf("%s: %d bytes count under the limit", scope, f.headRun())
+		used := f.recovery.UsedByteCount()
+		t.Logf("%s: %d messages came in, %d of at most %d bytes are complete, %d bytes are in the recovery budget and %d count",
+			test.name, len(f.owners), complete, most, used, f.headRun())
+		if !test.full && !test.filled {
+			if complete != 64 || used != 0 || f.headRun() != 0 {
+				t.Errorf("%s: %d messages are complete, %d bytes are in the recovery budget and %d count", test.name, complete, used, f.headRun())
+			}
+		} else if complete == 0 || limit < used || used != f.headRun() || used+most <= limit {
+			t.Errorf("%s: the marked messages hold %d bytes of the recovery budget and %d count, want the most that fits %d", test.name, used, f.headRun(), limit)
 		}
+		other := f.another()
+		if owner := other.take(1, false); owner == nil || !other.grow(owner) {
+			t.Errorf("%s: the expected message of another sequence was refused, the recovery budget has %d bytes free", test.name, f.recovery.Available())
+		} else if other.headRun() != 0 {
+			t.Errorf("%s: %d bytes of the expected message count", test.name, other.headRun())
+		}
+		other.giveBack()
 		f.giveBack()
+		if f.headRun() != 0 || f.recovery.UsedByteCount() != 0 {
+			t.Errorf("%s: %d bytes count after the messages returned, and %d are held", test.name, f.headRun(), f.recovery.UsedByteCount())
+		}
 		f.rx.Release(filled)
 	}
 }
