@@ -1246,7 +1246,6 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		MinMessageByteCount:      ByteCount(1),
 		// ResendAbuseThreshold: 4,
 		// ResendAbuseMultiple:  0.5,
-		MaxPeerAuditDuration: 60 * time.Second,
 		// this includes transport reconnections
 		WriteTimeout: 15 * time.Second,
 		// per receive sequence (per peer), so scaled by the memory budget.
@@ -1932,15 +1931,6 @@ type ClientSettings struct {
 	BufferTimeout time.Duration
 	// if 0, the client will not send control pings
 	ControlPingTimeout time.Duration
-	// Whether the client sends `PeerAudit` frames to the platform's
-	// out-of-band control: one per receive sequence every
-	// `ReceiveBufferSettings.MaxPeerAuditDuration`, on a verified stream
-	// change and at its exit, one per malformed inbound transfer frame, and
-	// one per `ReportAbuse`. No platform has ever read one, and it answers
-	// them empty without authenticating them (server CPUOPT3 D3). False, the
-	// default, sends none and keeps no audit; local policy verdicts and their
-	// counters are unaffected. A future consumer turns them back on here.
-	SendPeerAudits bool
 	// NetworkQualityNotificationRetryInterval is how long the client waits
 	// before it tries again to send the network quality notifications that
 	// its peers' send queues had no room for. The notifications are hints, so
@@ -3857,14 +3847,6 @@ func (self *Client) NetworkPeers() (connected []*NetworkPeer, disconnectedCount 
 	return self.peerManager.NetworkPeers()
 }
 
-func (self *Client) ReportAbuse(source TransferPath) {
-	peerAudit := NewSequencePeerAudit(self, source, 0)
-	peerAudit.Update(func(peerAudit *PeerAudit) {
-		peerAudit.Abuse = true
-	})
-	peerAudit.Complete()
-}
-
 func (self *Client) ForwardWithTimeout(transferFrameBytes []byte, timeout time.Duration, opts ...any) bool {
 	success, err := self.ForwardWithTimeoutDetailed(transferFrameBytes, timeout, opts...)
 	return success && err == nil
@@ -5080,13 +5062,6 @@ func (self *Client) run() {
 	multiRouteReader := self.routeManager.OpenMultiRouteReader(DestinationId(self.clientId))
 	defer self.routeManager.CloseMultiRouteReader(multiRouteReader)
 
-	updatePeerAudit := func(source TransferPath, callback func(*PeerAudit)) {
-		// immediately send peer audits at this level
-		peerAudit := NewSequencePeerAudit(self, source, 0)
-		peerAudit.Update(callback)
-		peerAudit.Complete()
-	}
-
 	// control ping
 	if self.clientId != ControlId && 0 < self.settings.ControlPingTimeout {
 		workerWaitGroup.Add(1)
@@ -5328,18 +5303,13 @@ func (self *Client) run() {
 				continue
 			}
 			// the transports have typically not parsed the full `TransferFrame`
-			// on error, discard the message and report the peer
+			// on error, discard the message
 			decodedFrame := inboundDecodedTransferFrames.take()
 			transferFrame := &decodedFrame.frame
 			// hand-rolled copy-safe decode (no reflection); skips the outer
 			// transfer_path (routing already parsed it via FilteredTransferPath)
 			// and the deprecated message_type. See frame_protobuf.go.
-			if decoded, pressure := self.unmarshalReceiveMemoryFrame(transferFrameBytes, decodedFrame, false, path, false, sequenceTlsRoleServer, false); !decoded {
-				if !pressure {
-					updatePeerAudit(source, func(a *PeerAudit) {
-						a.badMessage(ByteCount(len(transferFrameBytes)))
-					})
-				}
+			if decoded, _ := self.unmarshalReceiveMemoryFrame(transferFrameBytes, decodedFrame, false, path, false, sequenceTlsRoleServer, false); !decoded {
 				MessagePoolReturn(transferFrameBytes)
 				inboundDecodedTransferFrames.put(decodedFrame)
 				continue
@@ -5427,12 +5397,7 @@ func (self *Client) run() {
 				// inner frame: decode the path too — it is tamper-checked against
 				// the routing path below.
 				innerDecodedFrame := inboundDecodedTransferFrames.take()
-				if decoded, pressure := self.unmarshalReceiveMemoryFrame(unwrappedTransferFrameBytes, innerDecodedFrame, true, path, true, decryptRole, decryptCompanion); !decoded {
-					if !pressure {
-						updatePeerAudit(source, func(a *PeerAudit) {
-							a.badMessage(ByteCount(len(transferFrameBytes)))
-						})
-					}
+				if decoded, _ := self.unmarshalReceiveMemoryFrame(unwrappedTransferFrameBytes, innerDecodedFrame, true, path, true, decryptRole, decryptCompanion); !decoded {
 					MessagePoolReturn(transferFrameBytes)
 					MessagePoolReturn(unwrappedTransferFrameBytes)
 					inboundDecodedTransferFrames.put(decodedFrame)
@@ -5442,15 +5407,12 @@ func (self *Client) run() {
 				unwrappedTransferFrame := &innerDecodedFrame.frame
 				// the inner TransferPath is AEAD-authenticated; the outer
 				// is only the routing hint. A mismatch implies tampering
-				// in flight or a routing/sender bug. Drop and audit.
+				// in flight or a routing/sender bug. Drop.
 				unwrappedPath, err := TransferPathFromProtobuf(unwrappedTransferFrame.TransferPath)
 				if err != nil || unwrappedPath != path {
 					if self.log.V(1).Enabled() {
 						self.log.Infof("[cr] %s outer/inner TransferPath mismatch from %s\n", self.clientTag, path.SourceId)
 					}
-					updatePeerAudit(source, func(a *PeerAudit) {
-						a.badMessage(ByteCount(len(transferFrameBytes)))
-					})
 					MessagePoolReturn(transferFrameBytes)
 					MessagePoolReturn(unwrappedTransferFrameBytes)
 					inboundDecodedTransferFrames.put(decodedFrame)
@@ -5492,9 +5454,6 @@ func (self *Client) run() {
 					ack = &protocol.Ack{}
 					if err := decodeLegacyAck(frame.GetMessageBytes(), ack); err != nil {
 						// bad protobuf
-						updatePeerAudit(source, func(a *PeerAudit) {
-							a.badMessage(ByteCount(len(transferFrameBytes)))
-						})
 						MessagePoolReturn(transferFrameBytes)
 						inboundDecodedTransferFrames.put(decodedFrame)
 						continue
@@ -5504,18 +5463,12 @@ func (self *Client) run() {
 					pack = &protocol.Pack{}
 					if err := ProtoUnmarshal(frame.GetMessageBytes(), pack); err != nil {
 						// bad protobuf
-						updatePeerAudit(source, func(a *PeerAudit) {
-							a.badMessage(ByteCount(len(transferFrameBytes)))
-						})
 						MessagePoolReturn(transferFrameBytes)
 						inboundDecodedTransferFrames.put(decodedFrame)
 						continue
 					}
 
 				default:
-					updatePeerAudit(source, func(a *PeerAudit) {
-						a.badMessage(ByteCount(len(transferFrameBytes)))
-					})
 					MessagePoolReturn(transferFrameBytes)
 					inboundDecodedTransferFrames.put(decodedFrame)
 					continue
@@ -5531,9 +5484,6 @@ func (self *Client) run() {
 			// absent closes a buffer leak on malformed input; rejecting both
 			// present avoids handing the same owned wire buffer to two consumers.
 			if (ack == nil) == (pack == nil) {
-				updatePeerAudit(source, func(a *PeerAudit) {
-					a.badMessage(ByteCount(len(transferFrameBytes)))
-				})
 				if decodedFrame.packOwner == nil {
 					returnDecodedPackMessageBytes(pack)
 				}
@@ -17990,8 +17940,6 @@ type ReceiveBufferSettings struct {
 	// max legit fraction of sends that are resends
 	// ResendAbuseMultiple float64
 
-	MaxPeerAuditDuration time.Duration
-
 	WriteTimeout time.Duration
 
 	ReceiveQueueMaxByteCount ByteCount
@@ -19222,8 +19170,6 @@ type ReceiveSequence struct {
 
 	idleCondition *IdleCondition
 
-	peerAudit *SequencePeerAudit
-
 	ackWindow *sequenceAckWindow
 
 	exit chan struct{}
@@ -20010,9 +19956,6 @@ func (self *ReceiveSequence) Run() {
 
 		// drain the buffer, releasing any borrowed budget
 		for _, item := range self.receiveQueue.Clear() {
-			self.peerAudit.Update(func(a *PeerAudit) {
-				a.discard(item.messageByteCount)
-			})
 			// MessagePoolReturn(item.transferFrameBytes)
 			item.messagePoolReturn()
 		}
@@ -20020,8 +19963,6 @@ func (self *ReceiveSequence) Run() {
 		// and what the hold reserved for the predecessors it promised
 		self.releaseHoldPromise()
 		self.closeRefused()
-
-		self.peerAudit.Complete()
 
 		if self.session != nil {
 			self.session.Release()
@@ -20032,12 +19973,6 @@ func (self *ReceiveSequence) Run() {
 			panic(deliverPanic)
 		}
 	}()
-
-	self.peerAudit = NewSequencePeerAudit(
-		self.client,
-		self.source,
-		self.receiveBufferSettings.MaxPeerAuditDuration,
-	)
 
 	// compress and send acks
 	ackWorkerStarted = true
@@ -20888,9 +20823,6 @@ func (self *ReceiveSequence) Run() {
 					// bad message
 					// close the sequence
 					self.log.Infof("[r]%s<-%s s(%s) exit could not receive nack = %s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, err)
-					self.peerAudit.Update(func(a *PeerAudit) {
-						a.badMessage(receivePack.MessageByteCount)
-					})
 					self.returnWorkerInput()
 					return false
 				} else if !received {
@@ -20898,9 +20830,6 @@ func (self *ReceiveSequence) Run() {
 						self.log.Infof("[r]drop nack %s<-%s s(%s)\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 					}
 					// drop the message
-					self.peerAudit.Update(func(a *PeerAudit) {
-						a.discard(receivePack.MessageByteCount)
-					})
 					self.returnWorkerInput()
 				}
 
@@ -20911,9 +20840,6 @@ func (self *ReceiveSequence) Run() {
 					// bad message
 					// close the sequence
 					self.log.Errorf("[r]%s<-%s s(%s) exit could not receive ack = %s\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId, err)
-					self.peerAudit.Update(func(a *PeerAudit) {
-						a.badMessage(receivePack.MessageByteCount)
-					})
 					self.returnWorkerInput()
 					return false
 				} else if !received {
@@ -20921,9 +20847,6 @@ func (self *ReceiveSequence) Run() {
 						self.log.Infof("[r]drop ack %s<-%s s(%s)\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 					}
 					// drop the message
-					self.peerAudit.Update(func(a *PeerAudit) {
-						a.discard(receivePack.MessageByteCount)
-					})
 					self.returnWorkerInput()
 				}
 			}
@@ -21366,7 +21289,6 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	// direct-delivery path below and can drain a completely full hold, unless
 	// the head itself is held for delivery capacity: then it is a duplicate.
 	if held != nil {
-		self.peerAudit.Update(func(a *PeerAudit) { a.resend(held.messageByteCount) })
 		if held.committed && held.ack {
 			self.sendAck(held.sequenceNumber, held.messageId, true,
 				held.receiveTag(), held.unwrapped, held.transportType)
@@ -21376,17 +21298,11 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	}
 
 	if removedItem := self.receiveQueue.RemoveBySequenceNumber(sequenceNumber); removedItem != nil {
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.resend(removedItem.messageByteCount)
-		})
 		removedItem.messagePoolReturn()
 	}
 
 	// replace with the latest value (check both messageId and sequenceNumber)
 	if removedItem := self.receiveQueue.RemoveByMessageId(messageId); removedItem != nil {
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.resend(removedItem.messageByteCount)
-		})
 		removedItem.messagePoolReturn()
 	}
 
@@ -21920,9 +21836,6 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			self.log.Infof("[r]head nack (%s) %s<-%s s(%s)\n", frameMessageTypesStr, self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 		}
 	}
-	self.peerAudit.Update(func(a *PeerAudit) {
-		a.received(item.messageByteCount)
-	})
 	var peer Peer
 
 	if item.contractId != nil {
@@ -21967,17 +21880,13 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 			// is acked (ack-and-discard): withholding the ack would gap the
 			// strictly-ordered sequence and starve handshake controls queued
 			// behind the gap, wedging both sides. The handshake controls
-			// themselves were already routed to the session above; the peer
-			// audit records the policy violation.
+			// themselves were already routed to the session above.
 			if self.log.V(1).Enabled() {
 				self.log.Infof(
 					"[r]%s<-%s s(%s) discarded %d plaintext application frame(s) (encryption required)\n",
 					self.client.ClientTag(), self.source.SourceId, self.source.StreamId, len(appFrames),
 				)
 			}
-			self.peerAudit.Update(func(a *PeerAudit) {
-				a.badMessage(item.messageByteCount)
-			})
 			self.session.NotifyRequiredReceiveDiscarded(
 				"plaintext application frames discarded",
 			)
@@ -22218,9 +22127,6 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 		if contract == nil {
 			// bad message
 			// close sequence
-			self.peerAudit.Update(func(a *PeerAudit) {
-				a.badMessage(item.messageByteCount)
-			})
 			return err
 		}
 		if errors.Is(err, errReceiveContractVerification) {
@@ -22239,9 +22145,6 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 		}
 		// bad contract
 		// close sequence
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.badContract()
-		})
 		return err
 	}
 	// A valid signature cannot extend its signed admission deadline. Late
@@ -22271,9 +22174,6 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 				return nil
 			}
 			self.rejectRetransmits = true
-			self.peerAudit.Update(func(a *PeerAudit) {
-				a.badContract()
-			})
 			return err
 		}
 		return nil
@@ -22286,9 +22186,6 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 		// the next contract has already been used
 		// bad contract
 		// close sequence
-		self.peerAudit.Update(func(a *PeerAudit) {
-			a.badContract()
-		})
 		return err
 	}
 	self.noteStreamForwardingIntroduction(item, nextReceiveContract, contract.StreamForwardingOffer)
@@ -22297,7 +22194,6 @@ func (self *ReceiveSequence) registerContracts(item *receiveItem) error {
 		self.client.ClientId(),
 		self.receiveContract,
 	)
-	self.peerAudit.SetStreamId(verifiedStreamId)
 	if self.client.streamManager != nil && verifiedStreamId != (Id{}) {
 		self.client.streamManager.authenticateStreamDestination(
 			verifiedStreamId,
@@ -23780,150 +23676,6 @@ func (self *ForwardSequence) Close() {
 
 func (self *ForwardSequence) Cancel() {
 	self.cancel()
-}
-
-type PeerAudit struct {
-	startTime           time.Time
-	lastModifiedTime    time.Time
-	Abuse               bool
-	BadContractCount    int
-	DiscardedByteCount  ByteCount
-	DiscardedCount      int
-	BadMessageByteCount ByteCount
-	BadMessageCount     int
-	SendByteCount       ByteCount
-	SendCount           int
-	ResendByteCount     ByteCount
-	ResendCount         int
-}
-
-func NewPeerAudit(startTime time.Time) *PeerAudit {
-	return &PeerAudit{
-		startTime:           startTime,
-		lastModifiedTime:    startTime,
-		BadContractCount:    0,
-		DiscardedByteCount:  ByteCount(0),
-		DiscardedCount:      0,
-		BadMessageByteCount: ByteCount(0),
-		BadMessageCount:     0,
-		SendByteCount:       ByteCount(0),
-		SendCount:           0,
-		ResendByteCount:     ByteCount(0),
-		ResendCount:         0,
-	}
-}
-
-func (self *PeerAudit) badMessage(byteCount ByteCount) {
-	self.BadMessageCount += 1
-	self.BadMessageByteCount += byteCount
-}
-
-func (self *PeerAudit) discard(byteCount ByteCount) {
-	self.DiscardedCount += 1
-	self.DiscardedByteCount += byteCount
-}
-
-func (self *PeerAudit) badContract() {
-	self.BadContractCount += 1
-}
-
-func (self *PeerAudit) received(byteCount ByteCount) {
-	self.SendCount += 1
-	self.SendByteCount += byteCount
-}
-
-func (self *PeerAudit) resend(byteCount ByteCount) {
-	self.ResendCount += 1
-	self.ResendByteCount += byteCount
-}
-
-// Collects one peer's audit and sends it to the platform's out-of-band
-// control when it completes. Only when the client's settings send audits
-// (`ClientSettings.SendPeerAudits`); otherwise every method returns at once,
-// before reading the clock or building a frame.
-type SequencePeerAudit struct {
-	client           *Client
-	log              Logger
-	source           TransferPath
-	maxAuditDuration time.Duration
-	// from `ClientSettings.SendPeerAudits` at construction
-	send bool
-
-	peerAudit *PeerAudit
-}
-
-func NewSequencePeerAudit(client *Client, source TransferPath, maxAuditDuration time.Duration) *SequencePeerAudit {
-	return &SequencePeerAudit{
-		client:           client,
-		log:              client.log,
-		source:           source,
-		maxAuditDuration: maxAuditDuration,
-		send:             client.settings.SendPeerAudits,
-		peerAudit:        nil,
-	}
-}
-
-// Moves subsequent observations onto the stream authenticated by a verified
-// contract. A route change completes the prior attribution first.
-func (self *SequencePeerAudit) SetStreamId(streamId Id) {
-	if !self.send {
-		return
-	}
-	if self.source.StreamId == streamId {
-		return
-	}
-	self.Complete()
-	self.source.StreamId = streamId
-}
-
-func (self *SequencePeerAudit) Update(callback func(*PeerAudit)) {
-	if !self.send {
-		return
-	}
-	auditTime := time.Now()
-
-	if self.peerAudit != nil && self.maxAuditDuration <= auditTime.Sub(self.peerAudit.startTime) {
-		self.Complete()
-	}
-	if self.peerAudit == nil {
-		self.peerAudit = NewPeerAudit(auditTime)
-	}
-
-	callback(self.peerAudit)
-	self.peerAudit.lastModifiedTime = auditTime
-	// TODO auto complete the peer audit after timeout
-}
-
-func (self *SequencePeerAudit) Complete() {
-	if !self.send || self.peerAudit == nil {
-		return
-	}
-
-	peerAudit := &protocol.PeerAudit{
-		PeerId:              self.source.SourceId.Bytes(),
-		StreamId:            self.source.StreamId.Bytes(),
-		Duration:            uint64(math.Ceil((self.peerAudit.lastModifiedTime.Sub(self.peerAudit.startTime)).Seconds())),
-		Abuse:               self.peerAudit.Abuse,
-		BadContractCount:    uint64(self.peerAudit.BadContractCount),
-		DiscardedByteCount:  uint64(self.peerAudit.DiscardedByteCount),
-		DiscardedCount:      uint64(self.peerAudit.DiscardedCount),
-		BadMessageByteCount: uint64(self.peerAudit.BadMessageByteCount),
-		BadMessageCount:     uint64(self.peerAudit.BadMessageCount),
-		SendByteCount:       uint64(self.peerAudit.SendByteCount),
-		SendCount:           uint64(self.peerAudit.SendCount),
-		ResendByteCount:     uint64(self.peerAudit.ResendByteCount),
-		ResendCount:         uint64(self.peerAudit.ResendCount),
-	}
-	frame, err := ToFrame(peerAudit, DefaultProtocolVersion)
-	if err != nil {
-		self.log.Errorf("[c]could not create audit frame = %s", err)
-		return
-	}
-	self.client.ClientOob().SendControl(
-		[]*protocol.Frame{frame},
-		func(resultFrames []*protocol.Frame, err error) {},
-	)
-	self.peerAudit = nil
 }
 
 // contract frames are not counted towards the message byte count

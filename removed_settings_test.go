@@ -21,6 +21,9 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		// contracts keyed by destination alone, and the list of used contract
 		// ids sent with each request
 		{settings: ContractManagerSettings{}, names: []string{"LegacyCreateContract", "TrackUsedContracts"}},
+		// the audits of a peer, which the platform never read
+		{settings: ClientSettings{}, names: []string{"SendPeerAudits"}},
+		{settings: ReceiveBufferSettings{}, names: []string{"MaxPeerAuditDuration"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {

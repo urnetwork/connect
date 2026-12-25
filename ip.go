@@ -11716,9 +11716,6 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 								len(result.fragments),
 								ByteCount(fragmentByteCount),
 							)
-							if r == SecurityPolicyResultIncident {
-								self.client.ReportAbuse(source)
-							}
 						}
 					}
 				}
@@ -11813,9 +11810,6 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 						// drop or incident: blocked by the provider security policy
 						self.countBlockIngress(1, int64(len(packetBytes)))
 						self.recordProviderBlock(source.SourceId, true, 1, ByteCount(len(packetBytes)))
-						if r == SecurityPolicyResultIncident {
-							self.client.ReportAbuse(source)
-						}
 					}
 				}
 			}

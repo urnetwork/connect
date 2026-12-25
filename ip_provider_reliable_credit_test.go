@@ -163,8 +163,6 @@ func TestProviderReliableTcpSameBurstDuplicateWaitsForReceipt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReliableTcpIngressFixture(t, 4, nil)
 		sequence := NewReceiveSequence(f.ctx, f.client, f.source, NewId(), sequenceTlsRoleServer, false, DefaultReceiveBufferSettings())
-		sequence.peerAudit = NewSequencePeerAudit(f.client, f.source, sequence.receiveBufferSettings.MaxPeerAuditDuration)
-		t.Cleanup(sequence.peerAudit.Complete)
 		f.client.ContractManager().AddNoContractPeer(f.source.SourceId)
 		id := NewId()
 		for range 2 {
