@@ -70,6 +70,8 @@ func TestHttpPostOnceNativeChecksAdmissionOnOpenedConnection(t *testing.T) {
 		}
 		t.Cleanup(server.Close)
 		transport := server.Client().Transport.(*http.Transport)
+		// as the strategy's own clients
+		transport.MaxConnsPerHost = DefaultClientStrategySettings().HttpMaxConnsPerHost
 		dial := transport.DialContext
 		transport.DialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
 			conn, err := dial(ctx, network, address)
