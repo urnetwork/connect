@@ -297,6 +297,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		MaxFlowCount: 16 * 1024,
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
 		MaxFlowCountLiveTimeout: 300 * time.Second,
+		DnsExitHintMaxCount:     dnsExitHintCountForMemoryTarget(MemoryBudget()),
 		// measured (see the fields); counted only with a FlowMemoryBudget
 		FlowGenerationByteCount:            3712,
 		FlowAffinityGroupByteCount:         640,
@@ -555,6 +556,10 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		StatsSourceCountSelection: 0.9,
 		StatsWindowMaxPathCount:   MemoryLowTierCount(16*1024, 512),
 		// ClientAffinityTimeout:        0 * time.Second,
+
+		// a quarter of the second after which an unanswered connection is
+		// tried again
+		DnsExitWaitTimeout: 250 * time.Millisecond,
 
 		MultiRaceSetOnNoResponseTimeout:      5 * time.Second,
 		MultiRaceSetOnResponseTimeout:        2 * time.Second,
@@ -871,6 +876,11 @@ type MultiClientSettings struct {
 	// connections: one idle past it is gone at its provider. Non-positive keeps
 	// every answered flow live until its idle timeout.
 	MaxFlowCountLiveTimeout time.Duration
+	// The most site names whose exit the DNS answers' placement remembers, and
+	// the most addresses (ip_remote_multi_client_dns_affinity.go). By the memory
+	// target alone: 1,024 at 32 MiB, in proportion up to 4,096 at 128 MiB and
+	// above. Non-positive is 4,096.
+	DnsExitHintMaxCount int
 	// The ledger the remote route's flow state is counted in
 	// (ip_remote_multi_client_flow_memory.go): on a device, its flows' ledger
 	// (sdk deviceLocalTransferMemory.flowBudget). Each flow generation counts
@@ -1744,8 +1754,13 @@ type MultiClientSettings struct {
 	MultiRaceClientPacketMaxCount        int
 	MultiRacePacketMaxCount              int
 	MultiRaceClientEarlyCompleteFraction float32
-	MultiRaceClientCount                 int
-	MultiRaceDegradedClientCount         int
+	// How long after its first answer a new DNS connection of the tunnel may
+	// wait for an exit without another DNS connection
+	// (ip_remote_multi_client_dns_connections.go). Zero or less turns the
+	// preference off.
+	DnsExitWaitTimeout           time.Duration
+	MultiRaceClientCount         int
+	MultiRaceDegradedClientCount int
 
 	StatsWindowMaxUnhealthyDuration  time.Duration
 	StatsWindowWarnUnhealthyDuration time.Duration
@@ -2781,6 +2796,11 @@ type RemoteUserNatMultiClient struct {
 	// ip_remote_multi_client_dns_affinity.go.
 	dnsExitHints        map[string]dnsExitHint
 	dnsAddressExitHints map[netip.Addr]dnsExitHint
+	// what the hints count in the flows' ledger, and the most each map has
+	// held (settleDnsExitHintsWithLock)
+	dnsExitHintMemory           windowRecordMemory
+	dnsExitHintPeakCount        int
+	dnsAddressExitHintPeakCount int
 	// demotionStates is scoredPlacementReorder's owned N-of-M demotion
 	// bookkeeping (routing_score.go's demotionState), keyed per (exit,
 	// class) by demotionKey. Guarded by stateLock, created lazily like
@@ -3783,6 +3803,7 @@ func NewRemoteUserNatMultiClient(
 	localUserNat := NewLocalUserNat(cancelCtx, "multi local", localUserNatSettings)
 
 	multiClient := &RemoteUserNatMultiClient{
+		dnsExitHintMemory:            windowRecordMemory{budget: settings.FlowMemoryBudget},
 		ctx:                          cancelCtx,
 		cancel:                       cancel,
 		log:                          log,
@@ -5039,6 +5060,7 @@ func (self *RemoteUserNatMultiClient) SetReliabilitySettings(reliabilitySettings
 		if !enabled {
 			clear(self.dnsExitHints)
 			clear(self.dnsAddressExitHints)
+			self.settleDnsExitHintsWithLock()
 		}
 		self.rebuildAffinityDonorIndexesWithLock(enabled)
 		self.stateLock.Unlock()
@@ -5899,6 +5921,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerDns := false
 	winnerVerdict, scattered := donorRefused, false
 	// see inheritAffinityGroupClient4WithLock; the early return above leaves
 	// AffinityMaxTime positive for an unpinned placement
@@ -5926,12 +5949,19 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
+		// a DNS connection that prefers an exit of its own is not on the
+		// group's: it donates only while no other connection of the group can
+		dns := self.prefersExitWithoutDns(copyUpdate.dnsConnection)
+		if dns && winnerClient != nil && !winnerDns {
+			continue
+		}
+		replacesDns := winnerDns && !dns
 		// off: the legacy short-circuit, preserved exactly -- a donor no more
 		// recent than the current best is never even asked for its verdict.
 		// On, every candidate must be evaluated to be ranked, which is the one
 		// documented behavior difference (see ScoredAffinityDonor): quarantined
 		// donors the legacy scan skipped now report their scatter.
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		if !scored && !replacesDns && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -5950,7 +5980,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !replacesDns && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -5960,6 +5990,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerDns = dns
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
@@ -5967,7 +5998,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	}
 	// Publish only the final winner. Provisional candidates must not lower
 	// the new update's immutable lineage origin or become its own donor.
-	if winnerClient == nil || !self.adoptAffinityClientWithLock(update, winnerClient, winnerSelection) {
+	if winnerClient == nil || !self.adoptAffinityClientWithLock(update, winnerClient, winnerSelection, false) {
 		return donorRefused, scattered
 	}
 	return winnerVerdict, scattered
@@ -6019,6 +6050,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerDns := false
 	winnerVerdict, scattered := donorRefused, false
 	passExpired := indexed && !update.pinned
 	members := affinityDonorMembers(group, stalePaths, !passExpired, now, reliabilitySettings.AffinityMaxTime)
@@ -6042,7 +6074,13 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		// see the v4 twin for a DNS connection
+		dns := self.prefersExitWithoutDns(copyUpdate.dnsConnection)
+		if dns && winnerClient != nil && !winnerDns {
+			continue
+		}
+		replacesDns := winnerDns && !dns
+		if !scored && !replacesDns && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -6059,7 +6097,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !replacesDns && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -6069,13 +6107,14 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerDns = dns
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
 		}
 	}
 	// See the v4 twin: no binding is published during the ranking scan.
-	if winnerClient == nil || !self.adoptAffinityClientWithLock(update, winnerClient, winnerSelection) {
+	if winnerClient == nil || !self.adoptAffinityClientWithLock(update, winnerClient, winnerSelection, false) {
 		return donorRefused, scattered
 	}
 	return winnerVerdict, scattered
@@ -6753,13 +6792,18 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// follow window (see inheritAffinityClient4WithLock).
 			update.pinned = pin.pinned()
 			update.pinAppId = pin.appId
+			update.dnsConnection = pin.dnsConnection && !update.exitPinned && !update.pinned
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
+			// a DNS connection that prefers an exit of its own joins its
+			// groups, for the flows that follow it, and follows none
+			// (ip_remote_multi_client_dns_connections.go)
+			followsAffinity := hardAffinity && !self.prefersExitWithoutDns(update.dnsConnection)
 			if pin.appId != "" {
 				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// DNS placement carries the originating connection's age, not the
 			// answer's refresh time. Disabled ordinary affinity skips lookup.
-			if pin.appId == "" && hardAffinity {
+			if pin.appId == "" && followsAffinity {
 				self.inheritDnsExitHintWithLock(update, ipPath, affinityIpPaths)
 			}
 
@@ -6776,7 +6820,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				}
 				self.joinAffinityIp4WithLock(affinityIp4Path, ip4Path, time.Now())
 
-				if update.client.Load() == nil {
+				if followsAffinity && update.client.Load() == nil {
 					verdict, scattered := self.inheritAffinityGroupClient4WithLock(update, affinityIp4Path)
 					followWinner = followWinner || verdict == donorQuarantineFollowed
 					sawScatter = sawScatter || scattered
@@ -6801,7 +6845,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				); donor != nil && donor.supportsFlow(4, ipPath.Protocol) {
 					// The app's canonical provider is a pin, not a new race.
 					// Missing origin cannot authorize a later ordinary donor.
-					self.adoptAffinityClientWithLock(update, donor, nil)
+					self.adoptAffinityClientWithLock(update, donor, nil, false)
 				}
 			}
 
@@ -6811,7 +6855,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// joining them, so this flow converges onto the exit already in
 			// use. NOT for an app-pinned flow: its placement is the app's,
 			// and a destination bridge would hand it a stranger's exit.
-			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
+			if followsAffinity && update.client.Load() == nil && pin.appId == "" {
 				var fallbackIpPathArray [2]IpPath
 				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp4Path := fallbackIpPath.ToIp4Path()
@@ -6880,12 +6924,15 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// see the v4 twin for the pin rationale
 			update.pinned = pin.pinned()
 			update.pinAppId = pin.appId
+			update.dnsConnection = pin.dnsConnection && !update.exitPinned && !update.pinned
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
+			// see the v4 twin for a DNS connection
+			followsAffinity := hardAffinity && !self.prefersExitWithoutDns(update.dnsConnection)
 			if pin.appId != "" {
 				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// See the v4 twin for age-bounded DNS placement.
-			if pin.appId == "" && hardAffinity {
+			if pin.appId == "" && followsAffinity {
 				self.inheritDnsExitHintWithLock(update, ipPath, affinityIpPaths)
 			}
 
@@ -6899,7 +6946,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 				}
 				self.joinAffinityIp6WithLock(affinityIp6Path, ip6Path, time.Now())
 
-				if update.client.Load() == nil {
+				if followsAffinity && update.client.Load() == nil {
 					verdict, scattered := self.inheritAffinityGroupClient6WithLock(update, affinityIp6Path)
 					followWinner = followWinner || verdict == donorQuarantineFollowed
 					sawScatter = sawScatter || scattered
@@ -6916,7 +6963,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 					reliabilitySettings.AffinityStickyPastCap,
 				); donor != nil && donor.supportsFlow(6, ipPath.Protocol) {
 					// Cross-family app convergence is still inherited placement.
-					self.adoptAffinityClientWithLock(update, donor, nil)
+					self.adoptAffinityClientWithLock(update, donor, nil, false)
 				}
 			}
 
@@ -6925,7 +6972,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// before the server name was learned -- read those groups without
 			// joining them, so this flow converges onto the exit already in
 			// use. NOT for an app-pinned flow; see the v4 twin.
-			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
+			if followsAffinity && update.client.Load() == nil && pin.appId == "" {
 				var fallbackIpPathArray [2]IpPath
 				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp6Path := fallbackIpPath.ToIp6Path()
@@ -9634,6 +9681,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			if sendBoundClient(update.client.Load(), sendTimeout) {
 				return
 			}
+			if !update.dnsConnection {
+				for _, client := range orderedClients {
+					client.releaseTrafficProof()
+				}
+			}
 			if ipPath.Protocol == IpProtocolTcp && self.settings.TcpCollapsePrevention {
 				update.stateLock.Lock()
 				freshClients, collapsed := self.filterOwnedRaceSynCandidatesWithLock(sendPacketGroup, update, orderedClients)
@@ -10173,7 +10225,12 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 							continue
 						}
 						if !self.destinationServiceFailuresExhausted(orderedClients, ipPath) {
-							return orderedClients
+							if synRetry {
+								return orderedClients
+							}
+							// after every filter: they judge the proven exits
+							// as if the unchecked ones were not there
+							return self.withUncheckedExits(update, orderedClients, ipPath, window)
 						}
 						if failedFallback == nil {
 							failedFallback = orderedClients
@@ -12131,7 +12188,8 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 // one timer (runRaceCompletions), so a race waiting out its window holds
 // neither a goroutine nor a timer of its own, and its completion starts none.
 // A race closed first is never completed, and a race is completed at most
-// once.
+// once. A DNS connection's race may wait once more when its window ends
+// (waitRaceCompletion).
 func (self *RemoteUserNatMultiClient) scheduleCompleteRace(
 	ipPath *IpPath,
 	race *multiClientChannelUpdateRace,
@@ -12463,6 +12521,12 @@ func (self *RemoteUserNatMultiClient) completeRace(
 	connectSucceeded := false
 	var connectClient *multiClientChannel
 	var connectPath *IpPath
+	// read before the flow lock, under which the parent lock is never taken
+	var dnsExits map[MultiHopId]bool
+	prefersExitWithoutDns := self.prefersExitWithoutDns(race.dnsConnection)
+	if prefersExitWithoutDns {
+		dnsExits = self.dnsConnectionExits(ipPath)
+	}
 	self.receiveClientPath(ipPath, func(update *multiClientChannelUpdate) {
 		defer update.releaseCollapseClaims()
 		// race state is guarded by the per-flow stateLock (a leaf); client
@@ -12484,6 +12548,13 @@ func (self *RemoteUserNatMultiClient) completeRace(
 					orderedClients = append(orderedClients, client)
 					rtt := state.receiveTime.Sub(state.sendTime)
 					weights[client] = float32(rtt / time.Millisecond)
+				}
+			}
+			if prefersExitWithoutDns {
+				var waitUntil time.Time
+				orderedClients, waitUntil = race.dnsRaceFieldWithLock(orderedClients, dnsExits, self.settings.DnsExitWaitTimeout)
+				if !waitUntil.IsZero() && self.waitRaceCompletion(race, waitUntil) {
+					return
 				}
 			}
 			WeightedShuffleWithEntropy(orderedClients, weights, self.settings.StatsWindowEntropy)
@@ -12983,6 +13054,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 		clear(self.destinationServiceFailures)
 		clear(self.dnsExitHints)
 		clear(self.dnsAddressExitHints)
+		self.dnsExitHintMemory.endWithLock()
 	}()
 
 	if len(removedUpdates) != 0 {
@@ -13179,6 +13251,12 @@ type multiClientChannelUpdate struct {
 	// An ahead-of-gap first response establishes protocol ownership while its
 	// one health receipt waits for ordered progress. Guarded by stateLock.
 	deferredInboundHealth bool
+	// dnsConnection marks a DNS connection of the tunnel that is pinned to no
+	// exit (withUncheckedExits), and followsSite a flow placed with its site
+	// (inheritDnsExitHintWithLock). Both are written at creation under the parent
+	// stateLock, and are here in the padding, so they cost a flow nothing.
+	dnsConnection bool
+	followsSite   bool
 	// Set by cancel (see parentCtx).
 	canceled         atomic.Bool
 	connectSynReturn tcpConnectSynReturn
@@ -14320,6 +14398,7 @@ func (self *multiClientChannelUpdate) commitRaceClientWithLock(
 func (self *multiClientChannelUpdate) initRaceWithLock() {
 	if self.race == nil {
 		self.race = newMultiClientChannelUpdateRace(self.context())
+		self.race.dnsConnection = self.dnsConnection
 		self.race.collapseOrder = self.nextCollapseOrderWithLock()
 	}
 }
@@ -14367,6 +14446,9 @@ type multiClientChannelUpdateRace struct {
 	// single marks a race of one candidate, which commits as soon as its send
 	// is admitted rather than on a winner decision
 	single bool
+	// dnsConnection is the flow's (multiClientChannelUpdate), for the race's
+	// completion, which reads it without the flow
+	dnsConnection bool
 	// Continuation fills only the original race's vacated live slots. Pending
 	// admissions remain charged even after an explicit failure withdraws them.
 	clientLimit            int
@@ -14392,7 +14474,8 @@ type multiClientChannelUpdateRace struct {
 	// The race's place among its parent's pending completions, guarded by the
 	// parent's raceCompletionLock: the flow it completes, when (zero for at
 	// once), its neighbours, whether it is linked, and whether it was taken to
-	// complete or withdrawn, after which it is never linked again.
+	// complete or withdrawn, after which only waitRaceCompletion links it
+	// again.
 	completionIpPath               *IpPath
 	completionDeadline             time.Time
 	completionPrev, completionNext *multiClientChannelUpdateRace
@@ -14571,6 +14654,9 @@ func (self *parsedPacketGroup) setMeasurement(measurement bool) {
 type flowPin struct {
 	appId string
 	site  bool
+	// no pin: whether a new flow is a DNS connection of the tunnel. Set only
+	// where a flow is made (sendAffinityClientPath), since a retry compares pins.
+	dnsConnection bool
 }
 
 func (self flowPin) pinned() bool {
@@ -20470,6 +20556,9 @@ type multiClientChannel struct {
 	// nanos), the atomic gate that keeps touchQualificationOnReceive near-free
 	// on the per-packet path.
 	qualificationRefreshedNanos atomic.Int64
+	// Whether what the exit delivers proves it not, since only a DNS connection
+	// of the tunnel was offered it (holdTrafficProof).
+	trafficProofHeld atomic.Bool
 	// Latest immutable provider identity/block snapshot. Atomic publication
 	// keeps the receive callback off stateLock and Exits reads contention-free.
 	providerDiagnostics atomic.Pointer[ProviderDiagnostics]

@@ -1068,6 +1068,9 @@ func (self *multiClientChannel) touchQualificationOnReceive() {
 	if last != 0 && now-last < int64(qualificationReceiveRefreshInterval) {
 		return
 	}
+	if self.trafficProofHeld.Load() {
+		return
+	}
 	if !self.qualificationRefreshedNanos.CompareAndSwap(last, now) {
 		// another packet on another goroutine won the refresh
 		return
