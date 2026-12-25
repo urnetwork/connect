@@ -995,8 +995,8 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// floor always governed; 2.0 makes the rtt-scaled value meaningful
 		// on paths slower than the floor.
 		RttScale: 2.0,
-		// as much room as RttScale leaves for an answer that takes longer
-		EarlyResendRttScale: 2.0,
+		// no extra copy; a positive value turns it on
+		EarlyResendRttScale: 0,
 		RttWindowSize:       128,
 		RttWindowTimeout:    60 * time.Second,
 		AckTimeout:          60 * time.Second,
