@@ -1258,6 +1258,10 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		ReceiveHeadContractRepairByteCount: kib(16) + decodedPackOwnerQueueByteCount,
 		// fourteen full H1 Packs of an in-order gap past a root cut a round trip
 		ReceiveHeadRunMaxByteCount: kib(256),
+		// none where it comes to less than one full H1 Pack; downloads on
+		// a lossy link miss a larger room
+		ReceiveGapFreeDivisor:      224,
+		ReceiveGapFreeMinByteCount: kib(20),
 		// above one complete H1 Pack, so a root limit cut to nothing
 		// still leaves every sender a message per round trip
 		AdvertisedReceiveWindowRootFloorByteCount: kib(16),
@@ -18010,6 +18014,30 @@ type ReceiveBufferSettings struct {
 	// Packs a round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
 	// head passes a root cut.
 	ReceiveHeadRunMaxByteCount ByteCount
+	// What a sequence with an open gap leaves free of the memory it shares with
+	// the other sequences, the admission root of ReceiveQueueBudget: one part in
+	// ReceiveGapFreeDivisor of the root's nominal total, so a lowered limit
+	// leaves the room as it is, but only a small part of the limit, or a very low
+	// one would leave nothing to hold messages in. A message past the last one
+	// held is refused where it would take that room, and asked for again only
+	// once it fits beside it. Where the part comes to less than
+	// ReceiveGapFreeMinByteCount nothing is left free: a room that the next
+	// message does not fit into helps nobody.
+	// Nothing held behind a gap can be delivered before the gap closes. Without
+	// the room, pages through the other exits stood still for as long as a
+	// download waited for its gap.
+	// A message below the last one held fills the gap or a later hole and may
+	// take the room, and so may a sequence without a gap, so a download that
+	// loses nothing is never held back. The later holes count too: on a lossy
+	// link much of what is sent again fills one, and a download that had to
+	// wait for those slowed down.
+	// The room lies below the root's live limit: the next message of every
+	// sequence passes a lowered limit by itself (ReceiveHeadRecoveryBudget),
+	// but not those that arrive with it.
+	// Nonpositive divisor: nothing is left free. Only where received messages
+	// are paid for as they are decoded (ownsDecodedReceiveMemory).
+	ReceiveGapFreeDivisor      int
+	ReceiveGapFreeMinByteCount ByteCount
 	// Positive caps the legacy encoded-byte permission advertised on ACKs,
 	// independently of logical hold and physical RX capacity. Nonpositive
 	// preserves the existing advertisement; it does not reserve shared rights.
@@ -19123,6 +19151,10 @@ type ReceiveSequence struct {
 	// published to the client (publishReceiveGap); zero with no hole. Owned by
 	// Run.
 	publishedGapSince time.Time
+	// The number of the last message held behind the open gap, zero when no gap
+	// is open. Written by the worker, read as messages are admitted
+	// (leavesGapFreeRoomWithLock).
+	heldTailNumber atomic.Uint64
 
 	idleCondition *IdleCondition
 
@@ -20769,6 +20801,7 @@ func (self *ReceiveSequence) Run() {
 		// the owner reads how long the peer's stream has been frozen behind
 		// this hole (transfer_receive_gap.go); stored only when it changes
 		self.publishReceiveGap(gapSince)
+		self.publishHeldTail(gapSince)
 
 		processPack := func(receivePack *ReceivePack, ok bool) bool {
 			if !ok {

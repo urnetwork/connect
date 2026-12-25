@@ -512,10 +512,22 @@ type refusedRoom struct {
 	// Those below boundary: reserved for them when later ones were acknowledged.
 	promisedByteCount ByteCount
 	boundary          uint64
+	// For messages past heldTailNumber, the last one held behind a gap: they leave
+	// the other sequences theirs (ReceiveGapFreeDivisor).
+	pastHeldByteCount ByteCount
+	heldTailNumber    uint64
 }
 
 func (self refusedRoom) most() ByteCount {
 	return max(self.byteCount, self.runByteCount)
+}
+
+// The room for the messages up to this one.
+func (self refusedRoom) upTo(sequenceNumber uint64) ByteCount {
+	if self.heldTailNumber < sequenceNumber {
+		return self.pastHeldByteCount
+	}
+	return self.byteCount
 }
 
 // Both locks held. While the next message in order is not listed, it is on its way
@@ -525,6 +537,16 @@ func (self *ReceiveSequence) refusedRoomWithLock(list *refusedMessages, comingBy
 	room := refusedRoom{
 		byteCount: self.receiveQueue.budget.roomByteCount(false) - comingByteCount,
 		boundary:  self.promisedBoundaryWithLock(),
+	}
+	// Without the difference a copy asked for behind a gap is refused again, and its
+	// sender waits longer before it sends the next. When the gap closed, that one was
+	// still missing, and the download stood still behind it once more.
+	root := self.receiveQueue.budget.admissionRoot()
+	room.heldTailNumber = self.heldTailNumber.Load()
+	room.pastHeldByteCount = min(room.byteCount,
+		root.roomByteCount(false)-self.gapFreeByteCountWithLock(root, math.MaxUint64)-comingByteCount)
+	if len(list.messages) != 0 {
+		room.byteCount = room.upTo(list.messages[0].sequenceNumber)
 	}
 	_, listed := slices.BinarySearchFunc(list.messages, next, refusedMessage.compareSequenceNumber)
 	if recovery := self.receiveBufferSettings.receiveHeadRecoveryBudget(); listed && recovery != nil {
@@ -827,7 +849,7 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 		} else {
 			neededByteCount += byteCount
 		}
-		if 0 < count && room.byteCount < neededByteCount && !(run && neededByteCount <= room.runByteCount) {
+		if 0 < count && room.upTo(number) < neededByteCount && !(run && neededByteCount <= room.runByteCount) {
 			break
 		}
 		count++
