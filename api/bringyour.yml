@@ -20889,10 +20889,6 @@ components:
       properties:
         query:
           type: string
-        max_distance_fraction:
-          type: number
-        enable_max_distance_fraction:
-          type: boolean
         rank_mode:
           description: |
             The bucket whose supply decides whether a location is listed as
