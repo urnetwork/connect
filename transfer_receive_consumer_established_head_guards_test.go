@@ -106,7 +106,7 @@ func newEstablishedHeadGuardFixtureWithShape(t *testing.T, shape string, copies 
 		f.allocate(t, rx)
 	}
 	if rx.Available() != 0 || head.Available() != ByteCount(copies)*cost || parent.Available() < cost || root.Available() < cost ||
-		sequence.holdPromise.ingressHead != nil || sequence.holdPromise.set || sequence.holdPromise.reservedByteCount != 0 {
+		sequence.hasReceiveIngress() || sequence.holdPromise.set || sequence.holdPromise.reservedByteCount != 0 {
 		t.Fatal("established-head guard did not isolate foreign-only RX pressure")
 	}
 	return f
@@ -177,7 +177,7 @@ func (self *establishedHeadGuardFixture) reject(t *testing.T, scan receiveMemory
 	if owner := self.take(scan, decrypted); owner != nil {
 		t.Fatal("guarded request acquired a child owner")
 	}
-	if self.counts() != before || self.sequence.holdPromise.ingressHead != nil {
+	if self.counts() != before || self.sequence.hasReceiveIngress() {
 		t.Fatal("refused request changed physical credit or registered target custody")
 	}
 }

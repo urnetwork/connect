@@ -177,7 +177,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 			foreign.receiveContract == nil || !foreign.receiveContract.verifiedReceiveProofSet ||
 			fixture.receiver.ContractManager().ReceiveNoContract(fixture.sender.ClientId()) ||
 			target.nextSequenceNumber != head.pack.SequenceNumber || target.receiveQueue.Len() != 0 ||
-			target.holdPromise.set || target.holdPromise.reservedByteCount != 0 || target.holdPromise.ingressHead != nil ||
+			target.holdPromise.set || target.holdPromise.reservedByteCount != 0 || target.hasReceiveIngress() ||
 			fixture.deliveredCount != 0 || fixture.ackedCount != 0 || rx.UsedByteCount() != 0 || root.UsedByteCount() != 0 {
 			t.Fatal("foreign-sequence fixture lacks two fully drained verified openings and a target current original")
 		}
@@ -211,7 +211,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 			targetScan.retainedByteCount <= rx.Available() || targetScan.retainedByteCount > recovery.Available() ||
 			targetScan.retainedByteCount > root.Available() || targetScan.retainedByteCount > client.Available() ||
 			path.SourceId != fixture.sender.ClientId() || path.DestinationId != fixture.receiver.ClientId() ||
-			target.receiveQueue.Len() != 0 || target.holdPromise.ingressHead != nil || target.holdPromise.set ||
+			target.receiveQueue.Len() != 0 || target.hasReceiveIngress() || target.holdPromise.set ||
 			target.holdPromise.reservedByteCount != 0 || target.receiveContract != contract || recovery.UsedByteCount() != 0 {
 			t.Fatal("foreign-only RX pressure is not the sole unavailable physical permission for this exact known current source")
 		}
@@ -232,7 +232,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 		if result.blocked {
 			if began != 0 || ended != 0 || released != 0 || refused != 0 || result.firstDrops != 1 ||
 				result.firstDropBytes != uint64(targetScan.messageByteCount) || fixture.ackedCount != ackedBefore ||
-				target.nextSequenceNumber != head.pack.SequenceNumber || target.receiveQueue.Len() != 0 || target.holdPromise.ingressHead != nil {
+				target.nextSequenceNumber != head.pack.SequenceNumber || target.receiveQueue.Len() != 0 || target.hasReceiveIngress() {
 				t.Fatal("target refusal was not isolated before decode/final callback and without an ACK")
 			}
 		} else if fixture.deliveredCount != 1 || began != 1 || ended != 1 || released != 1 || refused != 0 ||

@@ -190,7 +190,7 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 				other.pack.SequenceNumber != otherCurrent.pack.SequenceNumber+1 ||
 				unrelated.nextSequenceNumber != otherCurrent.pack.SequenceNumber ||
 				unrelated.holdPromise.ingressFloor != otherCurrent.pack.SequenceNumber ||
-				unrelated.holdPromise.ingressHead != nil || unrelated.holdPromise.set || unrelated.receiveQueue.Len() != 0 {
+				unrelated.hasReceiveIngress() || unrelated.holdPromise.set || unrelated.receiveQueue.Len() != 0 {
 				t.Fatal("unrelated successor did not retain a genuine unpaid predecessor")
 			}
 		}

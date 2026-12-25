@@ -178,7 +178,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) close() {
 			self.t.Errorf("review fixture leaked actual ownership: %+v", stats)
 		}
 	}
-	if self.sequence.holdPromise.ingressHead != nil || self.sequence.memoryPressure != (receiveMemoryPressure{}) {
+	if self.sequence.hasReceiveIngress() || self.sequence.memoryPressure != (receiveMemoryPressure{}) {
 		self.t.Error("review fixture retained a retired generation association")
 	}
 }
@@ -211,7 +211,7 @@ func TestPrivateProviderRecoverySettlesExactPressureOwner(t *testing.T) {
 				t.Fatal("adoption invalidated live child custody or retained old RX credit")
 			}
 			f.returnOwner()
-			if f.recovery.UsedByteCount() != 0 || f.sequence.holdPromise.ingressHead != nil {
+			if f.recovery.UsedByteCount() != 0 || f.sequence.hasReceiveIngress() {
 				t.Fatal("real provider root return did not release the same owner")
 			}
 		}()
@@ -351,7 +351,7 @@ func TestPrivateProviderRecoveryCancellationPreservesLiveChild(t *testing.T) {
 		t.Fatal("closed shrunken generation returned still-live child roots")
 	}
 	f.returnOwner()
-	if f.recovery.UsedByteCount() != 0 || f.parent.UsedByteCount() != f.claims[f.rx] || f.sequence.holdPromise.ingressHead != nil {
+	if f.recovery.UsedByteCount() != 0 || f.parent.UsedByteCount() != f.claims[f.rx] || f.sequence.hasReceiveIngress() {
 		t.Fatal("canceled provider child did not release exactly its paid bytes")
 	}
 }

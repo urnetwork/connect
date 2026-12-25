@@ -261,10 +261,20 @@ func (self *ReceiveSequence) packQueueRoomByteCount() ByteCount {
 	return budget.receiveQuotaAvailable(receiveMemoryQuotaStop(budget, self.receiveQueue.budget))
 }
 
+// Whether a copy of the message has come and waits for the worker. It is not asked
+// for again, but stays on the list until it is delivered or held, for a full queue may
+// just refuse it.
+func (self *ReceiveSequence) hasCopy(sequenceNumber uint64) bool {
+	root := self.refusedMessageRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	return self.hasCopyWithLock(sequenceNumber, nil)
+}
+
 // Root lock held. Whether this sequence has another copy of the message.
 func (self *ReceiveSequence) hasCopyWithLock(sequenceNumber uint64, receivePack *ReceivePack) bool {
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
-		if pack != receivePack && pack.decodedOwner.receiveItem.sequenceNumber == sequenceNumber {
+	for pack := range self.receiveIngressWithNumberWithLock(sequenceNumber) {
+		if pack != receivePack {
 			return true
 		}
 	}
@@ -846,6 +856,13 @@ func (self *ReceiveSequence) takeRefusedAsks(asks []refusedMessage, now time.Tim
 			}
 		}
 		if waits {
+			continue
+		}
+		if self.hasCopy(message.sequenceNumber) {
+			// That may be the one just refused, which is soon gone.
+			if soon := now.Add(refusedAskInterval); soon.Before(lookAt) {
+				lookAt = soon
+			}
 			continue
 		}
 		if len(asks) == cap(asks) {

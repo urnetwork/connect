@@ -267,7 +267,7 @@ func TestReceiveConsumerFutureAdjacentDuplicateStaleAndCancel(t *testing.T) {
 			pack.messagePoolReturn()
 			pack = nil
 			if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 21504 || f.sequence.heldHeadRepair.owner != nil ||
-				f.sequence.holdPromise.ingressHead != nil || f.sequence.holdPromise.reservedByteCount != 0 {
+				f.sequence.hasReceiveIngress() || f.sequence.holdPromise.reservedByteCount != 0 {
 				t.Fatal("last future proof return refunded RX or retained its child claim")
 			}
 		})

@@ -1635,8 +1635,10 @@ type ReceivePack struct {
 	// boundary.
 	sequenceQueueBudget *TransferMemoryBudget
 	// Live original binding; all links and loans use the root admission lock.
+	// ingressListNext leads through one of several lists. Only
+	// transfer_receive_ingress.go follows it; its functions find the others.
 	ingressSequence      *ReceiveSequence
-	ingressNext          *ReceivePack
+	ingressListNext      *ReceivePack
 	ingressLoanByteCount ByteCount
 	TransportType        TransportType
 	Ctx                  context.Context
@@ -1646,6 +1648,8 @@ type ReceivePack struct {
 	// to our server session (the default); EncryptedControl carriers and
 	// server-session replies map to our client session.
 	EncryptionRole sequenceTlsRole
+	// When the owner joined its sequence's others (receiveIngress.order).
+	ingressOrder uint32
 	// Unwrapped is true when the inbound TransferFrame arrived as plaintext (no
 	// outer wrap). The ack for this pack (and any aggregated ack including it) is
 	// sent plaintext to mirror, so a peer whose cipher isn't up yet isn't handed
@@ -5701,10 +5705,11 @@ func (self *Client) run() {
 						paidRoot = decodedOwner.receiveItem.memoryBudget.admissionRoot()
 						paidRoot.admissionLock.Lock()
 					}
-					ingress, next, loan := receivePack.ingressSequence, receivePack.ingressNext, receivePack.ingressLoanByteCount
+					ingress, next, loan := receivePack.ingressSequence, receivePack.ingressListNext, receivePack.ingressLoanByteCount
+					ingressOrder := receivePack.ingressOrder
 					*receivePack = ReceivePack{
 						receiveMemoryOwned: paid,
-						ingressSequence:    ingress, ingressNext: next, ingressLoanByteCount: loan,
+						ingressSequence:    ingress, ingressListNext: next, ingressLoanByteCount: loan, ingressOrder: ingressOrder,
 						carrier:                  carrier,
 						receivedAtNanos:          receivedAtNanos,
 						sequenceQueueByteCount:   encodedByteCount,
@@ -18908,6 +18913,8 @@ type ReceiveSequence struct {
 	// what the committed prefix promised its missing predecessors (see
 	// transfer_receive_hold_promise.go)
 	holdPromise receiveHoldPromise
+	// finds the paid owners by number (see transfer_receive_ingress.go)
+	receiveIngress receiveIngress
 	// Bounded scalar pressure handoff; the RX root lock guards reservations.
 	memoryPressure receiveMemoryPressure
 	// One paid repair copy can restore authority for already-owned originals.

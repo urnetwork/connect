@@ -67,14 +67,14 @@ func canonicalDecodeMetadataPacket(t *testing.T, source Id, destination Id, sequ
 		t.Fatal("actual decoder did not create an owned Pack")
 	}
 	pack := &owner.receivePack
-	paid, ingress, next, loan := pack.receiveMemoryOwned, pack.ingressSequence, pack.ingressNext, pack.ingressLoanByteCount
+	paid, ingress, next, loan := pack.receiveMemoryOwned, pack.ingressSequence, pack.ingressListNext, pack.ingressLoanByteCount
 	if paid {
 		owner.receiveItem.memoryBudget.admissionRoot().admissionLock.Lock()
 	}
 	*pack = ReceivePack{Source: SourceId(source), SequenceId: sequence, Pack: &owner.pack, decodedOwner: owner,
 		sequenceQueueByteCount: ByteCount(len(wire)), MessageByteCount: MessageByteCount(owner.pack.Frames), Unwrapped: true,
 		EncryptionRole: sequenceTlsRoleServer, TransportType: TransportTypeH1,
-		receiveMemoryOwned: paid, ingressSequence: ingress, ingressNext: next, ingressLoanByteCount: loan,
+		receiveMemoryOwned: paid, ingressSequence: ingress, ingressListNext: next, ingressLoanByteCount: loan,
 		receivePublishedReliable: true, receiveConsumerData: receiveHeadRecoveryPack(&owner.pack)}
 	if paid {
 		owner.receiveItem.memoryBudget.admissionRoot().admissionLock.Unlock()

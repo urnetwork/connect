@@ -222,7 +222,7 @@ func TestReceivePublicContractAheadCurrentHoleUnderForeignRxPressure(t *testing.
 			t.Fatal(err)
 		}
 		scan, status := scanReceiveMemoryPack(announcement.bytes, path)
-		if status != receiveMemoryPackScanReady || rx.Available() >= scan.retainedByteCount || head.Available() < scan.retainedByteCount || root.Available() < scan.retainedByteCount || sequence.holdPromise.ingressHead != nil || sequence.holdPromise.set {
+		if status != receiveMemoryPackScanReady || rx.Available() >= scan.retainedByteCount || head.Available() < scan.retainedByteCount || root.Available() < scan.retainedByteCount || sequence.hasReceiveIngress() || sequence.holdPromise.set {
 			t.Fatal("actual current announcement did not isolate foreign RX pressure with independent Head/root room")
 		}
 		original := proto.Clone(announcement.pack).(*protocol.Pack)

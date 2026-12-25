@@ -85,7 +85,7 @@ The identity `companion` is distinct from `carrierCompanion` — which contract 
 bit for a client session, but EncryptionControlUseCompanion for a server reply.
 */
 
-type sequenceTlsRole int
+type sequenceTlsRole int32
 
 const (
 	sequenceTlsRoleClient sequenceTlsRole = iota

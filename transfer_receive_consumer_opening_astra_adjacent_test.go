@@ -324,7 +324,7 @@ func TestReceiveProtocolOpeningAdjacentNeedsNoDataConsumerClaim(t *testing.T) {
 				f.original.messagePoolReturn()
 				foreign := writeConsumerFutureHeldData(t, f.fixture, 1, 32, f.lastApplication)
 				f.fixture.forward(foreign, f.fixture.receiverIn)
-				if f.rx.UsedByteCount() != 4352 || f.sequence.holdPromise.ingressHead != nil {
+				if f.rx.UsedByteCount() != 4352 || f.sequence.hasReceiveIngress() {
 					t.Fatal("returned local owner was not replaced by actual foreign custody")
 				}
 			}
@@ -442,7 +442,7 @@ func TestReceiveProtocolOpeningAdjacentDuplicateCloseAndRefund(t *testing.T) {
 		}
 		pack.messagePoolReturn()
 		pack = nil
-		if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 3072 || f.sequence.holdPromise.ingressHead != nil {
+		if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 3072 || f.sequence.hasReceiveIngress() {
 			t.Fatal("last opening return did not refund only its child")
 		}
 	})

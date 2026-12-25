@@ -204,6 +204,38 @@ func TestReceiveDoesNotAskForACopyThatTheFullQueueRefused(t *testing.T) {
 	})
 }
 
+// The copies that were asked for come, and the app is busy again. They wait in the queue
+// for longer than a lost copy is waited for, and are not asked for again.
+func TestReceiveDoesNotAskAgainForWhatWaitsInTheQueue(t *testing.T) {
+	testReceiveRefusedAtQueue(t, func(f *receiveRefusedQueueFixture) {
+		f.overflow()
+		f.goOn()
+		numbers, asks := f.asks(f.refused)
+		for ; len(asks) == 0; numbers, asks = f.asks(f.refused) {
+			time.Sleep(time.Millisecond)
+		}
+		if want := f.numbers(f.refused); !slices.Equal(numbers, want) {
+			t.Fatalf("premise: asked for %d, want %d", numbers, want)
+		}
+		f.busy = make(chan struct{})
+		for index, ask := range asks {
+			f.forward(ask, f.senderIn)
+			f.forward(f.writtenRetry(f.refused[index]), f.receiverIn)
+		}
+		if count := f.receiveSequence().packQueueCount.Load(); count != 2 {
+			t.Fatalf("premise: %d of the 3 copies wait for the worker, one keeps it busy", count)
+		}
+		f.requireNoneAskedFor(10 * time.Second)
+		f.goOn()
+		f.acknowledge()
+		if delivered, want := f.deliveredCount-f.before, 1+len(f.taken)+len(f.refused); delivered != want {
+			t.Fatalf("%d of %d messages delivered", delivered, want)
+		}
+		f.pass(refusedAskLookInterval)
+		f.requireForgotten()
+	})
+}
+
 // The copies that were asked for meet a full queue again and again. Free memory was
 // never short, so the wait for the next ask doesn't grow: each comes after a round trip
 // and one look at the list.
