@@ -73,11 +73,7 @@ var (
 // an empty list, which degrades the splice to the legacy terminate path (P5).
 func BorrowDomains() []string {
 	borrowDomainsOnce.Do(func() {
-		borrowDomains := []string{}
-		if borrowDomainList, err := decodeSpoofDomainListFile(extenderBorrowResources, BorrowResourcePath("")); err == nil {
-			borrowDomains = borrowDomainList.domains()
-		}
-		manifest := readExtenderBorrowManifestFile(extenderBorrowResources, BorrowResourcePath(""), borrowDomains)
+		borrowDomains, manifest := readExtenderBorrowResource(extenderBorrowResources, BorrowResourcePath(""))
 		borrowDomainsStateLock.Lock()
 		defer borrowDomainsStateLock.Unlock()
 		if borrowDomainsValues == nil {

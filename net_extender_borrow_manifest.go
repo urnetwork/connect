@@ -36,6 +36,10 @@ const (
 	extenderBorrowManifestFormat = 1
 	// The longest manifest line that is read.
 	extenderBorrowManifestMaxByteCount = 64 * 1024
+	// The largest list version, and the most versions a list is compatible with
+	// each way. An extender walks the versions between them (coveredVersions).
+	extenderBorrowManifestMaxVersion         = 1000 * 1000
+	extenderBorrowManifestMaxCompatibleCount = 100
 )
 
 // The list versions whose clients select a name (ExtenderBorrowName).
@@ -62,8 +66,10 @@ func (self *extenderBorrowManifest) validate(names []string) error {
 	switch {
 	case self.Format != extenderBorrowManifestFormat:
 		return fmt.Errorf("borrow manifest format %d is not %d", self.Format, extenderBorrowManifestFormat)
-	case self.Version <= 0:
-		return errors.New("the borrow manifest has no list version")
+	case len(names) == 0:
+		return errors.New("the borrow manifest's list has no name")
+	case self.Version <= 0 || extenderBorrowManifestMaxVersion < self.Version:
+		return errors.New("the borrow manifest has no usable list version")
 	case self.MeasuredAt.IsZero():
 		return errors.New("the borrow manifest has no measurement time")
 	case self.MaxAgeSeconds <= 0 || int64(100*365*24*time.Hour/time.Second) < self.MaxAgeSeconds:
@@ -72,6 +78,8 @@ func (self *extenderBorrowManifest) validate(names []string) error {
 		return errors.New("the borrow manifest's revalidation interval is outside its maximum age")
 	case self.CompatibleBack < 0 || self.CompatibleForward < 0 || self.RelayVantages < 0:
 		return errors.New("the borrow manifest has a negative count")
+	case extenderBorrowManifestMaxCompatibleCount < self.CompatibleBack || extenderBorrowManifestMaxCompatibleCount < self.CompatibleForward:
+		return errors.New("the borrow manifest is compatible with too many versions")
 	}
 	for name, window := range self.Windows {
 		if !slices.Contains(names, name) {
@@ -103,6 +111,16 @@ func newExtenderBorrowList(countryCode string, names []string, manifest *extende
 		borrowList.Names[i].SelectableUntilVersion = window.Until
 	}
 	return borrowList
+}
+
+// The names of the list resource at resourcePath and its manifest: no names when
+// it is missing or damaged, and a nil manifest without a usable one.
+func readExtenderBorrowResource(resources fs.FS, resourcePath string) ([]string, *extenderBorrowManifest) {
+	names := []string{}
+	if nameList, err := decodeSpoofDomainListFile(resources, resourcePath); err == nil {
+		names = nameList.domains()
+	}
+	return names, readExtenderBorrowManifestFile(resources, resourcePath, names)
 }
 
 // The manifest of the list resource at resourcePath, whose names are names. Nil
@@ -185,8 +203,11 @@ func EncodeExtenderBorrowListResource(borrowList *ExtenderBorrowList, relayVanta
 			}
 		}
 	}
-	if len(names) == 0 {
-		return nil, errors.New("the borrow list has no name")
+	if 0 < relayVantageCount && !borrowList.Measured {
+		return nil, errors.New("the borrow list is not measured")
+	}
+	if time.Now().Before(borrowList.MeasuredAt) {
+		return nil, errors.New("the borrow list was measured in the future")
 	}
 	if err := manifest.validate(names); err != nil {
 		return nil, err

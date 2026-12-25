@@ -146,6 +146,9 @@ func TestBorrowListWithoutAUsableManifestIsUnmeasured(t *testing.T) {
 		"not json":                 extenderBorrowManifestPrefix + "{" + names,
 		"later format":             extenderBorrowManifestPrefix + strings.Replace(valid, `"format":1`, `"format":2`, 1) + names,
 		"no version":               extenderBorrowManifestPrefix + strings.Replace(valid, `"version":3`, `"version":0`, 1) + names,
+		"version past the bound":   extenderBorrowManifestPrefix + strings.Replace(valid, `"version":3`, `"version":9000000000000000000`, 1) + names,
+		"compatible back too far":  extenderBorrowManifestPrefix + strings.Replace(valid, `}`, `,"compatible_back":9000000000000000000}`, 1) + names,
+		"compatible on too far":    extenderBorrowManifestPrefix + strings.Replace(valid, `}`, `,"compatible_forward":9000000000000000000}`, 1) + names,
 		"no measurement time":      extenderBorrowManifestPrefix + strings.Replace(valid, `"measured_at":"2026-03-01T12:00:00Z",`, "", 1) + names,
 		"no maximum age":           extenderBorrowManifestPrefix + strings.Replace(valid, `"max_age_seconds":86400`, `"max_age_seconds":0`, 1) + names,
 		"central measurement only": extenderBorrowManifestPrefix + strings.Replace(valid, `"relay_vantages":1`, `"relay_vantages":0`, 1) + names,
@@ -183,6 +186,32 @@ func TestBorrowListWithoutAUsableManifestIsUnmeasured(t *testing.T) {
 	}
 }
 
+// A resource cut off behind its manifest has no names, and its manifest does not
+// count: the list is unmeasured, for a country and for the global list.
+func TestBorrowListCutOffBehindItsManifestIsUnmeasured(t *testing.T) {
+	plain := testMeasuredBorrowList("zz")
+	// no name has a window, which a list without names would fail on its own
+	for i := range plain.Names {
+		plain.Names[i].SelectableFromVersion = 0
+		plain.Names[i].SelectableUntilVersion = 0
+	}
+	whole := encodeBorrowListForTest(t, plain, 1)
+	if borrowList := bundledBorrowListForTest(t, "zz", whole); !borrowList.Measured || len(borrowList.Names) != len(plain.Names) {
+		t.Fatalf("whole list = %+v, expected measured", borrowList)
+	}
+	// the end of the compressed stream, behind everything it holds
+	resource := whole[:len(whole)-4]
+	if borrowList := bundledBorrowListForTest(t, "zz", resource); borrowList.Measured || borrowList.Version != 0 || len(borrowList.Names) != 0 {
+		t.Errorf("country list = %+v, expected no names and unmeasured", borrowList)
+	}
+
+	resources := fstest.MapFS{BorrowResourcePath(""): &fstest.MapFile{Data: resource}}
+	names, manifest := readExtenderBorrowResource(resources, BorrowResourcePath(""))
+	if borrowList := newExtenderBorrowList("", names, manifest); borrowList.Measured || borrowList.Version != 0 || len(borrowList.Names) != 0 {
+		t.Errorf("global list = %+v, expected no names and unmeasured", borrowList)
+	}
+}
+
 // A client claims the capability from a bundled list until the measurement
 // passes its maximum age, and not after.
 func TestBundledBorrowListGoesStale(t *testing.T) {
@@ -205,6 +234,10 @@ func TestEncodeBorrowListResourceRefusesWhatItCannotCarry(t *testing.T) {
 		"no maximum age":      func(borrowList *ExtenderBorrowList) { borrowList.MaxMeasurementAge = 0 },
 		"no measurement time": func(borrowList *ExtenderBorrowList) { borrowList.MeasuredAt = time.Time{} },
 		"no name":             func(borrowList *ExtenderBorrowList) { borrowList.Names = nil },
+		"not measured":        func(borrowList *ExtenderBorrowList) { borrowList.Measured = false },
+		"measured in the future": func(borrowList *ExtenderBorrowList) {
+			borrowList.MeasuredAt = time.Now().Add(24 * time.Hour)
+		},
 		"a repeated name": func(borrowList *ExtenderBorrowList) {
 			borrowList.Names = append(borrowList.Names, ExtenderBorrowName{Name: "Current.example."})
 		},
