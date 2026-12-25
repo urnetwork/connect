@@ -16,11 +16,13 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		// nothing read these
 		{settings: RemoteUserNatProviderSettings{}, names: []string{"IngressDispatchTimeout"}},
 		{settings: WebRtcSettings{}, names: []string{"FastPathNoProgressTimeout"}},
+		// the loop that sent a provide ping, which nothing ever turned on
+		{settings: ContractManagerSettings{}, names: []string{"ProvidePingTimeout"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {
 			if _, ok := settingsType.FieldByName(name); ok {
-				t.Errorf("%s.%s is back; nothing reads it", settingsType.Name(), name)
+				t.Errorf("%s.%s is back, without the code that read it", settingsType.Name(), name)
 			}
 		}
 	}

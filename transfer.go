@@ -2893,8 +2893,8 @@ func NewClientWithTag(
 	client.networkQuality.listen()
 
 	// Mark the client fully constructed: manager goroutines started above (e.g.
-	// `publishEncryptedKey`, `providePing`) gate their first send on this so they
-	// don't race the wiring above.
+	// `publishEncryptedKey`) gate their first send on this so they don't race
+	// the wiring above.
 	close(client.ready)
 
 	return client

@@ -20,7 +20,6 @@ import (
 
 	// "slices"
 	// "runtime/debug"
-	mathrand "math/rand/v2"
 
 	"maps"
 
@@ -472,8 +471,6 @@ func defaultContractManagerSettingsWithMemoryTarget(bufferSize int, memoryTarget
 		NetworkEventTimeEnableContracts: networkEventTimeEnableContracts,
 		NetworkEventTimeChangeHmac:      networkEventTimeChangeHmac,
 
-		ProvidePingTimeout: 0,
-
 		OriginContractLinger: 300 * time.Second,
 
 		ContractQueueExpireTimeout: 120 * time.Second,
@@ -640,9 +637,6 @@ type ContractManagerSettings struct {
 	// this time: a legacy tag ends in HMAC(key, ""), which forges a tag for any
 	// contract under the same key. zero means the legacy form never verifies.
 	NetworkEventTimeChangeHmac time.Time
-
-	// an active ping to the control fast-tracks any timeouts
-	ProvidePingTimeout time.Duration
 
 	// server-side companion policy: allow a return (companion) contract to be
 	// created for up to this long after the origin contract in the opposite
@@ -1030,8 +1024,7 @@ type ContractManager struct {
 	provideVerifiers map[protocol.ProvideMode]*storedContractVerifier
 	provideModes     map[protocol.ProvideMode]bool
 	// provide paused overrides the set provide modes
-	providePaused  bool
-	provideMonitor *Monitor
+	providePaused bool
 
 	destinationContracts map[ContractKey]*contractQueue
 	// Protected by mutex. Contract-free clients need no expiry worker; once
@@ -1080,8 +1073,6 @@ type ContractManager struct {
 	// Nil test barrier pauses an owned background worker after its cleanup and
 	// before joined completion.
 	beforeWorkerDoneForTest func(string)
-	// Nil test barrier pauses a provide ping after frame ownership is created.
-	beforeProvidePingSendForTest func(*protocol.Frame)
 	// Nil test barriers expose callback admission and manager join entry.
 	beforeCallbackAdmissionLockForTest func()
 	beforeCloseWaitForTest             func()
@@ -1134,7 +1125,6 @@ func NewContractManager(
 		provideVerifiers:                map[protocol.ProvideMode]*storedContractVerifier{},
 		provideModes:                    map[protocol.ProvideMode]bool{},
 		providePaused:                   false,
-		provideMonitor:                  NewMonitor(),
 		destinationContracts:            map[ContractKey]*contractQueue{},
 		contractExpiryWake:              make(chan struct{}, 1),
 		receiveNoContractClientIds:      receiveNoContractClientIds,
@@ -1183,10 +1173,6 @@ func NewContractManager(
 			queueByteCount + ByteCount(syncMaxCount)*syncByteCount,
 		)
 	}()
-
-	if client.ClientId() != ControlId {
-		contractManager.startWorker("provide ping", contractManager.providePing)
-	}
 
 	if directory, err := originalContractCreationDirectory(settings); err != nil {
 		client.log.Errorf("[contract]original request custody configuration unavailable: %v", err)
@@ -1452,113 +1438,6 @@ func (self *ContractManager) expireQueuedContractsBefore(
 	return expired
 }
 
-func (self *ContractManager) providePing() {
-	if self.settings.ProvidePingTimeout == 0 {
-		return
-	}
-
-	// Wait for the client to finish wiring before our first send. This
-	// goroutine is started from `NewContractManager`, which runs inside
-	// `NewClientWithTag` before `initBuffers` constructs `sendBuffer`.
-	// Without this gate the ping path can race the buffer wiring.
-	select {
-	case <-self.client.ReadyNotify():
-	case <-self.ctx.Done():
-		return
-	}
-
-	// used for logging states only
-	logWait := false
-
-	waitForProvide := func() bool {
-		for {
-			notify := self.provideMonitor.NotifyChannel()
-			var provide bool
-			func() {
-				self.mutex.Lock()
-				defer self.mutex.Unlock()
-
-				if self.providePaused {
-					provide = false
-				} else {
-					provide = self.provideModes[protocol.ProvideMode_Public] || self.provideModes[protocol.ProvideMode_PublicStream]
-				}
-			}()
-			if provide {
-				if logWait {
-					logWait = false
-					self.client.log.Infof("[contract]provide ping continue\n")
-				}
-				return true
-			}
-			if !logWait {
-				logWait = true
-				self.client.log.Infof("[contract]provide ping wait\n")
-			}
-			select {
-			case <-self.ctx.Done():
-				return false
-			case <-notify:
-			}
-		}
-	}
-
-	lastPingTime := time.Time{}
-	for {
-		if !waitForProvide() {
-			return
-		}
-
-		// uniform timeout with mean `ProvidePingTimeout`
-		timeout := time.Duration(mathrand.Int64N(int64(2*self.settings.ProvidePingTimeout))) - time.Now().Sub(lastPingTime)
-		if 0 < timeout {
-			select {
-			case <-self.ctx.Done():
-				return
-			case <-WakeupAfter(timeout, self.settings.ProvidePingTimeout):
-			}
-		} else {
-			select {
-			case <-self.ctx.Done():
-				return
-			default:
-			}
-		}
-
-		ack := make(chan error)
-		providePing := &protocol.ProvidePing{}
-		frame, err := ToFrame(providePing, self.settings.ProtocolVersion)
-		if err != nil {
-			self.client.log.Infof("[contract]could not create provide ping frame = %s", err)
-			return
-		}
-		if self.beforeProvidePingSendForTest != nil {
-			self.beforeProvidePingSendForTest(frame)
-		}
-		if !self.client.SendControl(frame, func(err error) {
-			select {
-			case ack <- err:
-			case <-self.ctx.Done():
-			}
-		}) {
-			// SendControl transfers MessageBytes only on success. Shutdown keeps
-			// ownership with this worker, so release it before the joined exit.
-			MessagePoolReturn(frame.MessageBytes)
-			return
-		}
-		// wait for the ack before sending another ping
-		select {
-		case err := <-ack:
-			if err != nil {
-				self.client.log.Infof("[contract]provide ping err = %s\n", err)
-			}
-		case <-self.ctx.Done():
-			return
-		}
-		lastPingTime = time.Now()
-	}
-}
-
 func (self *ContractManager) StandardContractTransferByteCount() ByteCount {
 	return self.settings.StandardContractTransferByteCount
 }
@@ -1810,7 +1689,6 @@ func (self *ContractManager) SetProvidePaused(providePaused bool) bool {
 
 		if self.providePaused != providePaused {
 			self.providePaused = providePaused
-			self.provideMonitor.NotifyAll()
 			changed = true
 		}
 	}()
@@ -1975,7 +1853,6 @@ func (self *ContractManager) applyProvideModes(provideModes map[protocol.Provide
 	}
 
 	self.provideModes = maps.Clone(provideModes)
-	self.provideMonitor.NotifyAll()
 	self.mutex.Unlock()
 
 	// Reconcile after publishing the new local policy and outside the manager

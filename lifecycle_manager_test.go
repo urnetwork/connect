@@ -327,7 +327,6 @@ func TestClientCloseAndWaitJoinsContractManagerWorkers(t *testing.T) {
 	defer cancel()
 
 	settings := closeWaitClientSettings()
-	settings.ContractManagerSettings.ProvidePingTimeout = time.Hour
 	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	manager := client.contractManager
 	// Queue a real reservation to activate the lazy expiry/final-flush owner.
@@ -337,7 +336,7 @@ func TestClientCloseAndWaitJoinsContractManagerWorkers(t *testing.T) {
 	if err := manager.HandleControlFrame(ContractKey{Destination: DestinationId(destination)}, frame); err != nil {
 		t.Fatal(err)
 	}
-	workerEntered := make(chan string, 3)
+	workerEntered := make(chan string, 2)
 	releaseWorkers := make(chan struct{})
 	joinEntered := make(chan struct{})
 	var joinEnteredOnce sync.Once
@@ -362,7 +361,7 @@ func TestClientCloseAndWaitJoinsContractManagerWorkers(t *testing.T) {
 	go func() { result <- client.CloseAndWait(ctx) }()
 	waitCloseWaitBarrier(t, ctx, joinEntered, "contract manager join")
 	workerCounts := map[string]int{}
-	for range 3 {
+	for range 2 {
 		select {
 		case name := <-workerEntered:
 			workerCounts[name] += 1
@@ -370,7 +369,7 @@ func TestClientCloseAndWaitJoinsContractManagerWorkers(t *testing.T) {
 			t.Fatalf("wait for contract manager cleanup: %v", ctx.Err())
 		}
 	}
-	for _, name := range []string{"provide ping", "contract expiry", "contract stats"} {
+	for _, name := range []string{"contract expiry", "contract stats"} {
 		if workerCounts[name] != 1 {
 			t.Fatalf("contract worker %q count = %d, all workers = %v", name, workerCounts[name], workerCounts)
 		}
