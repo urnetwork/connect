@@ -131,10 +131,15 @@ func (self *closeSequencesHarness) newReceiveContract(sourceId Id) (Id, *protoco
 // for the send sequence that takes contracts from the key.
 func (self *closeSequencesHarness) queueSendContract(contractKey ContractKey) Id {
 	self.t.Helper()
+	return self.queueSendContractWithByteCount(contractKey, mib(1))
+}
+
+func (self *closeSequencesHarness) queueSendContractWithByteCount(contractKey ContractKey, transferByteCount ByteCount) Id {
+	self.t.Helper()
 	contractId := NewId()
 	storedContractBytes, err := proto.Marshal(&protocol.StoredContract{
 		ContractId:        contractId.Bytes(),
-		TransferByteCount: uint64(mib(1)),
+		TransferByteCount: uint64(transferByteCount),
 		SourceId:          self.client.ClientId().Bytes(),
 		DestinationId:     contractKey.Destination.DestinationId.Bytes(),
 	})
