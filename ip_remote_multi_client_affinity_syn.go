@@ -95,6 +95,10 @@ func (self *RemoteUserNatMultiClient) sendAffinityClientPath(
 	}
 	pin := group.pin()
 	pin.dnsConnection = group.marks&groupMarkTunnel != 0 && group.ipPath.Protocol == IpProtocolTcp
+	if pin.dnsConnection && 0 < group.ipPath.TcpPayloadByteCount {
+		// what the tunnel's own DNS connections send is an app's question
+		self.noteAppOpening(time.Now())
+	}
 	self.sendClientPath(group.ipPath, pin, func(update *multiClientChannelUpdate, current *multiClientChannel) {
 		if self.sendClientPathForTest != nil || len(group.packets) == 0 || group.packets[0].ipPath == nil ||
 			self.reuseAffinitySyn(update, current, group.packets[0].ipPath) {
