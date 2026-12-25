@@ -24651,14 +24651,12 @@ paths:
         whether an invite was the person's, so only the device that made the
         invite, which holds its secret, says whether a proof is right.
 
-        The people who may invite read it, with their own sign-in: a member's
-        credential reaches the route only with the members permission
-        (`RolePermissionRefused`). A member's own device reads it with its
+        The people who may invite, the team's Owners and Admins, read all of
+        them with their own sign-in. A member's own device reads it with its
         client credential, but only the joins for the invites that member made,
-        and only while the member may invite. Any other caller, an API key among
-        them, is refused 403 "Only the team's Owners and Admins may read who
-        asks to join." A network outside the team tier is refused 402 with a
-        `QuotaRefusal` whose `limit_key` is `team`.
+        and only while the member may invite. Every other caller, an API key
+        among them, is refused 403. A network outside the team tier is refused
+        402 with a `QuotaRefusal` whose `limit_key` is `team`.
       operationId: networkMemberInviteJoins
       security:
         - BearerAuth: []
@@ -24685,7 +24683,12 @@ paths:
               schema:
                 $ref: "#/components/schemas/QuotaRefusal"
         "403":
-          $ref: "#/components/responses/ClientJwtRefused"
+          description: The caller is no Owner or Admin of the team, nor a device of one.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Only the team's Owners and Admins may read who asks to join.
         "503":
           description: Teams are not available.
 
