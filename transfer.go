@@ -7831,18 +7831,7 @@ func (self *SendBuffer) closeSendSequence(
 	}
 	var cancelLogicalLanes []*SendSequence
 	if wasCurrent && id.LogicalLane == 0 {
-		base := id.logicalLaneBase()
-		self.clearLogicalLaneVersionWithLock(base)
-		if _, ok := self.logicalLaneOpeningHolds[base]; ok {
-			delete(self.logicalLaneOpeningHolds, base)
-			self.publishLogicalLaneOpeningHoldsWithLock()
-		}
-		for candidateId, candidate := range self.sendSequences {
-			if candidateId.LogicalLane != 0 &&
-				candidateId.logicalLaneBase() == base {
-				cancelLogicalLanes = append(cancelLogicalLanes, candidate)
-			}
-		}
+		cancelLogicalLanes = self.endLogicalLanesWithLock(id.logicalLaneBase())
 	}
 	self.mutex.Unlock()
 	if sendSequence.logicalLaneBasePinned {
@@ -7859,6 +7848,45 @@ func (self *SendBuffer) closeSendSequence(
 	// stalled destination must not prevent unrelated destinations from
 	// finding or creating their own send sequence.
 	sendSequence.Close()
+}
+
+// Ends the capability that lane zero advertised. Returns the data lanes opened
+// under it, for the caller to cancel outside the lock.
+func (self *SendBuffer) endLogicalLanesWithLock(base sendSequenceId) []*SendSequence {
+	self.clearLogicalLaneVersionWithLock(base)
+	if _, ok := self.logicalLaneOpeningHolds[base]; ok {
+		delete(self.logicalLaneOpeningHolds, base)
+		self.publishLogicalLaneOpeningHoldsWithLock()
+	}
+	var logicalLanes []*SendSequence
+	for candidateId, candidate := range self.sendSequences {
+		if candidateId.LogicalLane != 0 &&
+			candidateId.logicalLaneBase() == base {
+			logicalLanes = append(logicalLanes, candidate)
+		}
+	}
+	return logicalLanes
+}
+
+// Ends the data lanes of a lane zero that failed, before its senders are told: a
+// send they make replaces it, and its close then leaves the lanes to the
+// replacement, which did not open them.
+func (self *SendBuffer) endLogicalLanes(sendSequence *SendSequence) {
+	id := sendSequence.id()
+	if id.LogicalLane != 0 {
+		return
+	}
+	var logicalLanes []*SendSequence
+	func() {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if self.sendSequences[id] == sendSequence {
+			logicalLanes = self.endLogicalLanesWithLock(id.logicalLaneBase())
+		}
+	}()
+	for _, logicalLane := range logicalLanes {
+		logicalLane.Cancel()
+	}
 }
 
 func (self *SendBuffer) runSendSequence(id sendSequenceId, wireId sendSequenceWireId, sendSequence *SendSequence) {
@@ -8753,6 +8781,8 @@ type SendSequence struct {
 	sendItems          []*sendItem
 	nextSequenceNumber uint64
 	flightController   *sendFlightController
+	// Set by endAdmission; only Run's goroutine uses it.
+	admissionEnded bool
 	// Set only after three-later-ACK evidence proves this sequence has holes.
 	// Tail probing stays off for reliable ordered carriers that show no gap.
 	selectiveGapRecoveryActive bool
@@ -10254,8 +10284,12 @@ func (self *SendSequence) processLogicalGroupChunk(
 		if sendPack.groupFrameIndex == 0 && sendPack.groupCompletion == nil {
 			err = newUnwrittenSendPackError(err)
 		}
+		sequenceContinues := errors.Is(contractErr, errSendPackH1Envelope)
+		if !sequenceContinues {
+			self.endAfterContractFailure()
+		}
 		sendPack.disposeUnsentGroup(err)
-		return true, errors.Is(contractErr, errSendPackH1Envelope), false
+		return true, sequenceContinues, false
 	}
 	// Contract acquisition can wait through a carrier replacement. Only the
 	// current published ceiling may bound this still-unwritten chunk.
@@ -11546,7 +11580,7 @@ func (self *SendSequence) Run() {
 		}
 	}()
 	defer func() {
-		self.cancel()
+		self.endAdmission()
 		self.resendCapacityUnavailable.close()
 		self.preparedFlightUnavailable.close()
 		self.setResendBudgetBound(false)
@@ -11591,17 +11625,6 @@ func (self *SendSequence) Run() {
 			// }
 			// self.client.ContractManager().FlushContractQueue(contractKey, true)
 		}
-
-		// flush queued contracts (used ids were closed above). Keyed by
-		// (EncryptionRole, EncryptionCompanion) so this exit-flush doesn't discard
-		// a peer-paired sequence's pending contracts — the EC carrier and normal
-		// data are separate sequences to the same destination. Before the
-		// Packs' callbacks: a send they make goes to this sequence's
-		// replacement, whose contracts queue under the same key.
-		self.client.ContractManager().FlushContractQueue(
-			self.contractMetadata().key,
-			true,
-		)
 
 		// Lifetime pointers must disappear before send-item pool ownership moves.
 		self.ackLifetimes.clear()
@@ -11796,7 +11819,7 @@ func (self *SendSequence) Run() {
 	// feedback accepted before cancellation settles before those later owners
 	// receive a canceled/closed result; callbacks run without ackMutex held.
 	defer func() {
-		self.cancel()
+		self.endAdmission()
 		if ackWorkerStarted {
 			<-ackWorkerDone
 		}
@@ -12581,6 +12604,11 @@ sendSequenceLoop:
 					// retained siblings and later teardown keep their own errors.
 					err = newUnwrittenSendPackError(self.classifyContractCreationFailure(contractErr))
 				}
+				sequenceContinues := !packsClosed && (errors.Is(contractErr, errPreparedSendCanceled) ||
+					errors.Is(contractErr, errSendPackH1Envelope))
+				if !sequenceContinues {
+					self.endAfterContractFailure()
+				}
 				for packIndex := range sendPackCount {
 					// same silent discard as a failed write, by a different
 					// route: no retry, and the error reaches nothing that counts
@@ -12594,8 +12622,7 @@ sendSequenceLoop:
 					sendPacks[packIndex].releaseRaw()
 					processingPacks[packIndex] = nil
 				}
-				return (errors.Is(contractErr, errPreparedSendCanceled) ||
-					errors.Is(contractErr, errSendPackH1Envelope)) && !packsClosed
+				return sequenceContinues
 			}
 
 			if !processPack() {
@@ -12968,6 +12995,38 @@ sendSequenceLoop:
 		if packsClosed {
 			return
 		}
+	}
+}
+
+// Ends this sequence for new sends, on Run's goroutine: cancels it and flushes
+// its queued contracts, once. Before any callback of the sequence's end, of a
+// failed or a delivered Pack: a send it makes opens this sequence's replacement,
+// whose contracts queue under the same key. Told earlier, a sender had its next
+// send end with this sequence; flushed later, the replacement lost its first wait
+// for a contract, or the contract queued for it.
+//
+// Keyed by (EncryptionRole, EncryptionCompanion) so this flush doesn't discard a
+// peer-paired sequence's pending contracts — the EC carrier and normal data are
+// separate sequences to the same destination.
+//
+// The flush may come before this sequence closes its own contracts because each
+// contract answer reaches its queue once: a second answer with an open contract
+// would find the queue drained, and report that contract closed unused.
+func (self *SendSequence) endAdmission() {
+	self.cancel()
+	if self.admissionEnded {
+		return
+	}
+	self.admissionEnded = true
+	self.client.ContractManager().FlushContractQueue(self.contractMetadata().key, true)
+}
+
+// Ends this sequence, and with a lane zero its pair's data lanes, before the
+// senders of the Packs that found no contract are told.
+func (self *SendSequence) endAfterContractFailure() {
+	self.endAdmission()
+	if self.sendBuffer != nil {
+		self.sendBuffer.endLogicalLanes(self)
 	}
 }
 
