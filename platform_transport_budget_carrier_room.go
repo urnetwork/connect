@@ -263,10 +263,12 @@ func (self *platformTransportBudgetReservation) setConnected(extender bool) {
 	}
 	self.setCarrierRoom(func(claim *platformTransportBudgetReservation) {
 		claim.connected = true
+		claim.budget.directSequence += 1
 		claim.move = platformTransportBudgetExtenderMove{
 			canDialDirect:  claim.move.canDialDirect,
 			seenProofCount: claim.move.seenProofCount,
 			provable:       !extender,
+			sequence:       claim.budget.directSequence,
 			unproven:       !extender && claim.move.moving,
 			trial:          !extender && claim.move.moving,
 		}
