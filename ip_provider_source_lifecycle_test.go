@@ -134,8 +134,9 @@ func requireProviderSourceLifecycleBlocked(
 	}
 }
 
-// A terminal status received before first use creates a tombstone. Duplicate, unrelated, and structurally mismatched statuses do not
-// create additional state or reject healthy sources.
+// A terminal status received before first use creates a tombstone. Duplicate,
+// unrelated, and structurally mismatched statuses do not create additional
+// state or reject healthy sources.
 func TestRemoteUserNatProviderReliabilityRejectsExactSourceBeforeAdmission(t *testing.T) {
 	provider, _, client := newProviderSourceLifecycleTestFixture(t, func(settings *RemoteUserNatProviderSettings) {
 		settings.MaxSourceCount = 8

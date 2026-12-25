@@ -1007,7 +1007,8 @@ Healthy idle source gates are reclaimed. Generations with an unreachable-source
 retirement worker are not. Active sources and terminal tombstones are bounded
 apart: a tombstone takes no place from a source that goes on, and a verdict
 finds room beside a full set of active ones. The prepaid source rows
-cover both kinds. A full set of active sources is a moment and never noted for
+cover both kinds; verdicts that arrive at the same time can add one row each for
+the moment until the forgotten ones are deleted. A full set of active sources is a moment and never noted for
 good: a further source's reliable packets wait for a place on the ingress
 workspaces' edges, its datagram returns stay in their sockets, and its other
 packets are refused until a place is free. A socket-owned TCP return takes its
