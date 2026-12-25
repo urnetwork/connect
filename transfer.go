@@ -21355,6 +21355,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			item.memoryBudget != nil && item.memoryBudget == self.receiveBufferSettings.receiveHeadRecoveryBudget() {
 			self.client.receiveQueueDropCount.Add(1)
 			self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+			self.noteRefusedItem(item)
 			return false, nil
 		}
 		if !self.receiveDeliveryFits(item) {

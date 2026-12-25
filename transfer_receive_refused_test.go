@@ -9,6 +9,8 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1521,6 +1523,196 @@ func TestReceiveRefusedHeldMessageOverTheLimitIsAskedFor(t *testing.T) {
 		f.pass(refusedAskLookInterval)
 		if numbers, _ := f.asks(messages); !slices.Equal(numbers, f.numbers(messages[3:])) {
 			t.Fatalf("the receiver asked for %v, not for %v", numbers, f.numbers(messages[3:]))
+		}
+	})
+}
+
+// The receiver asks for the messages before their sender's timer writes them again, and
+// the copies are delivered.
+func (self *receiveRefusedFixture) requireAskedAndDelivered(messages ...*windowRoundFrame) {
+	self.t.Helper()
+	self.pass(refusedAskLookInterval)
+	numbers, asks := self.asks(messages)
+	if !slices.Equal(numbers, self.numbers(messages)) {
+		self.t.Fatalf("the receiver asked for %v, not for %v: the download waits for its sender's timer", numbers, self.numbers(messages))
+	}
+	self.requireCopiesDelivered(messages, asks)
+}
+
+// The sender answers the asks, the copies are delivered, and none is asked for again.
+func (self *receiveRefusedFixture) requireCopiesDelivered(messages []*windowRoundFrame, asks []*windowRoundFrame) {
+	self.t.Helper()
+	deliveredCount, packetCount := self.deliveredCount, 0
+	for index, message := range messages {
+		number := message.pack.SequenceNumber
+		packetCount += len(message.pack.Frames)
+		if self.writtenRetry(message) != nil {
+			self.t.Fatalf("the sender's timer wrote %d before the ask", number)
+		}
+		self.forward(asks[index], self.senderIn)
+		copied := self.writtenRetry(message)
+		if copied == nil {
+			self.t.Fatalf("the sender did not answer the ask for %d", number)
+		}
+		self.forward(copied, self.receiverIn)
+	}
+	if delivered := self.deliveredCount - deliveredCount; delivered != packetCount {
+		self.t.Fatalf("%d of %d packets delivered", delivered, packetCount)
+	}
+	self.pass(refusedAskLookInterval)
+	if numbers, _ := self.asks(messages); len(numbers) != 0 {
+		self.t.Fatalf("the receiver asked again for %v, which had come", numbers)
+	}
+	self.pump()
+	self.requireForgotten()
+}
+
+// Messages arrive out of order while the worker is busy, and the memory for them is full
+// when the last of four comes. It is let in on what is kept for the next one, since all
+// below it are there. But the third gives way to an earlier one, so the last cannot be
+// delivered with them, and is dropped. free gives the memory back.
+func (self *receiveRefusedFixture) dropBehindOneThatGaveWay() (messages []*windowRoundFrame, cost ByteCount, free func()) {
+	self.t.Helper()
+	costs := []ByteCount{}
+	for slot := 1; slot <= 4; slot++ {
+		messages = append(messages, self.send(slot, 8))
+		costs = append(costs, self.cost(messages[slot-1]))
+	}
+	sequence := self.receiveSequence()
+	// one held message, so that exactly one gives way
+	self.receiver.receiveBuffer.receiveBufferSettings.ReceiveQueueMaxByteCount = MessageByteCount(messages[0].pack.Frames) + 1
+	self.forward(messages[2], self.receiverIn)
+	// room for the first two, and too little for another
+	full := self.rx.Available() - costs[0] - costs[1] - costs[3]/2
+	if !self.rx.TryReserve(full) {
+		self.t.Fatal("premise: the memory for messages could not be filled")
+	}
+	free = sync.OnceFunc(func() { self.rx.Release(full) })
+	self.t.Cleanup(free)
+	before, keptUsed := self.receiver.ReceiveStats(), ByteCount(0)
+	admitted := self.forwardRound(sequence, []*windowRoundFrame{messages[1], messages[0], messages[3]}, func(int) {
+		keptUsed = self.head.UsedByteCount()
+	})
+	after := self.receiver.ReceiveStats()
+	gaveWay := after.ReceiveQueueTentativeEvictionCount - before.ReceiveQueueTentativeEvictionCount
+	dropped := after.ReceiveQueueDropCount - before.ReceiveQueueDropCount
+	if admitted != 3 || keptUsed != costs[3] || gaveWay != 1 || dropped != 1 || sequence.nextSequenceNumber != messages[2].pack.SequenceNumber {
+		self.t.Fatalf("premise: %d messages admitted, %d bytes of what is kept for the next, %d gave way, %d dropped, %d is next",
+			admitted, keptUsed, gaveWay, dropped, sequence.nextSequenceNumber)
+	}
+	return messages, costs[3], free
+}
+
+// Before the fix the receiver asked only for the one that gave way, and the one dropped
+// behind it came with its sender's timer; now it asks for both.
+func TestReceiveRefusedMessageBehindOneThatGaveWayIsAskedFor(t *testing.T) {
+	testReceiveRefused(t, func(f *receiveRefusedFixture) {
+		messages, _, _ := f.dropBehindOneThatGaveWay()
+		f.requireAskedAndDelivered(messages[2], messages[3])
+	})
+}
+
+// Stops the worker at the message it drops, before it has let go of it.
+type droppedMessageLogger struct {
+	Logger
+	once    sync.Once
+	stopped chan struct{}
+	goOn    chan struct{}
+}
+
+func (self *droppedMessageLogger) V(level int32) Verbose {
+	return droppedMessageVerbose{Verbose: self.Logger.V(level), enabled: level == 1}
+}
+
+func (self *droppedMessageLogger) Infof(format string, _ ...any) {
+	if strings.HasPrefix(format, "[r]drop ack %s") {
+		self.once.Do(func() {
+			close(self.stopped)
+			<-self.goOn
+		})
+	}
+}
+
+type droppedMessageVerbose struct {
+	Verbose
+	enabled bool
+}
+
+func (self droppedMessageVerbose) Enabled() bool { return self.enabled }
+
+// The worker stops at the next message it drops, and goes on with goOn.
+func (self *receiveRefusedFixture) stopAtDrop() (stopped func() bool, goOn func()) {
+	log := &droppedMessageLogger{Logger: NewNoopLogger(), stopped: make(chan struct{}), goOn: make(chan struct{})}
+	self.receiveSequence().log = log
+	resume := sync.OnceFunc(func() { close(log.goOn) })
+	self.t.Cleanup(resume)
+	stopped = func() bool {
+		select {
+		case <-log.stopped:
+			return true
+		default:
+			return false
+		}
+	}
+	return stopped, func() {
+		resume()
+		synctest.Wait()
+	}
+}
+
+// The numbers of the messages the receiver remembers as refused.
+func (self *receiveRefusedFixture) listed() (numbers []uint64) {
+	synctest.Wait()
+	sequence, lists := self.receiveSequence(), &self.root.refusedMessages
+	lists.stateLock.Lock()
+	defer lists.stateLock.Unlock()
+	if list := sequence.refused.Load(); list != nil {
+		for _, message := range list.messages {
+			numbers = append(numbers, message.sequenceNumber)
+		}
+	}
+	return numbers
+}
+
+// What the receiver asks for while the time passes, in steps of its shortest interval.
+func (self *receiveRefusedFixture) asksWithin(messages []*windowRoundFrame, duration time.Duration) (numbers []uint64, asks []*windowRoundFrame) {
+	self.t.Helper()
+	for passed := time.Duration(0); passed < duration; passed += refusedAskInterval {
+		self.pass(refusedAskInterval)
+		more, wires := self.asks(messages)
+		numbers, asks = append(numbers, more...), append(asks, wires...)
+	}
+	return numbers, asks
+}
+
+// The worker still has the message it drops in hand when there is room for it, and the
+// acknowledgement worker looks. The receiver asks for the one that gave way meanwhile, and
+// for the dropped one only once the worker let go of it, once, and gives its bytes back.
+func TestReceiveRefusedMessageInHandBehindOneThatGaveWayIsNotAskedFor(t *testing.T) {
+	testReceiveRefused(t, func(f *receiveRefusedFixture) {
+		used := f.root.UsedByteCount()
+		stopped, goOn := f.stopAtDrop()
+		messages, cost, free := f.dropBehindOneThatGaveWay()
+		free()
+		if listed := f.listed(); !stopped() || !slices.Equal(listed, f.numbers(messages[2:])) || f.head.UsedByteCount() != cost {
+			t.Fatalf("premise: the worker stopped at the drop %t, %v are listed, and the dropped one takes %d of %d bytes",
+				stopped(), listed, f.head.UsedByteCount(), cost)
+		}
+		gaveWay, first := f.asksWithin(messages, 3*refusedAskInterval)
+		if !slices.Equal(gaveWay, f.numbers(messages[2:3])) {
+			t.Fatalf("the receiver asked for %v, not only for %v while it still had the other", gaveWay, f.numbers(messages[2:3]))
+		}
+		goOn()
+		if kept := f.head.UsedByteCount(); kept != 0 {
+			t.Fatalf("%d bytes of the dropped message were not given back", kept)
+		}
+		numbers, second := f.asksWithin(messages, 2*refusedAskInterval)
+		if !slices.Equal(numbers, f.numbers(messages[3:])) {
+			t.Fatalf("the receiver asked for %v, not for %v once", numbers, f.numbers(messages[3:]))
+		}
+		f.requireCopiesDelivered(messages[2:], append(first, second...))
+		if after := f.root.UsedByteCount(); after != used {
+			t.Fatalf("%d bytes are in use at the end, not %d", after, used)
 		}
 	})
 }
