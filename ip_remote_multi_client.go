@@ -639,7 +639,6 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DownloadStartWindowByteCount: kib(256),
 
 		TcpCollapsePrevention:   true,
-		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
 		EnableIcmp:              false,
 		NeverRouteLocally:       false,
@@ -1846,7 +1845,6 @@ type MultiClientSettings struct {
 	DownloadStartWindowByteCount ByteCount
 
 	TcpCollapsePrevention bool
-	UdpCollapsePrevention bool
 	// UdpTransferNoAck defaults to true and keeps an established UDP flow off
 	// Transfer's reliable resend path, including direct-capable routes. Set the
 	// provider's matching UdpTransferNoAck field to the same value for a symmetric
@@ -22815,7 +22813,6 @@ func (self *multiClientChannel) ipPacketTransferAckRequired(ipPath *IpPath) bool
 	return ipPacketTransferAckRequired(
 		ipPath,
 		allowDirect,
-		self.settings.UdpCollapsePrevention,
 		self.settings.UdpTransferNoAck,
 	)
 }
@@ -22823,29 +22820,20 @@ func (self *multiClientChannel) ipPacketTransferAckRequired(ipPath *IpPath) bool
 // TCP always retains end-to-end Transfer acknowledgement. A reliable carrier
 // only guarantees delivery for its own lifetime, not across route replacement.
 // A bound UDP flow defaults to datagram semantics; initial provider races
-// explicitly override this policy with ACK-required sends. ICMP retains its
-// existing direct/collapse setting.
+// explicitly override this policy with ACK-required sends. ICMP is
+// acknowledged except on a direct-capable client.
 func ipPacketTransferAckRequired(
 	ipPath *IpPath,
 	allowDirect bool,
-	udpCollapsePrevention bool,
 	udpTransferNoAck bool,
 ) bool {
 	if ipPacketTransferAckForRequest(ipPath, false) {
 		return true
 	}
 	if ipPath.Protocol == IpProtocolUdp {
-		return !udpTransferNoAck && !udpCollapsePrevention
+		return !udpTransferNoAck
 	}
-	if allowDirect {
-		return false
-	}
-	switch ipPath.Protocol {
-	case IpProtocolIcmp:
-		return !udpCollapsePrevention
-	default:
-		return true
-	}
+	return !allowDirect
 }
 
 // Applies the non-negotiable part of IP recovery policy at the final

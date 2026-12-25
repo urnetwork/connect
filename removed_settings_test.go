@@ -13,6 +13,8 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		settings any
 		names    []string
 	}{
+		// sent udp without a Transfer ack; UdpTransferNoAck decides that
+		{settings: MultiClientSettings{}, names: []string{"UdpCollapsePrevention"}},
 		// nothing read these
 		{settings: RemoteUserNatProviderSettings{}, names: []string{"IngressDispatchTimeout"}},
 		{settings: WebRtcSettings{}, names: []string{"FastPathNoProgressTimeout"}},

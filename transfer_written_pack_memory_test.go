@@ -340,7 +340,6 @@ func checkWrittenAppPacketsFreeTheirBuffers(t *testing.T, label string, udp bool
 		}
 	})
 	written.acknowledge()
-	written.selected.settings.UdpCollapsePrevention = false
 	written.selected.settings.UdpTransferNoAck = false
 	path := &IpPath{Version: 4, Protocol: IpProtocolUdp, SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 92),
 		SourcePort: 44000, DestinationPort: 443}
