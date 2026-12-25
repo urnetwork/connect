@@ -631,6 +631,8 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// minute per client however many packets it refuses
 		NeverLocalSmtpAttemptInterval: time.Minute,
 
+		DownloadStartWindowByteCount: kib(256),
+
 		TcpCollapsePrevention:   true,
 		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
@@ -1814,6 +1816,12 @@ type MultiClientSettings struct {
 	DefaultReconnectScale float64
 	// used when ulimit is not set in a custom performance profile
 	DefaultUlimit int
+
+	// DownloadStartWindowByteCount is the most a connection may have on the way
+	// before it received as much. After that it may have as much on the way as it
+	// received so far, up to the app's own window (limitDownloadStart). Zero
+	// leaves the app's window as it is.
+	DownloadStartWindowByteCount ByteCount
 
 	TcpCollapsePrevention bool
 	UdpCollapsePrevention bool
@@ -9488,9 +9496,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			client = selection.client
 			sendPacketGroup.completionSelection = selection
 			sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
+			update.limitDownloadStart(client.settings, sendPacketGroup)
 			var err error
 			success, err = client.SendGroupDetailed(sendPacketGroup, sendTimeout)
 			if !success {
+				restoreTcpWindow(sendPacketGroup)
 				if err == nil || errors.Is(err, ErrEncryptionRequiredNotEstablished) {
 					nativeReadinessRefused = true
 				} else {
@@ -13335,6 +13345,9 @@ type multiClientChannelUpdate struct {
 	sequenceResetOrder         uint64
 	sequenceMetricSynNumber    uint32
 	sequenceMetricSynSeen      bool
+	// The largest window field that limitDownloadStart let pass, 0xffff once it
+	// limits no more. Two bytes that alignment leaves behind the flag above.
+	downloadStartWindow uint16
 
 	// TCP close observations let the shared reaper retire a completed flow
 	// immediately instead of retaining its route, affinity entries, context,
@@ -13639,6 +13652,7 @@ func (self *multiClientChannelUpdate) resetSynGenerationWithLock(sequence uint32
 		self.clearSynRetryWithLock()
 	}
 	self.sequenceRecovery.clear()
+	self.downloadStartWindow = 0
 	self.egressFinSequence, self.ingressFinSequence = 0, 0
 	self.egressAckSequence, self.ingressAckSequence = 0, 0
 	self.egressFinSeen, self.ingressFinSeen = false, false

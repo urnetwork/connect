@@ -538,10 +538,16 @@ func (self *RemoteUserNatMultiClient) processNativeAckRetry(owner *tcpNativeAckR
 	retry := owner.attempt
 	retry.replay, retry.gate = true, nil
 	if granted {
-		path, payload, err := ParseIpPathWithPayload(owner.packet)
+		// One copy for all of them: the retained one keeps the app's window
+		// (limitDownloadStart).
+		packet := MessagePoolCopy(owner.packet)
+		path, payload, err := ParseIpPathWithPayload(packet)
 		packets := make([]parsedPacket, retry.offerCount)
 		for index := range packets {
-			packets[index] = parsedPacket{packet: MessagePoolShareReadOnly(owner.packet), ipPath: path, payload: payload, pin: owner.pin}
+			if 0 < index {
+				MessagePoolShareReadOnly(packet)
+			}
+			packets[index] = parsedPacket{packet: packet, ipPath: path, payload: payload, pin: owner.pin}
 		}
 		accepted := false
 		if err == nil {
@@ -552,6 +558,7 @@ func (self *RemoteUserNatMultiClient) processNativeAckRetry(owner *tcpNativeAckR
 			if retry.current() && group.prepareCollapseAdmissionWithRefusal(update, &admission, self) {
 				group.completionSelection = retry.selection
 				group.prepareAdmissionObservations(retry.selection.client, true)
+				update.limitDownloadStart(retry.selection.client.settings, group)
 				accepted, err = retry.selection.client.SendGroupDetailed(group, 0)
 				if group.admissionObservations != nil {
 					group.admissionObservations.complete(accepted && err == nil)
