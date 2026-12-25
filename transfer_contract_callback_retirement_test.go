@@ -95,7 +95,7 @@ func testPostCheckCallbackRetirement(t *testing.T, flush bool) {
 		// The sender retires this exact generation while the successful OOB
 		// response is already being handed to its manager callback.
 		if flush {
-			client.ContractManager().FlushContractQueue(key, true)
+			client.ContractManager().FlushContractQueue(key)
 		}
 		cancel()
 		clientJoined := make(chan struct{})

@@ -25,7 +25,6 @@ func newEstablishedCurrentExpiryFixture(t *testing.T, rx, recovery, pack *Transf
 		value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
 		value.SendBufferSettings.ApplyWindowSizing()
 		value.SendBufferSettings.SequenceBufferSize = 0

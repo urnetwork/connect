@@ -288,7 +288,6 @@ func runSendReceiveSenderReset(t *testing.T, encMode encryptionMode) {
 	clientSettingsA.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 	clientSettingsA.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 	clientSettingsA.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-	clientSettingsA.ContractManagerSettings.LegacyCreateContract = true
 	applyTestEncryptionSettings(clientSettingsA, encMode)
 	a := NewClient(ctx, aClientId, NewNoContractClientOob(), clientSettingsA)
 	aRouteManager := a.RouteManager()
@@ -310,7 +309,6 @@ func runSendReceiveSenderReset(t *testing.T, encMode encryptionMode) {
 	clientSettingsB.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 	clientSettingsB.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 	clientSettingsB.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-	clientSettingsB.ContractManagerSettings.LegacyCreateContract = true
 	applyTestEncryptionSettings(clientSettingsB, encMode)
 	b := NewClient(ctx, bClientId, NewNoContractClientOob(), clientSettingsB)
 	bRouteManager := b.RouteManager()
@@ -1055,7 +1053,6 @@ func TestSendReceiveEncryptedForceStreamData(t *testing.T) {
 		clientSettings.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 		clientSettings.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 		clientSettings.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-		clientSettings.ContractManagerSettings.LegacyCreateContract = true
 		applyTestEncryptionSettings(clientSettings, encryptionModeOn)
 		return clientSettings
 	}

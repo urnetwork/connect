@@ -6091,7 +6091,7 @@ func (self *Client) Flush() {
 	self.receiveBuffer.Flush()
 	self.forwardBuffer.Flush()
 
-	self.contractManager.Flush(false)
+	self.contractManager.Flush()
 }
 
 // Per-sender policy bounds only already-ready message coalescing. It
@@ -7196,9 +7196,6 @@ func (self *SendBuffer) selectLogicalLane(sendPack *SendPack) uint32 {
 		max(0, self.sendBufferSettings.LogicalDataLaneCount),
 		maxLogicalDataLaneCount,
 	)
-	if self.client.settings.ContractManagerSettings.LegacyCreateContract {
-		count = 0
-	}
 	if count == 0 {
 		return observe("zero count", 0, 0)
 	}
@@ -9248,10 +9245,10 @@ func (self *SendSequence) adoptContractIntermediaryIds(intermediaryIds MultiHopI
 	self.contractStateLock.Unlock()
 
 	// Wake an acquisition blocked on the direct key before force-removing its
-	// queue. Flush closes queued contracts, resets its used-id history, and
-	// drains the old generation so no waiter can consume it after promotion.
+	// queue. Flush closes queued contracts and drains the old generation so no
+	// waiter can consume it after promotion.
 	cancelPreviousContext()
-	self.client.ContractManager().FlushContractQueue(previousMetadata.key, true)
+	self.client.ContractManager().FlushContractQueue(previousMetadata.key)
 }
 
 // id reconstructs the immutable logical lookup identity. Contract path
@@ -11672,14 +11669,6 @@ func (self *SendSequence) Run() {
 				sendContract.ackedByteCount,
 				sendContract.unackedByteCount,
 			)
-			// flush queued contracts for already sent contracts
-			// contractKey = ContractKey{
-			// 	Destination:       sendContract.path.DestinationMask(),
-			// 	IntermediaryIds:   self.intermediaryIds,
-			// 	CompanionContract: self.companionContract,
-			// 	ForceStream:       self.forceStream,
-			// }
-			// self.client.ContractManager().FlushContractQueue(contractKey, true)
 		}
 
 		// Lifetime pointers must disappear before send-item pool ownership moves.
@@ -13119,7 +13108,7 @@ func (self *SendSequence) endAdmission() {
 		return
 	}
 	self.admissionEnded = true
-	self.client.ContractManager().FlushContractQueue(self.contractMetadata().key, true)
+	self.client.ContractManager().FlushContractQueue(self.contractMetadata().key)
 }
 
 // Ends this sequence, and with a lane zero its pair's data lanes, before the
@@ -14209,8 +14198,7 @@ func (self *logicalLaneOpeningHold) holds() bool {
 func (self *SendSequence) logicalLaneOpeningHoldApplies() bool {
 	return self.logicalLane == 0 && self.sendBuffer != nil &&
 		0 < self.sendBufferSettings.LogicalDataLaneCount &&
-		0 < self.sendBufferSettings.LogicalLaneOpenByteCount &&
-		!self.client.settings.ContractManagerSettings.LegacyCreateContract
+		0 < self.sendBufferSettings.LogicalLaneOpenByteCount
 }
 
 // Each data lane is its own send sequence and takes its own opening contract,

@@ -46,7 +46,6 @@ func TestSubprotocolTransfer(t *testing.T) {
 		clientSettings.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 		clientSettings.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 		clientSettings.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-		clientSettings.ContractManagerSettings.LegacyCreateContract = true
 		applyTestEncryptionSettings(clientSettings, encryptionModeOff)
 		return NewClient(ctx, clientId, NewNoContractClientOob(), clientSettings)
 	}

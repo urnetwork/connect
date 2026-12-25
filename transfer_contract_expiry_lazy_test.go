@@ -256,7 +256,7 @@ func TestContractExpiryOwnedCreateResultStartsOnlyForLiveQueue(t *testing.T) {
 					t.Fatal("real create request did not reach OOB owner")
 				}
 				if retireQueue {
-					manager.FlushContractQueue(key, true)
+					manager.FlushContractQueue(key)
 				}
 				frame := expiryContractFrame(t, ControlId, destination, NewId())
 				oob.completeFrames(0, []*protocol.Frame{frame}, nil)

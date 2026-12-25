@@ -556,7 +556,7 @@ func TestCreateContractReportsWhetherARequestIsInFlight(t *testing.T) {
 // A queue generation begins one request per identical request, reports an
 // identical one already pending, and begins nothing once drained.
 func TestContractQueueBeginCreate(t *testing.T) {
-	queue := newContractQueue(NewNoopLogger(), false)
+	queue := newContractQueue(NewNoopLogger())
 	request := contractCreateRequest{key: ContractKey{Destination: DestinationId(NewId())}, seqIndex: 1, transferByteCount: 1024}
 	if begun, pending := queue.beginCreate(request); !begun || pending {
 		t.Fatalf("first request begun=%t pending=%t, want begun", begun, pending)
@@ -817,7 +817,7 @@ func TestContractRateLimitLateRefusalOfAnEarlierRequestHoldsNothing(t *testing.T
 
 // A queue for the bare managers' refusals, never drained.
 func contractRateLimitTestQueue() *contractQueue {
-	return newContractQueue(NewNoopLogger(), false)
+	return newContractQueue(NewNoopLogger())
 }
 
 // A refused key is kept only while its sequence may ask for it again. Asking
@@ -862,7 +862,7 @@ func TestContractRateLimitRefusedKeyLifetime(t *testing.T) {
 			if !manager.createContractRateLimitedKey(key) {
 				t.Fatal("a refused key was not kept")
 			}
-			manager.FlushContractQueue(key, false)
+			manager.FlushContractQueue(key)
 			if manager.createContractRateLimitedKey(key) {
 				t.Error("a key whose queue was flushed is still refused")
 			}
@@ -871,7 +871,7 @@ func TestContractRateLimitRefusedKeyLifetime(t *testing.T) {
 	t.Run("refused after the flush", func(t *testing.T) {
 		refused(t, func(t *testing.T, manager *ContractManager, oob *pendingContractOob, key ContractKey) {
 			manager.CreateContract(key, 0, ByteCount(1024))
-			manager.FlushContractQueue(key, false)
+			manager.FlushContractQueue(key)
 			oob.fail(key.Destination.DestinationId, contractRateLimitTestError())
 			if manager.createContractRateLimitedKey(key) {
 				t.Error("a refusal after the flush kept a key nothing clears")

@@ -288,7 +288,6 @@ func privateH1NewFixture(t *testing.T, version int, budgetBytes ByteCount, first
 		privateH1SkipUnusedKeyPublication(t, value)
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.ProtocolVersion = version
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
 		value.SendBufferSettings.ApplyWindowSizing()

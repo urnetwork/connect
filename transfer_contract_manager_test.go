@@ -25,7 +25,6 @@ func TestTakeContractStreamStamped(t *testing.T) {
 	ctx := context.Background()
 	clientId := NewId()
 	settings := DefaultClientSettings()
-	settings.ContractManagerSettings.LegacyCreateContract = true
 	client := NewClient(ctx, clientId, NewNoContractClientOob(), settings)
 	defer client.Cancel()
 	contractManager := client.ContractManager()
@@ -261,7 +260,6 @@ func TestTakeContract(t *testing.T) {
 	ctx := context.Background()
 	clientId := NewId()
 	settings := DefaultClientSettings()
-	settings.ContractManagerSettings.LegacyCreateContract = true
 	client := NewClient(ctx, clientId, NewNoContractClientOob(), settings)
 	defer client.Cancel()
 	contractManager := client.ContractManager()
@@ -457,7 +455,6 @@ func TestContractQueueExpire(t *testing.T) {
 	ctx := context.Background()
 	clientId := NewId()
 	settings := DefaultClientSettings()
-	settings.ContractManagerSettings.LegacyCreateContract = true
 	settings.ContractManagerSettings.ContractQueueExpireTimeout = 500 * time.Millisecond
 	client := NewClient(ctx, clientId, NewNoContractClientOob(), settings)
 	defer client.Cancel()
@@ -530,7 +527,7 @@ func TestContractQueueExpire(t *testing.T) {
 	AssertEqual(t, nil, takenContract)
 
 	// Poll guard: a stale queued contract is never handed out
-	queue := newContractQueue(nil, false)
+	queue := newContractQueue(nil)
 	staleContract, staleStoredContract := makeContract()
 	queue.Add(staleContract, staleStoredContract)
 	polled, expiredContracts := queue.Poll(time.Now().Add(time.Minute))
@@ -568,7 +565,7 @@ func newActiveContractPrefetchTestManager(
 	prefetch := &protocol.Contract{
 		StoredContractBytes: storedContractBytes,
 	}
-	queue := newContractQueue(NewNoopLogger(), false)
+	queue := newContractQueue(NewNoopLogger())
 	AssertEqual(t, queue.Add(prefetch, storedContract), nil)
 	queue.mutex.Lock()
 	queue.contracts[prefetchId].enqueueTime = time.Now().Add(-time.Hour)
@@ -725,10 +722,8 @@ func TestResetLocalStatsPreservesOpenContractOwnership(t *testing.T) {
 
 func TestContractQueueStaleCloseCannotDeleteReplacementGeneration(t *testing.T) {
 	manager := &ContractManager{
-		client: &Client{log: NewNoopLogger()},
-		settings: &ContractManagerSettings{
-			TrackUsedContracts: true,
-		},
+		client:               &Client{log: NewNoopLogger()},
+		settings:             &ContractManagerSettings{},
 		destinationContracts: map[ContractKey]*contractQueue{},
 	}
 	key := ContractKey{Destination: DestinationId(NewId())}
@@ -780,10 +775,8 @@ func TestContractQueueStaleCloseCannotDeleteReplacementGeneration(t *testing.T) 
 // prove the competing opener reached that exact boundary.
 func TestFlushContractQueueDrainAndDetachAreAtomic(t *testing.T) {
 	manager := &ContractManager{
-		client: &Client{log: NewNoopLogger()},
-		settings: &ContractManagerSettings{
-			TrackUsedContracts: true,
-		},
+		client:               &Client{log: NewNoopLogger()},
+		settings:             &ContractManagerSettings{},
 		destinationContracts: map[ContractKey]*contractQueue{},
 	}
 	key := ContractKey{Destination: DestinationId(NewId())}
@@ -797,7 +790,7 @@ func TestFlushContractQueueDrainAndDetachAreAtomic(t *testing.T) {
 
 	flushDone := make(chan struct{})
 	go func() {
-		manager.FlushContractQueue(key, true)
+		manager.FlushContractQueue(key)
 		close(flushDone)
 	}()
 
@@ -859,10 +852,8 @@ func TestFlushContractQueueDrainAndDetachAreAtomic(t *testing.T) {
 // pending work; draining a healthy sibling would reintroduce cross-flow loss.
 func TestLogicalLanesUseIndependentContractQueueGenerations(t *testing.T) {
 	manager := &ContractManager{
-		client: &Client{log: NewNoopLogger()},
-		settings: &ContractManagerSettings{
-			TrackUsedContracts: true,
-		},
+		client:               &Client{log: NewNoopLogger()},
+		settings:             &ContractManagerSettings{},
 		destinationContracts: map[ContractKey]*contractQueue{},
 	}
 	base := ContractKey{Destination: DestinationId(NewId())}
@@ -876,7 +867,7 @@ func TestLogicalLanesUseIndependentContractQueueGenerations(t *testing.T) {
 		t.Fatal("distinct logical lanes shared one local contract queue")
 	}
 
-	manager.FlushContractQueue(laneOneKey, true)
+	manager.FlushContractQueue(laneOneKey)
 	if !laneOneQueue.Drained() {
 		t.Fatal("flushed logical lane did not drain its queue")
 	}
@@ -901,7 +892,6 @@ func TestContractQueueShutdownFlush(t *testing.T) {
 	ctx := context.Background()
 	clientId := NewId()
 	settings := DefaultClientSettings()
-	settings.ContractManagerSettings.LegacyCreateContract = true
 	settings.ContractManagerSettings.ContractQueueExpireTimeout = 1 * time.Hour
 	client := NewClient(ctx, clientId, NewNoContractClientOob(), settings)
 	defer client.Cancel()

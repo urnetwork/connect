@@ -18,6 +18,9 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		{settings: WebRtcSettings{}, names: []string{"FastPathNoProgressTimeout"}},
 		// the loop that sent a provide ping, which nothing ever turned on
 		{settings: ContractManagerSettings{}, names: []string{"ProvidePingTimeout"}},
+		// contracts keyed by destination alone, and the list of used contract
+		// ids sent with each request
+		{settings: ContractManagerSettings{}, names: []string{"LegacyCreateContract", "TrackUsedContracts"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {

@@ -84,12 +84,6 @@ type ContractKey struct {
 	EncryptionCompanion bool
 }
 
-func (self ContractKey) Legacy() ContractKey {
-	return ContractKey{
-		Destination: self.Destination,
-	}
-}
-
 // The identity of the send sequence that takes contracts from this key. The
 // route hint and the contract sizing policy are acquisition metadata, not
 // sequence identity (see sendSequenceId), so they drop out.
@@ -561,11 +555,6 @@ func defaultContractManagerSettingsWithMemoryTarget(bufferSize int, memoryTarget
 		ContractsNoRecordSendTimeout: 1 * time.Second,
 
 		ProtocolVersion: DefaultProtocolVersion,
-
-		// TODO remove
-		LegacyCreateContract: false,
-		// TODO remove
-		TrackUsedContracts: false,
 	}
 	// An outage or network change that outlasts the sequences' timeouts
 	// closes every open and queued contract of every client at once: on an
@@ -899,11 +888,6 @@ type ContractManagerSettings struct {
 	ContractsNoRecordSendTimeout time.Duration
 
 	ProtocolVersion int
-
-	// TODO remove
-	LegacyCreateContract bool
-	// TODO remove
-	TrackUsedContracts bool
 }
 
 func (self *ContractManagerSettings) ContractsEnabled() bool {
@@ -1319,7 +1303,7 @@ func (self *ContractManager) expireQueuedContracts() {
 			defer self.mutex.Unlock()
 
 			for contractKey, contractQueue := range self.destinationContracts {
-				pending = append(pending, contractQueue.Flush(false)...)
+				pending = append(pending, contractQueue.Flush()...)
 				if contractQueue.IsDone() {
 					delete(self.destinationContracts, contractKey)
 				}
@@ -2104,9 +2088,6 @@ func (self *ContractManager) TakeContract(
 // sequence whose successor is already queued has nothing to request. Read-only:
 // it neither creates a queue nor expires anything.
 func (self *ContractManager) hasQueuedContract(contractKey ContractKey) bool {
-	if self.settings.LegacyCreateContract {
-		contractKey = contractKey.Legacy()
-	}
 	var minEnqueueTime time.Time
 	if 0 < self.settings.ContractQueueExpireTimeout {
 		minEnqueueTime = time.Now().Add(-self.settings.ContractQueueExpireTimeout)
@@ -2126,13 +2107,7 @@ func (self *ContractManager) hasOpenContractForKey(contractKey ContractKey) bool
 }
 
 func (self *ContractManager) hasOpenContractForKeyWithLock(contractKey ContractKey) bool {
-	if self.settings.LegacyCreateContract {
-		contractKey = contractKey.Legacy()
-	}
 	for _, openContractKey := range self.localStats.ContractOpenKeys {
-		if self.settings.LegacyCreateContract {
-			openContractKey = openContractKey.Legacy()
-		}
 		if openContractKey == contractKey {
 			return true
 		}
@@ -2372,9 +2347,6 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 	}
 	if identified {
 		createContract.RequestId = requestId.Bytes()
-	}
-	if self.settings.TrackUsedContracts {
-		createContract.UsedContractIds = contractQueue.UsedContractIdBytes()
 	}
 	frame, err := ToFrame(createContract, self.settings.ProtocolVersion)
 	if err != nil {
@@ -2753,16 +2725,12 @@ func (self *ContractManager) closeContractWithPendingReport(
 	// so this is final for the stats entry either way
 	self.closeContractStats(contractId)
 
-	var contractKey *ContractKey
-
 	func() {
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
 
 		if _, ok := self.localStats.ContractOpenByteCounts[contractId]; ok {
 			// opened via the contract manager
-			openKey := self.localStats.ContractOpenKeys[contractId]
-			contractKey = &openKey
 			self.localStats.ContractCloseCount += 1
 			delete(self.localStats.ContractOpenByteCounts, contractId)
 			delete(self.localStats.ContractOpenKeys, contractId)
@@ -2783,7 +2751,6 @@ func (self *ContractManager) closeContractWithPendingReport(
 		ackedByteCount:   uint64(ackedByteCount),
 		unackedByteCount: uint64(unackedByteCount),
 		checkpoint:       checkpoint,
-		contractKey:      contractKey,
 		pending:          pending,
 	}
 	if self.closeReportDomainHash != ([32]byte{}) || self.beforeOriginalCloseFrameForTest != nil {
@@ -2908,9 +2875,6 @@ type closeReportDelivery struct {
 	// the signed original and its inventory (closeReportDomainHash), made at
 	// the close; nil when the report is unsigned
 	original *closeReportOriginal
-	// set when the contract was opened through this manager: an
-	// acknowledgement retires it from its queue's used set
-	contractKey *ContractKey
 	// the contract's counted report ownership, retired exactly once
 	pending   *contractCloseReports
 	completed atomic.Bool
@@ -2923,11 +2887,8 @@ type closeReportDelivery struct {
 
 // What the close report ledger charges the report from its close until it
 // retires: byteCount (ContractManagerSettings.CloseReportByteCount), and
-// what the report holds beyond it, its contract key and its signed original.
+// what the report holds beyond it, its signed original.
 func (self *closeReportDelivery) chargeByteCount(byteCount ByteCount) ByteCount {
-	if self.contractKey != nil {
-		byteCount += ByteCount(unsafe.Sizeof(*self.contractKey))
-	}
 	if self.original != nil {
 		byteCount += ByteCount(unsafe.Sizeof(*self.original)) +
 			ByteCount(cap(self.original.report)+cap(self.original.inventory))
@@ -3128,11 +3089,6 @@ func (self *ContractManager) startCloseReportSyncWithLock(delivery *closeReportD
 			if sendErr == nil {
 				closeAcknowledged.Store(true)
 			}
-			if sendErr == nil && delivery.contractKey != nil {
-				contractQueue := self.openContractQueue(*delivery.contractKey)
-				contractQueue.RemoveUsedContract(delivery.contractId)
-				self.closeContractQueue(*delivery.contractKey, contractQueue)
-			}
 		})
 	}, nil
 }
@@ -3231,7 +3187,7 @@ func (self *ContractManager) ResetLocalStats() {
 	self.localStats.ContractOpenKeys = openKeys
 }
 
-func (self *ContractManager) Flush(resetUsedContractIds bool) []Id {
+func (self *ContractManager) Flush() []Id {
 	// close queued contracts
 	contracts := func() []*protocol.Contract {
 		self.mutex.Lock()
@@ -3243,7 +3199,7 @@ func (self *ContractManager) Flush(resetUsedContractIds bool) []Id {
 
 		contracts := []*protocol.Contract{}
 		for contractKey, contractQueue := range self.destinationContracts {
-			for _, contract := range contractQueue.Flush(resetUsedContractIds) {
+			for _, contract := range contractQueue.Flush() {
 				contracts = append(contracts, contract)
 			}
 			if contractQueue.IsDone() {
@@ -3256,13 +3212,7 @@ func (self *ContractManager) Flush(resetUsedContractIds bool) []Id {
 	return self.closeContracts(contracts)
 }
 
-func (self *ContractManager) FlushContractQueue(contractKey ContractKey, resetUsedContractIds bool) []Id {
-	// the key as requests carry it, before any legacy mapping
-	requestKey := contractKey
-	if self.settings.LegacyCreateContract {
-		contractKey = contractKey.Legacy()
-	}
-
+func (self *ContractManager) FlushContractQueue(contractKey ContractKey) []Id {
 	var contractQueue *contractQueue
 	var contracts []*protocol.Contract
 	func() {
@@ -3274,14 +3224,14 @@ func (self *ContractManager) FlushContractQueue(contractKey ContractKey, resetUs
 		defer self.mutex.Unlock()
 
 		// the flushing sequence will not ask for this key again
-		delete(self.createContractRateLimitedKeys, requestKey)
+		delete(self.createContractRateLimitedKeys, contractKey)
 
 		contractQueue = self.destinationContracts[contractKey]
 		if contractQueue == nil {
 			return
 		}
 		contractQueue.mutex.Lock()
-		contracts = contractQueue.flushAndDrainWithLock(resetUsedContractIds)
+		contracts = contractQueue.flushAndDrainWithLock()
 		contractQueue.mutex.Unlock()
 		if self.destinationContracts[contractKey] == contractQueue {
 			delete(self.destinationContracts, contractKey)
@@ -3311,7 +3261,7 @@ func (self *ContractManager) flushDestinationContractQueues(destinationId Id) []
 
 	contractIds := []Id{}
 	for _, contractKey := range contractKeys {
-		contractIds = append(contractIds, self.FlushContractQueue(contractKey, true)...)
+		contractIds = append(contractIds, self.FlushContractQueue(contractKey)...)
 	}
 	return contractIds
 }
@@ -3367,9 +3317,6 @@ func (self *ContractManager) closeContracts(contracts []*protocol.Contract) []Id
 }
 
 func (self *ContractManager) openContractQueue(contractKey ContractKey) *contractQueue {
-	if self.settings.LegacyCreateContract {
-		contractKey = contractKey.Legacy()
-	}
 	if self.testingBeforeOpenContractQueueLock != nil {
 		self.testingBeforeOpenContractQueueLock(contractKey)
 	}
@@ -3379,7 +3326,7 @@ func (self *ContractManager) openContractQueue(contractKey ContractKey) *contrac
 
 	contractQueue, ok := self.destinationContracts[contractKey]
 	if !ok {
-		contractQueue = newContractQueue(self.client.log, self.settings.TrackUsedContracts)
+		contractQueue = newContractQueue(self.client.log)
 		contractQueue.platformClock = self.client.PlatformClock()
 		self.destinationContracts[contractKey] = contractQueue
 	}
@@ -3397,9 +3344,6 @@ func (self *ContractManager) closeContractQueueWithForceRemove(
 	ownedQueue *contractQueue,
 	forceRemove bool,
 ) {
-	if self.settings.LegacyCreateContract {
-		contractKey = contractKey.Legacy()
-	}
 	if ownedQueue == nil {
 		return
 	}
@@ -3443,8 +3387,7 @@ type queuedContract struct {
 	expirationTimeUnixMilli *int64
 }
 
-// The original key also fences legacy queues that intentionally collapse
-// routing keys. Successor indices and larger reservations are not retries.
+// Successor indices and larger reservations are not retries.
 type contractCreateRequest struct {
 	key               ContractKey
 	seqIndex          uint64
@@ -3548,10 +3491,6 @@ type contractQueue struct {
 	// budget, completed-request cache, or retry timer is introduced here.
 	pendingCreates map[contractCreateRequest]bool
 
-	// remember all added contract ids
-	trackUsedContracts bool
-	usedContractIds    map[Id]bool
-
 	// Tests pause after this queue lock is owned so manager-lock atomicity can
 	// be proved at the drain boundary. Nil keeps production flushes unchanged.
 	testingBeforeFlushWithLock func()
@@ -3586,14 +3525,12 @@ func (self *contractQueue) finishCreate(request contractCreateRequest) {
 	delete(self.pendingCreates, request)
 }
 
-func newContractQueue(log Logger, trackUsedContracts bool) *contractQueue {
+func newContractQueue(log Logger) *contractQueue {
 	return &contractQueue{
-		updateMonitor:      NewMonitor(),
-		log:                loggerOrDefault(log),
-		openCount:          0,
-		contracts:          map[Id]*queuedContract{},
-		trackUsedContracts: trackUsedContracts,
-		usedContractIds:    map[Id]bool{},
+		updateMonitor: NewMonitor(),
+		log:           loggerOrDefault(log),
+		openCount:     0,
+		contracts:     map[Id]*queuedContract{},
 	}
 }
 
@@ -3732,12 +3669,9 @@ func (self *contractQueue) Add(contract *protocol.Contract, storedContract *prot
 			expirationTimeUnixMilli: storedContract.ExpirationTimeUnixMilli,
 		}
 		self.updateMonitor.NotifyAll()
-	} else if !self.trackUsedContracts || !self.usedContractIds[contractId] {
+	} else {
 		if self.log.V(2).Enabled() {
 			self.log.Infof("[contract]add %s\n", contractId)
-		}
-		if self.trackUsedContracts {
-			self.usedContractIds[contractId] = true
 		}
 		self.contracts[contractId] = &queuedContract{
 			contract:                contract,
@@ -3745,11 +3679,6 @@ func (self *contractQueue) Add(contract *protocol.Contract, storedContract *prot
 			expirationTimeUnixMilli: storedContract.ExpirationTimeUnixMilli,
 		}
 		self.updateMonitor.NotifyAll()
-	} else {
-		if self.log.V(2).Enabled() {
-			self.log.Infof("[contract]add already used %s\n", contractId)
-		}
-		// drop this contract. it has already been used locally
 	}
 	return nil
 }
@@ -3769,14 +3698,7 @@ func (self *contractQueue) remove(contractIds map[Id]bool) []Id {
 	return removedContractIds
 }
 
-func (self *contractQueue) RemoveUsedContract(contractId Id) {
-	self.mutex.Lock()
-	defer self.mutex.Unlock()
-
-	delete(self.usedContractIds, contractId)
-}
-
-func (self *contractQueue) Flush(removeUsedContractIds bool) []*protocol.Contract {
+func (self *contractQueue) Flush() []*protocol.Contract {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	if self.testingBeforeFlushWithLock != nil {
@@ -3788,9 +3710,6 @@ func (self *contractQueue) Flush(removeUsedContractIds bool) []*protocol.Contrac
 		contracts = append(contracts, queuedContract.contract)
 	}
 	self.contracts = map[Id]*queuedContract{}
-	if removeUsedContractIds {
-		self.usedContractIds = map[Id]bool{}
-	}
 
 	return contracts
 }
@@ -3798,7 +3717,7 @@ func (self *contractQueue) Flush(removeUsedContractIds bool) []*protocol.Contrac
 // flushAndDrainWithLock retires a generation and returns every result that won
 // its race with retirement. The manager holds its own lock and this queue's
 // lock so no opener can observe the drained generation in the map.
-func (self *contractQueue) flushAndDrainWithLock(removeUsedContractIds bool) []*protocol.Contract {
+func (self *contractQueue) flushAndDrainWithLock() []*protocol.Contract {
 	if self.testingBeforeFlushWithLock != nil {
 		self.testingBeforeFlushWithLock()
 	}
@@ -3807,9 +3726,6 @@ func (self *contractQueue) flushAndDrainWithLock(removeUsedContractIds bool) []*
 		contracts = append(contracts, queuedContract.contract)
 	}
 	self.contracts = map[Id]*queuedContract{}
-	if removeUsedContractIds {
-		self.usedContractIds = map[Id]bool{}
-	}
 	self.drained = true
 	return contracts
 }
@@ -3840,16 +3756,5 @@ func (self *contractQueue) IsDone() bool {
 		return false
 	}
 
-	return 0 == len(self.contracts) && 0 == len(self.usedContractIds)
-}
-
-func (self *contractQueue) UsedContractIdBytes() [][]byte {
-	self.mutex.Lock()
-	defer self.mutex.Unlock()
-
-	usedContractIdBytes := [][]byte{}
-	for contractId, _ := range self.usedContractIds {
-		usedContractIdBytes = append(usedContractIdBytes, contractId.Bytes())
-	}
-	return usedContractIdBytes
+	return 0 == len(self.contracts)
 }
