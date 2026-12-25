@@ -324,6 +324,28 @@ func TestNativeGreaterAckIsKeptWhenOffersCross(t *testing.T) {
 	})
 }
 
+// The app closes its side and still reads. Its close, with an older number, crosses the
+// offer of its newest acknowledgement, which is refused after that and still leaves.
+func TestNativeGreaterAckIsKeptWhenTheAppsCloseCrosses(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newNativeAckAfterRequestFixture(t)
+		opening, request := f.fillLane()
+		greater := groupDispositionControlPacket(107, 18000, 4096, tcpFlagAck)
+		accepted := true
+		beforeOffer := func() {
+			accepted = f.offerNative(groupDispositionControlPacket(107, 9000, 4096, tcpFlagAck|tcpFlagFin))[0]
+		}
+		f.beforeOffer.Store(&beforeOffer)
+		f.requireRefused(greater)
+		if accepted {
+			t.Fatal("the full lane took the app's close")
+		}
+		f.unpark()
+		f.requireReceived(opening, request, greater)
+	})
+}
+
 // The app had no room, sent its request, and then has room again. Its request has
 // moved its position since it said that it had none.
 func TestNativeReopeningAfterRequestLeaves(t *testing.T) {

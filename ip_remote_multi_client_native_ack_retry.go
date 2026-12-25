@@ -280,6 +280,7 @@ func (self *tcpNativeAckRetryAttempt) ownerCurrentWithLock() bool {
 
 // Whether the refused offer is still to be kept. Two offers can cross: the later
 // one has then ended this one before its refusal, although this one is greater.
+// So can the app's close, after which it may still read.
 func (self *tcpNativeAckRetryAttempt) renewWithLock() bool {
 	if !self.ownerCurrentWithLock() {
 		return false
@@ -290,7 +291,7 @@ func (self *tcpNativeAckRetryAttempt) renewWithLock() bool {
 	if update.nativeAckSerial == self.serial {
 		return greater || self.ack == said
 	}
-	if !greater || self.serial < update.nativeAckLastUnrelatedSerial || update.nativeAckSerial == ^uint64(0) {
+	if !greater || update.nativeAckSerial == ^uint64(0) {
 		return false
 	}
 	update.advanceNativeAckRetryWithLock(true)
