@@ -5868,7 +5868,8 @@ paths:
       summary: Revoke other tracked sign-ins
       operationId: networkRevokeOtherSessions
       description: |
-        Requires a tagged network JWT; the kept ID comes only from that JWT.
+        Requires a tagged network JWT, whose session is kept, and beside it the
+        one that device_session_id names.
         Untagged credentials must refresh first (session_upgrade_required).
         API keys and unsigned OAuth identities have no current sign-in
         (current_session_required). One atomic cutoff revokes every other
@@ -22127,12 +22128,14 @@ paths:
       description: |
         The network's auth keys that have not expired, oldest first, without
         their secrets, which only their hash stores. A key's tags are opaque tag
-        ids, never names.
+        ids, never names. A key's `sealed_name` is its name as a device sealed
+        it, which only the network's devices can read.
 
         In a team every member lists keys, whatever its role
-        (`RolePermissionOwnDevices`): the Owners and Admins every key of the
-        network (`RolePermissionKeys`), and any other member only the keys it
-        created, never another member's. A member whose role cannot be read is
+        (`RolePermissionOwnDevices`): the Owners, the Admins and whoever an own
+        role of the team gives `keys` every key of the network
+        (`RolePermissionKeys`), and any other member only the keys it created,
+        never another member's. A member whose role cannot be read is
         refused 403. A credential's scopes cut its role: only `auth_keys` and
         `all` reach this route.
       operationId: networkAuthKeys
@@ -22167,8 +22170,8 @@ paths:
         In a team every member creates keys for its own devices, whatever its
         role (`RolePermissionOwnDevices`): an untagged key that is not
         pre-approved, which enrolls a device the member owns. Any tagged or
-        pre-approved key takes the keys permission, an Owner's or an Admin's
-        role. A Network admin's keys for owned tags (`RolePermissionOwnedTagKeys`)
+        pre-approved key takes the keys permission: an Owner's or an Admin's
+        role, or an own role of the team that gives `keys`. A Network admin's keys for owned tags (`RolePermissionOwnedTagKeys`)
         take a tagged key, pre-approved or not, whose every tag the network's
         `tagOwners` name the Network admin an owner of at the newest verified
         state of the network's log; a tag only another member owns, a tag no
@@ -22179,8 +22182,8 @@ paths:
         credential's scopes cut its role: only `auth_keys` and `all` reach this
         route.
 
-        Enrollment asks the creator's role again: a tagged or pre-approved key
-        enrolls only while its creator's role still holds the keys permission,
+        Enrollment asks the creator's role and rights again: a tagged or
+        pre-approved key enrolls only while they still hold the keys permission,
         or, for a Network admin's tagged key, keys for owned tags while the
         network's `tagOwners` still name it an owner of every tag of the key.
       operationId: networkAuthKeyCreate
@@ -22215,9 +22218,9 @@ paths:
 
         Revoking a key sends the account's security notice and records an admin
         event. In a team every member revokes keys, whatever its role
-        (`RolePermissionOwnDevices`): the Owners and Admins any key of the
-        network (`RolePermissionKeys`), and any other member only a key it
-        created; another member's key answers `error` as no such key and stays,
+        (`RolePermissionOwnDevices`): the Owners, the Admins and whoever an own
+        role of the team gives `keys` any key of the network
+        (`RolePermissionKeys`), and any other member only a key it created; another member's key answers `error` as no such key and stays,
         so the answer tells nothing of whose keys exist. A member whose role
         cannot be read is refused 403. A credential's scopes cut its role: only
         `auth_keys` and `all` reach this route.
@@ -22237,6 +22240,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkAuthKeyRevokeResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /network/auth-key-name:
+    post:
+      tags: [Network]
+      summary: Name an auth key
+      description: |
+        Keeps an auth key's name as a device of the network sealed it, in place
+        of any earlier one. Only the network's devices can read it: the server
+        keeps the bytes beside the key, never opens them and decides nothing by
+        them. An empty `sealed_name` takes the name away.
+
+        Whoever may revoke a key names it, as at `/network/auth-key-revoke`:
+        another member's key answers `error` as no such key. No notice is sent
+        and no admin event is recorded, since a name changes nothing that a key
+        does.
+      operationId: networkAuthKeyName
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkAuthKeyNameArgs"
+      responses:
+        "200":
+          description: The name is kept, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkAuthKeyNameResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
@@ -23459,11 +23495,15 @@ paths:
         again; groups, tags, device names and admissions live in the team's
         config repo, never here.
 
-        The team's Owners and Admins read the list; any other caller is
-        refused 403, a member's credential by the role gate
-        (`RolePermissionRefused`) and any other with the plain text message
-        "Only the team's Owners and Admins may list its members." A
-        one-command admin token with the `all` scope reads the first page
+        Each member's `rights` are what the team's own roles let them manage,
+        beside their built-in `role`, as the team's config repo last signed
+        them. They are here to be shown: a device decides by the signed state.
+
+        The team's Owners and Admins read the list, and so does whoever an own
+        role gives `people`; any other caller is refused 403, a member's
+        credential by the role gate (`RolePermissionRefused`) and any other
+        with the plain text message "Only the team's Owners and Admins, and
+        those who may manage its people, may list its members." A one-command admin token with the `all` scope reads the first page
         once (`ur admin members`). A network outside the team tier is refused
         402 with a `QuotaRefusal` whose `limit_key` is `team` and whose
         `upgrade` is set. 503 while teams are not available.
@@ -23662,9 +23702,17 @@ paths:
         repo; the server mirrors roles from there, never from the invite. A new
         invite emails the team's Owners and Admins.
 
-        A member's credential reaches the route only with the members
-        permission (`RolePermissionRefused`), and any other caller is refused
-        403 "Only the team's Owners and Admins may invite members." A
+        An Owner invites a person as any role, an Admin as any but `owner` and
+        `billing_admin`, which only an Owner's signature gives, and a member
+        whom an own role gives `people` as a `member`. Any other role is
+        refused 403 and makes no invite. An invite ends with its maker's
+        membership, and as soon as they may no longer invite a person as its
+        role.
+
+        A member's credential reaches the route only with the people permission
+        (`RolePermissionRefused`), and any other caller is refused 403 "Only
+        the team's Owners and Admins, and those who may manage its people, may
+        invite members." A
         one-command admin token with the `all` scope reaches it once: a retry
         of the same token answers the first result without `invite_bearer`,
         which the server never keeps, and makes no second invite. A network
@@ -23749,11 +23797,14 @@ paths:
         has lands there. A member that keeps a personal network is given
         nothing.
 
-        A member's credential reaches the route only with the members
-        permission (`RolePermissionRefused`), and any other caller is refused
-        403 "Only the team's Owners and Admins may remove members." A member
-        of the admin set is removed only by an Owner, and the team's last
-        Owner never. A one-command admin token with the `all` scope reaches it
+        A member's credential reaches the route only with the people permission
+        (`RolePermissionRefused`), and any other caller is refused 403 "Only
+        the team's Owners and Admins, and those who may manage its people, may
+        remove members." A member of the admin set is removed only by an Owner,
+        and so is one to whom an own role gives `policy`, `devices` or
+        `people`; the team's last Owner never. Whoever holds `people` alone
+        removes a member whose role is `member` and who holds no right: for
+        anybody else `error` carries the code `target_holds_rights`. A one-command admin token with the `all` scope reaches it
         once: a retry of the same token answers the first result. A network
         outside the team tier is refused 402 with a `QuotaRefusal` whose
         `limit_key` is `team`. 503 while teams are not available.
@@ -28548,6 +28599,51 @@ paths:
         "503":
           description: Mail is not served, or the zone cannot be written now.
 
+  /mail/burned:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Refuse mail in DNS to deleted Burner addresses
+      description: |
+        Has DNS refuse mail to deleted Burner addresses for good, with the
+        calling device's client token: a null MX (RFC 7505) at each one's own
+        label, so a sender bounces at once though every device of the network
+        is off. The body is the device's signed statement, which holds the
+        network, the device and at most 32 labels, and never the site or the
+        name an address was for. Only a member's own device may send one.
+        The answer names the labels DNS refuses mail at now, those it already
+        did among them; a label left out is past the pace, and the device
+        sends it again later. Sending the same labels again changes nothing,
+        and no route takes a record back. 503 with Retry-After while the
+        server does not serve mail yet, while a check cannot be read, or while
+        the zone cannot be written.
+      operationId: mailBurned
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MailBurnedArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailBurnedResult"
+        "400":
+          description: The statement is not the calling device's, or names no deleted address's label (code mail_burned_statement).
+        "403":
+          description: The caller is no sidecar of the network, may not delete its addresses, or the network's zone is suspended (code mail_burned_no_sidecar or mail_burned_refused).
+        "409":
+          description: The network's zone holds no more deleted addresses (code mail_burned_full).
+        "429":
+          description: Too many addresses were deleted in a short time; Retry-After and retry_after_ms say how long to wait (code mail_burned_pace).
+        "503":
+          description: Mail is not served, a check cannot be read, or the zone cannot be written now.
+
   /mail/status:
     get:
       x-internal: true
@@ -29472,15 +29568,20 @@ components:
             $ref: "#/components/schemas/IdempotencyRefusal"
     RolePermissionRefused:
       description: |
-        The bearer is a team member's credential, and the member's role, cut
-        by the credential's scopes, does not hold the permission this route
-        asks: Owners hold all but the network's own account; Admins members,
+        The bearer is a team member's credential, and neither the member's role
+        nor a right an own role of the team gives them, cut by the credential's
+        scopes, holds the permission this route asks: Owners hold all but the
+        network's own account; Admins members,
         settings, devices, policy, keys and reads; Network admins policy, keys
         for the tags they own and reads; IT admins devices and reads; Billing
         admins billing and reads; Auditors reads; Members their own credential
         only; and every role its own auth keys, for its own devices, to list
-        and to revoke. A route no permission maps is the Owner's. The route
-        did nothing. The body is the plain text message "Your role in this
+        and to revoke. Of the rights, `read` opens reads, `policy` policy and
+        keys for owned tags, `devices` devices, `people` the members' list,
+        invites and removals, `keys` keys and `billing` billing, and no right
+        opens what is the Owner's, the members' roles or the network's own
+        settings. A route no permission maps is the Owner's. The route did
+        nothing. The body is the plain text message "Your role in this
         network does not permit this route." It is 403, not 401: the
         credential is good, its role is not enough.
       content:
@@ -29910,6 +30011,12 @@ components:
         operation_id:
           type: string
           format: uuid
+        device_session_id:
+          type: string
+          format: uuid
+          description: |
+            The session of the caller's own device, where its client is of an
+            earlier sign-in than this credential. It is kept beside the caller's.
     SessionOperationResult:
       type: object
       required: [operation_id, status]
@@ -49739,6 +49846,23 @@ components:
         disabled:
           description: This call turned mail off. False where it was off already.
           type: boolean
+    MailBurnedArgs:
+      type: object
+      required: [statement]
+      properties:
+        statement:
+          description: The device's signed statement of the labels, base64.
+          type: string
+          format: byte
+    MailBurnedResult:
+      type: object
+      required: [published]
+      properties:
+        published:
+          description: The statement's labels that DNS refuses mail at now.
+          type: array
+          items:
+            type: string
     MailStatus:
       type: object
       required: [enabled, storage_full, spent, direct_mx, strict_domains]
@@ -51219,6 +51343,10 @@ components:
           type: boolean
         pre_approved:
           type: boolean
+        sealed_name:
+          description: The key's name as a device sealed it, base64, which only the network's devices can read. Absent for none.
+          type: string
+          format: byte
 
     NetworkAuthKeysResult:
       type: object
@@ -51285,6 +51413,31 @@ components:
         auth_key_id:
           description: udid
           type: string
+
+    NetworkAuthKeyNameArgs:
+      type: object
+      required:
+        - auth_key_id
+        - sealed_name
+      properties:
+        auth_key_id:
+          description: udid
+          type: string
+        sealed_name:
+          description: The name as a device sealed it, base64, at most 560 bytes. Empty takes it away.
+          type: string
+          format: byte
+
+    NetworkAuthKeyNameResult:
+      type: object
+      properties:
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
 
     NetworkAuthKeyRevokeResult:
       type: object
@@ -51709,6 +51862,7 @@ components:
         - member_id
         - user_id
         - role
+        - rights
       properties:
         member_id:
           description: udid. New for each join, so a re-invite is a new member.
@@ -51724,6 +51878,12 @@ components:
             One of `owner`, `admin`, `network_admin`, `it_admin`,
             `billing_admin`, `auditor` and `member`.
           type: string
+        rights:
+          description: What the network's own roles let the person manage, beside the role. Empty for none.
+          type: array
+          items:
+            type: string
+            enum: [read, policy, devices, people, keys, billing]
         pending:
           description: The member reaches nothing yet, as after a first IdP login that no admin device has admitted, or while `waiting_for_seat`.
           type: boolean
@@ -51749,7 +51909,7 @@ components:
           description: udid
           type: string
         admin_set:
-          description: The member was in the admin set, so its MemberRevoke needs k of n.
+          description: The member was in the admin set or held `policy`, `devices` or `people` by an own role, so its MemberRevoke needs k of n.
           type: boolean
         deactivated_client_count:
           description: The member's untagged clients the denial deactivated.
@@ -51779,6 +51939,12 @@ components:
           type: object
           properties:
             message:
+              type: string
+            code:
+              description: |
+                `target_holds_rights` where the caller holds `people` alone and
+                the member has another role than `member`, or a right. Absent
+                for any other refusal.
               type: string
     NetworkScimChangesResult:
       type: object
@@ -52092,6 +52258,12 @@ components:
           type: string
         role:
           type: string
+        rights:
+          description: What the team's own roles let the person manage, beside the role. Absent for none.
+          type: array
+          items:
+            type: string
+            enum: [read, policy, devices, people, keys, billing]
         error:
           type: object
           properties:
@@ -52170,6 +52342,7 @@ components:
         - network_id
         - network_name
         - role
+        - rights
         - tier
       properties:
         network_id:
@@ -52181,6 +52354,12 @@ components:
           description: The person's role in the network. A personal network's owner is its `owner`.
           type: string
           enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        rights:
+          description: What the network's own roles let the person manage, beside the role. Empty for none.
+          type: array
+          items:
+            type: string
+            enum: [read, policy, devices, people, keys, billing]
         tier:
           type: string
           enum: [free, pro, team]
