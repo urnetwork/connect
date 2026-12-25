@@ -733,6 +733,13 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// a cold-start sweep of a full window inside a few scans, with never
 		// more than a few kilobytes of probe traffic outstanding
 		ProberConcurrency: 4,
+		// a page's connection, its handshake and its first byte are three
+		// round trips after its first packet; half a second is that on a slow
+		// line
+		ProberAppQuietTimeout: 500 * time.Millisecond,
+		// the time of a few pages, and little beside the seconds before the
+		// first sweep
+		ProberStepAsideTimeout: 2 * time.Second,
 		// a tcp handshake through a provider to a live site completes well
 		// inside this on any network worth keeping; past it the answer is not
 		// coming, and a probe that waits longer only delays a sweep
@@ -2134,6 +2141,15 @@ type MultiClientSettings struct {
 	// waiting; the others wait their turn, at most one pass per exit. Fixed
 	// for the multi client's life. Non-positive runs one pass at a time.
 	ProberConcurrency int
+	// ProberAppQuietTimeout is how long no app has to have opened a connection
+	// or asked for a name before a pass of the prober starts, and again before
+	// its connections, so that a page that is opening has the line to itself.
+	// Non-positive steps aside for nothing.
+	ProberAppQuietTimeout time.Duration
+	// ProberStepAsideTimeout bounds that wait: a sweep's passes step aside
+	// until this long after its scan at most. Non-positive steps aside for
+	// nothing.
+	ProberStepAsideTimeout time.Duration
 
 	// DataOnlyProviderProbe lets an application-owned, finite probe evaluate
 	// one explicitly fixed provider with its real traffic. It is effective
@@ -3016,6 +3032,9 @@ type RemoteUserNatMultiClient struct {
 	// reads it to tell an idle device from one a user is waiting on
 	// (ip_remote_multi_client_balance_hold.go). See stampUserSend.
 	userLastSendNanos atomic.Int64
+	// The monotonicTime an app last opened a connection or asked for a name, 0
+	// before the first. See noteAppOpening.
+	appOpeningTime atomic.Int64
 
 	// the uplink staleness epoch, maintained lazily by uplinkGate as the
 	// channels' verdict passes call it. uplinkStaleSince is set while the
@@ -6754,10 +6773,12 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// the flow table's cap makes room for the generation, which the
 			// flows' ledger counts (ip_remote_multi_client_flow_memory.go)
 			var flowMemoryByteCount ByteCount
-			retired, flowMemoryByteCount = self.admitFlowGenerationWithLock(time.Now())
+			now := time.Now()
+			retired, flowMemoryByteCount = self.admitFlowGenerationWithLock(now)
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			update.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 			self.reliabilityMetrics.flowOpened()
+			self.noteAppOpening(now)
 			self.setIp4PathUpdateWithLock(ip4Path, update)
 			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()
@@ -6900,10 +6921,12 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// the flow table's cap makes room for the generation, which the
 			// flows' ledger counts (ip_remote_multi_client_flow_memory.go)
 			var flowMemoryByteCount ByteCount
-			retired, flowMemoryByteCount = self.admitFlowGenerationWithLock(time.Now())
+			now := time.Now()
+			retired, flowMemoryByteCount = self.admitFlowGenerationWithLock(now)
 			update = newMultiClientChannelUpdate(self.ctx, ipPath)
 			update.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 			self.reliabilityMetrics.flowOpened()
+			self.noteAppOpening(now)
 			self.setIp6PathUpdateWithLock(ip6Path, update)
 			self.addFlowUpdateWithLock(update)
 			self.notifyFlowReaper()

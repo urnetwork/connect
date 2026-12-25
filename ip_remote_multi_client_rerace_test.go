@@ -101,6 +101,11 @@ type reraceExitSpec struct {
 	// place of its echo, as an origin answers a request with a download. Nil,
 	// or no packets, echoes the segment.
 	respond func(path *IpPath, payload []byte) [][]byte
+	// Optional: the provider's answer to a packet of the multi client's checks,
+	// sent checkRoundTrip later. Without a function or an answer the packet goes
+	// unanswered, which records nothing.
+	answerCheck    func(path *IpPath, payload []byte) []byte
+	checkRoundTrip time.Duration
 }
 
 // Carries one provider's frames to one source client until ctx ends, owning
@@ -250,7 +255,11 @@ func (self *reraceExit) receive(source TransferPath, frames []*protocol.Frame, p
 			})
 		}()
 		if probeEgressPath(path) {
-			// qualification probes go unanswered, which records nothing
+			if self.answerCheck != nil {
+				if answer := self.answerCheck(path, payload); answer != nil {
+					time.AfterFunc(self.checkRoundTrip, func() { self.sendTo(source.SourceId, answer) })
+				}
+			}
 			continue
 		}
 		if self.respond != nil && path.Protocol == IpProtocolTcp && !path.Syn && 0 < len(payload) {
