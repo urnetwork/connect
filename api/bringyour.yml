@@ -3983,6 +3983,8 @@ paths:
         metered usage and verified enclave offers. Only the current
         Owner and Billing admins see outstanding plan requests. A tagged
         or delegated device, enclave or agent cannot use this read.
+        `sales_open` is false for a network that no plan can be sold to,
+        with the reason in `not_for_sale`.
         Private responses must never be cached.
       operationId: computeTiers
       security:
@@ -22264,7 +22266,9 @@ paths:
         since its user id names one membership. Each refusal is a 200 with
         `error` and its `code`: `already_team` for a network that is a team, or
         a user that converted another, `not_owner` for a caller that is not the
-        network's owner, or `rate_limited`.
+        network's owner, `own_storage` while the network's own devices hold its
+        settings and files, which a team needs with URnetwork, or
+        `rate_limited`.
 
         The team is outside the team tier until its checkout, so its Team
         routes answer a `QuotaRefusal` until then; the checkout credits a Pro
@@ -22412,8 +22416,9 @@ paths:
         not a team, `already_subscribed`, `seats_too_few` with `min_seats`,
         `seats_too_many`, `plan_unavailable` while that term has no price or
         one differs, `checkout_unavailable` while team checkout is not open,
-        `invalid_request` or `start_failed`. 503 while teams are not
-        available.
+        `own_storage` while the network's own devices hold its settings and
+        files, which a team needs with URnetwork, `invalid_request` or
+        `start_failed`. 503 while teams are not available.
 
         A one-command admin token with the `all` scope opens a checkout once
         (`ur admin team buy`): the same token again answers the first answer,
@@ -22450,7 +22455,8 @@ paths:
         What bills the caller's team now, its seats and who waits for one, and
         what can be bought. A network that is no team yet reads the offer
         alone. A term, or a store's product, that is not in `offer` is not for
-        sale. The prices are Stripe's, for ur.io, the desktop apps and ur; an
+        sale, and `not_for_sale` says why where that is so for this network
+        alone. The prices are Stripe's, for ur.io, the desktop apps and ur; an
         app from a store shows the store's own.
 
         The team's Owner or a Billing admin reads it: any other member is
@@ -29488,6 +29494,7 @@ components:
     ComputeApiConflict:
       description: |
         The ledger's refusal, its code the route's own: `sales_closed`,
+        `own_storage` for a plan (`POST /compute/checkout`),
         `balance_cap`, `daily_limit`, `card_required`, `not_refundable`, or a
         promotion code's `code_unknown`, `code_ended`, `code_redeemed`,
         `redeemed_recently` or `paid_lot_required` (§9.5, §9.8, §9.11, §9.12).
@@ -42490,6 +42497,12 @@ components:
           enum: [community, network_pro, team]
         sales_open:
           type: boolean
+        not_for_sale:
+          description: |
+            Why no plan can be sold to this network: "own_storage", its own
+            devices hold its settings and files, and the plan needs them with
+            URnetwork. Credits can still be bought.
+          type: string
         may_buy:
           type: boolean
         paygo:
@@ -51284,7 +51297,7 @@ components:
             - message
           properties:
             code:
-              description: "`already_team`, `not_owner` or `rate_limited`."
+              description: "`already_team`, `not_owner`, `own_storage` or `rate_limited`."
               type: string
             message:
               type: string
@@ -51516,6 +51529,12 @@ components:
           type: boolean
         offer:
           $ref: "#/components/schemas/NetworkTeamOffer"
+        not_for_sale:
+          description: |
+            Why there is no `offer` for this network: "own_storage", its own
+            devices hold its settings and files, which a team needs with
+            URnetwork, and they cannot be moved yet. Start no store's purchase.
+          type: string
         pro:
           description: Each Pro that runs, while nothing bills the team's first seats.
           type: array
