@@ -29,15 +29,16 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 }
 
 // A flow's lifetime claim: as reserveNatMemory, but only when the ledger
-// keeps natFlowProgressByteCount free after it, room for two flows' working
-// sets. A flow's claim is held for its life, idle or not, and the packets an
-// established flow moves are charged only while it holds them (a chunk the
-// socket reader builds, an upload until it is written), so claims that took
-// the ledger's last room left every admitted flow unable to move a byte: at
-// the iOS 32/32 nat ledger 17 TCP flows were admitted with 2,393 bytes free
-// and none of them got any data back (owner 2026-12-19: count all, limit the
-// big, received data and local nat TCP flows each always leaving room for
-// one flow to make progress). With room for one working set, connections that
+// keeps room free after it: natFlowProgressByteCount, room for two flows'
+// working sets, and a nat's own natFlowDataRoomBytes. A flow's claim is held
+// for its life, idle or not, and the packets an established flow moves are
+// charged only while it holds them (a chunk the socket reader builds, an
+// upload until it is written), so claims that took the ledger's last room left
+// every admitted flow unable to move a byte: at the iOS 32/32 nat ledger 17 TCP
+// flows were admitted with 2,393 bytes free and none of them got any data back
+// (owner 2026-12-19: count all, limit the big, received data and local nat TCP
+// flows each always leaving room for one flow to make progress). With room for
+// one working set, connections that
 // all sent at once took turns at it, and the last waited out their senders'
 // retransmission backoff: at the iOS ledger plus 10,000 bytes 12 of 17 finish
 // their exchange by 3.6 s and the last at 21 s; with room for two, 16 are
@@ -54,11 +55,11 @@ func reserveNatMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryR
 // window, or for its replay copy, kept the room from every other flow: two
 // flows whose apps stopped reading held it for as long as they liked, and the
 // responses of every other flow on the ledger stopped.
-func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, progressBytes ByteCount) (natMemoryReservation, bool) {
+func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, room natFlowRoom) (natMemoryReservation, bool) {
 	if budget == nil {
 		return natMemoryReservation{}, true
 	}
-	if !budget.tryReserveLeaving(bytes, progressBytes) {
+	if !budget.tryReserveLeavingOwn(bytes, room.progressByteCount, room.dataByteCount) {
 		return natMemoryReservation{}, false
 	}
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
@@ -153,6 +154,43 @@ func (self *natFlowUploads) release(bytes ByteCount) {
 	}
 }
 
+// What the flows of one nat leave its ledger free for their data beside the
+// progress room (natFlowRoom). With the progress room alone, the last flows
+// admitted leave all of them little to move data with: at the iOS ledger with
+// two nats, 13 flows that download at once got 1.3 to 1.8 Mbps together, and 15
+// that leave this room 10.9 to 12.7. Until 2026-12-24 a nat reserved as much
+// for its fragments (natFragmentMemory), which kept it from flows and data
+// alike, so a ledger with one nat admits as many flows as it did.
+const natFlowDataRoomBytes ByteCount = 144 * 1024
+
+// What a ledger keeps free after a flow's lifetime claim (reserveNatFlowMemory).
+type natFlowRoom struct {
+	// for flows to move data at all, in the ledger and its parents
+	// (natFlowProgressByteCount)
+	progressByteCount ByteCount
+	// for them to move it well, in the ledger alone (natFlowDataRoomBytes). Its
+	// parents need not have it: beside a full device root a new flow is
+	// admitted as before.
+	dataByteCount ByteCount
+}
+
+// What the flow's own ledger keeps free in all.
+func (r natFlowRoom) ledgerByteCount() ByteCount {
+	return r.progressByteCount + r.dataByteCount
+}
+
+func (s *UdpBufferSettings) flowRoom() natFlowRoom {
+	return natFlowRoom{progressByteCount: natFlowProgressByteCount(s.Mtu), dataByteCount: s.flowDataRoomByteCount}
+}
+
+func (s *TcpBufferSettings) flowRoom() natFlowRoom {
+	return natFlowRoom{progressByteCount: natFlowProgressByteCount(s.Mtu), dataByteCount: s.flowDataRoomByteCount}
+}
+
+func (s *IcmpBufferSettings) flowRoom() natFlowRoom {
+	return natFlowRoom{progressByteCount: natFlowProgressByteCount(s.Mtu), dataByteCount: s.flowDataRoomByteCount}
+}
+
 // How many flows' working sets the room a nat ledger keeps free beside its
 // flows' lifetime claims holds (reserveNatFlowMemory, owner 2026-12-19:
 // double the room).
@@ -194,7 +232,7 @@ func natFlowProgressByteCount(mtu int) ByteCount {
 // constructor returns ErrNatMemoryBudget, and a bounded host retries on the
 // ledger's CapacityNotify.
 func reserveNatFixedMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMemoryReservation, bool) {
-	return reserveNatFlowMemory(budget, bytes, NatFixedClaimProgressByteCount())
+	return reserveNatFlowMemory(budget, bytes, natFlowRoom{progressByteCount: NatFixedClaimProgressByteCount()})
 }
 
 // NatFixedClaimProgressByteCount is the room a nat ledger keeps free after a
@@ -205,6 +243,13 @@ func reserveNatFixedMemory(budget *TransferMemoryBudget, bytes ByteCount) (natMe
 // claims adds it once.
 func NatFixedClaimProgressByteCount() ByteCount {
 	return natFlowProgressByteCount(DefaultTunnelMtu)
+}
+
+// NatFlowDataRoomByteCount is what a new flow leaves its nat's ledger free for
+// the data of those open (natFlowDataRoomBytes), beside the room that lets them
+// move data at all. It is the same on every platform.
+func NatFlowDataRoomByteCount() ByteCount {
+	return natFlowDataRoomBytes
 }
 
 // grow adds bytes to an owner's claim on the same ledger; false, changing
@@ -221,13 +266,13 @@ func (r *natMemoryReservation) grow(bytes ByteCount) bool {
 	return true
 }
 
-// As grow, for a flow's lifetime claim: only when the ledger keeps
-// progressBytes free after it (reserveNatFlowMemory).
-func (r *natMemoryReservation) growLeaving(bytes ByteCount, progressBytes ByteCount) bool {
+// As grow, for a flow's lifetime claim: only when the ledger keeps room free
+// after it (reserveNatFlowMemory).
+func (r *natMemoryReservation) growLeaving(bytes ByteCount, room natFlowRoom) bool {
 	if r.budget == nil || bytes <= 0 {
 		return true
 	}
-	if !r.budget.tryReserveLeaving(bytes, progressBytes) {
+	if !r.budget.tryReserveLeavingOwn(bytes, room.progressByteCount, room.dataByteCount) {
 		return false
 	}
 	r.bytes += bytes
@@ -284,14 +329,91 @@ const (
 	natMemoryBatchCount    = 2
 )
 
-// Fixed ledger: 128 KiB for the two 16-KiB fragment caches plus worst-case
-// tiny-fragment geometric metadata/maps; 16 KiB reconstruction scratch;
-// 64 KiB shared maps/channel backing,
-// readiness buffers/workers and callback metadata; 32 KiB allocator slack.
-// Packet owners
-// in dispatch and flow queues are separately admitted, never multiplied into
-// a guessed per-flow count. The strict profile has one send shard.
-const natMemoryFixedBytes ByteCount = 240 * 1024
+// Fixed ledger, held for the nat's life: 64 KiB shared maps/channel backing,
+// readiness buffers/workers and callback metadata, the two fragment caches'
+// maps among them; 32 KiB allocator slack. Packet owners in dispatch and flow
+// queues are separately admitted, never multiplied into a guessed per-flow
+// count, and fragments are counted while the nat holds them
+// (natFragmentMemory). The strict profile has one send shard.
+const natMemoryFixedBytes ByteCount = 96 * 1024
+
+// The most a nat's fragments and the packet rebuilt from them hold at once. The
+// two 16-KiB fragment caches full of small packets, with their entries, hold 71
+// KiB, and a packet rebuilt meanwhile 12 KiB more
+// (TestNatKeepsAndCountsTheFragmentsOfEachWayIn). Fragments in smaller buffers,
+// which only an embedder that brings its own can send, take more for their
+// entries: past this their datagram is dropped
+// (TestNatGoesOnAfterMoreSmallFragmentsThanItKeeps).
+const natFragmentMemoryBytes ByteCount = 96 * 1024
+
+const (
+	// One held fragment beside its packet's backing: its row in its datagram's
+	// list, 48 bytes, at the list's growth with the old and the new backing
+	// live, and the pool's and the allocator's rounding.
+	natFragmentRowBytes ByteCount = 256
+	// One datagram with a held fragment: its record, about 100 bytes, and its
+	// allocator rounding.
+	natFragmentDatagramBytes ByteCount = 256
+)
+
+// What one bounded nat's fragments hold, counted in its ledger while its caches
+// hold them (TransferMemoryBudget.Count), and a rebuilt packet until its flow
+// has taken it. Until 2026-12-24 the nat reserved 144 KiB for its fragments for
+// its life, though most nats hold none most of the time, so on a device cut to
+// its smallest transfer root the two nats kept 288 KiB of it from the data the
+// device received.
+//
+// Only the nat's one send shard uses it. A nil receiver, an unbudgeted nat's,
+// counts nothing.
+type natFragmentMemory struct {
+	budget    *TransferMemoryBudget
+	byteCount ByteCount
+	// the rebuilt packet the shard is handing to its flow
+	rebuiltByteCount ByteCount
+}
+
+// Counts byteCount more; false, counting nothing, past natFragmentMemoryBytes.
+func (self *natFragmentMemory) hold(byteCount ByteCount) bool {
+	if self == nil {
+		return true
+	}
+	if natFragmentMemoryBytes < self.byteCount+byteCount {
+		return false
+	}
+	self.byteCount += byteCount
+	self.budget.Count(byteCount)
+	return true
+}
+
+func (self *natFragmentMemory) release(byteCount ByteCount) {
+	if self == nil {
+		return
+	}
+	self.byteCount -= byteCount
+	self.budget.Uncount(byteCount)
+}
+
+// Counts the packet a complete datagram is rebuilt into, until releaseRebuilt.
+func (self *natFragmentMemory) holdRebuilt(packetByteCount int) bool {
+	if self == nil {
+		return true
+	}
+	byteCount := retainedMessageCapacity(ByteCount(packetByteCount))
+	if !self.hold(byteCount) {
+		return false
+	}
+	self.rebuiltByteCount += byteCount
+	return true
+}
+
+// The rebuilt packet was handed on, to a flow that charges it, or dropped.
+func (self *natFragmentMemory) releaseRebuilt() {
+	if self == nil || self.rebuiltByteCount == 0 {
+		return
+	}
+	self.release(self.rebuiltByteCount)
+	self.rebuiltByteCount = 0
+}
 
 // A small, explicit working set for byte-budgeted NATs. Flow counts remain
 // secondary FD safeguards; they cannot override exact byte admission. Larger
@@ -305,6 +427,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	copy.SequenceBufferSize = min(max(1, copy.SequenceBufferSize), 16)
 	udp := *copy.UdpBufferSettings
 	udp.MemoryBudget = copy.MemoryBudget
+	udp.flowDataRoomByteCount = natFlowDataRoomBytes
 	udp.SequenceBufferSize = min(max(1, udp.SequenceBufferSize), 16)
 	udp.WriteBatchSize = min(max(1, udp.WriteBatchSize), natMemoryBatchCount)
 	udp.ReadBufferByteCount = min(max(1, udp.ReadBufferByteCount), natMemoryReadBytes)
@@ -314,6 +437,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	copy.UdpBufferSettings = &udp
 	tcp := *copy.TcpBufferSettings
 	tcp.MemoryBudget = copy.MemoryBudget
+	tcp.flowDataRoomByteCount = natFlowDataRoomBytes
 	tcp.ReturnQueueBudget = copy.MemoryBudget
 	tcp.SequenceBufferSize = min(max(1, tcp.SequenceBufferSize), 16)
 	tcp.ReadBufferByteCount = min(max(1, tcp.ReadBufferByteCount), natMemoryReadBytes)
@@ -321,6 +445,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	copy.TcpBufferSettings = boundedNatTcpMemorySettings(&tcp, copy.MemoryBudget)
 	icmp := *copy.IcmpBufferSettings
 	icmp.MemoryBudget = copy.MemoryBudget
+	icmp.flowDataRoomByteCount = natFlowDataRoomBytes
 	icmp.SequenceBufferSize = min(max(1, icmp.SequenceBufferSize), 8)
 	icmp.ReadBufferByteCount = min(max(1, icmp.ReadBufferByteCount), natMemoryReadBytes)
 	icmp.OutstandingLimit = min(max(1, icmp.OutstandingLimit), 2)

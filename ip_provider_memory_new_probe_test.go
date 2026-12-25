@@ -25,7 +25,7 @@ import (
 // HttpURLConnection: retained Android logs do not prove that it sent a FIN.
 func TestNatProviderMemoryNewProbeAfterWarmupFin(t *testing.T) {
 	for _, version := range []int{1, 2} {
-		// free beside the room a flow's claim leaves (natFlowProgressByteCount)
+		// free beside the room a flow's claim leaves (natFlowRoom)
 		for _, extraHeadroom := range []ByteCount{0, 13_260} {
 			for _, sendFin := range []bool{true, false} {
 				t.Run(fmt.Sprintf("v%d/free-room+%d/fin-%t", version, extraHeadroom, sendFin), func(t *testing.T) {
@@ -186,7 +186,7 @@ func testNatProviderMemoryNewProbeAfterWarmup(t *testing.T, version int, extraHe
 	if old.returned.Load() != int64(len(response)) || old.originRead.Load() != int64(len(request)) || oldClosed.Load() {
 		t.Fatal("warmup did not complete on a still-live TCP flow")
 	}
-	headroom := natFlowProgressByteCount(nat.settings.TcpBufferSettings.Mtu) + extraHeadroom
+	headroom := nat.settings.TcpBufferSettings.flowRoom().ledgerByteCount() + extraHeadroom
 	fill := budget.Available() - headroom
 	if fill < 0 || !budget.TryReserve(fill) {
 		t.Fatal("could not establish retained-owner pressure")

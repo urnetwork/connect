@@ -1838,14 +1838,21 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	defer self.cancel()
 	// never wait on a flow's send queue (above)
 	const flowHandoffTimeout time.Duration = 0
+	var fragmentMemory *natFragmentMemory
+	if self.settings.MemoryBudget != nil {
+		fragmentMemory = &natFragmentMemory{budget: self.settings.MemoryBudget}
+	}
+	defer fragmentMemory.releaseRebuilt()
 	ipv4Fragments := newIpv4FragmentReassembler()
 	if self.settings.MemoryBudget != nil {
 		ipv4Fragments.maxRetainedBytes = natMemoryFragmentBytes
+		ipv4Fragments.memory = fragmentMemory
 	}
 	defer ipv4Fragments.close()
 	ipv6Fragments := newIpv6FragmentReassembler()
 	if self.settings.MemoryBudget != nil {
 		ipv6Fragments.maxRetainedBytes = natMemoryFragmentBytes
+		ipv6Fragments.memory = fragmentMemory
 	}
 	defer ipv6Fragments.close()
 
@@ -2209,6 +2216,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 		}
 		for _, ipPacket := range sendPacket.packets {
 			handleIpPacket(sendPacket.source, sendPacket.transferKey, sendPacket.provideMode, ipPacket)
+			fragmentMemory.releaseRebuilt()
 			if self.afterSendPacketForTest != nil {
 				self.afterSendPacketForTest()
 			}
@@ -2383,7 +2391,9 @@ func applyPathMtu(
 type UdpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
-	MemoryBudget       *TransferMemoryBudget
+	// what a flow leaves its nat's ledger for data (natFlowDataRoomBytes)
+	flowDataRoomByteCount ByteCount
+	MemoryBudget          *TransferMemoryBudget
 	// With a MemoryBudget, the heap of a flow's own state its claim covers
 	// (natUdpFlowMemoryByteCount): the sequence, its socket and its
 	// registration with the shared readers. A flow on the shared readers
@@ -3314,7 +3324,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(self.udpBufferSettings),
-				natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+				self.udpBufferSettings.flowRoom().ledgerByteCount(),
 			)
 			return nil
 		}
@@ -3345,9 +3355,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if sequence.sharedSocketLifecycle {
 			// its opener's stack, while its socket opens
 			openerBytes := natUdpFlowOpenerMemoryByteCount(self.udpBufferSettings)
-			if !sequence.memory.growLeaving(openerBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+			if !sequence.memory.growLeaving(openerBytes, self.udpBufferSettings.flowRoom()) {
 				self.flowCounters.flowLedgerRefused(
-					self.udpBufferSettings.MemoryBudget, openerBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+					self.udpBufferSettings.MemoryBudget, openerBytes, self.udpBufferSettings.flowRoom().ledgerByteCount(),
 				)
 				// never indexed and no opener started: it ends here,
 				// giving back its claim, and its datagram is refused
@@ -3365,9 +3375,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the portable reader and send loop cost more than the shared
 			// readers the claim may have covered
 			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
-			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, self.udpBufferSettings.flowRoom()) {
 				self.flowCounters.flowLedgerRefused(
-					self.udpBufferSettings.MemoryBudget, fallbackBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+					self.udpBufferSettings.MemoryBudget, fallbackBytes, self.udpBufferSettings.flowRoom().ledgerByteCount(),
 				)
 				// never indexed and no worker started: it ends here, as a
 				// flow whose socket did not open, giving back its claim,
@@ -3750,7 +3760,7 @@ func newUdpSequenceWithTransferKey(
 ) *UdpSequence {
 	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory)
-	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), natFlowProgressByteCount(udpBufferSettings.Mtu))
+	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), udpBufferSettings.flowRoom())
 	if !admitted {
 		return nil
 	}
@@ -4182,12 +4192,12 @@ func (self *UdpSequence) openSharedSocket() {
 		return
 	}
 	fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
-	progressBytes := natFlowProgressByteCount(self.udpBufferSettings.Mtu)
-	if !self.memory.growLeaving(fallbackBytes-self.memory.bytes, progressBytes) {
+	room := self.udpBufferSettings.flowRoom()
+	if !self.memory.growLeaving(fallbackBytes-self.memory.bytes, room) {
 		// counted once its socket is closed, so a counted refusal holds no
 		// upstream
 		self.endSharedSocketOpen(socket, ErrNatMemoryBudget)
-		self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes, progressBytes)
+		self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes, room.ledgerByteCount())
 		return
 	}
 	if !self.startSharedSocketPortable() {
@@ -4765,7 +4775,9 @@ func (self *StreamState) udpPacket(payload []byte) []byte {
 type TcpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
-	MemoryBudget       *TransferMemoryBudget
+	// what a flow leaves its nat's ledger for data (natFlowDataRoomBytes)
+	flowDataRoomByteCount ByteCount
+	MemoryBudget          *TransferMemoryBudget
 	// With a MemoryBudget, the heap of a flow's own state its lifetime
 	// claim covers (natTcpFlowMemoryByteCount), apart from its read buffer
 	// and its queues' slots, which the claim adds: the sequence, its maps,
@@ -5540,7 +5552,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(self.tcpBufferSettings),
-				natFlowProgressByteCount(self.tcpBufferSettings.Mtu),
+				self.tcpBufferSettings.flowRoom().ledgerByteCount(),
 			)
 			return nil
 		}
@@ -6150,7 +6162,7 @@ func newTcpSequenceWithTransferKey(
 	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory); the packets it returns are charged as it
 	// builds them
-	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), natFlowProgressByteCount(tcpBufferSettings.Mtu))
+	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), tcpBufferSettings.flowRoom())
 	if !admitted {
 		return nil
 	}
@@ -9241,7 +9253,9 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)
 		userNatProvider.ingressMemory = NewTransferMemoryBudget(natProviderIngressBytes)
 		userNatProvider.smtpIngressGuard.memoryBudget = memory.budget
-		userNatProvider.smtpIngressGuard.progressByteCount = natFlowProgressByteCount(natTcpMtu(localUserNat.settings))
+		userNatProvider.smtpIngressGuard.flowRoom = natFlowRoom{
+			progressByteCount: natFlowProgressByteCount(natTcpMtu(localUserNat.settings)), dataByteCount: natFlowDataRoomBytes,
+		}
 		userNatProvider.ingressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 		userNatProvider.egressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 	}
