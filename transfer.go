@@ -6707,6 +6707,9 @@ type SendBufferSettings struct {
 	beforeEncryptedControlPackForTest    func([]byte)
 	beforeContractFailureClassifyForTest func(sendSequenceId)
 	beforeTakeContractForTest            func(sendSequenceId)
+	// Runs once the send loop has read its channel and before it reads what waits
+	// beside it.
+	betweenTunnelPackReadsForTest func(sendSequenceId)
 	// Nil observers pin admission across an idle check without scheduler timing.
 	beforeRequiredEncryptionWaitForTest func(sendSequenceId)
 	afterGroupAdmissionForTest          func(sendGroupAdmissionTarget)
@@ -11936,11 +11939,15 @@ sendSequenceLoop:
 			pendingIngress = nil
 		}
 		if 0 < self.tunnelPacks.Len() {
-			// they came after what the channel holds of their connections
-			drainPacks()
-			for _, tunnelPack := range self.tunnelPacks.take() {
-				self.groupDequeued(tunnelPack)
-				scheduler.Push(tunnelPack)
+			var between func()
+			if hook := self.sendBufferSettings.betweenTunnelPackReadsForTest; hook != nil {
+				between = func() { hook(self.id()) }
+			}
+			waiting, closed := self.tunnelPacks.takeAfter(self.packs, between)
+			packsClosed = packsClosed || closed
+			for _, sendPack := range waiting {
+				self.groupDequeued(sendPack)
+				scheduler.Push(sendPack)
 			}
 		}
 		select {
