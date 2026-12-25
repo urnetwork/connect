@@ -211,6 +211,140 @@ func TestEveryDownloadGetsItsTurnInABusyMoment(t *testing.T) {
 	})
 }
 
+// Root cause: beside many uploads a download found no place for what it had to
+// deliver, and offered it again only after a pause.
+func TestDownloadGoesOnBesideManyUploads(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		budget := NewTransferMemoryBudget(mib(2))
+		provider, replaced := newSourcePlaceProvider(t, budget)
+		used := budget.UsedByteCount()
+		uploadIds, end := takeEverySourcePlace(t, provider)
+		downloadIds := []Id{NewId(), NewId(), NewId(), NewId()}
+		for packet := range 8 {
+			turns, refused, finish := startDownloadsInLine(t, provider, downloadIds)
+			finish()
+			if len(refused) != 0 || len(turns) != len(downloadIds) {
+				t.Fatalf("packet %d: %d of %d downloads went on, %d were refused", packet, len(turns), len(downloadIds), len(refused))
+			}
+		}
+		if provider.acquireSourceLifecycle(downloadIds[0]) != nil {
+			t.Error("premise: there is a free place")
+		}
+		if budget.UsedByteCount() != used {
+			t.Errorf("the downloads changed what the exit sets aside: %d, before %d", budget.UsedByteCount(), used)
+		}
+		provider.stateLock.Lock()
+		count := len(provider.sourceLifecycles)
+		provider.stateLock.Unlock()
+		if count != len(uploadIds) {
+			t.Errorf("%d clients are there after the downloads, want the %d that upload", count, len(uploadIds))
+		}
+		if replaced.Load() != 0 {
+			t.Error("the exit is to be replaced though none of its clients is blocked")
+		}
+		for index := range uploadIds {
+			end(index)
+		}
+	})
+}
+
+// What a client sends waits for a place of its own, also while its download goes
+// on, and then leaves to the downloads what they bring.
+func TestUploadBesideItsOwnDownloadWaitsForAPlace(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, version := range []int{4, 6} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newReliableTcpIngressFixtureWithPath(t, reliableDeliveryTestPath(version), NewTransferMemoryBudget(mib(2)))
+			sequence := f.runningReceiveSequence()
+			sourceIds, end := takeEverySourcePlace(t, f.provider)
+			turns, refused, finish := startDownloadsInLine(t, f.provider, []Id{f.source.SourceId})
+			if len(turns) != 1 || len(refused) != 0 {
+				t.Fatalf("ipv%d the client's download found no place", version)
+			}
+			messageId := f.pack(sequence, 0, []byte("upload"))
+			synctest.Wait()
+			if present, head := reliableIngressCumulativeHead(sequence); present {
+				t.Fatalf("ipv%d the upload passed on its download's place: head=%s", version, head.messageId)
+			}
+			if err := sequence.ctx.Err(); err != nil {
+				t.Fatalf("ipv%d a busy moment ended the client's lane: %v", version, err)
+			}
+			if used := f.provider.ingressMemory.UsedByteCount(); used != 0 {
+				t.Errorf("ipv%d the waiting upload holds %d bytes the others need", version, used)
+			}
+
+			end(0)
+			synctest.Wait()
+			(<-f.tcp.sendItems).release()
+			synctest.Wait()
+			select {
+			case item := <-f.tcp.sendItems:
+				item.release()
+			default:
+				t.Fatalf("ipv%d a place is free, and the upload still waits", version)
+			}
+			synctest.Wait()
+			if present, head := reliableIngressCumulativeHead(sequence); !present || head.messageId != messageId {
+				t.Errorf("ipv%d the upload was not acknowledged: present=%t", version, present)
+			}
+			// the client's own place now, so the next upload finds none, and
+			// other downloads have what theirs brought
+			if f.provider.acquireSourceLifecycle(NewId()) != nil {
+				t.Errorf("ipv%d the client uploads without a place", version)
+			}
+			finish()
+			turns, refused, finish = startDownloadsInLine(t, f.provider, []Id{NewId(), NewId()})
+			if len(turns) != 2 || len(refused) != 0 {
+				t.Errorf("ipv%d %d of 2 other downloads go on", version, len(turns))
+			}
+			finish()
+			for index := range sourceIds[1:] {
+				end(index + 1)
+			}
+		})
+	}
+}
+
+// A client whose download stopped is released. Until that ends it keeps what its
+// return brought, so there are never more clients than the exit has room for.
+func TestReleasedDownloadKeepsWhatItBroughtUntilItEnded(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		provider, _ := newSourcePlaceProvider(t, NewTransferMemoryBudget(mib(2)))
+		uploadIds, end := takeEverySourcePlace(t, provider)
+		downloadIds := []Id{NewId(), NewId()}
+		turns, _, finish := startDownloadsInLine(t, provider, downloadIds)
+		if len(turns) != len(downloadIds) {
+			t.Fatalf("premise: %d of %d downloads go on", len(turns), len(downloadIds))
+		}
+		for _, sourceId := range downloadIds {
+			provider.stateLock.Lock()
+			lifecycle := provider.sourceLifecycles[sourceId]
+			provider.stateLock.Unlock()
+			provider.releaseUnreachableSource(sourceId, lifecycle)
+		}
+		// their returns are in hand yet, so the release waits for them
+		synctest.Wait()
+		if provider.acquireReturnSourceLifecycle(NewId()) != nil {
+			t.Error("a client more than the exit has room for finds a place")
+		}
+		if provider.acquireSourceLifecycle(downloadIds[0]) != nil {
+			t.Error("a client that is being released goes on")
+		}
+		finish()
+		synctest.Wait()
+		turns, refused, finish := startDownloadsInLine(t, provider, []Id{downloadIds[0], NewId()})
+		if len(turns) != 2 || len(refused) != 0 {
+			t.Errorf("after the release %d of 2 downloads go on", len(turns))
+		}
+		finish()
+		for index := range uploadIds {
+			end(index)
+		}
+	})
+}
+
 // A client is blocked while its download stands in line. When its turn comes it
 // is refused, and the next one in line has the turn.
 func TestDownloadOfABlockedClientPassesItsTurnOn(t *testing.T) {

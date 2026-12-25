@@ -6,8 +6,8 @@
 // except that a root's live limit below its nominal total (the memory brake)
 // does not refuse the exact next message of a sequence, its first one included, nor,
 // where the sequence holds later data and within ReceiveHeadRunMaxByteCount, the
-// consumer run just above it, and at a provider a later message that its sender marks
-// as its next, as after the sequence started over (receivesNextWithLock).
+// consumer run just above it and a later message that its sender marks as its next, as
+// after the sequence started over (receivesNextWithLock).
 package connect
 
 import (
@@ -88,7 +88,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	allowed := establishedPast || provider && sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
 		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
-	next := scan.sequenceNumber == promise.ingressFloor || provider && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
+	next := scan.sequenceNumber == promise.ingressFloor || (consumer || provider) && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
 	if promise.closed || sequence.ctx.Err() != nil ||
 		!next && !consumerPrefix && !establishedPast ||
 		!allowed ||
@@ -105,10 +105,10 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	// (consumerPrefix) delivers with it, so where later data is held it passes
 	// as well: a gap retransmitted in order arrives before the worker delivers
 	// its head, so a cut that admitted the head alone closed the gap one Pack a
-	// round trip. A provider's message that its sender marks as its next is
-	// delivered as it arrives too, wherever its number is, and passes as the run
-	// does. All may fill the root up to its nominal total, the run and the marked
-	// ones together within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
+	// round trip. A message that its sender marks as its next is delivered as it
+	// arrives too, wherever its number is, and passes as the run does. All may
+	// fill the root up to its nominal total, the run and the marked ones together
+	// within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
 	run := false
 	if !budget.tryReserveWithLock(scan.retainedByteCount) {
 		if scan.sequenceNumber != promise.ingressFloor {
@@ -220,7 +220,7 @@ func (self *ReceiveSequence) receiveHoldsBeyondWithLock(number uint64) bool {
 // The copied publication flag avoids reading Pack during decode or return.
 func (self *ReceiveSequence) receiveConsumerHeadBacklogWithLock(scan receiveMemoryPackScan) bool {
 	if !scan.loanSafe || scan.compatibility || scan.nack || scan.contractAhead || scan.hasEncryptedControl ||
-		scan.frameCount == 0 || scan.consumerFrameCount != scan.frameCount || scan.sequenceNumber != self.holdPromise.ingressFloor {
+		scan.frameCount == 0 || scan.consumerFrameCount != scan.frameCount || !self.receivesNextWithLock(scan.sequenceNumber, scan.head) {
 		return false
 	}
 	for pack := range self.receiveIngressFromWithLock(scan.sequenceNumber + 1) {

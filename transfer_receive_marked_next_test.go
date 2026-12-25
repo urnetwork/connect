@@ -1,6 +1,6 @@
 // A message above the expected number that its sender marks as its next counts toward
-// the run allowance (ReceiveHeadRunMaxByteCount) where it passes a lowered limit, and
-// so does what its downstream owner takes there.
+// the run allowance (ReceiveHeadRunMaxByteCount) where it passes a lowered limit, on a
+// receiving device as at a provider, and so does what its downstream owner takes there.
 package connect
 
 import (
@@ -11,6 +11,17 @@ import (
 	"github.com/urnetwork/connect/protocol"
 	"google.golang.org/protobuf/proto"
 )
+
+// frame as another message of its sequence.
+func (self *windowRoundFixture) anotherMessage(frame *windowRoundFrame, number uint64, marked bool) *windowRoundFrame {
+	self.t.Helper()
+	pack := proto.Clone(frame.pack).(*protocol.Pack)
+	pack.MessageId, pack.SequenceNumber, pack.Head = NewId().Bytes(), number, marked
+	copied := &windowRoundFrame{bytes: MessagePoolCopy(frame.bytes)}
+	self.heldFrames = append(self.heldFrames, copied)
+	rewriteHeldHeadContractWire(self.t, copied, pack)
+	return copied
+}
 
 // Marked messages come one after the other while the worker still has the first of
 // them, and a later message is held. They take at most the allowance past the lowered
@@ -29,22 +40,13 @@ func TestProviderMarkedMessagesPassALoweredLimitWithinTheRun(t *testing.T) {
 		if number != sequence.nextSequenceNumber || markedCount*cost < limit+4*cost {
 			t.Fatalf("premise: message %d of %d bytes, the sequence expects %d", number, cost, sequence.nextSequenceNumber)
 		}
-		// frame as another message of its sequence
-		another := func(frame *windowRoundFrame, number uint64, marked bool) *windowRoundFrame {
-			pack := proto.Clone(frame.pack).(*protocol.Pack)
-			pack.MessageId, pack.SequenceNumber, pack.Head = NewId().Bytes(), number, marked
-			copied := &windowRoundFrame{bytes: MessagePoolCopy(frame.bytes)}
-			f.heldFrames = append(f.heldFrames, copied)
-			rewriteHeldHeadContractWire(t, copied, pack)
-			return copied
-		}
 		headRun := func() ByteCount {
 			f.root.admissionLock.Lock()
 			defer f.root.admissionLock.Unlock()
 			return ByteCount(sequence.holdPromise.headRunByteCount)
 		}
 
-		held := another(f.behind, number+markedCount+1, false)
+		held := f.anotherMessage(f.behind, number+markedCount+1, false)
 		heldId := RequireIdFromBytes(held.pack.MessageId)
 		f.forward(held, f.receiverIn)
 		if sequence.receiveQueue.GetByMessageId(heldId) == nil {
@@ -64,7 +66,7 @@ func TestProviderMarkedMessagesPassALoweredLimitWithinTheRun(t *testing.T) {
 			}
 		}
 		for index := range uint64(markedCount) {
-			f.forward(another(expected, number+1+index, true), f.receiverIn)
+			f.forward(f.anotherMessage(expected, number+1+index, true), f.receiverIn)
 		}
 		used := f.root.UsedByteCount() - before
 		refused := f.receiver.ReceiveStats().PackHandoffDecodeOwnerRefusalCount - refusals
@@ -97,8 +99,81 @@ func TestProviderMarkedMessagesPassALoweredLimitWithinTheRun(t *testing.T) {
 	})
 }
 
-// A provider's sequence without its worker. It expects number 1 and holds one far
-// above. Every message is decoded and prepaid by the real functions.
+// As the test above, for the messages of a download on a receiving device, which take
+// nothing more for a downstream owner. Where the expected message and the one after it
+// came first, that one and the marked ones share the allowance. There was only room for
+// the later message itself, so it isn't acknowledged and nothing is set aside for the
+// messages before it. As many messages may wait for the worker as by default.
+func TestDeviceMarkedMessagesPassALoweredLimitWithinTheRun(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	for _, afterRun := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			const markedCount = 22
+			root := NewTransferMemoryBudget(mib(4))
+			f := newReceiveRootCutFixtureUnder(t, root, root, func(receive *ReceiveBufferSettings) {
+				settings := DefaultReceiveBufferSettings()
+				receive.SequenceBufferSize, receive.H1SequenceBufferSize = settings.SequenceBufferSize, settings.H1SequenceBufferSize
+			})
+			lost, later := f.send(1, 8), f.send(2, 1)
+			f.drop(lost)
+			sequence := f.receiveSequence()
+			limit := sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount
+			expected := f.naturalRetry(lost)
+			cost, number := f.cost(expected), expected.pack.SequenceNumber
+			if number != sequence.nextSequenceNumber || markedCount*cost < limit+4*cost || receiveRootCutLeafByteCount < limit+2*cost {
+				t.Fatalf("premise: message %d of %d bytes, the sequence expects %d", number, cost, sequence.nextSequenceNumber)
+			}
+
+			held := f.anotherMessage(later, number+markedCount+1, false)
+			root.SetTotalByteCount(root.UsedByteCount() + f.cost(held))
+			f.forward(held, f.receiverIn)
+			if item := sequence.receiveQueue.GetByMessageId(RequireIdFromBytes(held.pack.MessageId)); item == nil || item.committed {
+				t.Fatal("premise: the later message is not held, or is acknowledged")
+			}
+			before, refusals, delivered := root.UsedByteCount(), f.refusals(), f.deliveredCount
+			root.SetTotalByteCount(before)
+
+			frames := []*windowRoundFrame{}
+			for index := range uint64(markedCount) {
+				frames = append(frames, f.anotherMessage(expected, number+1+index, index != 0 || !afterRun))
+			}
+			if afterRun {
+				frames = append([]*windowRoundFrame{expected}, frames...)
+				before += cost
+			}
+			f.forwardRound(sequence, frames, func(admitted int) {
+				used, counted := root.UsedByteCount()-before, f.headRun(sequence)
+				t.Logf("after the run %t: %d of %d messages of %d bytes passed, those above the expected one took %d bytes past the limit, %d of them counted",
+					afterRun, admitted, len(frames), cost, used, counted)
+				if count := f.receiver.ReceiveStats().PackHandoffFinalRefusalCount; count != 0 {
+					t.Fatalf("premise: there was no place before the worker for %d messages", count)
+				}
+				if limit < used || used != counted || used+cost <= limit {
+					t.Errorf("after the run %t: the messages took %d bytes past the lowered limit and %d count, want the most that fits %d", afterRun, used, counted, limit)
+				}
+				if !afterRun {
+					f.forward(expected, f.receiverIn)
+					if f.refusals()-refusals != uint64(len(frames)-admitted) || f.receiver.ReceiveStats().PackHandoffFinalRefusalCount != 0 ||
+						root.UsedByteCount()-before != used+cost || f.headRun(sequence) != counted {
+						t.Errorf("the expected message didn't pass beside them: %d refused after %d, %d bytes after %d, %d counted after %d",
+							f.refusals()-refusals, len(frames)-admitted, root.UsedByteCount()-before, used, f.headRun(sequence), counted)
+					}
+				}
+				// the limit rises again, and the worker goes on
+				root.SetTotalByteCount(mib(4))
+			})
+			if f.deliveredCount == delivered || f.headRun(sequence) != 0 || f.head.UsedByteCount() != 0 {
+				t.Errorf("after the run %t: after %d packets the recovery budget holds %d bytes and %d count, want none",
+					afterRun, f.deliveredCount-delivered, f.head.UsedByteCount(), f.headRun(sequence))
+			}
+		})
+	}
+}
+
+// A sequence without its worker, at a provider or on a receiving device. It expects
+// number 1 and holds one far above. Every message is decoded and prepaid by the real
+// functions.
 type markedNextFixture struct {
 	t                  *testing.T
 	root, rx, recovery *TransferMemoryBudget
@@ -110,7 +185,7 @@ type markedNextFixture struct {
 	owners             []*decodedPackOwner
 }
 
-func newMarkedNextFixture(t *testing.T) *markedNextFixture {
+func newMarkedNextFixture(t *testing.T, provider bool) *markedNextFixture {
 	t.Helper()
 	root := NewTransferMemoryBudget(mib(4))
 	settings := DefaultReceiveBufferSettings()
@@ -122,19 +197,13 @@ func newMarkedNextFixture(t *testing.T) *markedNextFixture {
 	queue.budget, queue.lifetimeBudget = settings.ReceiveQueueBudget, true
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &Client{}
-	client.reliableProviderIngress.Store(true)
+	client.reliableProviderIngress.Store(provider)
 	self := &markedNextFixture{t: t, root: root, rx: settings.ReceiveQueueBudget, recovery: settings.ReceiveHeadRecoveryBudget,
 		buffer: &ReceiveBuffer{client: client, receiveBufferSettings: settings},
 		sequence: &ReceiveSequence{ctx: ctx, client: client, receiveQueue: queue, receiveBufferSettings: settings,
 			nextSequenceNumber: 1, receiveContract: &sequenceContract{}, closeNotify: make(chan struct{}, 1)},
 		path: TransferPath{SourceId: NewId(), DestinationId: NewId()}, sequenceId: NewId()}
-	for range 2 {
-		frame, err := ipPacketToProviderFrame(ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, 101, make([]byte, 1240)), DefaultProtocolVersion)
-		if err != nil || !frame.Raw {
-			t.Fatal("the packet is not a raw one")
-		}
-		self.frames = append(self.frames, frame)
-	}
+	self.frames = markedNextFrames(t, provider)
 	// a promise without bytes, so that no message is paid from it
 	self.sequence.settleHoldPromise(true, 1<<20, 0)
 	t.Cleanup(func() {
@@ -146,6 +215,24 @@ func newMarkedNextFixture(t *testing.T) *markedNextFixture {
 		}
 	})
 	return self
+}
+
+// Two packets of a connection, to a provider or from one.
+func markedNextFrames(t *testing.T, toProvider bool) []*protocol.Frame {
+	t.Helper()
+	frames := []*protocol.Frame{}
+	for range 2 {
+		packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck, 101, make([]byte, 1240))
+		frame := &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider, Raw: true, MessageBytes: packet}
+		if toProvider {
+			var err error
+			if frame, err = ipPacketToProviderFrame(packet, DefaultProtocolVersion); err != nil || !frame.Raw {
+				t.Fatal("the packet is not a raw one")
+			}
+		}
+		frames = append(frames, frame)
+	}
+	return frames
 }
 
 // Takes one message as the decoder does. Nil: refused.
@@ -200,7 +287,7 @@ func (self *markedNextFixture) headRun() ByteCount {
 // doesn't stay counted once it returns.
 func TestMarkedMessagesTakeTheirWholeRoomFromTheRun(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	f := newMarkedNextFixture(t)
+	f := newMarkedNextFixture(t, true)
 	limit := f.sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount
 	f.root.SetTotalByteCount(0)
 	complete, refused, most := 0, 0, ByteCount(0)
@@ -244,7 +331,7 @@ func TestMarkedMessagesTakeTheirWholeRoomFromTheRun(t *testing.T) {
 // downstream owners past it, and that counts as well.
 func TestMarkedMessagesAdmittedBeforeTheCutGrowWithinTheRun(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	f := newMarkedNextFixture(t)
+	f := newMarkedNextFixture(t, true)
 	limit := f.sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount
 	for number := uint64(3); number < 3+2*64; number += 2 {
 		if owner := f.take(number, true); owner == nil || owner.receiveItem.memoryBudget != f.rx {
@@ -279,7 +366,7 @@ func TestMarkedMessagesAdmittedBeforeTheCutGrowWithinTheRun(t *testing.T) {
 func TestMarkedMessagesUnderTheLimitCountNothing(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	for _, scope := range []string{"ordinary", "full before", "full after"} {
-		f := newMarkedNextFixture(t)
+		f := newMarkedNextFixture(t, true)
 		filled := ByteCount(0)
 		fill := func() {
 			filled = f.rx.Available()
@@ -316,5 +403,49 @@ func TestMarkedMessagesUnderTheLimitCountNothing(t *testing.T) {
 		}
 		f.giveBack()
 		f.rx.Release(filled)
+	}
+}
+
+// On a receiving device a message takes nothing more past the limit once it is in: the
+// messages of a download have no downstream owner to pay for, and one meant for a
+// provider doesn't get its owner's room there.
+func TestDeviceMessagesTakeNothingMorePastTheLimit(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, toProvider := range []bool{false, true} {
+		f := newMarkedNextFixture(t, false)
+		f.frames = markedNextFrames(t, toProvider)
+		limit := f.sequence.receiveBufferSettings.ReceiveHeadRunMaxByteCount
+		// a device takes one for a provider only under the limit
+		if !toProvider {
+			f.root.SetTotalByteCount(0)
+		}
+		refused, cost := 0, ByteCount(0)
+		for number := uint64(3); number < 3+2*64; number += 2 {
+			if owner := f.take(number, true); owner == nil {
+				refused++
+			} else if cost = owner.receiveItem.QueueByteCount(); (owner.receiveItem.memoryBudget == f.recovery) == toProvider {
+				t.Fatalf("to a provider %t: premise: message %d is in the other budget", toProvider, number)
+			}
+		}
+		used := f.root.UsedByteCount()
+		t.Logf("to a provider %t: %d messages of %d bytes are in, %d were refused, %d bytes are past the limit", toProvider, len(f.owners), cost, refused, f.headRun())
+		if toProvider && refused != 0 || !toProvider && (limit < used || used != f.headRun() || used+cost <= limit) {
+			t.Errorf("to a provider %t: the marked messages hold %d bytes and %d count, the limit is %d", toProvider, used, f.headRun(), limit)
+		}
+		f.root.SetTotalByteCount(0)
+		counted := f.headRun()
+		for _, owner := range f.owners {
+			item := &owner.receiveItem
+			if f.grow(owner) == toProvider || item.growReceiveMemory(64) || f.sequence.recoverProviderReceiveDeliveryCredit(item, 64) || item.QueueByteCount() != cost {
+				t.Fatalf("to a provider %t: message %d took more, it has %d bytes after %d", toProvider, item.sequenceNumber, item.QueueByteCount(), cost)
+			}
+		}
+		if f.root.UsedByteCount() != used || f.headRun() != counted {
+			t.Errorf("to a provider %t: %d bytes are held after %d, and %d count after %d", toProvider, f.root.UsedByteCount(), used, f.headRun(), counted)
+		}
+		f.giveBack()
+		if f.headRun() != 0 || f.root.UsedByteCount() != 0 {
+			t.Errorf("to a provider %t: %d bytes count after the messages returned, and %d are held", toProvider, f.headRun(), f.root.UsedByteCount())
+		}
 	}
 }

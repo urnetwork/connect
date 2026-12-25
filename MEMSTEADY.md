@@ -1011,7 +1011,9 @@ cover both kinds. A full set of active sources is a moment and never noted for
 good: a further source's reliable packets wait for a place on the ingress
 workspaces' edges, its datagram returns stay in their sockets, and its other
 packets are refused until a place is free. A socket-owned TCP return takes its
-place with its callback workspace, so those in line for a workspace hold none.
+place with its callback workspace, so those in line for a workspace hold none,
+and brings one with the workspace if none is free. What its source sends still
+needs a place among the active sources.
 Saturation fails closed and triggers the existing SDK rotation;
 it never evicts an authoritative tombstone to admit an unknown sender. The
 fixed claim survives all workers, retirement owners and an outstanding
