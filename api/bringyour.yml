@@ -22483,6 +22483,57 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/storage/move:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: How a network's storage moves to the server
+      description: |
+        What each device last told of its move, and whether the server takes
+        files now. Any member of the network reads it. Counts and sizes alone:
+        no repo's name or id.
+      operationId: networkStorageMoveGet
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkStorageMoveResult"
+        "503":
+          description: The store is unavailable.
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Tell how far this device's move is
+      description: |
+        A device that moves its storage tells it at the start, after each repo,
+        at a pause and at the end, with its own credential. Only the last
+        report stands, and it goes 30 days after `done`. Nothing is told before
+        the person agreed to the move.
+      operationId: networkStorageMoveReport
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkStorageMoveReportArgs"
+      responses:
+        "200":
+          description: Taken.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: A state the server does not know, or counts that cannot be.
+        "403":
+          description: The caller is no bound device.
+
   /network/team-billing:
     get:
       x-internal: true
@@ -24918,6 +24969,30 @@ paths:
         hand-back with the same body to obtain its adopted pin. A different
         adoption after the claim is refused 409 `config_adopted`. A
         Community network answers 409 `local_store`.
+
+        **Moving a network's log here from the device that holds it**, on any
+        plan, is this route with `step` and `move_id`, in this order:
+
+        1. `check` without a run asks what needs no log: which devices the
+           server knows, the storage the plan includes, the price, and the
+           credit that `byte_count` more bytes lack. With a run it judges the
+           run too and names in `missing` the devices that do not stand in it.
+           Nothing is written.
+        2. `reserve` judges the run and reserves its tip for `move_id`. The
+           same move may reserve a later tip. Refused while a device is
+           missing (`move_devices`). The caller's store has to be the earliest
+           hosted designation at the tip, and its Genesis has to name the
+           network's owner and a device that the network bound with that key.
+        3. The device stops its own log at exactly that tip.
+        4. No `step`, with `move_id` and the run up to the reserved tip: the
+           adoption. Only the reservation is asked, not the plan. After a 503
+           or a lost answer the same call finishes it or answers the tip again.
+
+        `cancel` gives `move_id` up, or whatever move stands without one. The
+        network's owner may call it from any device. A 200 is the only yes:
+        from then on that move is refused for good, and the device may append
+        again. `state` answers where the move stands; a network whose log the
+        server holds without a move answers `adopted` with its own tip.
       operationId: networkConfigAdopt
       security:
         - BearerAuth: []
@@ -24929,11 +25004,11 @@ paths:
               $ref: "#/components/schemas/NetworkConfigAdoptArgs"
       responses:
         "200":
-          description: The adopted tip.
+          description: The adopted tip, or the answer of a move's `step`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/NetworkConfigPinResult"
+                $ref: "#/components/schemas/NetworkConfigAdoptResult"
         "400":
           description: A malformed adoption.
         "403":
@@ -24943,7 +25018,14 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkConfigRefusal"
         "409":
-          description: An adoption without an eligible hand-back or a second hand-back (`config_adopted`), or a Community network (`local_store`).
+          description: |
+            An adoption without an eligible hand-back or a second hand-back,
+            or a log the server holds already (`config_adopted`), or a
+            Community network (`local_store`). A move answers `move_not_open`;
+            `move_other`, another move stands; `move_devices` with `missing`;
+            `move_unknown`; `move_ended`, it was given up; `move_writing`, the
+            same adoption again finishes it; `config_tip_moved` with the
+            reserved tip.
           content:
             application/json:
               schema:
@@ -50406,6 +50488,35 @@ components:
             with hosted storage, and when the server does not say.
           type: string
           enum: [local_store, stays]
+        storage_included:
+          description: |
+            What the network stores with URnetwork without credit, in bytes.
+            What lies above it is paid from the credit. -1 is no end. Absent
+            where nothing of the network lies there.
+          type: integer
+          format: int64
+        move:
+          description: |
+            On a network whose log a device moved to the server: whether its
+            storage goes on moving there.
+          type: object
+          required: [files, wait]
+          properties:
+            files:
+              description: Whether files are taken now.
+              type: boolean
+            wait:
+              description: Why not. Empty while files are taken.
+              type: string
+              enum: ["", payment, credit]
+            missing_nano_usd:
+              description: What the credit lacks for what is stored already.
+              type: integer
+              format: int64
+            room_byte_count:
+              description: How many more bytes fit. A repo that does not fit is not sent.
+              type: integer
+              format: int64
     DnsRecordUpsert:
       type: object
       required: [name, type, values]
@@ -51674,8 +51785,15 @@ components:
           description: |
             Why there is no `offer` for this network: "own_storage", its own
             devices hold its settings and files, which a team needs with
-            URnetwork, and they cannot be moved yet. Start no store's purchase.
+            URnetwork. Start no store's purchase. `move` says whether they can
+            be moved.
           type: string
+        move:
+          description: |
+            True beside `not_for_sale` "own_storage" where a device can move
+            the network's settings and files here. `offer` then says what the
+            team costs once they are here; no purchase is taken before.
+          type: boolean
         pro:
           description: Each Pro that runs, while nothing bills the team's first seats.
           type: array
@@ -52412,12 +52530,135 @@ components:
           type: integer
           format: int64
 
+    NetworkStorageMoveReportArgs:
+      type: object
+      required: [migration_id, state, waits_for, repo_count, moved_repo_count, byte_count, moved_byte_count]
+      properties:
+        migration_id:
+          description: The device's move, the `move_id` it reserved.
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum: [account, unpaid, moving, paused, failed, done]
+        waits_for:
+          description: What the move waits for, in the apps' own words, at most 16 of a-z and "_". Empty for nothing.
+          type: string
+        repo_count:
+          type: integer
+          format: int64
+        moved_repo_count:
+          type: integer
+          format: int64
+        byte_count:
+          type: integer
+          format: int64
+        moved_byte_count:
+          type: integer
+          format: int64
+
+    NetworkStorageMoveResult:
+      type: object
+      required: [moves, log, files, need_nano_usd, month_nano_usd_per_gb]
+      properties:
+        moves:
+          type: array
+          items:
+            type: object
+            required: [migration_id, client_id, device_name, phone, state, waits_for, repo_count, moved_repo_count, byte_count, moved_byte_count, heard_at, lost, lost_changes]
+            properties:
+              migration_id:
+                type: string
+                format: uuid
+              client_id:
+                type: string
+                format: uuid
+              device_name:
+                description: As the person named the device. Text alone.
+                type: string
+              phone:
+                type: boolean
+              state:
+                type: string
+                enum: [account, unpaid, moving, paused, failed, done]
+              waits_for:
+                type: string
+              repo_count:
+                type: integer
+                format: int64
+              moved_repo_count:
+                type: integer
+                format: int64
+              byte_count:
+                type: integer
+                format: int64
+              moved_byte_count:
+                type: integer
+                format: int64
+              heard_at:
+                description: When the server last heard from the device, in Unix milliseconds.
+                type: integer
+                format: int64
+              lost:
+                description: The move is not done and the device was not heard for a day.
+                type: boolean
+              lost_changes:
+                description: Changes to the network could be missing without the device, since its log is not here.
+                type: boolean
+        log:
+          description: Where the network's authorization log is.
+          type: string
+          enum: [devices, hosted]
+        log_client_id:
+          description: The device that holds the log while log is devices. Absent where our servers do not know which.
+          type: string
+          format: uuid
+        log_device_name:
+          type: string
+        log_phone:
+          type: boolean
+        files:
+          description: Whether a device may send its next repo; `unpaid` and `credit` say what is missing.
+          type: string
+          enum: [unpaid, credit, go]
+        need_nano_usd:
+          description: The credit that what is stored now lacks.
+          type: integer
+          format: int64
+        included_byte_count:
+          description: What the plan stores without credit, in bytes. -1 is no end.
+          type: integer
+          format: int64
+        month_nano_usd_per_gb:
+          description: The price of 1,000,000,000 bytes a month above what is included.
+          type: integer
+          format: int64
+
     NetworkConfigAdoptArgs:
       type: object
       required:
         - entries
         - rows
       properties:
+        step:
+          description: |
+            A step of a move of the network's log from its device to the
+            server. Absent for an adoption. `entries` and `rows` are empty
+            where the step takes no run.
+          type: string
+          enum: [check, reserve, cancel, state]
+        move_id:
+          description: The move, a new id that the device keeps from its first reservation to the end.
+          type: string
+          format: uuid
+        byte_count:
+          description: For `check`, the bytes that would move.
+          type: integer
+          format: int64
+        seat_count:
+          description: For `check`, the paid seats of the team about to be bought. Absent, the network's plan now.
+          type: integer
+          format: int64
         pin:
           description: The Owner device's verified hosted pin, required for an empty renewal hand-back.
           $ref: "#/components/schemas/NetworkConfigPinResult"
@@ -52443,6 +52684,68 @@ components:
           items:
             type: string
             format: byte
+
+    NetworkConfigAdoptResult:
+      type: object
+      properties:
+        n:
+          description: The adopted, the judged or the reserved tip's position. Absent where no run was read.
+          type: integer
+          format: int64
+        chain:
+          description: That tip's chain value `A_n`, 32 bytes, base64.
+          type: string
+          format: byte
+        missing:
+          description: For `check` with a run, the current clients of the devices that do not stand fully admitted in it.
+          type: array
+          items:
+            type: string
+            format: uuid
+        devices:
+          description: For `check`, the living, untagged, lasting devices of the network.
+          type: array
+          items:
+            type: object
+            required: [client_id, sidecar_id, identity_key_sha256]
+            properties:
+              client_id:
+                type: string
+                format: uuid
+              sidecar_id:
+                type: string
+                format: uuid
+              identity_key_sha256:
+                description: The hash of the device's identity key as the log's rows hold it, base64.
+                type: string
+                format: byte
+        included_byte_count:
+          description: For `check`, what the plan stores without credit.
+          type: integer
+          format: int64
+        missing_nano_usd:
+          description: For `check`, the credit that what is stored with `byte_count` more bytes lacks.
+          type: integer
+          format: int64
+        month_nano_usd_per_gb:
+          description: For `check`, the price of 1,000,000,000 bytes a month above what is included.
+          type: integer
+          format: int64
+        state:
+          description: For `state`. Empty where the network never moved a log and the server holds none.
+          type: string
+          enum: ["", reserved, writing, adopted, ended]
+        move_id:
+          description: For `state`, the move that stands.
+          type: string
+          format: uuid
+        tip:
+          description: For `state`, the reserved or adopted tip.
+          $ref: "#/components/schemas/NetworkConfigPinResult"
+        genesis_sha256:
+          description: For `state`, the digest of that log's Signed Genesis, base64.
+          type: string
+          format: byte
 
     NetworkConfigDeltaArgs:
       type: object
