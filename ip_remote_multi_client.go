@@ -20292,6 +20292,7 @@ type multiClientEventBucket struct {
 
 	sendAckCount             int
 	sendAckByteCount         ByteCount
+	echoSendAckByteCount     ByteCount
 	sendNackCount            int
 	sendNackByteCount        ByteCount
 	sendSynCount             int
@@ -20334,8 +20335,10 @@ type clientWindowStats struct {
 	// exit silence across the surviving stats buckets.
 	receiveAckDestinationCount int
 
-	sendAckCount             int
-	sendAckByteCount         ByteCount
+	sendAckCount     int
+	sendAckByteCount ByteCount
+	// the pings' part of sendAckByteCount
+	echoSendAckByteCount     ByteCount
 	sendNackCount            int
 	sendNackByteCount        ByteCount
 	sendSynCount             int
@@ -23206,12 +23209,13 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 		}
 
 		collapseAdmission := parsedPacket.collapseAdmission
+		echo := parsedPacket.ipPath.Protocol == IpProtocolIcmp
 		ackCallback := func(err error) {
 			completion.once.Do(func() {
 				self.finishConnectSynOffer(synOffer, !packetTransferExpiredUnwritten(err))
 				collapseAdmission.complete(err)
 				self.finishReceiveAckOffer(&completion.receiveOffer, !ack, err)
-				self.observePacketTransferCompletion(packetByteCount, sendBucketSerial, sendTime, ack, err)
+				self.observePacketTransferCompletion(packetByteCount, sendBucketSerial, sendTime, ack, err, echo)
 			})
 		}
 
@@ -23294,9 +23298,10 @@ func (self *multiClientChannel) observePacketTransferCompletion(
 	sendTime time.Time,
 	ack bool,
 	err error,
+	echo ...bool,
 ) {
 	if err == nil {
-		self.addSendCompletion(packetByteCount, ack)
+		self.addSendCompletion(packetByteCount, ack, echo...)
 		if ack {
 			self.addSendRttSample(self.packetTransferNow().Sub(sendTime))
 		}
@@ -25070,7 +25075,9 @@ func (self *multiClientChannel) addSendAck(ackByteCount ByteCount) {
 // A successful NoAck route write retires its local outstanding owner and
 // contributes throughput accounting, but proves no peer ACK progress. It must
 // not refresh the no-ACK clock of another reliable send on the same channel.
-func (self *multiClientChannel) addSendCompletion(ackByteCount ByteCount, peerAck bool) {
+// A ping's bytes also get a subtotal, so pings that nothing answers cannot mark
+// an exit unhealthy (windowStatsInto).
+func (self *multiClientChannel) addSendCompletion(ackByteCount ByteCount, peerAck bool, echo ...bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
@@ -25093,6 +25100,10 @@ func (self *multiClientChannel) addSendCompletion(ackByteCount ByteCount, peerAc
 	}
 	eventBucket.sendAckCount += 1
 	eventBucket.sendAckByteCount += ackByteCount
+	if 0 < len(echo) && echo[0] {
+		self.packetStats.echoSendAckByteCount += ackByteCount
+		eventBucket.echoSendAckByteCount += ackByteCount
+	}
 }
 
 // Retires one logical group's packet-accurate outstanding accounting.
@@ -25130,6 +25141,10 @@ func (self *multiClientChannel) addSendGroupCompletion(sendPacketGroup *parsedPa
 	}
 	eventBucket.sendAckCount += packetCount
 	eventBucket.sendAckByteCount += sendPacketGroup.byteCount
+	if ipPath := sendPacketGroup.ipPath; ipPath != nil && ipPath.Protocol == IpProtocolIcmp {
+		self.packetStats.echoSendAckByteCount += sendPacketGroup.byteCount
+		eventBucket.echoSendAckByteCount += sendPacketGroup.byteCount
+	}
 }
 
 func (self *multiClientChannel) addSendSyn(synCount int) {
@@ -25453,6 +25468,7 @@ func (self *multiClientChannel) coalesceEventBuckets() {
 	removeEventBucket := func(eventBucket *multiClientEventBucket) {
 		self.packetStats.sendAckCount -= eventBucket.sendAckCount
 		self.packetStats.sendAckByteCount -= eventBucket.sendAckByteCount
+		self.packetStats.echoSendAckByteCount -= eventBucket.echoSendAckByteCount
 		self.packetStats.sendSynCount -= eventBucket.sendSynCount
 		self.packetStats.receiveAckCount -= eventBucket.receiveAckCount
 		self.packetStats.receiveAckByteCount -= eventBucket.receiveAckByteCount
@@ -25632,6 +25648,7 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		sendAckCount:               self.packetStats.sendAckCount,
 		sendNackCount:              self.packetStats.sendNackCount,
 		sendAckByteCount:           self.packetStats.sendAckByteCount,
+		echoSendAckByteCount:       self.packetStats.echoSendAckByteCount,
 		sendSynCount:               self.packetStats.sendSynCount,
 		sendNackByteCount:          self.packetStats.sendNackByteCount,
 		receiveAckCount:            self.packetStats.receiveAckCount,
@@ -25679,8 +25696,10 @@ func (self *multiClientChannel) windowStatsInto(coalesce bool, stats *clientWind
 		effectiveSendByteCount, effectiveReceiveByteCount := stats.EffectiveByteCount()
 		// Probe sends bypass window accounting. Their replies prove return
 		// delivery but cannot create an application traffic imbalance alone.
+		// Nor can pings that nothing answers, since many hosts answer none.
 		healthy := (0 < effectiveSendByteCount) == (0 < effectiveReceiveByteCount) ||
-			(effectiveSendByteCount == 0 && effectiveReceiveByteCount == stats.probeReceiveAckByteCount)
+			(effectiveSendByteCount == 0 && effectiveReceiveByteCount == stats.probeReceiveAckByteCount) ||
+			(effectiveReceiveByteCount == 0 && effectiveSendByteCount == stats.echoSendAckByteCount)
 		if healthy {
 			if self.lastUnhealthyTime.IsZero() {
 				self.lastUnhealthyTime = eventTime

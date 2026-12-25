@@ -120,6 +120,7 @@ func TestReceiveAckSilenceIsOfAQuestion(t *testing.T) {
 			{"acknowledgement", ack, false},
 			{"close", path(func(path *IpPath) { path.Fin, path.TcpPayloadByteCount = true, 0 }), false},
 			{"reset", path(func(path *IpPath) { path.Rst, path.TcpPayloadByteCount = true, 0 }), false},
+			{"ping", path(func(path *IpPath) { path.Protocol, path.Ack, path.TcpPayloadByteCount = IpProtocolIcmp, false, 0 }), false},
 		} {
 			channel := groupTestStalledChannel(1)
 			channel.finishReceiveAckOffer(receiveAckTestOffer(channel, test.path), false, nil)

@@ -188,6 +188,13 @@ Beyond the parse gate, three behavioral changes:
   icmp case — it is the site that gates icmp replies reaching the client
   and today gives no signal at all.
 
+An unanswered ping is no evidence against its exit, since many hosts answer
+none and a provider without icmp drops them all. It asks nothing
+(`receiveAckAsks`), so it cannot complete the no-receive-ack verdict, and its
+bytes have a subtotal of their own (`echoSendAckByteCount`), so an exit that
+sent only pings and received nothing stays healthy. A reply still counts as a
+delivery.
+
 Verified safe with no change: `canSendPacket` defaults to allow (the
 tcp collapse-prevention gate is bypassed), `updateSequence` writes are
 harmless and never read, the `removeClient` reset heap is tcp-gated (icmp
