@@ -1502,6 +1502,9 @@ func (self *LocalUserNat) sendAdmittedTransferPacketsWithTimeout(
 // possible channel publications. The lock makes WaitGroup.Add and Wait
 // mutually exclusive, so a canceled NAT cannot acquire a late queued batch.
 func (self *LocalUserNat) beginSend() bool {
+	if !hostOpensSockets {
+		return false
+	}
 	self.sendLock.Lock()
 	defer self.sendLock.Unlock()
 	if self.sendClosed || self.ctx.Err() != nil {
@@ -1682,6 +1685,11 @@ func (self *LocalUserNat) Run() {
 		}
 	}()
 
+	if !hostOpensSockets {
+		// beginSend takes no packet either
+		<-self.ctx.Done()
+		return
+	}
 	if shardCount == 1 {
 		self.runSendShard(self.sendPackets)
 		return

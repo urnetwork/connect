@@ -113,6 +113,9 @@ func DialVless(
 // and ws:// destinations.
 func newVlessDialContext(connectSettings *ConnectSettings, config *VlessConfig) DialContextFunction {
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
+		if !hostOpensSockets {
+			return nil, errHostOpensNoSockets
+		}
 		return DialVless(ctx, connectSettings, config, network, address)
 	}
 }
