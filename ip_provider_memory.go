@@ -32,10 +32,15 @@ const (
 	natSmtpOwnerConnectionsFixedBytes ByteCount = 128
 	// Fixed accounting rows of the existing callback partition, not batch
 	// policy: two equal slots, a per-operation row, and per-packet wrapping.
+	natProviderTcpReturnBytes                ByteCount = 64 * 1024
 	natProviderTcpReturnSlotBytes            ByteCount = 32 * 1024
 	natProviderPacketOperationFixedBytes     ByteCount = 24 * 1024
 	natProviderPacketOperationPerPacketBytes ByteCount = 512
 )
+
+// As many sources as there are slots for TCP returns
+// (acquireReturnSourceLifecycle).
+const natProviderReturnPlaceLimit = int(natProviderTcpReturnBytes / natProviderTcpReturnSlotBytes)
 
 // A provider prepays 512 KiB + 4 KiB/source (at most 576 KiB):
 // 128 KiB four fragment caches, geometric metadata and reconstruction;
@@ -46,7 +51,9 @@ const (
 // 32 KiB ordinary ingress decoding/grouping workspace (one nonblocking slot);
 // 64 KiB allocator/map growth slack. The per-source row covers lifecycle,
 // evidence, diagnostics, mode/priority maps and six leaf tombstones, of an
-// active source and of a tombstone beside it (sourcePlacesTakenWithLock).
+// active source and of a tombstone beside it (sourcePlacesTakenWithLock). The
+// sources that returns bring with their slots (natProviderReturnPlaceLimit) are
+// in it too, and their release workers in the workers' row.
 // SMTP, bulk callback scratch and return roots are separately admitted dynamically.
 // With the required 1-KiB stats registration per provider, two providers plus
 // fallback/old/new NATs (96 KiB each) cost 1442 KiB, leaving 606 KiB of the
@@ -339,9 +346,10 @@ func (self *RemoteUserNatProvider) startTerminalResetMemoryOperation(
 // places to the others, and each gets its turn. The end of the provider or of
 // the flow ends the wait and abandons that exact queued or granted slot. A
 // terminal verdict ends its source's flows (retireSourceLifecycle), and one
-// that comes as the slot is granted refuses the source, whose slot goes on. A
-// source without a place at that moment is refused too, and its flow offers the
-// bytes again (runReturnRecovery).
+// that comes as the slot is granted refuses the source, whose slot goes on. With
+// its slot a producer brings its place if none is free
+// (acquireReturnSourceLifecycle), so a download doesn't wait for what others
+// send. A refused producer's flow offers the bytes again (runReturnRecovery).
 // Borrows packets. Success gives the caller the memory operation and optional
 // source lease; release the source before finishing the memory operation.
 func (self *RemoteUserNatProvider) startReturnMemoryOperationForSource(
@@ -419,7 +427,7 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 	memory := natMemoryReservation{budget: self.tcpReturnMemory, bytes: natProviderTcpReturnSlotBytes}
 	var sourceLifecycle *providerSourceLifecycle
 	if sourceId != (Id{}) {
-		sourceLifecycle = self.acquireSourceLifecycle(sourceId)
+		sourceLifecycle = self.acquireReturnSourceLifecycle(sourceId)
 	}
 	// An immediate grant also races cancellation; do not pass a retired
 	// source/flow into the callback just because its workspace was free.
