@@ -1,10 +1,11 @@
 package connect
 
-// An established epoch seals application data at once, and the peer opens none
-// of it before it has verified this side's identity proof. A second send
-// sequence to the peer starts a newer epoch, and a proof whose worker had not
-// sent it by then was dropped, first send and resends alike. The newer
-// ClientHello then waited, in order, behind what the peer could not open.
+// The peer opens nothing sealed under an epoch before it has verified this
+// side's identity proof for it. A second send sequence to the peer starts a
+// newer epoch, and a proof whose worker had not sent it by then was dropped,
+// first send and resends alike. What the established epoch had sealed, and the
+// newer ClientHello in order behind it, then waited. An epoch now seals only
+// once its proof is on the send path (`sealingEpochWithLock`).
 
 import (
 	"context"
@@ -19,11 +20,12 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// The proof of an established epoch reaches the peer although a newer epoch
-// has started, on the worker that was late with it and on the resends, for the
-// main and the companion session, first handshake and renewal. The transfer
-// lifetimes are 15 minutes, so only the proof can end the wait.
-func TestIdentityProofIsSentAfterANewerEpochStarts(t *testing.T) {
+// A newer epoch starts while the established one's proof is late: nothing goes
+// out sealed under the established one before the send path has its proof, and
+// every message arrives, for the main and the companion session, first handshake and renewal,
+// with the proof's resends and without. The transfer lifetimes are 15 minutes,
+// so a message the peer could not open would not arrive.
+func TestNothingIsSealedAheadOfALateIdentityProof(t *testing.T) {
 	for _, companion := range []bool{false, true} {
 		for _, renewal := range []bool{false, true} {
 			for _, resend := range []bool{false, true} {
@@ -66,10 +68,8 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 	proceed := make(chan struct{})
 	releaseProof := sync.OnceFunc(func() { close(proceed) })
 	defer releaseProof()
-	// The newer handshake begins once "second" is on the wire. On the main
-	// session both open the same new sequence, in either order, and a
-	// ClientHello in front of "second" establishes the newer epoch at once:
-	// both messages are then sealed again with it and need no late proof.
+	// The newer handshake begins once "second" is sent: on the wire under the
+	// prior epoch in a renewal, waiting for a cipher in a first handshake.
 	begin := make(chan struct{})
 	releaseNewer := sync.OnceFunc(func() { close(begin) })
 	defer releaseNewer()
@@ -93,9 +93,28 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 		}
 	}
 	lateProofCount := 0
-	// the records side 0 has sealed, and where the newer ClientHello stands in
-	// its sequence
-	sealedCount := 0
+	// whether record is sealed under e, and whether the send path has yet to
+	// take e's proof
+	opensUnder := func(e *tlsHandshakeEpoch, record []byte) (opens bool, awaiting bool) {
+		cipher, awaiting := func() (*sequenceCipher, bool) {
+			session.stateLock.Lock()
+			defer session.stateLock.Unlock()
+			return e.derivedTlsCipher, e.awaitingProofHandOff
+		}()
+		if cipher == nil {
+			return false, awaiting
+		}
+		plaintext, err := cipher.Open(record)
+		if err != nil {
+			return false, awaiting
+		}
+		MessagePoolReturn(plaintext)
+		return true, awaiting
+	}
+	// the records side 0 has sealed, those of them that went out under the late
+	// epoch before the send path had its proof, and where the newer ClientHello
+	// stands in its sequence
+	sealedCount, aheadCount := 0, 0
 	newerHellos := []uint64{}
 	p.setWirePolicy(func(side int, wire []byte) bool {
 		pack, record := tlsWireContents(wire)
@@ -107,6 +126,11 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 		}
 		stateLock.Lock()
 		defer stateLock.Unlock()
+		if side == 0 && 0 < len(record) && late != nil && lateProofCount == 0 {
+			if opens, awaiting := opensUnder(late, record); opens && awaiting {
+				aheadCount += 1
+			}
+		}
 		if hello := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake); side == 0 && hello != nil &&
 			late != nil && isClientHelloRecord(hello.Payload) && epochs[RequireIdFromBytes(hello.EpochId)] != late {
 			newerHellos = append(newerHellos, pack.GetSequenceNumber())
@@ -145,7 +169,7 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 		stateLock.Lock()
 		defer stateLock.Unlock()
 		if late == nil || late.epochId != sessionEstablishedEpochId(session) {
-			t.Fatal("the sender does not seal with the epoch whose proof is late")
+			t.Fatal("the epoch whose proof is late is not the established one")
 		}
 	}()
 	wireCounts := func() (int, []uint64) {
@@ -160,13 +184,14 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 	if session.epochIdOf(session.currentEpoch()) == late.epochId {
 		t.Fatal("no newer epoch started")
 	}
-	if after, hellos := wireCounts(); after == before || len(hellos) != 0 {
-		t.Fatalf("%d records sealed with the late epoch and %d newer ClientHellos before the newer handshake begins", after-before, len(hellos))
+	// a renewal goes on under its prior epoch, and a first handshake has none
+	if after, hellos := wireCounts(); (before < after) != renewal || len(hellos) != 0 {
+		t.Fatalf("%d records sealed and %d newer ClientHellos before the newer handshake begins", after-before, len(hellos))
 	}
 	releaseNewer()
 	synctest.Wait()
-	if _, hellos := wireCounts(); len(hellos) == 0 || slices.Contains(hellos, 0) {
-		t.Fatalf("the newer ClientHello stands at %v in its sequence, want behind what the late epoch sealed", hellos)
+	if _, hellos := wireCounts(); len(hellos) == 0 || renewal && slices.Contains(hellos, 0) {
+		t.Fatalf("the newer ClientHello stands at %v in its sequence, want behind what the prior epoch sealed", hellos)
 	}
 	if !resend {
 		releaseProof()
@@ -188,10 +213,10 @@ func testIdentityProofAfterNewerEpoch(t *testing.T, companion bool, renewal bool
 		t.Fatalf("deliveries %q, want %q", got, want)
 	}
 	p.wireLock.Lock()
-	count := lateProofCount
+	ahead := aheadCount
 	p.wireLock.Unlock()
-	if count == 0 {
-		t.Fatal("the late epoch's proof was not sent")
+	if ahead != 0 {
+		t.Fatalf("%d records went out under the late epoch before the send path had its proof", ahead)
 	}
 	// both sides end on the newer epoch
 	time.Sleep(time.Second)

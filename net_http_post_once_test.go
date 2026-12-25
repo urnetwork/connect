@@ -48,9 +48,20 @@ func newHttpPostOnceTestStrategy(t *testing.T, warm bool, clients ...*http.Clien
 }
 
 // Both native HTTP legs establish the selected connection before asking for
-// admission. A later successful call still sends only one request.
+// admission. A later successful call still sends only one request. Both hold on
+// a transport that caps its connections to a host, as the strategy's own does
+// (HttpMaxConnsPerHost).
 func TestHttpPostOnceNativeChecksAdmissionOnOpenedConnection(t *testing.T) {
-	for _, enableHttp2 := range []bool{false, true} {
+	for _, test := range []struct {
+		enableHttp2     bool
+		maxConnsPerHost int
+	}{
+		{},
+		{enableHttp2: true},
+		{maxConnsPerHost: 2},
+		{enableHttp2: true, maxConnsPerHost: 2},
+	} {
+		enableHttp2 := test.enableHttp2
 		var posts, established atomic.Int32
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			posts.Add(1)
@@ -70,8 +81,7 @@ func TestHttpPostOnceNativeChecksAdmissionOnOpenedConnection(t *testing.T) {
 		}
 		t.Cleanup(server.Close)
 		transport := server.Client().Transport.(*http.Transport)
-		// as the strategy's own clients
-		transport.MaxConnsPerHost = DefaultClientStrategySettings().HttpMaxConnsPerHost
+		transport.MaxConnsPerHost = test.maxConnsPerHost
 		dial := transport.DialContext
 		transport.DialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
 			conn, err := dial(ctx, network, address)

@@ -193,6 +193,8 @@ func newVettedIdentityEpoch(session *peerEncryptionSession, epochId Id, exporter
 		establishmentDone: make(chan struct{}),
 		tlsExporter:       exporter,
 		derivedTlsCipher:  record,
+		// a responder takes a proof only for an attempt whose ClientHello it answered
+		clientHelloAnswered: session.role == sequenceTlsRoleServer,
 	}
 	session.stateLock.Lock()
 	defer session.stateLock.Unlock()
@@ -342,8 +344,19 @@ func TestPeerIdentityProofVerdictsMatchVettedEd25519(t *testing.T) {
 		}
 		rekeyed := newVettedIdentityEpoch(session, NewId(), rekeyExporter, rekeyRecord)
 		deliver(ed25519.Sign(peerPrivateKey, rekeyExporter), rekeyed.epochId)
-		if verified, failed := vettedIdentityOutcome(session, rekeyed); !verified || failed || session.Cipher() != rekeyRecord {
+		if verified, failed := vettedIdentityOutcome(session, rekeyed); !verified || failed {
 			t.Fatalf("a rekey's own proof: verified %t failed %t", verified, failed)
+		}
+		if session.role == sequenceTlsRoleServer {
+			// a responder seals under its prior epoch until the peer is seen
+			// sealing under the rekey (sealingEpochWithLock)
+			if session.Cipher() != record {
+				t.Fatal("a responder sealed under a rekey before the peer did")
+			}
+			session.observePeerSealed(rekeyRecord)
+		}
+		if session.Cipher() != rekeyRecord {
+			t.Fatal("a verified rekey does not seal")
 		}
 		session.close()
 	}
