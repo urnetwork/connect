@@ -8688,6 +8688,8 @@ type SendSequence struct {
 	// packAdmission counts both channel-resident and scheduler-resident Packs,
 	// so flow isolation cannot expand the configured memory bound.
 	packAdmission *sendPackAdmission
+	// Orders the Packs that Run took from the channels. Only Run uses it.
+	packScheduler *sendPackScheduler
 	// Protocol retains an independent count-only raw handoff, released when
 	// serialized or disposed, never when its reliable original is ACKed.
 	protocolAdmission *sendPackAdmission
@@ -9113,6 +9115,7 @@ func newSendSequenceWithLogicalLane(
 		protocolPacks:                  protocolPacks,
 		preparedHandoffWake:            make(chan struct{}, 1),
 		packAdmission:                  newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget),
+		packScheduler:                  newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget),
 		immediateSendLimit:             max(1, sequenceBufferSize),
 		fifoRepair:                     fifoRepairState{maxItems: max(2, sendBufferSettings.FifoRepairMaxItems)},
 		// A zero-buffer protocol handoff has one active raw owner and no
@@ -11744,7 +11747,7 @@ func (self *SendSequence) Run() {
 	var handshakeEstablished, handshakeCanceled <-chan struct{}
 	publishedIdleSince := int64(0)
 
-	scheduler := newSendPackScheduler()
+	scheduler := self.packScheduler
 	// FLIGHTGATEFIX §22: when the reliable admission bound first blocks, this
 	// records the moment so the wait's duration is charged once.
 	reliableAdmissionWaitStart := time.Time{}
@@ -11934,17 +11937,15 @@ sendSequenceLoop:
 			drainPreparedCancellation = false
 		}
 		for {
-			canceled := scheduler.TakeUnorderedEligible(func(pack *SendPack) bool {
-				return pack.ackRecord().preparedHandoff().cancellationRequested()
-			})
+			canceled := scheduler.TakeCanceled()
 			if canceled == nil {
 				break
 			}
 			canceled.disposeUnsentGroup(errPreparedSendCanceled)
 		}
-		if flightPolicy.flowIsolation {
-			// H3 alone drains into the bounded per-flow scheduler so a newly
-			// active flow can be discovered behind a saturated bulk flow.
+		if flightPolicy.flowIsolation || self.packAdmission != nil {
+			// A newly active flow has its turn only once it is in the scheduler.
+			// Admission slots bound what waits here and in the channel together.
 			drainPacks()
 		}
 
@@ -12203,7 +12204,7 @@ sendSequenceLoop:
 				return true
 			}
 			// Nor can what may not pass a held Pack of its own flow, such as the
-			// FIN after a held acknowledgement. In ingress order a Pack is met
+			// FIN after a held acknowledgement. In turn order a Pack is met
 			// behind another of its flow only when that one is held.
 			if !scheduler.canPassTcpLifecycle(candidate) {
 				return true
@@ -12246,7 +12247,7 @@ sendSequenceLoop:
 					}
 				}
 			} else if resendCapacity {
-				sendPack = scheduler.TakeFifoEligibleAround(held, func(candidate *SendPack) bool {
+				sendPack = scheduler.TakeInTurn(held, func(candidate *SendPack) bool {
 					return flightEligible(candidate) &&
 						(self.noAckPackCanBypassRecoveryAdmission(candidate) || self.retainedSendPackFits(candidate))
 				})
@@ -12259,7 +12260,7 @@ sendSequenceLoop:
 				// could progress waited on packs that could not. That is the other
 				// half of the same composition defect admission had
 				// (THROUGHPUTFIX §38.11).
-				sendPack = scheduler.TakeFifoEligibleAround(held, func(candidate *SendPack) bool {
+				sendPack = scheduler.TakeInTurn(held, func(candidate *SendPack) bool {
 					return (candidate.NoBudget || self.noAckPackCanBypassRecoveryAdmission(candidate) ||
 						preparedFlightAvailable && self.preparedPackFits(candidate)) &&
 						flightEligible(candidate)
@@ -12276,8 +12277,22 @@ sendSequenceLoop:
 			// Only a genuine NoAck bypass suppresses contract promotion.
 			bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 		}
+		// The Pack that the memory is for when nothing could be taken: the one
+		// that is written next.
+		memoryHead := func(nothingInFlight bool) *SendPack {
+			if !flightPolicy.flowIsolation {
+				return scheduler.nextInTurn(func(candidate *SendPack) bool {
+					// as in fifoBudgetHead
+					return nothingInFlight && candidate.NoBudget || held(candidate)
+				})
+			}
+			if nothingInFlight {
+				return scheduler.fifoBudgetHead()
+			}
+			return scheduler.FifoHead()
+		}
 		if sendPack == nil && self.resendQueue.lifetimeBudget {
-			if self.reserveNextRawGroup(scheduler.fifoBudgetHead()) {
+			if self.reserveNextRawGroup(memoryHead(true)) {
 				nextMessagePasses = true
 				continue
 			}
@@ -12334,6 +12349,14 @@ sendSequenceLoop:
 					self.client.observeUnreliableFlight(self.flightController)
 				}
 			}
+			// Returns a Pack that was taken and could not be written.
+			putBack := func(sendPack *SendPack) {
+				if flightPolicy.flowIsolation {
+					scheduler.PushFront(sendPack)
+				} else {
+					scheduler.PutBack(sendPack)
+				}
+			}
 			processPack := func() bool {
 				if sendPack.logicalGroup {
 					complete, success, deferForRecoveryAdmission :=
@@ -12343,7 +12366,7 @@ sendSequenceLoop:
 							flightPolicy,
 						)
 					if deferForRecoveryAdmission {
-						scheduler.PushFront(sendPack)
+						putBack(sendPack)
 						processingPacks[0] = nil
 						return !packsClosed
 					}
@@ -12353,6 +12376,7 @@ sendSequenceLoop:
 						// Requeueing at the tail stripes one TCP stream's segments
 						// across independently admitted provider-return groups.
 						scheduler.PushFront(sendPack)
+						scheduler.EndTurn(sendPack.schedulingKey)
 					}
 					processingPacks[0] = nil
 					return success && !packsClosed
@@ -12365,21 +12389,27 @@ sendSequenceLoop:
 				maxFrames, maxMessageByteCount := self.readyDrainChunkLimits(flightPolicy)
 
 				// H3's explicit flow reserve needs same-flow coalescing. Carriers
-				// without that reserve retain ingress-order coalescing. H1 drains
+				// without that reserve go on with the flows next in turn. H1 drains
 				// only Packs that are already ready; it never waits to fill a batch,
 				// so a sparse request or TCP ACK keeps its original latency.
 				for !bypassedRecoveryAdmission &&
 					sendPackCount < len(sendPacks) &&
 					frameCount < maxFrames {
 					var nextSendPack *SendPack
+					// It stays in the scheduler until it is known to join.
+					nextQueued := false
 					if flightPolicy.flowIsolation {
 						drainPacks()
 						nextSendPack = scheduler.TakeSameFlow(sendPack.schedulingKey)
 					} else {
-						nextSendPack = scheduler.TakeFifoEligible(func(*SendPack) bool {
-							return true
-						})
-						if nextSendPack == nil {
+						if self.packAdmission != nil {
+							drainPacks()
+						}
+						nextSendPack = scheduler.nextToJoin(sendPack.schedulingKey, held)
+						nextQueued = nextSendPack != nil
+						// What waits in the scheduler came before what is in the
+						// channel, also when none of it can join.
+						if nextSendPack == nil && self.packAdmission == nil && scheduler.Len() == 0 {
 							select {
 							case queuedSendPack, ok := <-self.packs:
 								if !ok {
@@ -12395,7 +12425,9 @@ sendSequenceLoop:
 					if nextSendPack == nil {
 						break
 					}
-					processingPacks[sendPackCount] = nextSendPack
+					if !nextQueued {
+						processingPacks[sendPackCount] = nextSendPack
+					}
 					nextFrameCount := len(nextSendPack.frameList())
 					nextMessageByteCount := messageByteCount + nextSendPack.serializedMessageByteCount()
 					contractSafe := self.client.ContractManager().SendNoContract(self.destination) ||
@@ -12426,13 +12458,19 @@ sendSequenceLoop:
 							self.sendBufferSettings.ProtocolVersion < 2) <= self.resendQueue.budget.Available()+self.resendMemoryGrant
 					}
 					if compatible {
+						if nextQueued {
+							scheduler.take(nextSendPack)
+							processingPacks[sendPackCount] = nextSendPack
+						}
 						sendPacks[sendPackCount] = nextSendPack
 						sendPackCount += 1
 						frameCount += nextFrameCount
 						messageByteCount = nextMessageByteCount
 					} else {
-						scheduler.PushFront(nextSendPack)
-						processingPacks[sendPackCount] = nil
+						if !nextQueued {
+							scheduler.PushFront(nextSendPack)
+							processingPacks[sendPackCount] = nil
+						}
 						break
 					}
 				}
@@ -12502,7 +12540,13 @@ sendSequenceLoop:
 							tail := sendPacks[sendPackCount]
 							frameCount -= len(tail.frameList())
 							messageByteCount -= tail.serializedMessageByteCount()
-							scheduler.PushFront(tail)
+							if tail.schedulingKey == sendPack.schedulingKey {
+								// the flow's turn goes to what is written now
+								scheduler.PushFront(tail)
+								scheduler.EndTurn(tail.schedulingKey)
+							} else {
+								putBack(tail)
+							}
 							processingPacks[sendPackCount] = nil
 							sendPacks[sendPackCount] = nil
 						}
@@ -12543,10 +12587,10 @@ sendSequenceLoop:
 							self.rollbackUnwrittenContractDebit(messageByteCount)
 							if self.ctx.Err() == nil && (errors.Is(prepareErr, ErrSendPackNotAdmitted) ||
 								errors.Is(prepareErr, errPreparedSendMemoryUnavailable)) {
-								// PushFront reverses insertion: restore every original in
+								// Each goes to the front: restore every original in
 								// reverse order so no same-flow member crosses its sibling.
 								for packIndex := sendPackCount - 1; packIndex >= 0; packIndex-- {
-									scheduler.PushFront(sendPacks[packIndex])
+									putBack(sendPacks[packIndex])
 									processingPacks[packIndex] = nil
 								}
 								return !packsClosed
@@ -12631,7 +12675,7 @@ sendSequenceLoop:
 						if heldAtContract {
 							self.markNoAckContractHeld(sendPacks[packIndex])
 						}
-						scheduler.PushFront(sendPacks[packIndex])
+						putBack(sendPacks[packIndex])
 						processingPacks[packIndex] = nil
 					}
 					return !packsClosed
@@ -12694,10 +12738,7 @@ sendSequenceLoop:
 			blocked := !resendCapacity || scheduler.Len() > 0
 			producerWaiting := self.resendCapacityUnavailable.waiterCount.Load() != 0
 			nothingInFlight := self.resendQueue.holdsNothing()
-			head := scheduler.FifoHead()
-			if nothingInFlight {
-				head = scheduler.fifoBudgetHead()
-			}
+			head := memoryHead(nothingInFlight)
 			need := ByteCount(0)
 			if cohortAdmission && blocked && head != nil && !head.NoBudget && !self.noAckPackCanBypassRecoveryAdmission(head) &&
 				!self.noAckPackHeldAtContract(head, sendTime) {

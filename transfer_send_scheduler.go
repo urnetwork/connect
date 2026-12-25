@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // sendSchedulingKey keeps the exact five-tuple local. The scheduler consumes
@@ -246,24 +247,83 @@ func (self *sendPackAdmission) close() {
 	self.waiters = nil
 }
 
+// What the scheduler keeps of emptied queues: enough for the flows that one
+// message empties, and only small ones, a few KiB in all.
+const (
+	sendPackSpareFlowCount     = 32
+	sendPackSpareFlowPackCount = 8
+)
+
 type sendPackFlowQueue struct {
 	key   sendSchedulingKey
 	packs []*SendPack
 }
 
-// sendPackScheduler retains FIFO order within each flow and selects active
-// flows round-robin. It is owned exclusively by one SendSequence goroutine.
+// sendPackScheduler retains FIFO order within each flow and gives the active
+// flows turns, so a page opened beside large downloads does not wait for the
+// data of theirs that already stands here. Packs without a flow, such as a
+// handshake's, share one. It is owned exclusively by one SendSequence goroutine.
+//
+// A carrier with flow isolation takes the first flow that can be written
+// (TakeEligible). Every other carrier takes the next in turn or waits for it
+// (TakeInTurn): a large message that has no room yet is not passed for smaller
+// ones, and the room reserved for it stays its own. A turn is one wire message.
+// It ends when the message is written, so one that could not be written after
+// all keeps its turn (PutBack), and the rest of a group waits for the flow's
+// next one (EndTurn).
 type sendPackScheduler struct {
-	flows  map[sendSchedulingKey]*sendPackFlowQueue
+	flows map[sendSchedulingKey]*sendPackFlowQueue
+	// in the order of their turns
 	active []*sendPackFlowQueue
-	// order retains exact ingress order for carriers that do not opt into flow
-	// isolation. Bounded admission keeps the linear removal a small fixed cost.
+	// emptied queues for the next flows, since a packet that is alone in its
+	// flow would otherwise allocate one
+	spare []*sendPackFlowQueue
+	// order retains exact ingress order, for what may be written or dropped out
+	// of turn. Bounded admission keeps the linear removal a small fixed cost.
 	order []*SendPack
 	count int
+	// How many of them a caller may still cancel by a prepared handoff.
+	preparedCount int
+	// The ledger the queues and lists above count in, as small work is, and what
+	// they count there. A map keeps its slots when its entries leave, so its part
+	// follows the most flows it held, until Drain. nil counts nothing.
+	memoryBudget   *TransferMemoryBudget
+	flowIndexCount int
+	queueByteCount ByteCount
+	indexByteCount ByteCount
 }
 
 func newSendPackScheduler() *sendPackScheduler {
-	return &sendPackScheduler{flows: map[sendSchedulingKey]*sendPackFlowQueue{}}
+	return newCountedSendPackScheduler(nil)
+}
+
+// newSendPackScheduler, whose queues and lists count in memoryBudget.
+func newCountedSendPackScheduler(memoryBudget *TransferMemoryBudget) *sendPackScheduler {
+	return &sendPackScheduler{flows: map[sendSchedulingKey]*sendPackFlowQueue{}, memoryBudget: memoryBudget}
+}
+
+// Counts what the scheduler holds beside the Packs, which count for themselves
+// (SendPack.countQueued), when it changed.
+func (self *sendPackScheduler) countIndex() {
+	if self.memoryBudget == nil {
+		return
+	}
+	self.flowIndexCount = max(self.flowIndexCount, len(self.flows))
+	pointerByteCount := unsafe.Sizeof((*SendPack)(nil))
+	byteCount := self.queueByteCount +
+		HeapObjectByteCount(int(mapByteCount(self.flowIndexCount, ByteCount(unsafe.Sizeof(sendSchedulingKey{})+pointerByteCount)))) +
+		ByteCount(cap(self.active)+cap(self.spare)+cap(self.order))*ByteCount(pointerByteCount)
+	if self.indexByteCount < byteCount {
+		self.memoryBudget.Count(byteCount - self.indexByteCount)
+	} else {
+		self.memoryBudget.Uncount(self.indexByteCount - byteCount)
+	}
+	self.indexByteCount = byteCount
+}
+
+func (self *sendPackFlowQueue) byteCount() ByteCount {
+	return HeapObjectByteCount(int(unsafe.Sizeof(*self))) +
+		ByteCount(cap(self.packs))*ByteCount(unsafe.Sizeof((*SendPack)(nil)))
 }
 
 func (self *sendPackScheduler) Len() int {
@@ -294,30 +354,64 @@ func (self *sendPackScheduler) Push(sendPack *SendPack) {
 	key := sendPack.schedulingKey
 	flow := self.flows[key]
 	if flow == nil {
-		flow = &sendPackFlowQueue{key: key}
-		self.flows[key] = flow
-		self.active = append(self.active, flow)
+		flow = self.addFlow(key)
 	}
-	flow.packs = append(flow.packs, sendPack)
-	self.order = append(self.order, sendPack)
-	self.count += 1
+	self.append(flow, sendPack)
 }
 
 func (self *sendPackScheduler) PushFront(sendPack *SendPack) {
 	key := sendPack.schedulingKey
 	flow := self.flows[key]
 	if flow == nil {
-		flow = &sendPackFlowQueue{key: key}
-		self.flows[key] = flow
-		self.active = append(self.active, flow)
+		flow = self.addFlow(key)
 	}
-	flow.packs = append(flow.packs, nil)
+	self.append(flow, sendPack)
 	copy(flow.packs[1:], flow.packs[:len(flow.packs)-1])
 	flow.packs[0] = sendPack
-	self.order = append(self.order, nil)
 	copy(self.order[1:], self.order[:len(self.order)-1])
 	self.order[0] = sendPack
+}
+
+func (self *sendPackScheduler) append(flow *sendPackFlowQueue, sendPack *SendPack) {
+	queueByteCount := flow.byteCount()
+	flow.packs = append(flow.packs, sendPack)
+	self.queueByteCount += flow.byteCount() - queueByteCount
+	self.order = append(self.order, sendPack)
 	self.count += 1
+	if sendPack.ackRecord().preparedHandoff() != nil {
+		self.preparedCount += 1
+	}
+	self.countIndex()
+}
+
+// A flow that gets its first Pack is the last in turn.
+func (self *sendPackScheduler) addFlow(key sendSchedulingKey) *sendPackFlowQueue {
+	var flow *sendPackFlowQueue
+	if last := len(self.spare) - 1; 0 <= last {
+		flow, self.spare[last] = self.spare[last], nil
+		self.spare = self.spare[:last]
+	} else {
+		flow = &sendPackFlowQueue{}
+		self.queueByteCount += flow.byteCount()
+	}
+	flow.key = key
+	self.flows[key] = flow
+	self.active = append(self.active, flow)
+	return flow
+}
+
+// Removes a flow that has no Pack left.
+func (self *sendPackScheduler) removeFlow(activeIndex int) {
+	flow := self.active[activeIndex]
+	delete(self.flows, flow.key)
+	self.removeActive(activeIndex)
+	if len(self.spare) < sendPackSpareFlowCount && cap(flow.packs) <= sendPackSpareFlowPackCount {
+		flow.key = sendSchedulingKey{}
+		self.spare = append(self.spare, flow)
+	} else {
+		self.queueByteCount -= flow.byteCount()
+	}
+	self.countIndex()
 }
 
 func (self *sendPackScheduler) removeActive(index int) {
@@ -333,6 +427,9 @@ func (self *sendPackScheduler) removeOrder(sendPack *SendPack) {
 			copy(self.order[orderIndex:], self.order[orderIndex+1:])
 			self.order[len(self.order)-1] = nil
 			self.order = self.order[:len(self.order)-1]
+			if sendPack.ackRecord().preparedHandoff() != nil {
+				self.preparedCount -= 1
+			}
 			return
 		}
 	}
@@ -350,8 +447,7 @@ func (self *sendPackScheduler) takeFromFlow(
 	self.removeOrder(sendPack)
 	self.count -= 1
 	if len(flow.packs) == 0 {
-		delete(self.flows, flow.key)
-		self.removeActive(activeIndex)
+		self.removeFlow(activeIndex)
 	} else if rotate && activeIndex < len(self.active)-1 {
 		self.removeActive(activeIndex)
 		self.active = append(self.active, flow)
@@ -359,63 +455,85 @@ func (self *sendPackScheduler) takeFromFlow(
 	return sendPack
 }
 
-// Selects the oldest Pack without changing cross-flow order. This preserves
-// the former channel behavior for carriers without a dedicated flow reserve.
-func (self *sendPackScheduler) TakeFifoEligible(
-	eligible func(*SendPack) bool,
-) *SendPack {
-	if len(self.order) == 0 {
-		return nil
-	}
-	sendPack := self.order[0]
-	if !eligible(sendPack) {
-		return nil
-	}
-	flow := self.flows[sendPack.schedulingKey]
-	if flow == nil || len(flow.packs) == 0 || flow.packs[0] != sendPack {
-		return nil
-	}
-	for activeIndex, activeFlow := range self.active {
-		if activeFlow == flow {
-			return self.takeFromFlow(flow, activeIndex, false)
+// The Pack whose turn it is, nil for none. It passes the Packs that held
+// reports: NoAck at a contract boundary (FILLFRACTION.md), validated immediate
+// TCP controls whose separate custody is full, and what must stay behind such a
+// control in its own flow. A flow that has only those keeps its place.
+func (self *sendPackScheduler) nextInTurn(held func(*SendPack) bool) *SendPack {
+	for _, flow := range self.active {
+		for _, sendPack := range flow.packs {
+			if !held(sendPack) {
+				return sendPack
+			}
 		}
 	}
 	return nil
 }
 
-// TakeFifoEligibleAround passes the Packs that held reports: NoAck at a
-// contract boundary (FILLFRACTION.md), validated immediate TCP controls whose
-// separate custody is full, and what must stay behind such a control in its own
-// flow. The first nonheld Pack keeps the FIFO rule and all eligibility gates,
-// preserving order among ordinary DATA.
-// With nothing held this is TakeFifoEligible.
-func (self *sendPackScheduler) TakeFifoEligibleAround(
+// Takes the Pack whose turn it is when it is eligible, and nothing otherwise.
+func (self *sendPackScheduler) TakeInTurn(
 	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) *SendPack {
-	for _, sendPack := range self.order {
-		if held(sendPack) {
-			continue
-		}
-		if !eligible(sendPack) {
-			return nil
-		}
-		flow := self.flows[sendPack.schedulingKey]
-		if flow == nil || len(flow.packs) == 0 {
-			return nil
-		}
-		if flow.packs[0] == sendPack {
-			for activeIndex, activeFlow := range self.active {
-				if activeFlow == flow {
-					return self.takeFromFlow(flow, activeIndex, false)
-				}
+	sendPack := self.nextInTurn(held)
+	if sendPack == nil || !eligible(sendPack) {
+		return nil
+	}
+	return self.take(sendPack)
+}
+
+// The Pack that may join a message of the flow with this key: what follows in
+// the flow, then what is next in turn. It passes the flows whose next is a
+// logical group, which joins nothing: they keep their turns, and the small
+// packets of a page share messages also when downloads stand between them. It
+// stays queued until it is taken.
+func (self *sendPackScheduler) nextToJoin(
+	key sendSchedulingKey,
+	held func(*SendPack) bool,
+) *SendPack {
+	if flow := self.flows[key]; flow != nil && !flow.packs[0].logicalGroup {
+		return flow.packs[0]
+	}
+	for _, flow := range self.active {
+		for _, sendPack := range flow.packs {
+			if sendPack.logicalGroup {
+				break
 			}
-			return nil
+			if !held(sendPack) {
+				return sendPack
+			}
 		}
-		// behind a held Pack of its own flow
-		return self.takeUnordered(sendPack)
 	}
 	return nil
+}
+
+// Takes a Pack in its flow's turn, which ends with it. One thing more belongs to
+// the turn of data: the connect, close or reset right behind it.
+func (self *sendPackScheduler) take(sendPack *SendPack) *SendPack {
+	self.takeUnordered(sendPack)
+	flow := self.flows[sendPack.schedulingKey]
+	if flow != nil && (sendPack.tcpOrderBarrier || !flow.packs[0].tcpOrderBarrier) {
+		self.EndTurn(flow.key)
+	}
+	return sendPack
+}
+
+// Puts the flow behind every other active one.
+func (self *sendPackScheduler) EndTurn(key sendSchedulingKey) {
+	flow := self.flows[key]
+	if index := slices.Index(self.active, flow); 0 <= index {
+		self.removeActive(index)
+		self.active = append(self.active, flow)
+	}
+}
+
+// Returns a Pack that was taken and not written. Its flow is next again.
+func (self *sendPackScheduler) PutBack(sendPack *SendPack) {
+	self.PushFront(sendPack)
+	flow := self.flows[sendPack.schedulingKey]
+	index := slices.Index(self.active, flow)
+	copy(self.active[1:index+1], self.active[:index])
+	self.active[0] = flow
 }
 
 // The earliest caller's deadline among Packs that waited at a contract
@@ -449,13 +567,7 @@ func (self *sendPackScheduler) takeUnordered(sendPack *SendPack) *SendPack {
 	self.removeOrder(sendPack)
 	self.count--
 	if len(flow.packs) == 0 {
-		delete(self.flows, flow.key)
-		for i, candidate := range self.active {
-			if candidate == flow {
-				self.removeActive(i)
-				break
-			}
-		}
+		self.removeFlow(slices.Index(self.active, flow))
 	}
 	return sendPack
 }
@@ -514,6 +626,17 @@ func (self *sendPackScheduler) TakeUnorderedEligible(eligible func(*SendPack) bo
 	return nil
 }
 
+// Takes the Packs whose callers canceled them.
+func (self *sendPackScheduler) TakeCanceled() *SendPack {
+	// most messages have no caller that could, and this runs on every pass
+	if self.preparedCount == 0 {
+		return nil
+	}
+	return self.TakeUnorderedEligible(func(sendPack *SendPack) bool {
+		return sendPack.ackRecord().preparedHandoff().cancellationRequested()
+	})
+}
+
 func (self *sendPackScheduler) Drain(dispose func(*SendPack)) {
 	for _, flow := range self.active {
 		for _, sendPack := range flow.packs {
@@ -522,8 +645,13 @@ func (self *sendPackScheduler) Drain(dispose func(*SendPack)) {
 	}
 	self.flows = map[sendSchedulingKey]*sendPackFlowQueue{}
 	self.active = nil
+	self.spare = nil
 	self.order = nil
 	self.count = 0
+	self.preparedCount = 0
+	self.flowIndexCount = 0
+	self.queueByteCount = 0
+	self.countIndex()
 }
 
 // Only ordinary TCP feedback may pass older DATA of its own flow. A lifecycle
