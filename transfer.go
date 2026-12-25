@@ -19139,6 +19139,14 @@ type ReceiveSequence struct {
 	receiveIngress receiveIngress
 	// Bounded scalar pressure handoff; the RX root lock guards reservations.
 	memoryPressure receiveMemoryPressure
+	// The message that memoryPressure keeps room for, and since when the stream
+	// stands still behind it. Owned by Run (expireReceiveMemoryPressure).
+	pressureMessageId Id
+	pressureSince     time.Time
+	// Past the last held message that gave way to a missing one, zero with none.
+	// The sequence goes on only through those before it (receiveWaitsForWithLock).
+	// The RX root lock guards it.
+	gaveWayEnd uint64
 	// One paid repair copy can restore authority for already-owned originals.
 	// The RX root admission lock guards the escrow and eligible-owner count.
 	heldHeadRepair receiveHeldHeadRepair
@@ -20882,6 +20890,7 @@ func (self *ReceiveSequence) Run() {
 		// this hole (transfer_receive_gap.go); stored only when it changes
 		self.publishReceiveGap(gapSince)
 		self.publishHeldTail(gapSince)
+		self.countHeldRoom()
 
 		processPack := func(receivePack *ReceivePack, ok bool) bool {
 			if !ok {
@@ -21077,6 +21086,9 @@ func (self *ReceiveSequence) Run() {
 		wakeDeadline := now.Add(timeout)
 		if idle {
 			wakeDeadline = idleSince.Add(timeout)
+			if deadline := self.expireReceiveMemoryPressure(now); !deadline.IsZero() && deadline.Before(wakeDeadline) {
+				wakeDeadline = deadline
+			}
 		} else if !gapDeadline.IsZero() && gapDeadline.Before(wakeDeadline) {
 			wakeDeadline = gapDeadline
 		}
@@ -21594,6 +21606,14 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			self.adoptReceiveMemoryOwner(item)
 			if self.receiveBufferSettings.ReceiveHoldPolicy == ReceiveHoldCommittedPrefix {
 				self.commitHeldPrefix()
+				if self.receiveQueue.GetByMessageId(messageId) == item && !item.committed && !self.heldStaysTentative(item) && !self.heldLeavesRoom(item) {
+					self.receiveQueue.RemoveByMessageId(messageId)
+					self.client.receiveQueueTentativeEvictionCount.Add(1)
+					self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+					self.noteRefusedItem(item)
+					item.messagePoolReturn()
+					return false, nil
+				}
 			} else {
 				item.committed = true
 				self.sendAckAt(
@@ -21634,9 +21654,9 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 //
 //	held bytes through i + missing_below(i) x maxMessageBytes < capacity
 //
-// and, on an exact shared budget, when missing_below(i) x maxRetainedBytes can
-// be reserved now. The prefix property follows: a later item's test covers
-// every earlier one's predecessors.
+// and, on an exact shared budget, when the room of those missing below it
+// (holdPromiseByteCount) can be reserved now. The prefix property follows: a
+// later item's test covers every earlier one's predecessors.
 //
 // The boundary only rises as the head drains, and an item's acknowledgement is
 // sent as it crosses. One second-order cost: a tentative item gives the sender
@@ -21662,7 +21682,6 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		self.releaseHoldCredit(credit)
 	}()
 	frameByteCount := max(self.maxHeldByteCount, 1)
-	retainedByteCount := max(self.maxHeldQueueByteCount, 1)
 
 	// The whole hold commits together whenever the newest held item would
 	// survive every gap below it filling, which is the ordinary case: a sender
@@ -21678,7 +21697,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 	}
 	if newest := self.receiveQueue.PeekLast(); newest != nil && !self.heldStaysTentative(newest) {
 		missing := self.heldDataMissingBelow(newest.sequenceNumber, heldCount-1)
-		required := ByteCount(missing) * retainedByteCount
+		required := self.holdPromiseByteCount(missing)
 		if self.holdPromiseFits(heldTotal, missing, frameByteCount) && self.reserveHoldPromise(required) {
 			self.heldScratch = self.receiveQueue.UnorderedItems(self.heldScratch)
 			complete := true
@@ -21724,7 +21743,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		heldByteCount += held.MessageByteCount()
 		missing := self.heldDataMissingBelow(held.sequenceNumber, i)
 		if committing && !held.committed && !self.heldStaysTentative(held) {
-			required := ByteCount(missing) * retainedByteCount
+			required := self.holdPromiseByteCount(missing)
 			commit := func() bool {
 				return self.reserveHoldPromiseFrom(required, &credit) && self.commitHeldItemFrom(held, &credit)
 			}
@@ -21740,7 +21759,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 			boundarySet, boundary, boundaryMissing = true, held.sequenceNumber, missing
 		}
 	}
-	self.settleHoldPromise(boundarySet, boundary, ByteCount(boundaryMissing)*retainedByteCount)
+	self.settleHoldPromise(boundarySet, boundary, self.holdPromiseByteCount(boundaryMissing))
 }
 
 // heldStaysTentative reports whether a held item is only acknowledged at its

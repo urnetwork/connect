@@ -21,7 +21,11 @@ import (
 // predecessors. boundary is the sequence number of the newest committed held
 // item; every missing number below it is promised.
 type receiveHoldPromise struct {
-	set      bool
+	set bool
+	// one of the keptRoomCount of the receive budget and those above it
+	keepsRoom bool
+	// DATA is held at a provider, acknowledged or not (countHeldRoom)
+	holds    bool
 	boundary uint64
 	// Retained bytes reserved in the hold's exact shared budget for the
 	// missing predecessors. A promised arrival takes its charge from here;
@@ -95,6 +99,154 @@ func (self *ReceiveSequence) holdPromiseFits(heldByteCount ByteCount, missing in
 	)
 }
 
+// holdPromiseByteCount is the room the missing predecessors of an acknowledged
+// item are promised. What is held doesn't tell the size of a missing one, so one
+// of them has the room of a whole packet and the others that of the largest held
+// item. The room goes to whichever arrives first: a sequence that started over
+// counts numbers as missing that were delivered before it.
+func (self *ReceiveSequence) holdPromiseByteCount(missing int64) ByteCount {
+	if missing <= 0 {
+		return 0
+	}
+	heldByteCount := max(self.maxHeldQueueByteCount, 1)
+	return addReceiveQueueByteCount(
+		max(heldByteCount, self.wholePacketByteCount()),
+		ByteCount(missing-1)*heldByteCount,
+	)
+}
+
+// What a message with one whole packet takes.
+func (self *ReceiveSequence) wholePacketByteCount() ByteCount {
+	return self.packetsByteCount(1)
+}
+
+// What a message with count whole packets takes: decoded, with a contract, which
+// the first message of a sequence that started over brings, and at a provider also
+// what the way on of TCP packets costs (prepareReceiveDeliveryCredit).
+func (self *ReceiveSequence) packetsByteCount(count ByteCount) ByteCount {
+	root := receiveMemoryScanCopyRoot(DefaultTunnelMtu)
+	byteCount := decodedPackOwnerQueueByteCount + (count+1)*root
+	if self.client != nil && self.client.reliableProviderIngress.Load() {
+		byteCount += count*(max(root, retainedMessageCapacity(DefaultTunnelMtu))+receiveDeliveryTcpItemByteCount) +
+			(receiveDeliveryReceiptByteCount+count*receiveDeliveryPacketByteCount+63)/64*64
+	}
+	return byteCount
+}
+
+// The packets of a full message, as a sender puts them together over h1.
+const receiveFullMessagePacketCount = 8
+
+// Root admission lock held. Whether another sequence keeps room in budget, which is
+// this one's receive budget or above it, for a missing message that can take more
+// than that. What a provider holds behind that message counts as well: it stays until
+// the missing one came.
+func (self *ReceiveSequence) othersKeepRoomWithLock(budget *TransferMemoryBudget) bool {
+	return 1 < budget.keptRoomCount || budget.keptRoomCount == 1 && !self.holdPromise.keepsRoom
+}
+
+// Root admission lock held. Reserves room for a missing message, while memory is short
+// for one sequence at a time (leavesRoomBesideOthersWithLock).
+func (self *ReceiveSequence) tryReserveKeptRoomWithLock(byteCount ByteCount) bool {
+	if !self.leavesRoomBesideOthersWithLock(byteCount) {
+		self.receiveQueue.budget.admissionRoot().endSparesWithLock()
+		return false
+	}
+	return self.receiveQueue.budget.tryReserveWithLock(byteCount)
+}
+
+// Root admission lock held. As tryReserveKeptRoomWithLock, for a contract that is
+// repeated ahead of the missing message. What is left for others has the room of one,
+// and this takes it: a full message still fits, so nobody waits for this sequence.
+func (self *ReceiveSequence) tryReserveRepeatedContractWithLock(byteCount ByteCount) bool {
+	if !self.leavesRoomBesideOthersWithLock(0) {
+		self.receiveQueue.budget.admissionRoot().endSparesWithLock()
+		return false
+	}
+	return self.receiveQueue.budget.tryReserveWithLock(byteCount)
+}
+
+// Root admission lock held. Whether the room of a full message and a repeated contract
+// is left with byteCount more in use, in each budget in which others keep room. A
+// receive budget of its own can be smaller than that, so each is asked only for those
+// in it.
+func (self *ReceiveSequence) leavesRoomBesideOthersWithLock(byteCount ByteCount) bool {
+	for budget := self.receiveQueue.budget; budget != nil; budget = budget.parent {
+		if self.othersKeepRoomWithLock(budget) && !self.leavesFullMessageRoomWithLock(budget, byteCount) {
+			return false
+		}
+	}
+	return true
+}
+
+// Root admission lock held. Whether the room of a full message and a repeated contract
+// is left in budget with byteCount more in use.
+func (self *ReceiveSequence) leavesFullMessageRoomWithLock(budget *TransferMemoryBudget, byteCount ByteCount) bool {
+	left := self.packetsByteCount(receiveFullMessagePacketCount) + max(0, self.receiveBufferSettings.ReceiveHeadContractRepairByteCount)
+	free := budget.liveTotalByteCount() - budget.usedByteCount.Load() - budget.quotaByteCount.Load()
+	return byteCount <= free-left
+}
+
+// Whether an item that was just held and couldn't be acknowledged may stay. At a
+// provider the first sequence that holds something keeps what it likes, and another
+// one only what leaves the room of a full message. An item that may not stay gives way
+// to the missing message, which can then still pass a lowered limit. Worker only.
+func (self *ReceiveSequence) heldLeavesRoom(item *receiveItem) bool {
+	if !self.countsHeldRoom() {
+		return true
+	}
+	budget := self.receiveQueue.budget
+	root := budget.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	self.holdPromise.holds = true
+	self.countKeptRoomWithLock()
+	if self.leavesRoomBesideOthersWithLock(0) {
+		return true
+	}
+	self.gaveWayEnd = max(self.gaveWayEnd, item.sequenceNumber+1)
+	return false
+}
+
+func (self *ReceiveSequence) countsHeldRoom() bool {
+	return self.receiveQueue.budget != nil && self.receiveQueue.lifetimeBudget &&
+		self.client != nil && self.client.reliableProviderIngress.Load()
+}
+
+// Counts the sequence among those that keep room while it holds DATA. Only the
+// worker writes holds, and calls this once it is through with what came.
+func (self *ReceiveSequence) countHeldRoom() {
+	if !self.countsHeldRoom() {
+		return
+	}
+	budget := self.receiveQueue.budget
+	holds := self.lastDataHeldItem() != nil
+	if self.holdPromise.holds == holds {
+		return
+	}
+	root := budget.admissionRoot()
+	root.admissionLock.Lock()
+	self.holdPromise.holds = holds
+	self.countKeptRoomWithLock()
+	root.admissionLock.Unlock()
+}
+
+// Root admission lock held, after a change of what is held, promised or kept in part.
+func (self *ReceiveSequence) countKeptRoomWithLock() {
+	keepsRoom := self.holdPromise.holds && !self.holdPromise.closed ||
+		0 < self.holdPromise.reservedByteCount+self.holdPromise.ingressLoanByteCount || self.memoryPressure.part
+	if self.holdPromise.keepsRoom == keepsRoom {
+		return
+	}
+	self.holdPromise.keepsRoom = keepsRoom
+	count := 1
+	if !keepsRoom {
+		count = -1
+	}
+	for budget := self.receiveQueue.budget; budget != nil; budget = budget.parent {
+		budget.keptRoomCount += count
+	}
+}
+
 // reserveHoldPromise grows the reservation to targetByteCount. Only an exact
 // (lifetime) budget refuses; there is nothing to reserve otherwise.
 func (self *ReceiveSequence) reserveHoldPromise(targetByteCount ByteCount) bool {
@@ -124,20 +276,22 @@ func (self *ReceiveSequence) reserveHoldPromiseFrom(targetByteCount ByteCount, c
 	if credit != nil {
 		reclaimed = min(need, *credit)
 	}
-	if reclaimed < need && !budget.tryReserveWithLock(need-reclaimed) {
+	if reclaimed < need && !self.tryReserveKeptRoomWithLock(need-reclaimed) {
 		return false
 	}
 	if credit != nil {
 		*credit -= reclaimed
 	}
 	promise.reservedByteCount = targetFree
+	self.countKeptRoomWithLock()
 	return true
 }
 
 // settleHoldPromise records the newest committed item and resizes the
 // reservation to what its missing predecessors need now. Growth here is only
-// for a larger held frame raising the estimate after the commitment; if the
-// budget refuses it the shortfall is handled, and counted, at admission.
+// for a larger held frame raising the estimate after the commitment, or for the
+// next predecessor once one took the room of a whole packet; if the budget
+// refuses it the shortfall is handled, and counted, at admission.
 func (self *ReceiveSequence) settleHoldPromise(set bool, boundary uint64, requiredByteCount ByteCount) {
 	budget := self.receiveQueue.budget
 	if budget == nil || !self.receiveQueue.lifetimeBudget {
@@ -178,6 +332,7 @@ func (self *ReceiveSequence) settleHoldPromise(set bool, boundary uint64, requir
 		budget.releaseWithLock(released)
 		root.grantReserveWaitersWithLock()
 	}
+	self.countKeptRoomWithLock()
 	root.admissionLock.Unlock()
 	if released != 0 {
 		budget.notifyCapacityChanged()

@@ -541,6 +541,14 @@ type RouteManager struct {
 	// (transfer_route_carrier_receive.go). Zero until a carrier reads.
 	carrierReceivedTime       atomicHostTime
 	carrierReceivingSinceTime atomicHostTime
+	// The first of its reads after the host's last sleep, nil while there was
+	// none.
+	carrierReadAfterSleep atomic.Pointer[carrierReadAfterSleep]
+	// when an app last sent something for the carrier (noteAppSend), or this was
+	// created, and who waits for the first time after the host's next sleep, nil for
+	// none
+	appSentTime atomicHostTime
+	appSendWait atomic.Pointer[appSendWait]
 	// A gap between reads longer than this ends a carrier's run of reads
 	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
 	carrierReceiveRunBreak time.Duration
@@ -623,7 +631,7 @@ func newRouteManager(ctx context.Context, clientTag string, log Logger, recovery
 	log = loggerOrDefault(log)
 	readerMatchState := NewMatchState(ctx, clientTag, log, false, Transport.MatchesReceive)
 	readerMatchState.recoverySettings = recoverySettings
-	return &RouteManager{
+	routeManager := &RouteManager{
 		ctx:              ctx,
 		clientTag:        clientTag,
 		log:              log,
@@ -639,6 +647,8 @@ func newRouteManager(ctx context.Context, clientTag string, log Logger, recovery
 		pendingWriterSnapshotsBySelector:      map[*MultiRouteSelector]map[*routeSnapshot]bool{},
 		transportDelayStatsCallbacks:          NewCallbackList[TransportDelayStatsFunction](),
 	}
+	routeManager.appSentTime.Store(time.Now())
+	return routeManager
 }
 
 // addTransportDelayStatsCallback subscribes to the delay stats of every

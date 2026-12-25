@@ -14656,6 +14656,10 @@ const (
 	// The group counts what it holds (countHeld). Its sender sets it before the
 	// group is queued, and clears it when the queue refuses the group after all.
 	groupMarkCounted
+	// The device sends the group by itself, and no app waits for it: a control that
+	// it made for a flow (sendControlGroup), or a packet of the tunnel's DNS
+	// connections while no app asks for a name (UpgradeMux.tunnelPacketMarks).
+	groupMarkUnasked
 )
 
 // Reports whether the group is a measurement (groupMarkMeasurement).
@@ -23090,6 +23094,9 @@ func (self *multiClientChannel) SendGroupDetailedWithAck(
 	} else if sendPacketGroup.transportAttribution != nil {
 		opts = append(opts, observeTransportWrite(sendPacketGroup.transportAttribution.observe))
 	}
+	if sendPacketGroup.marks&(groupMarkMeasurement|groupMarkUnasked) == 0 {
+		self.noteAppSend(time.Now())
+	}
 	var success bool
 	var err error
 	if self.sendTransferForTest != nil {
@@ -23207,6 +23214,7 @@ func (self *multiClientChannel) SendDetailedWithAck(parsedPacket *parsedPacket, 
 		if !ack {
 			opts = append(opts, NoAck())
 		}
+		self.noteAppSend(time.Now())
 		var success bool
 		if self.sendTransferForTest != nil {
 			success, err = self.sendTransferForTest(ackCallback)

@@ -314,3 +314,62 @@ func TestReceiveGapAsksForNothingItsFreeRoomRefuses(t *testing.T) {
 		}
 	})
 }
+
+// The receiver of a download started over and holds a late copy of a message it had
+// taken before. The sender's next message is past that copy and closes the gap, as the
+// sender has none open before it: its first copy with the contract is delivered as it
+// arrives, and what is held goes. Before the fix it counted as one more message behind
+// the gap, and every copy was refused for as long as there was only the room that such
+// messages leave the other lanes. A message that does wait behind the gap still leaves it.
+func TestReceiveGapIsClosedAfterARestartFromTheRoomLeftFree(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		root := NewTransferMemoryBudget(receiveGapFreeTestRootByteCount)
+		f := newReceiveRootCutFixtureUnder(t, root, root)
+		first, second := f.send(1, 1), f.send(2, 1)
+		late := f.naturalRetry(second)
+		f.forward(first, f.receiverIn)
+		f.forward(second, f.receiverIn)
+		f.acknowledge()
+		if f.deliveredCount != 3 || f.ackedCount != 3 || late.pack.Head {
+			t.Fatalf("premise: delivered=%d acknowledged=%d of 3, the late copy says it is the next: %t", f.deliveredCount, f.ackedCount, late.pack.Head)
+		}
+		f.receiveSequence().Cancel()
+		synctest.Wait()
+
+		next, behind := f.send(3, 1), f.send(4, 1)
+		f.forward(late, f.receiverIn)
+		sequence := f.receiveSequence()
+		if sequence.receiveQueue.Len() != 1 || f.deliveredCount != 3 || !next.pack.Head || behind.pack.Head {
+			t.Fatalf("premise: held=%d of 1 delivered=%d of 3, next=%t behind=%t", sequence.receiveQueue.Len(), f.deliveredCount, next.pack.Head, behind.pack.Head)
+		}
+		foreign := NewTransferMemoryBudgetWithParent(receiveGapFreeTestRootByteCount, f.root)
+		foreignByteCount := f.root.Available() - receiveGapFreeTestByteCount
+		if !foreign.TryReserve(foreignByteCount) {
+			t.Fatal("premise: the root refused the foreign owner")
+		}
+		defer foreign.Release(foreignByteCount)
+
+		refusals := f.refusals()
+		f.forward(behind, f.receiverIn)
+		if f.refusals() != refusals+1 || sequence.receiveQueue.Len() != 1 {
+			t.Fatalf("a message behind the gap took the room left free: refused=%d held=%d free=%d",
+				f.refusals()-refusals, sequence.receiveQueue.Len(), f.root.Available())
+		}
+		// the first copy brings the sender to repeat the contract, the second has it
+		f.forward(next, f.receiverIn)
+		f.acknowledge()
+		f.forward(f.naturalRetry(next), f.receiverIn)
+		f.acknowledge()
+		if f.refusals() != refusals+1 || f.deliveredCount != 4 || sequence.receiveQueue.Len() != 0 {
+			t.Fatalf("the message that closes the gap waited for the room left free: refused=%d of 1 delivered=%d of 4 held=%d free=%d",
+				f.refusals()-refusals, f.deliveredCount, sequence.receiveQueue.Len(), f.root.Available())
+		}
+		f.forward(f.naturalRetry(behind), f.receiverIn)
+		f.acknowledge()
+		if f.deliveredCount != 5 || f.root.UsedByteCount() != foreignByteCount {
+			t.Fatalf("the download did not go on: delivered=%d of 5 root=%d of %d", f.deliveredCount, f.root.UsedByteCount(), foreignByteCount)
+		}
+	})
+}

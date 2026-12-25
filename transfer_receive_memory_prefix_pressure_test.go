@@ -112,7 +112,7 @@ func TestReceiveMemoryFreshPrefixGrowthPartitionsCreditAcrossPoolReuse(t *testin
 				root.Release(foreign)
 			}
 		}()
-		if other := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost); other != nil {
+		if other := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost, false); other != nil {
 			other.release()
 			t.Fatal("new identity consumed exact-head prefix protection")
 		}
@@ -300,7 +300,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 				sequence.receiveQueue.Add(&owner.receiveItem)
 				sequence.adoptReceiveMemoryOwner(&owner.receiveItem)
 			}
-			smallOwner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 3, smallCost)
+			smallOwner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 3, smallCost, false)
 			if smallOwner == nil {
 				t.Fatal("smaller promised ingress could not take its own paid portion")
 			}
@@ -354,7 +354,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 				id     Id
 				number uint64
 			}{{id: id, number: 1}, {id: NewId(), number: 2}} {
-				if owner := buffer.takeReceiveMemoryOwner(sequence, arrival.id, arrival.number, cost); owner != nil {
+				if owner := buffer.takeReceiveMemoryOwner(sequence, arrival.id, arrival.number, cost, false); owner != nil {
 					owner.release()
 					t.Fatal("ingress spent protected prefix during the actual reclaim batch")
 				}

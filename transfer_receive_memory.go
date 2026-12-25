@@ -106,7 +106,8 @@ func (self *ReceiveSequence) receiveMemoryLoansWithLock(messageId Id, number uin
 
 // Allocates the owner only after the complete decode envelope is paid. Credit
 // cannot be borrowed twice by pending duplicates, or from a closed generation.
-func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, messageId Id, number uint64, byteCount ByteCount) *decodedPackOwner {
+// head: the sender has no message open before this one.
+func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, messageId Id, number uint64, byteCount ByteCount, head bool) *decodedPackOwner {
 	budget := self.receiveBufferSettings.ReceiveQueueBudget
 	if budget == nil || byteCount <= 0 {
 		return nil
@@ -118,7 +119,7 @@ func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, mes
 		loan, pressureLoan = sequence.receiveMemoryLoansWithLock(messageId, number, byteCount)
 	}
 	if remainder := byteCount - loan - pressureLoan; remainder > 0 &&
-		(sequence != nil && !sequence.leavesGapFreeRoomWithLock(root, number, remainder) || !budget.tryReserveWithLock(remainder)) {
+		(sequence != nil && !head && !sequence.leavesGapFreeRoomWithLock(root, number, remainder) || !budget.tryReserveWithLock(remainder)) {
 		root.admissionLock.Unlock()
 		return nil
 	}

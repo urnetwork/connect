@@ -219,6 +219,18 @@ func (self *sequenceAckWindow) Wake() {
 	}
 }
 
+// Forgets the waiting selective ack of a message whose receipt was merged into a
+// later one's. That of a message delivered immediately is kept: it is the exact
+// receipt its sender waits for. There are at most as many as the sender has
+// immediate messages on the way, and countAcksWithLock counts them.
+func (self *sequenceAckWindow) dropCompacted(messageId Id) {
+	self.ackLock.Lock()
+	defer self.ackLock.Unlock()
+	if !self.selectiveAcks[messageId].deliveredImmediately {
+		delete(self.selectiveAcks, messageId)
+	}
+}
+
 // Adds feedback without delivery credit, including retransmitted heads and SACKs.
 func (self *sequenceAckWindow) Update(ack sequenceAck) {
 	func() {

@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,77 +20,138 @@ import (
 // of one message, which is where they arrive.
 type missingRoomFixture struct {
 	*windowRoundFixture
+	missingRoomConnection
 	root       *TransferMemoryBudget
-	tcp        *TcpSequence
-	payloads   [][]byte
-	front      *windowRoundFrame
-	behind     *windowRoundFrame
+	others     *TransferMemoryBudget
+	nat        *LocalUserNat
+	opened     chan *TcpSequence
 	frontRoom  ByteCount
 	behindRoom ByteCount
+	// the messages that were sent, and those of them without a packet
+	sentCount  int
+	smallCount int
+}
+
+// One TCP connection of the client, on a lane of its own.
+type missingRoomConnection struct {
+	path     *IpPath
+	lane     uint32
+	tcp      *TcpSequence
+	payloads [][]byte
+	front    *windowRoundFrame
+	behind   *windowRoundFrame
 }
 
 // A message with packetCount of the connection's packets is lost on its way, and a
 // small message follows it.
 func newMissingRoomFixture(t *testing.T, packetCount int) *missingRoomFixture {
 	t.Helper()
-	root := NewTransferMemoryBudget(mib(4))
-	self := &missingRoomFixture{root: root}
-	for i := range packetCount {
-		self.payloads = append(self.payloads, bytes.Repeat([]byte{byte(7 + i)}, 1240))
+	return newMissingRoomFixtureUnder(t, packetCount, NewTransferMemoryBudget(mib(4)))
+}
+
+// The same with the limit root, which others can share.
+func newMissingRoomFixtureUnder(t *testing.T, packetCount int, root *TransferMemoryBudget) *missingRoomFixture {
+	t.Helper()
+	self := openMissingRoomFixture(t, packetCount, root)
+	self.lose(packetCount)
+	return self
+}
+
+// The same before anything is lost: the connection is open.
+func openMissingRoomFixture(t *testing.T, packetCount int, root *TransferMemoryBudget) *missingRoomFixture {
+	t.Helper()
+	self := &missingRoomFixture{
+		root:   root,
+		others: NewTransferMemoryBudgetWithParent(root.TotalByteCount(), root),
+		opened: make(chan *TcpSequence, 1),
 	}
 	self.windowRoundFixture, _ = newPressureContractFixture(t, NewTransferMemoryBudgetWithParent(mib(1), root), false, time.Now().Add(time.Hour))
 	self.receiver.settings.ReceiveBufferSettings.ReceiveQueueMaxByteCount = mib(1)
 
-	natBudget := NewTransferMemoryBudgetWithParent(mib(2), root)
+	natBudget := NewTransferMemoryBudgetWithParent(root.TotalByteCount()/2, root)
 	natSettings := DefaultLocalUserNatSettingsWithBufferSize(packetCount)
 	natSettings.Log, natSettings.MemoryBudget = NewNoopLogger(), natBudget
-	opened := make(chan *TcpSequence, 1)
 	natSettings.TcpBufferSettings.beforeSequenceRunWithStateForTest = func(sequence *TcpSequence) {
-		opened <- sequence
+		self.opened <- sequence
 		<-sequence.ctx.Done()
 	}
 	natSettings.TcpBufferSettings.DialContextSettings = &DialContextSettings{
 		DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, context.Canceled },
 	}
-	nat := NewLocalUserNat(self.ctx, "room for the missing message", natSettings)
+	self.nat = NewLocalUserNat(self.ctx, "room for the missing message", natSettings)
 	providerSettings := DefaultRemoteUserNatProviderSettings()
 	providerSettings.SecurityPolicyGenerator = DisableSecurityPolicyWithStats
-	provider := NewRemoteUserNatProvider(self.receiver, nat, providerSettings)
+	provider := NewRemoteUserNatProvider(self.receiver, self.nat, providerSettings)
 	t.Cleanup(func() {
 		self.cancel()
 		provider.Close()
-		if err := nat.CloseAndWait(context.Background()); err != nil {
+		if err := self.nat.CloseAndWait(context.Background()); err != nil {
 			t.Error(err)
 		}
 	})
 
-	path := reliableDeliveryTestPath(4)
-	syn := MessagePoolCopy(ipOosTcpPacketSequence(path, tcpFlagSyn, 100, nil))
-	if !nat.SendPacket(SourceId(self.sender.ClientId()), protocol.ProvideMode_Public, syn, 0) {
-		MessagePoolReturn(syn)
-		t.Fatal("the connection was not opened")
-	}
-	self.tcp = <-opened
-	(<-self.tcp.sendItems).release()
-
-	self.forward(self.offered(), self.receiverIn)
-	self.answer()
+	self.connect(0)
 	if contract := self.receiveSequence().receiveContract; contract == nil || !contract.verifiedReceiveProofSet {
 		t.Fatal("the provider has no signed contract")
 	}
-	frames, number := []*protocol.Frame{}, uint32(101)
-	for _, payload := range self.payloads {
-		frame, err := ipPacketToProviderFrame(MessagePoolCopy(ipOosTcpPacketSequence(path, tcpFlagAck, number, payload)), DefaultProtocolVersion)
-		if err != nil {
-			t.Fatal(err)
-		}
-		frames, number = append(frames, frame), number+uint32(len(payload))
+	return self
+}
+
+// Opens a connection on the lane and carries its first message, and makes it the
+// one that the other calls are about.
+func (self *missingRoomFixture) connect(lane uint32) {
+	self.t.Helper()
+	path := reliableDeliveryTestPath(4)
+	path.SourcePort += int(lane)
+	self.missingRoomConnection = missingRoomConnection{path: path, lane: lane}
+	syn := MessagePoolCopy(ipOosTcpPacketSequence(path, tcpFlagSyn, 100, nil))
+	if !self.nat.SendPacket(SourceId(self.sender.ClientId()), protocol.ProvideMode_Public, syn, 0) {
+		MessagePoolReturn(syn)
+		self.t.Fatal("the connection was not opened")
+	}
+	self.tcp = <-self.opened
+	(<-self.tcp.sendItems).release()
+	self.forward(self.offered(), self.receiverIn)
+	self.answer()
+}
+
+// Sends a message with packetCount of the connection's packets, which is lost, and
+// a small one behind it.
+func (self *missingRoomFixture) lose(packetCount int) {
+	self.t.Helper()
+	self.loseBefore(packetCount)
+}
+
+// The same with behind as what the message behind it holds.
+func (self *missingRoomFixture) loseBefore(packetCount int, behind ...*protocol.Frame) {
+	self.t.Helper()
+	self.loseAlone(packetCount)
+	self.behind = self.offered(behind...)
+	self.behindRoom = self.room(self.behind)
+}
+
+// The same with nothing behind it.
+func (self *missingRoomFixture) loseAlone(packetCount int) {
+	self.t.Helper()
+	frames := []*protocol.Frame{}
+	for i := range packetCount {
+		payload := bytes.Repeat([]byte{byte(7 + i)}, 1240)
+		self.payloads = append(self.payloads, payload)
+		frames = append(frames, self.packet(101+uint32(i*len(payload)), payload))
 	}
 	self.front = self.offered(frames...)
-	self.behind = self.offered()
-	self.frontRoom, self.behindRoom = self.room(self.front), self.room(self.behind)
+	self.frontRoom = self.room(self.front)
 	self.drop(self.front)
-	return self
+}
+
+// A packet of the connection.
+func (self *missingRoomFixture) packet(number uint32, payload []byte) *protocol.Frame {
+	self.t.Helper()
+	frame, err := ipPacketToProviderFrame(MessagePoolCopy(ipOosTcpPacketSequence(self.path, tcpFlagAck, number, payload)), DefaultProtocolVersion)
+	if err != nil {
+		self.t.Fatal(err)
+	}
+	return frame
 }
 
 // Sends one message, a small one without frames, and takes it from the wire. What
@@ -96,16 +159,17 @@ func newMissingRoomFixture(t *testing.T, packetCount int) *missingRoomFixture {
 func (self *missingRoomFixture) offered(frames ...*protocol.Frame) *windowRoundFrame {
 	self.t.Helper()
 	if len(frames) == 0 {
-		if admitted, err := self.send(1); !admitted {
-			self.t.Fatal(err)
-		}
-	} else if !self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
+		self.smallCount++
+		frames = append(frames, RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: "\x00"}))
+	}
+	if !self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 		if err == nil {
 			self.ackedCount++
 		}
-	}, time.Second) {
+	}, time.Second, TransferKey{LogicalLane: self.lane}) {
 		self.t.Fatal("the message was not sent")
 	}
+	self.sentCount++
 	for {
 		frame := self.take(self.senderOut)
 		if frame.pack == nil {
@@ -136,11 +200,30 @@ func (self *missingRoomFixture) scanned(frame *windowRoundFrame) receiveMemoryPa
 // The room a message takes at the provider, with what a packet's way on costs.
 func (self *missingRoomFixture) room(frame *windowRoundFrame) ByteCount {
 	self.t.Helper()
-	item := &receiveItem{transferItem: transferItem{queueByteCount: self.scanned(frame).retainedByteCount}, ack: true, frames: frame.pack.Frames}
+	item := &receiveItem{transferItem: transferItem{queueByteCount: self.scanned(frame).retainedByteCount}, ack: true}
+	for _, content := range frame.pack.Frames {
+		// a buffer of its own, as the provider has: this one may lie in the message's
+		packet := MessagePoolCopy(content.MessageBytes)
+		defer MessagePoolReturn(packet)
+		item.frames = append(item.frames, &protocol.Frame{MessageType: content.MessageType, Raw: content.Raw, MessageBytes: packet})
+	}
 	if !self.receiveSequence().prepareReceiveDeliveryCredit(item) {
 		self.t.Fatal("the message's room is not known")
 	}
 	return item.QueueByteCount()
+}
+
+// Leaves the receive path byteCount bytes, as others that share the memory do, until
+// giveBack.
+func (self *missingRoomFixture) leave(byteCount ByteCount) (giveBack func()) {
+	self.t.Helper()
+	taken := self.root.Available() - byteCount
+	if !self.others.TryReserve(taken) {
+		self.t.Fatal("the memory could not be taken")
+	}
+	giveBack = sync.OnceFunc(func() { self.others.Release(taken) })
+	self.t.Cleanup(giveBack)
+	return
 }
 
 // Gives the message a sequence expects next a budget of its own, as a device that
@@ -204,6 +287,26 @@ func (self *missingRoomFixture) acknowledged() bool {
 	return item != nil && item.committed
 }
 
+// The small message comes first and then the sender's copies of the packet, with
+// more bytes free than the packet takes alone. Returns whether the small one was
+// acknowledged before the packet came.
+func testProviderTakesTheMissingPacket(t *testing.T, startOver bool, more func(*missingRoomFixture) ByteCount) (acknowledged bool) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newMissingRoomFixture(t, 1)
+		if startOver {
+			f.receiveSequence().Cancel()
+			synctest.Wait()
+		}
+		f.leave(f.frontRoom + more(f))
+		f.forward(f.behind, f.receiverIn)
+		f.answer()
+		acknowledged = f.acknowledged()
+		f.complete(4)
+	})
+	return
+}
+
 // Carries copies of the missing message, at most maxCount, until the connection has
 // it, and then what is still missing behind it.
 func (self *missingRoomFixture) complete(maxCount int) {
@@ -216,11 +319,49 @@ func (self *missingRoomFixture) complete(maxCount int) {
 		count++
 	}
 	// the message behind it follows, from the hold or as another copy
-	for self.answer(); self.ackedCount < 3; {
+	count = 0
+	for self.answer(); self.ackedCount < 3; count++ {
+		if count == max(2, maxCount) {
+			self.t.Fatalf("the message behind the packet was refused at %d copies", count)
+		}
 		self.again(self.behind)
 	}
-	if self.deliveredCount != 2 {
-		self.t.Fatalf("%d messages were delivered beside the packet, want 2", self.deliveredCount)
+	if self.deliveredCount != self.smallCount {
+		self.t.Fatalf("%d messages were delivered beside the packets, want %d", self.deliveredCount, self.smallCount)
+	}
+}
+
+// What a provider acknowledges ahead of a missing packet leaves the packet its
+// room, whatever the memory has free: it takes the packet when it comes. The same
+// holds for a sequence that started over, where the packet's number isn't the one
+// it expects.
+func TestProviderKeepsRoomForTheMissingPacket(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		acknowledgedCount := 0
+		for more := ByteCount(0); more <= kib(24); more += 512 {
+			t.Run(fmt.Sprintf("started over %t with room for both and %d more", startOver, more), func(t *testing.T) {
+				if testProviderTakesTheMissingPacket(t, startOver, func(f *missingRoomFixture) ByteCount { return f.behindRoom + more }) {
+					acknowledgedCount++
+				}
+			})
+		}
+		if acknowledgedCount == 0 {
+			t.Errorf("started over %t: the message behind the packet was never acknowledged first", startOver)
+		}
+	}
+}
+
+// What a provider holds and hasn't acknowledged gives way to the missing packet
+// when the packet lacks a part of its room, also in a sequence that started over.
+func TestProviderMakesRoomForTheMissingPacket(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		for _, lacking := range []ByteCount{1, 512, 1024} {
+			t.Run(fmt.Sprintf("started over %t and lacking %d", startOver, lacking), func(t *testing.T) {
+				if testProviderTakesTheMissingPacket(t, startOver, func(f *missingRoomFixture) ByteCount { return f.behindRoom - lacking }) {
+					t.Error("premise: the message behind the packet was acknowledged first")
+				}
+			})
+		}
 	}
 }
 
@@ -255,4 +396,487 @@ func TestProviderTakesTheMissingMessagePastALoweredLimit(t *testing.T) {
 			}
 		}
 	}
+}
+
+// With its room kept there may be nothing else free. When the limit falls then, the
+// missing message takes that room: it is what the room was kept for.
+func TestProviderTakesTheMissingMessageFromItsKeptRoomPastALoweredLimit(t *testing.T) {
+	for _, packetCount := range []int{1, 3, 8} {
+		acknowledgedCount := 0
+		for more := ByteCount(0); more <= kib(32); more += 1024 {
+			t.Run(fmt.Sprintf("%d packets with room for both and %d more", packetCount, more), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					f := newMissingRoomFixture(t, packetCount)
+					f.withHeadRecovery()
+					// the message behind also keeps what a repeated contract takes
+					f.leave(f.frontRoom + f.behindRoom + f.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount + more)
+					f.forward(f.behind, f.receiverIn)
+					f.answer()
+					if !f.acknowledged() {
+						return
+					}
+					acknowledgedCount++
+					f.lower(-f.root.UsedByteCount() / 2)
+					f.complete(1)
+				})
+			})
+		}
+		if acknowledgedCount == 0 {
+			t.Errorf("%d packets: the message behind was never acknowledged first", packetCount)
+		}
+	}
+}
+
+// The second connection acknowledges what it holds behind a missing message when a full
+// message still fits beside the room it keeps, a repeated contract's included. With one
+// byte less it doesn't. A limit that falls then refuses neither missing message.
+func TestProviderKeepsRoomBesideAFullMessage(t *testing.T) {
+	for _, packetCount := range []int{1, 3} {
+		for _, startOver := range []bool{false, true} {
+			for _, lacking := range []ByteCount{0, 1} {
+				t.Run(fmt.Sprintf("%d packets, started over %t and lacking %d", packetCount, startOver, lacking), func(t *testing.T) {
+					testProviderKeepsRoomBesideAFullMessage(t, packetCount, startOver, lacking)
+				})
+			}
+		}
+	}
+}
+
+func testProviderKeepsRoomBesideAFullMessage(t *testing.T, packetCount int, startOver bool, lacking ByteCount) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		root := NewTransferMemoryBudget(mib(8))
+		first, second := newMissingRoomFixtureUnder(t, packetCount, root), newMissingRoomFixtureUnder(t, packetCount, root)
+		fixtures := []*missingRoomFixture{first, second}
+		for _, f := range fixtures {
+			f.withHeadRecovery()
+			if startOver {
+				f.receiveSequence().Cancel()
+				synctest.Wait()
+			}
+		}
+		first.forward(first.behind, first.receiverIn)
+		first.answer()
+		// a sequence that started over takes all before it for missing
+		missingCount := second.behind.pack.SequenceNumber - second.front.pack.SequenceNumber
+		if startOver {
+			missingCount = second.behind.pack.SequenceNumber
+		}
+		sequence := first.receiveSequence()
+		room := second.behindRoom + sequence.wholePacketByteCount() + ByteCount(missingCount-1)*second.behindRoom +
+			second.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount +
+			sequence.packetsByteCount(receiveFullMessagePacketCount)
+		giveBack := second.leave(room - lacking)
+		second.forward(second.behind, second.receiverIn)
+		second.answer()
+		if !first.acknowledged() || second.acknowledged() != (lacking == 0) {
+			t.Fatalf("the first connection's message was acknowledged %t and the second one's %t", first.acknowledged(), second.acknowledged())
+		}
+		if lacking == 0 {
+			second.lower(-root.UsedByteCount() / 2)
+		} else {
+			giveBack()
+		}
+		passMissingMessages(t, fixtures, []missingRoomConnection{first.missingRoomConnection, second.missingRoomConnection})
+	})
+}
+
+// Several connections each miss a message, which takes more than what is kept for it
+// where it has many packets. With room for the largest of them beside what is held,
+// all get theirs: while memory is short only one connection keeps room. The same holds
+// for the connections of several clients, whose receive memory has a budget of its own
+// each and one limit, where that budget is short and not the limit, and where the
+// connections' small messages come at the same time.
+func TestProviderKeepsRoomForOneMissingMessageAtATime(t *testing.T) {
+	small := []int{1}
+	for _, test := range []struct {
+		// for each client the packets of its connections' missing messages
+		clients [][]int
+		// the first client's own budget is short
+		own bool
+		// each connection has the room for its missing message before any of them
+		// has the room for a repeated contract
+		together bool
+		// the most room beside that for one missing message and those behind, or 24 KiB
+		most ByteCount
+	}{
+		{clients: [][]int{{8, 8}}},
+		{clients: [][]int{{8, 8}}, own: true},
+		{clients: [][]int{{8}, {8}}},
+		{clients: [][]int{{8}, {8}}, together: true},
+		{clients: [][]int{{8}, {8}, {8}, {8}}, most: kib(64)},
+		{clients: [][]int{{8}, {8}, {8}, {8}}, together: true, most: kib(64)},
+		{clients: [][]int{{8}, {8}, {8}, {8}, {8}, {8}, {8}, {8}}},
+		{clients: [][]int{{8}, small, small, small, small, small, small, small}},
+		{clients: [][]int{slices.Repeat(small, 24), small, small, small, small, small, small, small}},
+	} {
+		for more := ByteCount(0); more <= max(test.most, kib(24)); more += 4096 {
+			t.Run(fmt.Sprintf("%v own %t together %t with room for one and %d more", test.clients, test.own, test.together, more), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					// each client's NAT also stands in the root
+					root := NewTransferMemoryBudget(ByteCount(len(test.clients)) * mib(4))
+					// the client of each connection
+					fixtures, connections := []*missingRoomFixture{}, []missingRoomConnection{}
+					for _, packetCounts := range test.clients {
+						f := newMissingRoomFixtureUnder(t, packetCounts[0], root)
+						for lane, packetCount := range packetCounts {
+							if 0 < lane {
+								f.connect(uint32(lane))
+								f.lose(packetCount)
+							}
+							fixtures, connections = append(fixtures, f), append(connections, f.missingRoomConnection)
+						}
+					}
+					first := fixtures[0]
+					receive := first.receiver.settings.ReceiveBufferSettings
+					room := first.frontRoom + ByteCount(len(connections))*first.behindRoom + receive.ReceiveHeadContractRepairByteCount + more
+					if test.own {
+						taken := receive.ReceiveQueueBudget.Available() - room
+						if !receive.ReceiveQueueBudget.TryReserve(taken) {
+							t.Fatal("the memory could not be taken")
+						}
+						defer receive.ReceiveQueueBudget.Release(taken)
+					} else {
+						first.leave(room)
+					}
+					goOn := make(chan struct{})
+					if test.together {
+						for _, f := range fixtures {
+							f.receiver.settings.ReceiveBufferSettings.receiveOwnerStageForTest = func(_ *ReceiveSequence, _ *decodedPackOwner, stage string) {
+								if stage == "held_promised" {
+									<-goOn
+								}
+							}
+						}
+					}
+					for i, f := range fixtures {
+						f.forward(connections[i].behind, f.receiverIn)
+						synctest.Wait()
+					}
+					close(goOn)
+					for _, f := range fixtures {
+						f.answer()
+					}
+					passMissingMessages(t, fixtures, connections)
+				})
+			})
+		}
+	}
+}
+
+// All sides go on by themselves until each message is delivered and acknowledged,
+// with a few copies of each and before a gap ends by its time. Each connection has its
+// client's fixture at its place.
+func passMissingMessages(t *testing.T, fixtures []*missingRoomFixture, connections []missingRoomConnection) {
+	t.Helper()
+	arrived, copies := make([]bool, len(connections)), map[string]int{}
+	done := func() bool {
+		for _, f := range fixtures {
+			if f.deliveredCount != f.smallCount || f.ackedCount != f.sentCount {
+				return false
+			}
+		}
+		return !slices.Contains(arrived, false)
+	}
+	gapTimeout := fixtures[0].receiver.settings.ReceiveBufferSettings.GapTimeout
+	for start := time.Now(); !done(); {
+		if gapTimeout <= time.Since(start) {
+			t.Fatalf("the missing messages arrived %t in %v", arrived, gapTimeout)
+		}
+		for i, f := range fixtures {
+			for synctest.Wait(); len(f.senderOut) != 0; {
+				frame := f.take(f.senderOut)
+				if frame.pack != nil {
+					id := string(frame.pack.MessageId)
+					if copies[id]++; 2+len(connections) < copies[id] {
+						t.Fatalf("the missing messages arrived %t, and one was sent %d times", arrived, copies[id])
+					}
+				}
+				f.forward(frame, f.receiverIn)
+			}
+			f.answer()
+			f.missingRoomConnection = connections[i]
+			arrived[i] = f.arrived() || arrived[i]
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A message is refused while no other connection keeps room, and asks only for what
+// it takes decoded. Its worker is busy, and before that one looks at the request
+// another client's connection comes to keep room. Both get their messages, with room
+// for one beside what is held.
+func TestProviderKeepsRoomForOneMissingMessageThatWasRefusedBefore(t *testing.T) {
+	for _, packetCount := range []int{1, 3, 8} {
+		for more := ByteCount(0); more <= kib(16); more += 4096 {
+			t.Run(fmt.Sprintf("%d packets with room for one and %d more", packetCount, more), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					root := NewTransferMemoryBudget(mib(8))
+					first, second := newMissingRoomFixtureUnder(t, packetCount, root), newMissingRoomFixtureUnder(t, packetCount, root)
+					receive := first.receiver.settings.ReceiveBufferSettings
+					busy, goOn := true, make(chan struct{})
+					receive.receiveOwnerStageForTest = func(_ *ReceiveSequence, _ *decodedPackOwner, stage string) {
+						if stage == "pack_released" && busy {
+							<-goOn
+						}
+					}
+					// far less than the message takes decoded
+					giveBack := first.leave(first.behindRoom + first.frontRoom/8)
+					first.forward(first.behind, first.receiverIn)
+					synctest.Wait()
+					first.forward(first.naturalRetry(first.front), first.receiverIn)
+					synctest.Wait()
+					if !first.receiveSequence().receiveMemoryPressurePending() {
+						t.Fatal("the missing message didn't ask for its room")
+					}
+					giveBack()
+					first.leave(first.frontRoom + second.behindRoom + receive.ReceiveHeadContractRepairByteCount + more)
+					second.forward(second.behind, second.receiverIn)
+					second.answer()
+					busy = false
+					close(goOn)
+					first.answer()
+					passMissingMessages(t, []*missingRoomFixture{first, second},
+						[]missingRoomConnection{first.missingRoomConnection, second.missingRoomConnection})
+				})
+			})
+		}
+	}
+}
+
+// Two clients' missing messages arrive at the same time, and both are decoded before
+// either one has the room for its way on. Nothing comes behind them, so only what the
+// first one keeps of its room shows the other that somebody waits. Both get theirs, with
+// room for one of them.
+func TestProviderKeepsRoomForOneOfTwoMissingMessages(t *testing.T) {
+	for _, packetCount := range []int{3, 8} {
+		for more := ByteCount(0); more <= kib(16); more += 4096 {
+			t.Run(fmt.Sprintf("%d packets with room for one and %d more", packetCount, more), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					root := NewTransferMemoryBudget(mib(8))
+					first, second := openMissingRoomFixture(t, packetCount, root), openMissingRoomFixture(t, packetCount, root)
+					fixtures := []*missingRoomFixture{first, second}
+					for _, f := range fixtures {
+						f.loseAlone(packetCount)
+					}
+					first.leave(first.frontRoom + more)
+					goOn := make(chan struct{})
+					for _, f := range fixtures {
+						f.receiver.settings.ReceiveBufferSettings.receiveOwnerStageForTest = func(_ *ReceiveSequence, _ *decodedPackOwner, stage string) {
+							if stage == "pack_released" {
+								<-goOn
+							}
+						}
+						f.forward(f.naturalRetry(f.front), f.receiverIn)
+						synctest.Wait()
+					}
+					close(goOn)
+					for _, f := range fixtures {
+						f.answer()
+					}
+					passMissingMessages(t, fixtures, []missingRoomConnection{first.missingRoomConnection, second.missingRoomConnection})
+				})
+			})
+		}
+	}
+}
+
+// A provider that started over holds what comes behind a missing message without
+// acknowledging it. With many connections that do so all get their messages, with room
+// for one of them beside a held one.
+func TestProviderHoldsOnlyWhatLeavesRoomForAMissingMessage(t *testing.T) {
+	// The connections of each client. Their copies all come at the same time and each
+	// round serves at least one, so more than these can take longer than a gap may last.
+	for _, laneCounts := range [][]int{{1, 1, 1}, {3}, slices.Repeat([]int{1}, 6), {6}, {3, 3}} {
+		for _, packetCount := range []int{1, 3} {
+			connectionCount := 0
+			for _, laneCount := range laneCounts {
+				connectionCount += laneCount
+			}
+			for heldCount := 1; heldCount < connectionCount-1; heldCount++ {
+				t.Run(fmt.Sprintf("%v connections, %d packets with room for one and %d held ones", laneCounts, packetCount, heldCount), func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						root := NewTransferMemoryBudget(mib(4) * ByteCount(len(laneCounts)))
+						fixtures, connections := []*missingRoomFixture{}, []missingRoomConnection{}
+						for _, laneCount := range laneCounts {
+							f := newMissingRoomFixtureUnder(t, packetCount, root)
+							for lane := range laneCount {
+								if 0 < lane {
+									f.connect(uint32(lane))
+									f.lose(packetCount)
+								}
+								fixtures, connections = append(fixtures, f), append(connections, f.missingRoomConnection)
+							}
+							for range laneCount {
+								f.receiveSequence().Cancel()
+								synctest.Wait()
+							}
+						}
+						// the sender's next copy also has a contract
+						first := fixtures[0]
+						first.leave(first.frontRoom + 1024 + ByteCount(heldCount)*first.behindRoom)
+						for i, f := range fixtures {
+							f.forward(connections[i].behind, f.receiverIn)
+							f.answer()
+						}
+						passMissingMessages(t, fixtures, connections)
+					})
+				})
+			}
+		}
+	}
+}
+
+// A connection that holds something counts as one that waits for room, but not once its
+// messages were delivered or it closed. The next one then holds what it likes again.
+func TestProviderCountsOnlyWhatIsHeld(t *testing.T) {
+	for _, closes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closes %t", closes), func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				root := NewTransferMemoryBudget(mib(8))
+				first, second := newMissingRoomFixtureUnder(t, 1, root), newMissingRoomFixtureUnder(t, 1, root)
+				for i, f := range []*missingRoomFixture{first, second} {
+					giveBack := f.leave(f.behindRoom)
+					f.forward(f.behind, f.receiverIn)
+					f.answer()
+					if f.receiveSequence().receiveQueue.Len() != 1 || f.acknowledged() {
+						t.Fatalf("connection %d doesn't hold the message, or it was acknowledged", i)
+					}
+					giveBack()
+					if closes {
+						f.receiveSequence().Cancel()
+						synctest.Wait()
+					} else {
+						f.complete(1)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The second connection that holds something behind a missing message keeps it for as
+// long as a full message still fits beside it, although it can't acknowledge it. With
+// one byte less it goes, and comes again. The first one keeps its own in any case. A
+// limit that falls then refuses none of their messages.
+func TestProviderHoldsWhatLeavesRoomForAFullMessage(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		for row := range 4 {
+			lacking, falls := ByteCount(row%2), 2 <= row
+			t.Run(fmt.Sprintf("started over %t and lacking %d, the limit falls %t", startOver, lacking, falls), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					root := NewTransferMemoryBudget(mib(8))
+					first, second := newMissingRoomFixtureUnder(t, 1, root), newMissingRoomFixtureUnder(t, 1, root)
+					first.withHeadRecovery()
+					second.withHeadRecovery()
+					fixtures := []*missingRoomFixture{first, second}
+					full := first.receiveSequence().packetsByteCount(receiveFullMessagePacketCount) +
+						first.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
+					for i, f := range fixtures {
+						if startOver {
+							f.receiveSequence().Cancel()
+							synctest.Wait()
+						}
+						room := f.behindRoom
+						if 0 < i {
+							room += full - lacking
+						}
+						giveBack := f.leave(room)
+						f.forward(f.behind, f.receiverIn)
+						f.answer()
+						giveBack()
+						if f.acknowledged() {
+							t.Fatalf("premise: the message of connection %d was acknowledged", i)
+						}
+						stays, goes := f.receiveSequence().receiveQueue.Len(), f.receiver.receiveQueueTentativeEvictionCount.Load()
+						if want := i == 0 || lacking == 0; (stays == 1) != want || (goes == 0) != want {
+							t.Errorf("connection %d holds %d messages, and %d gave way", i, stays, goes)
+						}
+					}
+					if falls {
+						second.lower(-root.UsedByteCount() / 2)
+					}
+					passMissingMessages(t, fixtures, []missingRoomConnection{first.missingRoomConnection, second.missingRoomConnection})
+				})
+			})
+		}
+	}
+}
+
+// The memory's limit falls only after what was held gave way to the missing message.
+// Nothing is held then, and both have to come: the message, and what gave way, which
+// can be the connection's next packet. That holds as well when others go on using
+// more than the limit.
+func TestProviderTakesTheMissingMessageWhenTheLimitFallsLater(t *testing.T) {
+	// with more packets missing, there is enough free to acknowledge the message behind
+	for _, packetCount := range []int{1, 3} {
+		for _, packetBehind := range []bool{false, true} {
+			for _, othersStay := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%d packets, a packet behind %t, others stay %t", packetCount, packetBehind, othersStay), func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						f := openMissingRoomFixture(t, packetCount, NewTransferMemoryBudget(mib(4)))
+						last := []byte("the next packet")
+						if packetBehind {
+							f.loseBefore(packetCount, f.packet(101+uint32(packetCount*1240), last))
+						} else {
+							f.lose(packetCount)
+						}
+						f.withHeadRecovery()
+						giveBack := f.leave(f.frontRoom + f.behindRoom - 512)
+						f.forward(f.behind, f.receiverIn)
+						f.again(f.front)
+						if f.arrived() || f.receiveSequence().receiveQueue.Len() != 0 {
+							t.Fatal("the message behind didn't give way for the missing one's room")
+						}
+						if !othersStay {
+							giveBack()
+						}
+						f.lower(-f.root.UsedByteCount() / 2)
+						f.complete(1)
+						if packetBehind {
+							if f.payloads = [][]byte{last}; !f.arrived() {
+								t.Error("the packet behind the message is missing")
+							}
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// The room that is kept for a missing message goes back after as long as a gap may
+// last, also with nothing held behind it.
+func TestProviderReturnsTheRoomOfAMissingMessage(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newMissingRoomFixture(t, 1)
+		receive := f.receiver.settings.ReceiveBufferSettings
+		used := receive.ReceiveQueueBudget.UsedByteCount()
+		f.leave(f.frontRoom + f.behindRoom - 512)
+		f.forward(f.behind, f.receiverIn)
+		since := time.Now()
+		f.again(f.front)
+		if f.arrived() || f.receiveSequence().receiveQueue.Len() != 0 || receive.ReceiveQueueBudget.UsedByteCount() <= used {
+			t.Fatal("the message behind didn't give way for the missing one's room")
+		}
+		time.Sleep(time.Until(since.Add(receive.GapTimeout - time.Millisecond)))
+		synctest.Wait()
+		if receive.ReceiveQueueBudget.UsedByteCount() <= used {
+			t.Error("the room went back before the gap's time was over")
+		}
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		if kept := receive.ReceiveQueueBudget.UsedByteCount() - used; kept != 0 {
+			t.Errorf("%d bytes are kept past the gap's time", kept)
+		}
+	})
 }

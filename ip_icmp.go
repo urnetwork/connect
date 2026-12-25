@@ -115,7 +115,9 @@ type IcmpBufferSettings struct {
 	providerDialPolicy *providerNatDialPolicy
 	// what a flow leaves its nat's ledger for data (natFlowDataRoomBytes)
 	flowDataRoomByteCount ByteCount
-	MemoryBudget          *TransferMemoryBudget
+	// the nat's FlowMemoryBudget, nil without one
+	flowMemoryBudget *TransferMemoryBudget
+	MemoryBudget     *TransferMemoryBudget
 	// nil resolves to the local user nat `Log`
 	Log          Logger
 	ReadTimeout  time.Duration
@@ -443,7 +445,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 		if sequence == nil {
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
-				self.icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(self.icmpBufferSettings),
+				self.icmpBufferSettings.flowLedger(), natIcmpFlowMemoryByteCount(self.icmpBufferSettings),
 				self.icmpBufferSettings.flowRoom().ledgerByteCount(),
 			)
 			return nil
@@ -694,7 +696,7 @@ func newIcmpSequenceWithTransferKey(
 ) *IcmpSequence {
 	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory)
-	memory, admitted := reserveNatFlowMemory(icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(icmpBufferSettings), icmpBufferSettings.flowRoom())
+	memory, admitted := reserveNatFlowMemory(icmpBufferSettings.flowLedger(), natIcmpFlowMemoryByteCount(icmpBufferSettings), icmpBufferSettings.flowRoom())
 	if !admitted {
 		return nil
 	}
