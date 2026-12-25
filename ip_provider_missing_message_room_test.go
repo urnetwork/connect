@@ -226,26 +226,33 @@ func (self *missingRoomFixture) complete(maxCount int) {
 
 // The message that everything held waits for passes a lowered limit, whether what
 // is held was acknowledged or not: there it takes no room of the missing one, and it
-// goes on once that came.
+// goes on once that came. The same holds for a sequence that started over, which
+// doesn't expect the message's number.
 func TestProviderTakesTheMissingMessagePastALoweredLimit(t *testing.T) {
-	for _, packetCount := range []int{1, 3, 8} {
-		acknowledgedCount := map[bool]int{}
-		for more := ByteCount(0); more <= kib(48); more += 1024 {
-			t.Run(fmt.Sprintf("%d packets with room for the small message and %d more", packetCount, more), func(t *testing.T) {
-				assertMessagePoolOwnership(t)
-				synctest.Test(t, func(t *testing.T) {
-					f := newMissingRoomFixture(t, packetCount)
-					f.withHeadRecovery()
-					f.lower(f.behindRoom + more)
-					f.forward(f.behind, f.receiverIn)
-					f.answer()
-					acknowledgedCount[f.acknowledged()]++
-					f.complete(1)
+	for _, startOver := range []bool{false, true} {
+		for _, packetCount := range []int{1, 3, 8} {
+			acknowledgedCount := map[bool]int{}
+			for more := ByteCount(0); more <= kib(48); more += 1024 {
+				t.Run(fmt.Sprintf("started over %t, %d packets with room for the small message and %d more", startOver, packetCount, more), func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						f := newMissingRoomFixture(t, packetCount)
+						f.withHeadRecovery()
+						if startOver {
+							f.receiveSequence().Cancel()
+							synctest.Wait()
+						}
+						f.lower(f.behindRoom + more)
+						f.forward(f.behind, f.receiverIn)
+						f.answer()
+						acknowledgedCount[f.acknowledged()]++
+						f.complete(1)
+					})
 				})
-			})
-		}
-		if acknowledgedCount[true] == 0 || acknowledgedCount[false] == 0 {
-			t.Errorf("%d packets: the message behind was acknowledged %d times and only held %d times, want both", packetCount, acknowledgedCount[true], acknowledgedCount[false])
+			}
+			if acknowledgedCount[true] == 0 || acknowledgedCount[false] == 0 {
+				t.Errorf("started over %t, %d packets: the message behind was acknowledged %d times and only held %d times, want both", startOver, packetCount, acknowledgedCount[true], acknowledgedCount[false])
+			}
 		}
 	}
 }

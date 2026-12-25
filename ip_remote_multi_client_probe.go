@@ -790,6 +790,7 @@ waiting:
 	} else {
 		self.recordProbeFail(destination)
 	}
+	client.releaseTrafficProof()
 
 	// the silence streak (ProbeSilenceWarnStreak): total silence -- no stage-B
 	// answer AND no dns resolution across the whole pass -- counts one strike;

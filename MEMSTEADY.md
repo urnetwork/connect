@@ -1012,7 +1012,9 @@ the moment until the forgotten ones are deleted. A full set of active sources is
 good: a further source's reliable packets wait for a place on the ingress
 workspaces' edges, its datagram returns stay in their sockets, and its other
 packets are refused until a place is free. A socket-owned TCP return takes its
-place with its callback workspace, so those in line for a workspace hold none.
+place with its callback workspace, so those in line for a workspace hold none,
+and brings one with the workspace if none is free. What its source sends still
+needs a place among the active sources.
 A tombstone stays until one more source is gone than there are tombstones. Then
 the source whose cleanup finished first is forgotten: the NAT releases its
 claim, then the provider its row, and if the source still sends, its next return
