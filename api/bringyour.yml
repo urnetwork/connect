@@ -29227,20 +29227,22 @@ paths:
     post:
       x-internal: true
       tags: [Network]
-      summary: Refuse mail in DNS to deleted Burner addresses
+      summary: Refuse mail in DNS to deleted Burner addresses, or take it again
       description: |
         Has DNS refuse mail to deleted Burner addresses for good, with the
         calling device's client token: a null MX (RFC 7505) at each one's own
         label, so a sender bounces at once though every device of the network
         is off. The body is the device's signed statement, which holds the
         network, the device and at most 32 labels, and never the site or the
-        name an address was for. Only a member's own device may send one.
-        The answer names the labels DNS refuses mail at now, those it already
-        did among them; a label left out is past the pace, and the device
-        sends it again later. Sending the same labels again changes nothing,
-        and no route takes a record back. 503 with Retry-After while the
-        server does not serve mail yet, while a check cannot be read, or while
-        the zone cannot be written.
+        name an address was for. Only a member's own device may send one, never
+        an agent's or a temporary one. The answer names the labels DNS refuses
+        mail at now, those it already did among them; a label left out of it is
+        past the pace, and the device sends it again later. Sending the same
+        labels again changes nothing. A statement with taken_back set says that
+        the labels are not deleted, which the server cannot tell, and DNS takes
+        mail at them again; the device that had them refused cannot do so again.
+        503 with Retry-After while the server does not serve mail yet, while a
+        check cannot be read, or while the zone cannot be written.
       operationId: mailBurned
       security:
         - BearerAuth: []
@@ -51088,6 +51090,11 @@ components:
       properties:
         published:
           description: The statement's labels that DNS refuses mail at now.
+          type: array
+          items:
+            type: string
+        taken_back:
+          description: The statement's labels that DNS takes mail at because their burn was taken back, by this statement or, where the calling device's own burn was, before it and for good.
           type: array
           items:
             type: string
