@@ -42,6 +42,9 @@ type receiveHoldPromise struct {
 	// under a verified contract. This buys physical current-item storage, not
 	// contract validity, delivery or ACK authority; those remain worker checks.
 	establishedContract bool
+	// Set once the worker has an opening that only carries the contract
+	// (noteOpeningWaits). It counts until the worker has advanced ingressFloor.
+	openingWaits bool
 	// What live owners of the head run hold past a root cut: each admitted
 	// above ingressFloor only because the root's nominal total, not its live
 	// limit, had room. At most ReceiveHeadRunMaxByteCount, which admission

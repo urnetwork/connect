@@ -8020,13 +8020,22 @@ func (self *SendBuffer) Pack(sendPack *SendPack, timeout time.Duration) (bool, e
 			LogicalLane:         sendPack.logicalLane,
 		}
 		nextSendSequence := self.lookupSendSequence(id, sendSequence)
+		// A new data lane waits for its first contract about as long as a round
+		// trip, and only a few Packs may wait for a lane. Lane zero, which holds
+		// a contract, carries the lane's flows meanwhile, also when the contract
+		// never comes. So opening a lane takes no wait either.
+		dataLane := id.LogicalLane != 0 && !sendPack.logicalLaneExplicit
 		if nextSendSequence == nil {
 			openTime := time.Time{}
 			if 0 < timeout {
 				openTime = time.Now()
 			}
+			openTimeout := timeout
+			if dataLane {
+				openTimeout = 0
+			}
 			var refused bool
-			nextSendSequence, refused = self.openSendSequence(id, sendPack, timeout)
+			nextSendSequence, refused = self.openSendSequence(id, sendPack, openTimeout)
 			if 0 < timeout {
 				// the wait for admission is part of this send's deadline
 				timeout = max(0, timeout-time.Since(openTime))
@@ -8050,6 +8059,13 @@ func (self *SendBuffer) Pack(sendPack *SendPack, timeout time.Duration) (bool, e
 				continue
 			}
 			return false, errors.New("Done.")
+		}
+		if dataLane && !nextSendSequence.mayCarry() {
+			// the lane was not tried
+			i -= 1
+			laneZero = true
+			sendSequence = nil
+			continue
 		}
 		sendSequence = nextSendSequence
 		if success, err = sendSequence.Pack(sendPack, timeout); err == nil {
@@ -8595,7 +8611,10 @@ type SendSequence struct {
 	// the exact lane-zero generation that advertised support. closeSendSequence
 	// releases it exactly once after removing the data lane from public indexes.
 	logicalLaneBaseSequence *SendSequence
-	logicalLaneBasePinned   bool
+	// Set once the sequence holds a contract or needs none. Until then a data
+	// lane takes no Pack, and lane zero carries its flows (SendBuffer.Pack).
+	carries               atomic.Bool
+	logicalLaneBasePinned bool
 	// The opening hold lane zero placed on its class, nil before its first
 	// contract or when it holds nothing; settled once it has placed one or
 	// has had cause not to. Owned by the send worker.
@@ -11761,6 +11780,17 @@ func (self *SendSequence) Run() {
 			}, self.cancel)
 		}()
 	}
+
+	if self.logicalLaneBaseSequence != nil {
+		// No Pack waits here yet: a data lane's first contract comes before
+		// its first Pack (mayCarry).
+		if updated, err := self.updateContractOutcome(0); !updated {
+			self.classifyContractCreationFailure(err)
+			self.endAdmission()
+			return
+		}
+	}
+	self.carries.Store(true)
 
 	// The idle, resend and acknowledgement deadlines share one lazily armed
 	// timer. This loop passes once per Pack, ACK and flight wake, and a timer
@@ -24065,6 +24095,11 @@ func (self *SendSequence) backendDegraded() bool {
 		return self.sendBufferSettings.backendDegradedForTest()
 	}
 	return isBackendDegraded()
+}
+
+// Whether a Pack handed over now need not wait for the sequence's first contract.
+func (self *SendSequence) mayCarry() bool {
+	return self.carries.Load() || self.client.ContractManager().SendNoContract(self.destination)
 }
 
 // addContractWaitTime records time the send sequence spent blocked acquiring a

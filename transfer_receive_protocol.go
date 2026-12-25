@@ -66,9 +66,17 @@ func (self *ReceiveSequence) packProtocol(pack *ReceivePack, timeout time.Durati
 		return false, errors.New("receive carrier closed")
 	default:
 	}
+	// the worker owns the Pack once it is handed over
+	opening := receiveHeadRecoveryOpeningPack(pack.Pack)
+	taken := func() (bool, error) {
+		if opening {
+			self.noteOpeningWaits()
+		}
+		return true, nil
+	}
 	select {
 	case self.protocolPacks <- pack:
-		return true, nil
+		return taken()
 	default:
 	}
 	if timeout == 0 {
@@ -86,7 +94,7 @@ func (self *ReceiveSequence) packProtocol(pack *ReceivePack, timeout time.Durati
 	case <-pack.carrierDone():
 		return false, errors.New("receive carrier closed")
 	case self.protocolPacks <- pack:
-		return true, nil
+		return taken()
 	case <-deadline:
 		return false, nil
 	}
