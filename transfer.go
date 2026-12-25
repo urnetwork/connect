@@ -670,7 +670,7 @@ type Peer struct {
 	TransportType TransportType
 	// Private downstream-admission capability; public callbacks still borrow
 	// their frames only for the duration of the call.
-	delivery any
+	delivery *receiveDeliveryReceipt
 	// Set when reliable immediate delivery hands this receive over ahead of
 	// an earlier ordinal of its sequence that is still undelivered. It proves
 	// the peer reachable, not that its ordered stream moved; exit health and
@@ -2234,7 +2234,8 @@ type ClientReceiveStatsSnapshot struct {
 	// identity is pending, rejected or locally unavailable
 	// (`EncryptionSettings.GateReceiveOnSignedIdentity`, which every session
 	// now applies).
-	SignedIdentityDropCount uint64
+	// Left out of the snapshot's JSON as the two below.
+	SignedIdentityDropCount uint64 `json:"-"`
 	// Transfer frames `ClientSettings.P2pPeerSourceOnly` refused, and their
 	// encoded bytes: read from a P2P route with a source other than its peer.
 	// Zero with the setting off. Left out of the snapshot's JSON, which mobile
@@ -22646,8 +22647,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		}
 	}
 	self.deliverPeer = peer
-	item.deliverFrameCount = int32(len(appFrames))
-	item.deliverFrameCountSet = true
+	item.deliverFrameCount = int32(len(appFrames)) + 1
 	self.deliverItems = append(self.deliverItems, item)
 	self.workerItem = nil
 	self.deliverFrames = append(self.deliverFrames, appFrames...)
@@ -23234,9 +23234,11 @@ type receiveItem struct {
 
 	contractId *Id
 	// Ingress is independent of the existing reorder-gap timeout clock.
-	receivedAtNanos   int64
-	receiveTime       time.Time
-	frames            []*protocol.Frame
+	receivedAtNanos int64
+	receiveTime     time.Time
+	frames          []*protocol.Frame
+	// One more than the count of application frames; 0 before it is set, since
+	// a flag of its own doesn't fit (see head).
 	deliverFrameCount int32
 	// What a protocol Pack counts in its owner's countedBudget
 	// (countReceiveMemory). Alive through both item rebuilds.
@@ -23253,10 +23255,9 @@ type receiveItem struct {
 	immediateReceipt   *receiveDeliveryReceipt
 	// Keep flags together: this item is embedded in every decodedPackOwner,
 	// whose allocation must fit the fixed 1-KiB receive-budget charge.
-	head                 bool
-	deliverFrameCountSet bool
-	deliveryPrepared     bool
-	ack                  bool
+	head             bool
+	deliveryPrepared bool
+	ack              bool
 	// The contract frame announces a successor rather than opening it
 	// (THROUGHPUTFIX §39.1): it is verified and stored, and the sequence does
 	// not switch to it.

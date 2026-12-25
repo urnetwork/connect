@@ -192,9 +192,6 @@ type providerReliablePacket struct {
 	memory    natMemoryReservation
 	credit    natMemoryReservation
 	operation *receiveDeliveryOperation
-	// whether memory and credit were moved out of the receive item's prepaid
-	// delivery credit (takePacketCredit)
-	prepaid bool
 	// Bind retries without retaining the retired sequence's socket/flow graph.
 	tcpGeneration <-chan struct{}
 }
@@ -281,7 +278,7 @@ func (owner *providerReliablePacket) takeNatMemory() (receiveDeliveryAttempt, bo
 		return receiveDeliveryRejected, false
 	}
 	var accepted bool
-	owner.memory, owner.prepaid, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
+	owner.memory, owner.operation.packetPrepaid, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
 	if !accepted {
 		return receiveDeliveryWaiting, false
 	}
@@ -298,8 +295,8 @@ func (owner *providerReliablePacket) takeNatMemory() (receiveDeliveryAttempt, bo
 // (TestReceiveRootCutProviderTcpTailWaitingForAReturnChunkKeepsItsPrepaidCredit).
 // Any other charge is released.
 func (owner *providerReliablePacket) giveBackNatMemory() {
-	prepaid := owner.prepaid
-	owner.prepaid = false
+	prepaid := owner.operation.packetPrepaid
+	owner.operation.packetPrepaid = false
 	budget := owner.memory.budget
 	if budget == nil {
 		budget = owner.credit.budget

@@ -22,11 +22,14 @@ type receiveDeliveryOperation struct {
 	control bool
 	// Pipelined owners may enter the existing NAT FIFO together; their
 	// final TCP admission still waits for the previous data owner below.
-	pipelined         bool
-	state             receiveDeliveryAttempt
-	terminal          bool
-	canceled          bool
-	attempting        bool
+	pipelined  bool
+	state      receiveDeliveryAttempt
+	terminal   bool
+	canceled   bool
+	attempting bool
+	// Whether the packet's charge was moved out of the receive item's prepaid
+	// delivery credit (takePacketCredit). Only its attempt reads or sets it.
+	packetPrepaid     bool
 	generation        uint64
 	completionPending bool
 	completionSecured bool
