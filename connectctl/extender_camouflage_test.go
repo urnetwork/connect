@@ -396,6 +396,38 @@ func testCamouflageV4Host(settings *extender.ExtenderCamouflageRoleSettings) {
 	settings.IpVersionSupported = func(ipVersion int) bool { return ipVersion == 4 }
 }
 
+// The options of the flags reach the settings of the role the command builds.
+func TestExtenderCommandPassesItsCamouflageOptionsToTheRole(t *testing.T) {
+	seed, err := connect.NewExtenderKeySeed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	excludeNames := []string{"first.example", "second.example"}
+	var roleSettings extender.ExtenderCamouflageRoleSettings
+	run := &extenderRun{options: &extenderOptions{
+		camouflageEnabled:              true,
+		camouflageSplice:               true,
+		camouflageRevalidationInterval: 12 * time.Hour,
+		camouflageExcludeNames:         excludeNames,
+		configureCamouflage: func(settings *extender.ExtenderCamouflageRoleSettings) {
+			roleSettings = *settings
+		},
+	}}
+	role, err := run.newCamouflageRole(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role == nil {
+		t.Fatal("the command built no camouflage role")
+	}
+	if !slices.Equal(roleSettings.ExcludeNames, excludeNames) {
+		t.Errorf("the role leaves alone %v, expected %v", roleSettings.ExcludeNames, excludeNames)
+	}
+	if !roleSettings.Splice || roleSettings.RevalidationInterval != 12*time.Hour {
+		t.Errorf("the role was passed splice %t, interval %s", roleSettings.Splice, roleSettings.RevalidationInterval)
+	}
+}
+
 // A host that gives no flag runs what it ran: the server is passed none of the
 // camouflage, no key is published and nothing is verified, whatever list is
 // bundled.
