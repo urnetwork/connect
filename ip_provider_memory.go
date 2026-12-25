@@ -45,7 +45,8 @@ const (
 // 32 KiB ingress ACK/RST decoding/grouping workspace (one nonblocking slot);
 // 32 KiB ordinary ingress decoding/grouping workspace (one nonblocking slot);
 // 64 KiB allocator/map growth slack. The per-source row covers lifecycle,
-// evidence, diagnostics, mode/priority maps and six leaf tombstones.
+// evidence, diagnostics, mode/priority maps and six leaf tombstones, of an
+// active source and of a tombstone beside it (sourcePlacesTakenWithLock).
 // SMTP, bulk callback scratch and return roots are separately admitted dynamically.
 // With the required 1-KiB stats registration per provider, two providers plus
 // fallback/old/new NATs (96 KiB each) cost 1442 KiB, leaving 606 KiB of the
@@ -329,11 +330,18 @@ func (self *RemoteUserNatProvider) startTerminalResetMemoryOperation(
 }
 
 // Dedicated TCP producers use the fixed prepaid partition. The memory gate
-// protects source-map access before the slot wait, and one exact source lease
-// remains the callback's until its defer, independent of any child return item.
-// A nonblocking callback keeps its original immediate scratch admission.
-// The two prepaid slots grant in arrival order before a returning producer
-// can reserve again. Cancellation abandons that exact queued or granted slot.
+// protects the wait for a slot, and one exact source lease, taken once the slot
+// is held, remains the callback's until its defer, independent of any child
+// return item. A nonblocking callback keeps its original immediate scratch
+// admission. The two prepaid slots grant in arrival order before a returning
+// producer can reserve again, and a producer in line holds no place among the
+// provider's sources: however many of them download, those in line leave the
+// places to the others, and each gets its turn. The end of the provider or of
+// the flow ends the wait and abandons that exact queued or granted slot. A
+// terminal verdict ends its source's flows (retireSourceLifecycle), and one
+// that comes as the slot is granted refuses the source, whose slot goes on. A
+// source without a place at that moment is refused too, and its flow offers the
+// bytes again (runReturnRecovery).
 // Borrows packets. Success gives the caller the memory operation and optional
 // source lease; release the source before finishing the memory operation.
 func (self *RemoteUserNatProvider) startReturnMemoryOperationForSource(
@@ -384,33 +392,16 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 		flowCtx != nil && flowCtx.Err() != nil || !self.memoryOperations.start() {
 		return natMemoryReservation{}, nil, false
 	}
-	var sourceLifecycle *providerSourceLifecycle
-	var sourceDone, flowDone <-chan struct{}
-	if sourceId != (Id{}) {
-		sourceLifecycle = self.acquireSourceLifecycle(sourceId)
-		if sourceLifecycle == nil {
-			self.memoryOperations.finish()
-			return natMemoryReservation{}, nil, false
-		}
-		sourceDone = sourceLifecycle.ctx.Done()
-	}
+	var flowDone <-chan struct{}
 	if flowCtx != nil {
 		flowDone = flowCtx.Done()
 	}
 	ownersCanceled := func() bool {
-		return self.ctx.Err() != nil ||
-			sourceLifecycle != nil && sourceLifecycle.ctx.Err() != nil ||
-			flowCtx != nil && flowCtx.Err() != nil
-	}
-	if ownersCanceled() {
-		self.releaseSourceLifecycle(sourceId, sourceLifecycle)
-		self.memoryOperations.finish()
-		return natMemoryReservation{}, nil, false
+		return self.ctx.Err() != nil || flowCtx != nil && flowCtx.Err() != nil
 	}
 	if reserved, waiter := self.tcpReturnMemory.tryReserveOrQueue(natProviderTcpReturnSlotBytes); !reserved {
 		select {
 		case <-self.ctx.Done():
-		case <-sourceDone:
 		case <-flowDone:
 		case <-waiter.ready:
 			if self.afterReturnMemoryGrantForTest != nil {
@@ -421,17 +412,20 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 		// the select. Abandon returns a grant or removes the queued waiter.
 		if ownersCanceled() {
 			waiter.abandon()
-			self.releaseSourceLifecycle(sourceId, sourceLifecycle)
 			self.memoryOperations.finish()
 			return natMemoryReservation{}, nil, false
 		}
 	}
 	memory := natMemoryReservation{budget: self.tcpReturnMemory, bytes: natProviderTcpReturnSlotBytes}
+	var sourceLifecycle *providerSourceLifecycle
+	if sourceId != (Id{}) {
+		sourceLifecycle = self.acquireSourceLifecycle(sourceId)
+	}
 	// An immediate grant also races cancellation; do not pass a retired
 	// source/flow into the callback just because its workspace was free.
-	if ownersCanceled() {
-		memory.release()
+	if sourceId != (Id{}) && sourceLifecycle == nil || ownersCanceled() {
 		self.releaseSourceLifecycle(sourceId, sourceLifecycle)
+		memory.release()
 		self.memoryOperations.finish()
 		return natMemoryReservation{}, nil, false
 	}
