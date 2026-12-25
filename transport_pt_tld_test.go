@@ -22,17 +22,18 @@ func TestDnsTldDefaults(t *testing.T) {
 	if LegacyDnsTld != "ur.xyz." {
 		t.Errorf("LegacyDnsTld = %q", LegacyDnsTld)
 	}
-	// the switch: staged ahead of the listeners (whodis deploy order, step 1),
-	// clients still encode with the legacy tld and pump to the legacy host,
-	// while every listener and extender of this build decodes both. The
-	// client flip sets DefaultDnsTld to WhodisDnsTld and DefaultDnsPumpHost to
-	// WhodisDnsPumpHost, and changes only these two checks of the test.
-	if DefaultDnsTld != LegacyDnsTld {
-		t.Errorf("DefaultDnsTld = %q, expected %q", DefaultDnsTld, LegacyDnsTld)
+	// clients encode with the whodis tld first and pump to its host, and with
+	// the legacy tld where that one goes unanswered, such as at a listener
+	// from before it, while every listener and extender of this build decodes
+	// both
+	if DefaultDnsTld != WhodisDnsTld {
+		t.Errorf("DefaultDnsTld = %q, expected %q", DefaultDnsTld, WhodisDnsTld)
 	}
-	// the pump host flips with it, once whodis.ww.dev answers
-	if DefaultDnsPumpHost != LegacyDnsPumpHost {
-		t.Errorf("DefaultDnsPumpHost = %q, expected %q", DefaultDnsPumpHost, LegacyDnsPumpHost)
+	if tlds := DefaultDnsTlds(); len(tlds) != 2 || string(tlds[0]) != WhodisDnsTld || string(tlds[1]) != LegacyDnsTld {
+		t.Errorf("DefaultDnsTlds = %q", tlds)
+	}
+	if DefaultDnsPumpHost != WhodisDnsPumpHost {
+		t.Errorf("DefaultDnsPumpHost = %q, expected %q", DefaultDnsPumpHost, WhodisDnsPumpHost)
 	}
 	// an extender with no record may be one from before ww.dev., which
 	// decodes only the legacy tld

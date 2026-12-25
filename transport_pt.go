@@ -88,12 +88,10 @@ const (
 	// The tld this build's clients encode with first on the platform dns
 	// carriers (h3dns, h3dnspump) and the api's alt whodis dialer, before the
 	// legacy tld (DefaultDnsTlds, transport_dns_tld.go), and the one its
-	// extenders advertise in their records. It is the one switch of the
-	// change: a build with LegacyDnsTld here already decodes both, so it can
-	// reach the operator's listeners before they decode WhodisDnsTld. A build
-	// with WhodisDnsTld here reaches a listener that does not decode it under
+	// extenders advertise in their records. A listener that does not decode
+	// it, such as one of an operator that was not updated, is reached under
 	// the legacy tld, a dial later.
-	DefaultDnsTld = LegacyDnsTld
+	DefaultDnsTld = WhodisDnsTld
 )
 
 // The tlds an operator listener decodes: connect's h3dns listener and the

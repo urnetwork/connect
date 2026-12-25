@@ -135,11 +135,9 @@ const (
 	// the ww.dev Cloudflare zone, kept by hand with the lb set's IPv4
 	// addresses, since warp derives no record under ww.dev for connect.
 	WhodisDnsPumpHost = "whodis.ww.dev"
-	// The pump host clients dial. It switches with DefaultDnsTld, and only
-	// once WhodisDnsPumpHost answers: a build with LegacyDnsPumpHost here
-	// changes nothing on the wire. Staged on LegacyDnsPumpHost with
-	// DefaultDnsTld (whodis deploy order, step 1).
-	DefaultDnsPumpHost = LegacyDnsPumpHost
+	// The pump host clients dial with DefaultDnsTld. A dial that falls back to
+	// the legacy tld goes to LegacyDnsPumpHost (dnsPumpHostForTld).
+	DefaultDnsPumpHost = WhodisDnsPumpHost
 )
 
 // Whether the host is one of the operator's live public pump hosts, which no
