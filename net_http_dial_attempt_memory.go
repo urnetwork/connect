@@ -347,7 +347,7 @@ func (self *dialAttemptHold) acquireRetry(ctx context.Context) bool {
 		memory.giveBack(byteCount)
 	}
 	// as a dial larger than the whole ledger, it then runs alone
-	totalByteCount := min(heldByteCount+extraByteCount, memory.budget.TotalByteCount())
+	totalByteCount := min(heldByteCount+extraByteCount, memory.budget.largestReservationByteCount())
 	if memory.backstop != nil {
 		// the dial's other attempts do not hold back its turn
 		reserved, ok, _ := memory.backstop.waitTurnBeside(ctx, memory.budget, totalByteCount, memory.held, nil)
