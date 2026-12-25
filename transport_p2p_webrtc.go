@@ -1104,11 +1104,8 @@ type WebRtcSettings struct {
 	// message reaches P2pReceiveTransport. NewClient aligns this pointer with
 	// the stream transport settings; direct WebRTC users may leave it nil.
 	DataPlaneStats *P2pDataPlaneStats
-	// SCTP congestion controls are byte counts. Zero retains Pion's RFC-style
-	// default. CwndCAStep changes only additive recovery; MinCwnd is a hard
-	// floor and FastRtxWnd is the loss-retransmit burst cap.
-	SctpMinCwnd    uint32
-	SctpFastRtxWnd uint32
+	// SctpCwndCAStep is the byte count of one additive recovery step of SCTP
+	// congestion avoidance. Zero retains Pion's RFC-style default.
 	SctpCwndCAStep uint32
 	// SctpNoProgressTimeout bounds a half-open data plane after outbound
 	// activity. Zero disables the watchdog. It observes forward

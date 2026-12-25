@@ -4805,15 +4805,6 @@ type TcpBufferSettings struct {
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
-	// Kernel keepalive on the upstream socket of each flow, applied after
-	// connect and independent of the control-plane ConnectSettings cadence the
-	// dial uses. Nil, the default, keeps the dial's setting: a probe after 5 s
-	// idle and a reset after one unanswered probe, or a host-supplied dialer's
-	// own. A relayed flow carries arbitrary TCP with no heartbeat of ours, so
-	// keepalive is what notices an upstream that vanished while the flow was
-	// idle; without it the flow lingers until ReadTimeout or IdleTimeout
-	// (300 s). An explicit config, including Enable:false, sets its own.
-	ProviderKeepAliveConfig *net.KeepAliveConfig
 	// Shared retained origin bytes awaiting inner TCP acknowledgement. Defaults
 	// share one pool across this NAT's flows. Zero per-flow maximum borrows up
 	// to the shared pool; nil budget uses the configured TCP window per flow.
@@ -6618,10 +6609,6 @@ func (self *TcpSequence) Run() {
 			defaultSocketBufferPolicy(),
 			self.tcpBufferSettings.DialContextSettings == nil,
 		)
-	}
-	if !synthetic {
-		// the synthetic server has no socket to configure
-		configureProviderKeepAlive(socket, self.tcpBufferSettings.ProviderKeepAliveConfig, self.egressRealism)
 	}
 	if tcpConn, ok := socket.(*net.TCPConn); ok {
 		if self.tcpBufferSettings.afterUpstreamConnectForTest != nil {

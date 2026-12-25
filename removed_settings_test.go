@@ -18,6 +18,10 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		// nothing read these
 		{settings: RemoteUserNatProviderSettings{}, names: []string{"IngressDispatchTimeout"}},
 		{settings: WebRtcSettings{}, names: []string{"FastPathNoProgressTimeout"}},
+		// nothing set these: an SCTP window floor and burst cap, and a keepalive
+		// for the provider's upstream sockets apart from the dial's
+		{settings: WebRtcSettings{}, names: []string{"SctpMinCwnd", "SctpFastRtxWnd"}},
+		{settings: TcpBufferSettings{}, names: []string{"ProviderKeepAliveConfig"}},
 		// the loop that sent a provide ping, which nothing ever turned on
 		{settings: ContractManagerSettings{}, names: []string{"ProvidePingTimeout"}},
 		// contracts keyed by destination alone, and the list of used contract
