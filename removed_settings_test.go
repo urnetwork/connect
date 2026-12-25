@@ -55,6 +55,9 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		// one message in flight on an unreliable carrier at its floor; only a
 		// full flight sends what follows to the reliable one
 		{settings: SendBufferSettings{}, names: []string{"UnreliableFloorSingleFlight"}},
+		// kept the selective acknowledgements from recovering a message whose
+		// own timer had been deferred
+		{settings: SendBufferSettings{}, names: []string{"DeferredItemIsLateForTheScoreboard"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {

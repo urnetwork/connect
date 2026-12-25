@@ -230,9 +230,6 @@ type mixedLaneOptions struct {
 	applicationPacing bool
 	// resendBudget overrides ResendQueueMaxByteCount; zero keeps the default.
 	resendBudget ByteCount
-	// deferredItemIsLateForTheScoreboard turns on FLIGHTGATEFIX §23.2's
-	// narrowing, which is off in the landed tree.
-	deferredItemIsLateForTheScoreboard bool
 	// deferTimeoutResendBackoffOff turns off FLIGHTGATEFIX §24.3's deferral
 	// backoff, which is the shape the campaign's storm runs measured.
 	deferTimeoutResendBackoffOff bool
@@ -360,8 +357,6 @@ func newMixedLaneHarnessWithOptions(
 			options.deferTimeoutResend
 		settings.SendBufferSettings.ReliableAdmissionBoundedByDelivery =
 			!options.reliableAdmissionUnbounded
-		settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard =
-			options.deferredItemIsLateForTheScoreboard
 		settings.SendBufferSettings.DeferTimeoutResendBackoff =
 			!options.deferTimeoutResendBackoffOff
 		settings.SendBufferSettings.ReliableTimerUsesDeviation =

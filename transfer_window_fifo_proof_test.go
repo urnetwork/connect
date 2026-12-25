@@ -41,7 +41,6 @@ func TestWindowPacingFifoProofDefeatsProgressDeferral(t *testing.T) {
 				// the message is watched at its own time
 				settings.SendBufferSettings.EarlyResendRttScale = 0
 				if settings.SendBufferSettings.ReliableLaneProvenRecovery ||
-					settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard ||
 					settings.SendBufferSettings.SelectiveAckGapThreshold != 3 {
 					t.Fatal("fixture changed the production recovery policy")
 				}

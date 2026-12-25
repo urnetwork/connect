@@ -1090,7 +1090,6 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// inert. Landing it on awaits a shape where it pays
 		// (FLIGHTGATEFIX §22.4).
 		ReliableAdmissionBoundedByDelivery: false,
-		DeferredItemIsLateForTheScoreboard: false,
 		DeferTimeoutResendBackoff:          true,
 		ReliableTimerUsesDeviation:         false,
 		ReliableLaneProvenRecovery:         false,
@@ -6484,17 +6483,6 @@ type SendBufferSettings struct {
 	// and on any lane delivering more than the budget per scaled round
 	// trip.
 	ReliableAdmissionBoundedByDelivery bool
-	// DeferredItemIsLateForTheScoreboard makes F11b's grace and the
-	// retransmit timer agree about one item (FLIGHTGATEFIX §23.2). The grace
-	// is anchored on the item's send time plus the scaled round trip, which
-	// is exactly when its own timer first comes due, so once the deferred
-	// retransmit extends that timer the grace has already expired and the
-	// scoreboard writes at the next round of later acknowledgements what the
-	// timer just declined to write. With this set, an item holding a
-	// deferral is late rather than lost for the scoreboard until the
-	// deferral expires. Off by default: it is a candidate to be read in one
-	// campaign after the A/A calibration of §23.3, not a landing.
-	DeferredItemIsLateForTheScoreboard bool
 	// DeferTimeoutResendBackoff makes a deferral back off like the rewrite
 	// it replaces (FLIGHTGATEFIX §24.3). Without it a deferral re-arms at
 	// the same scaled round trip and leaves sendCount alone, so a window
@@ -10486,14 +10474,6 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 			if provenTime.Before(item.resendTime) {
 				reschedule(item, provenTime, sendRecoveryNone)
 			}
-		}
-		// FLIGHTGATEFIX §23.2: the grace above ends exactly when the item's
-		// own timer first comes due, so a deferral of that timer leaves the
-		// scoreboard free to write what the timer declined. While the item
-		// holds a deferral it is late, not lost, until the deferral expires.
-		if !lateNotLost && self.sendBufferSettings.DeferredItemIsLateForTheScoreboard &&
-			item.deferralOutstanding && currentTime.Before(item.resendTime) {
-			lateNotLost = true
 		}
 		if 0 < threshold && gapRecoveryCount < burstSize && !lateNotLost &&
 			!item.selectiveGapRecovered &&

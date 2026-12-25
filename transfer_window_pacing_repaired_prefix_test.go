@@ -144,7 +144,7 @@ func runFifoRepairPrefixCausality(t *testing.T, c fifoRepairPrefixCase) {
 			// deterministic failure injection, not a shortened recovery clock.
 			settings.SendBufferSettings.WriteTimeout = 0
 		}
-		if settings.SendBufferSettings.ReliableLaneProvenRecovery || settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard {
+		if settings.SendBufferSettings.ReliableLaneProvenRecovery {
 			t.Fatal("fixture changed the production recovery policy")
 		}
 		settings.SendBufferSettings.afterInitialWriteQueuedForTest = func(id sendSequenceId, number uint64) {
