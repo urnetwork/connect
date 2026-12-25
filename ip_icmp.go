@@ -135,6 +135,9 @@ type IcmpBufferSettings struct {
 	// transactions per flow; requests over the cap drop, which ping
 	// tolerates
 	OutstandingLimit int
+	// what each source client may ping (ip_icmp_limit.go), over both address
+	// families and every dispatch shard of the nat. nil limits nothing.
+	EchoLimit *IcmpEchoLimitSettings
 
 	// Set by the nat on its own copy when its tcp or udp egress is a proxy
 	// (LocalUserNat construction): an echo socket is this host's, outside the
@@ -184,6 +187,7 @@ func defaultIcmpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		UserLimit:           0,
 		GlobalLimit:         globalLimit,
 		OutstandingLimit:    4,
+		EchoLimit:           defaultIcmpEchoLimitSettingsWithMemoryTarget(memoryTargetByteCount),
 	}
 }
 
@@ -325,6 +329,8 @@ type IcmpBuffer[BufferId comparable] struct {
 	icmpBufferSettings             *IcmpBufferSettings
 	// the owning nat's icmp flow counters; nil counts nothing
 	flowCounters *natProtocolFlowCounters
+	// the owning nat's echo limit, shared by its buffers; nil limits nothing
+	echoLimiter *icmpEchoLimiter
 
 	mutex sync.Mutex
 	// The local NAT closes send admission before waiting, so no Add can race
@@ -368,6 +374,10 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	ipPacket []byte,
 ) (bool, error) {
 	source = source.LocalMask()
+	if !self.echoLimiter.allow(source.SourceId, icmp.destinationIp, 1) {
+		self.flowCounters.echoLimitDropped()
+		return false, nil
+	}
 	var createdSequence *IcmpSequence
 	initSequence := func(skip *IcmpSequence) *IcmpSequence {
 		self.mutex.Lock()

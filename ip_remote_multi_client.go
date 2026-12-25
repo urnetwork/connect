@@ -642,6 +642,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
 		EnableIcmp:              false,
+		IcmpEchoLimit:           DefaultIcmpEchoLimitSettings(),
 		NeverRouteLocally:       false,
 		DegradedMode:            &atomic.Bool{},
 		DegradedLivenessScale:   3.0,
@@ -1858,6 +1859,9 @@ type MultiClientSettings struct {
 	// parses icmp: a not-yet-upgraded provider silently blackholes icmp
 	// flows, and flow stickiness pins a ping run to its client (see ICMP.md)
 	EnableIcmp bool
+	// what this client may ping, whichever provider carries it
+	// (ip_icmp_limit.go). nil limits nothing.
+	IcmpEchoLimit *IcmpEchoLimitSettings
 	// DegradedMode, when its value is true, reports that the HOST is in a
 	// degraded-performance state (low power mode, thermal throttling, a weak
 	// or constrained network). While set, the idle continuous-ping rest
@@ -2625,6 +2629,7 @@ type RemoteUserNatMultiClient struct {
 	sendPolicyDropCount       atomic.Uint64
 	sendSmtpDropCount         atomic.Uint64
 	sendIcmpDisabledDropCount atomic.Uint64
+	sendIcmpLimitDropCount    atomic.Uint64
 	// Redundant TCP packets are deliberately refused before admission. Count
 	// packets, not send calls, so singular and grouped sends reconcile alike.
 	tcpCollapseDropCount atomic.Uint64
@@ -2744,7 +2749,9 @@ type RemoteUserNatMultiClient struct {
 	beforeSynRetryReadinessArmForTest func(*multiClientChannelUpdate)
 
 	settings *MultiClientSettings
-	log      Logger
+	// what this client may ping (settings.IcmpEchoLimit)
+	icmpEchoLimiter *icmpEchoLimiter
+	log             Logger
 	// defaultReliabilitySettings is the immutable projection of settings used
 	// when no live override is installed. The packet and watchdog hot paths ask
 	// for this frequently; rebuilding the projection on every read creates a
@@ -3828,6 +3835,7 @@ func NewRemoteUserNatMultiClient(
 		log:                          log,
 		generator:                    generator,
 		settings:                     settings,
+		icmpEchoLimiter:              newIcmpEchoLimiter(settings.IcmpEchoLimit),
 		defaultReliabilitySettings:   ReliabilitySettingsFrom(settings),
 		windows:                      map[WindowType]*multiClientWindow{},
 		securityPolicyStats:          securityPolicyStats,
@@ -8005,6 +8013,9 @@ type MultiClientGeneratorWithExtenderIps interface {
 // default-on release once the provider fleet broadly parses icmp (see ICMP.md)
 var errIcmpDisabled = errors.New("icmp send is disabled")
 
+// an echo over what this client may ping (ip_icmp_limit.go)
+var errIcmpLimited = errors.New("over the icmp echo limit")
+
 func (self *RemoteUserNatMultiClient) logSparseSendDrop(
 	category string,
 	counter *atomic.Uint64,
@@ -8315,6 +8326,10 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		// fleet broadly parses icmp, since a not-yet-upgraded provider
 		// silently blackholes icmp flows
 		self.logSparseSendDrop("icmp disabled", &self.sendIcmpDisabledDropCount, errIcmpDisabled)
+		return false
+	}
+	if ipPath.Protocol == IpProtocolIcmp && !self.icmpEchoLimiter.allow(Id{}, ipPath.DestinationIp, 1) {
+		self.logSparseSendDrop("icmp limit", &self.sendIcmpLimitDropCount, errIcmpLimited)
 		return false
 	}
 	// Port 25 is a deliberate local-only route and must be selected before
@@ -8824,6 +8839,10 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 	ipPath.immutable = true
 	if ipPath.Protocol == IpProtocolIcmp && !self.settings.EnableIcmp {
 		self.logSparseSendDrop("icmp disabled", &self.sendIcmpDisabledDropCount, errIcmpDisabled)
+		return false
+	}
+	if ipPath.Protocol == IpProtocolIcmp && !self.icmpEchoLimiter.allow(Id{}, ipPath.DestinationIp, len(group.packets)) {
+		self.logSparseSendDrop("icmp limit", &self.sendIcmpLimitDropCount, errIcmpLimited)
 		return false
 	}
 

@@ -59,6 +59,9 @@ type LocalUserNatFlowStats struct {
 	UdpFlowLimitEvictionCount  uint64
 	TcpFlowLimitEvictionCount  uint64
 	IcmpFlowLimitEvictionCount uint64
+	// echoes dropped because their source was over what it may ping
+	// (IcmpBufferSettings.EchoLimit)
+	IcmpEchoLimitDropCount uint64
 	// the nat's memory ledger (LocalUserNatSettings.MemoryBudget) now: what
 	// it holds and its limit. The ledger may be shared with other nats, so
 	// the bytes used are all its owners', not this nat's alone. Zero without
@@ -74,6 +77,7 @@ type natFlowCounters struct {
 	packetLedgerRefusalCount atomic.Uint64
 	parentLedgerRefusalCount atomic.Uint64
 	flowQueueFullDropCount   atomic.Uint64
+	echoLimitDropCount       atomic.Uint64
 
 	udp  natProtocolFlowCounters
 	tcp  natProtocolFlowCounters
@@ -182,6 +186,14 @@ func (self *natProtocolFlowCounters) flowQueueFullDropped() {
 	self.all.flowQueueFullDropCount.Add(1)
 }
 
+// An echo was dropped because its source was over the echo limit.
+func (self *natProtocolFlowCounters) echoLimitDropped() {
+	if self == nil {
+		return
+	}
+	self.all.echoLimitDropCount.Add(1)
+}
+
 // This nat's flows, peaks, refusals and evictions, and its ledger's use. Safe
 // for concurrent use; allocates nothing.
 func (self *LocalUserNat) FlowStats() LocalUserNatFlowStats {
@@ -204,6 +216,7 @@ func (self *LocalUserNat) FlowStats() LocalUserNatFlowStats {
 		UdpFlowLimitEvictionCount:  c.udp.flowLimitEvictionCount.Load(),
 		TcpFlowLimitEvictionCount:  c.tcp.flowLimitEvictionCount.Load(),
 		IcmpFlowLimitEvictionCount: c.icmp.flowLimitEvictionCount.Load(),
+		IcmpEchoLimitDropCount:     c.echoLimitDropCount.Load(),
 	}
 	if budget := self.settings.MemoryBudget; budget != nil {
 		stats.LedgerUsedByteCount = budget.UsedByteCount()

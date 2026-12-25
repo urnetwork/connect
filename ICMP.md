@@ -403,9 +403,22 @@ traffic.
 ## Abuse posture
 
 Per-source and global LRU caps bound sockets and goroutines; contracts bill
-the bytes; `isPublicUnicast` plus the cfaa IP blocklist constrain targets. A
-ping sweep across a /24 is 254 short-lived flows — the same posture as the
-existing tcp/udp scan surface, with the caps as backstop. No new detector.
+the bytes; `isPublicUnicast` plus the cfaa IP blocklist constrain targets.
+
+An echo limit holds each source to what a person's pings need
+(`ip_icmp_limit.go`, `IcmpEchoLimitSettings`): 64 new public targets at once
+and 20 more each minute, and 100 echoes at once and 50 more each second. A
+target pinged before is free, so a monitor that repeats its hosts never runs
+out, while a sweep over a range slows to the refill. Private targets do not
+count. Over the limit an echo drops, which ping shows as loss.
+
+The limit stands at both ends:
+- the nat holds each source client to it, over both address families and all
+  dispatch shards (`IcmpBufferSettings.EchoLimit`);
+- the multi client holds itself to it before a provider is chosen
+  (`MultiClientSettings.IcmpEchoLimit`).
+
+`LocalUserNatFlowStats.IcmpEchoLimitDropCount` counts the nat's drops.
 
 ## Observability
 
