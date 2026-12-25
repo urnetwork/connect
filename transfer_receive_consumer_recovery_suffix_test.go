@@ -33,7 +33,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 			}
 		})
 		assertMessagePoolOwnership(t)
-		const smallCost, largeCost = ByteCount(1536), ByteCount(5120)
+		const smallCost, largeCost = ByteCount(1280), ByteCount(3072)
 		repairCost := DefaultReceiveBufferSettings().receiveHeldHeadRepairByteCount(false)
 		rxLimit := 3*smallCost + 2*smallCost + repairCost
 		if !committed {
@@ -184,7 +184,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 		func() {
 			root.admissionLock.Lock()
 			defer root.admissionLock.Unlock()
-			for current := sequence.holdPromise.ingressHead; current != nil; current = current.ingressNext {
+			for current := range sequence.receiveIngressFromWithLock(0) {
 				if current.decodedOwner != nil && current.decodedOwner.receiveItem.messageId == firstId {
 					firstOwner = current.decodedOwner
 					return

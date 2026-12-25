@@ -168,7 +168,7 @@ func TestCanonicalDecodedMetadataRepairRefusalRetainsPaidOwner(t *testing.T) {
 			witness.returned = true
 			stats := receiveBudget.Stats()
 			if stats.UsedByteCount != 0 || stats.ReservedByteCount != witness.want || stats.ReleasedByteCount != witness.want ||
-				parent.UsedByteCount() != 0 || sequence.holdPromise.ingressHead != nil {
+				parent.UsedByteCount() != 0 || sequence.hasReceiveIngress() {
 				t.Fatal("actual paid-root return did not refund exactly one owner", count, stats)
 			}
 		})

@@ -293,9 +293,13 @@ func TestCanonicalH1EightFullContractRewriteAndEncryptionKeepRetainedCharge(t *t
 			if err != nil || !fullContract {
 				t.Fatal("full-budget actual rewrite failed", fullContract, err)
 			}
+			// the item still owns the old root here: its replacement returns it
+			if !bytes.Equal(original, originalCopy) || &original[0] == &rewritten[0] {
+				t.Fatal("rewrite mutated a live old root")
+			}
 			sequence.replaceSendItemFrame(item, rewritten)
-			if !bytes.Equal(original, originalCopy) || &original[0] == &rewritten[0] || leaf.UsedByteCount() != charge || parent.UsedByteCount() != charge {
-				t.Fatal("rewrite mutated a live old root or released/reborrowed its prepaid charge")
+			if leaf.UsedByteCount() != charge || parent.UsedByteCount() != charge {
+				t.Fatal("rewrite released/reborrowed its prepaid charge")
 			}
 			block, err := aes.NewCipher(bytes.Repeat([]byte{byte(version)}, 32))
 			if err != nil {

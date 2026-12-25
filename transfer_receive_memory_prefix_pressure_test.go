@@ -69,7 +69,7 @@ func TestReceiveMemoryFreshPrefixGrowthPartitionsCreditAcrossPoolReuse(t *testin
 		state = sequence.memoryPressure
 		if state.owner != nil || state.borrowedByteCount != 0 || state.reservedByteCount != cost/2 || !state.ready ||
 			sequence.holdPromise.reservedByteCount != cost/2 || sequence.holdPromise.ingressLoanByteCount != 0 ||
-			root.UsedByteCount() != before.UsedByteCount || sequence.holdPromise.ingressHead == nil {
+			root.UsedByteCount() != before.UsedByteCount || !sequence.hasReceiveIngress() {
 			t.Fatal("actual mixed return did not restore two disjoint paid portions")
 		}
 		otherRoot, _, otherBuffer, otherSequence := receivePrefixPressureTestState(t, decodedPackOwnerPoolShards)
@@ -130,7 +130,7 @@ func TestReceiveMemoryFreshPrefixGrowthPartitionsCreditAcrossPoolReuse(t *testin
 		}
 		root.Release(foreign)
 		foreign = 0
-		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 			t.Fatal("mixed partition or reused owner failed final retirement")
 		}
 		t.Log("[rx-prefix-pressure-partition] prefix_plus_pressure_equals_claim=true actual_pool_reuse=true foreign_return_isolated=true one_tail=true root=0")
@@ -200,7 +200,7 @@ func TestReceiveMemoryPrefixOnlyPressureOwnerCanRequestGrowth(t *testing.T) {
 	owner = nil
 	root.Release(cost)
 	foreign = false
-	if root.UsedByteCount() != 0 || sequence.holdPromise.ingressHead != nil {
+	if root.UsedByteCount() != 0 || sequence.hasReceiveIngress() {
 		t.Fatal("closed prefix-only owner failed actual return")
 	}
 	t.Log("[rx-prefix-pressure-zero] prefix_only_owner_bound=true larger_request=true close_keeps_live_owner_paid=true root=0")
@@ -271,7 +271,7 @@ func TestReceiveMemoryPressurePlanningRechecksActualPrefixBorrow(t *testing.T) {
 		for _, item := range sequence.receiveQueue.Clear() {
 			item.messagePoolReturn()
 		}
-		if root.UsedByteCount() != 0 || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || sequence.hasReceiveIngress() {
 			t.Fatal("prefix planning control leaked a real owner")
 		}
 		t.Log("[rx-prefix-pressure-plan] prefix_taken_after_snapshot=true no_partial_eviction=true return_then_replan=true root=0")
@@ -286,7 +286,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 	for _, cancelBatch := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			const cost = receivePressureTestCost
-			const smallCost = cost - 2*ByteCount(packetPoolSize) + 2*ByteCount(smallPacketPoolSize)
+			const smallCost = cost - ByteCount(packetPoolSize) + ByteCount(smallPacketPoolSize)
 			const prefixRemainder = 3*cost - smallCost
 			root, _, buffer, sequence := receivePrefixPressureTestState(t, 7)
 			sequence.ctx, sequence.cancel = context.WithCancel(sequence.ctx)
@@ -314,9 +314,8 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 			smallOwner.pack.Frames = append(smallOwner.pack.Frames, &smallOwner.frames[0])
 			smallOwner.receiveItem.decodedOwner, smallOwner.receiveItem.ack = smallOwner, true
 			smallOwner.receiveItem.frames, smallOwner.receiveItem.messageByteCount = smallOwner.pack.Frames, 128
-			smallOwner.receiveItem.transferFrameBytes = MessagePoolGet(128)
 			if smallOwner.receivePack.ingressLoanByteCount != smallCost ||
-				MessagePoolRootByteCount(smallOwner.receiveItem.transferFrameBytes)+MessagePoolRootByteCount(smallOwner.frames[0].MessageBytes)+smallOwner.metadataQueueByteCount() != smallCost {
+				MessagePoolRootByteCount(smallOwner.frames[0].MessageBytes)+smallOwner.metadataQueueByteCount() != smallCost {
 				t.Fatal("smaller promised ingress is not an actual small-class paid owner")
 			}
 			id := NewId()
@@ -348,7 +347,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 			go func() { sequence.applyReceiveMemoryPressure(); close(done) }()
 			<-entered
 			afterRoots, afterBytes := messagePoolOutstandingSnapshot()
-			if afterRoots != beforeRoots-2 || afterBytes != beforeBytes-4096 || root.UsedByteCount() != 7*cost || sequence.memoryPressure.ready {
+			if afterRoots != beforeRoots-1 || afterBytes != beforeBytes-2048 || root.UsedByteCount() != 7*cost || sequence.memoryPressure.ready {
 				t.Fatal("prefix reclaim barrier did not follow exactly one paid physical return")
 			}
 			for _, arrival := range []struct {
@@ -387,7 +386,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 				smallOwner.receiveItem.messagePoolReturn()
 				smallOwner = nil
 			}
-			if root.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+			if root.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 				t.Fatal("mixed reclaim closure leaked physical roots or protected credit")
 			}
 			t.Logf("[rx-prefix-pressure-reclaim] cancel=%t actual_first_return=true protected_ingress_refused=true resettle_preserved=%t root=0", cancelBatch, !cancelBatch)
@@ -445,7 +444,7 @@ func TestReceiveMemoryLaterPressureLeavesEarlierProofDecodeFunded(t *testing.T) 
 	owner.receiveItem.messagePoolReturn()
 	owner = nil
 	sequence.releaseHoldPromise()
-	if root.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+	if root.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 		t.Fatal("earlier proof/floor transition leaked exact credit")
 	}
 	t.Log("[rx-prefix-pressure-earlier] unknown_scalar_authority=true ordinary_prefix_available=true later_credit_disjoint=true floor_advance=true root=0")
@@ -498,7 +497,7 @@ func TestReceiveMemoryPressureGrowthReturnsOnlyBorrowedCredit(t *testing.T) {
 	owner.receiveItem.messagePoolReturn()
 	owner = nil
 	afterRoots, afterBytes := messagePoolOutstandingSnapshot()
-	if afterRoots != beforeRoots-2 || afterBytes != beforeBytes-4096 ||
+	if afterRoots != beforeRoots-1 || afterBytes != beforeBytes-2048 ||
 		sequence.memoryPressure.owner != nil || sequence.memoryPressure.borrowedByteCount != 0 ||
 		sequence.memoryPressure.reservedByteCount != cost/2 || sequence.holdPromise.reservedByteCount != cost/2 ||
 		sequence.holdPromise.ingressLoanByteCount != 0 || !sequence.memoryPressure.ready ||
@@ -543,7 +542,7 @@ func TestReceiveMemoryPressureGrowthReturnsOnlyBorrowedCredit(t *testing.T) {
 	root.Release(foreign)
 	foreign = 0
 	if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sibling.UsedByteCount() != 0 ||
-		sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 		t.Fatal("three-portion return failed final retirement")
 	}
 	t.Log("[rx-prefix-pressure-fresh] claim_equals_escrow_plus_prefix_plus_fresh=true actual_return_releases_only_fresh=true sibling_owns_fresh=true larger_retry=true root=0")

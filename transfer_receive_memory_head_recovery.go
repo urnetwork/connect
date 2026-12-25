@@ -1,12 +1,13 @@
 // A current consumer head may exceed its prefix estimate, or have no promise
 // while paid tentative tails occupy RX. A shared child pays the whole owner
 // without spending those tails or their credit. Provider TCP heads also prepay
-// downstream owners; a promised UDP head must not strand those TCP tails.
+// downstream owners; a UDP head with later data held must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
-// does not refuse the exact next message of a sequence, its first one included,
-// nor, where the sequence holds later data and within
-// ReceiveHeadRunMaxByteCount, the consumer run just above it.
+// does not refuse the exact next message of a sequence, its first one included and at
+// a provider also where it started over (receivesNextWithLock), nor, where the
+// sequence holds later data and within ReceiveHeadRunMaxByteCount, the consumer run
+// just above it.
 package connect
 
 import (
@@ -75,6 +76,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber == promise.ingressFloor &&
 		(establishedContractShape || !scan.head && !scan.contractIdSet && !scan.contractFrameSet) && receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
+	platformCurrent := receivePlatformNextScan(sequence.source, scan) && scan.sequenceNumber == promise.ingressFloor
 	// Already-delivered originals need bounded physical decode custody to
 	// repeat their ACK under DATA pressure. They never enter delivery again.
 	// The ordinary worker retains duplicate/receipt and contract checks.
@@ -83,11 +85,12 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber < promise.ingressFloor &&
 		receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
-	allowed := establishedPast || provider && promised ||
-		consumer && (promised || consumerPrefix || establishedCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
+	allowed := establishedPast || provider && sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
+		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
+	next := scan.sequenceNumber == promise.ingressFloor || provider && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
 	if promise.closed || sequence.ctx.Err() != nil ||
-		scan.sequenceNumber != promise.ingressFloor && !consumerPrefix && !establishedPast ||
+		!next && !consumerPrefix && !establishedPast ||
 		!allowed ||
 		sequence.receiveIngressDuplicateWithLock(scan.messageId, scan.sequenceNumber) ||
 		budget.totalByteCount.Load() > rx.totalByteCount.Load() {
@@ -106,7 +109,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	// within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
 	run := ByteCount(0)
 	if !budget.tryReserveWithLock(scan.retainedByteCount) {
-		if scan.sequenceNumber != promise.ingressFloor {
+		if !next {
 			if !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) ||
 				!sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) {
 				return nil
@@ -130,6 +133,20 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	return owner
 }
 
+// A copy of a message that was handed on and answered asks for that answer
+// again. A receiver without room for the copy needs none to give it: the newest
+// cumulative answer covers the message. Without it the sender would write the
+// copy until there is room, and hold back what waits for this answer. A message
+// that no answer covers is refused as before. A session that requires encryption
+// takes no plaintext copy, as in takeReceiveHeadRecoveryOwnerInSession.
+func (self *ReceiveSequence) repeatAnswer(scan receiveMemoryPackScan, decrypted bool) bool {
+	if !decrypted && self.session != nil && self.session.RequireEncryption() {
+		return false
+	}
+	return self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
+		compactContractRecoverySupported: true, unwrapped: !decrypted})
+}
+
 // Root admission lock held. Whether byteCount more of the head run fits what
 // this sequence's run may hold past a root cut (ReceiveHeadRunMaxByteCount, at
 // most 4 GiB, so the run's count never overflows).
@@ -137,6 +154,14 @@ func (self *ReceiveSequence) receiveHeadRunFitsWithLock(byteCount ByteCount) boo
 	limit := min(self.receiveBufferSettings.ReceiveHeadRunMaxByteCount, ByteCount(math.MaxUint32))
 	held := ByteCount(self.holdPromise.headRunByteCount)
 	return 0 < limit && 0 < byteCount && byteCount <= limit && held <= limit-byteCount
+}
+
+// Root admission lock held. Whether the worker delivers the message number as soon as
+// it comes: it is the one the sequence expects, or its sender has none open before it
+// (head). A sequence that started over learns only from that where it goes on.
+func (self *ReceiveSequence) receivesNextWithLock(number uint64, head bool) bool {
+	floor := self.holdPromise.ingressFloor
+	return number == floor || head && floor < number
 }
 
 // Root admission lock held. Whether this sequence holds data past number: a
@@ -147,7 +172,7 @@ func (self *ReceiveSequence) receiveHoldsBeyondWithLock(number uint64) bool {
 	if promise.set && number < promise.boundary {
 		return true
 	}
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(number + 1) {
 		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.decodedOwner != nil &&
 			number < pack.decodedOwner.receiveItem.sequenceNumber {
 			return true
@@ -166,7 +191,7 @@ func (self *ReceiveSequence) receiveConsumerHeadBacklogWithLock(scan receiveMemo
 		scan.frameCount == 0 || scan.consumerFrameCount != scan.frameCount || scan.sequenceNumber != self.holdPromise.ingressFloor {
 		return false
 	}
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(scan.sequenceNumber + 1) {
 		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.receivePublishedReliable &&
 			pack.decodedOwner != nil && scan.sequenceNumber < pack.decodedOwner.receiveItem.sequenceNumber {
 			return true
@@ -191,30 +216,37 @@ func (self *ReceiveSequence) receiveConsumerRecoveryPrefixWithLock(number uint64
 	if present == required {
 		return true
 	}
-	visits := 0
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
-		// This opportunistic path cannot turn a large retained flight into
-		// unbounded root-lock work. An incomplete census keeps the old refusal.
-		if visits == 256 {
-			return false
-		}
-		visits++
+	// Exact ordinary RX and recovery owners both pay a real predecessor.
+	// An arbitrary sibling, an outstanding loan or a returned owner does not.
+	pays := func(pack *ReceivePack) bool {
 		if pack.ingressSequence != self || !pack.receiveMemoryOwned || !pack.receivePublishedReliable ||
 			!pack.receiveConsumerData || pack.decodedOwner == nil || pack.ingressLoanByteCount != 0 {
+			return false
+		}
+		budgetOfPack := pack.decodedOwner.receiveItem.memoryBudget
+		return budgetOfPack == budget || budgetOfPack == self.receiveBufferSettings.ReceiveQueueBudget
+	}
+	var oldest *ReceivePack
+	for index := range span {
+		if present&(uint64(1)<<index) != 0 {
 			continue
 		}
-		item := &pack.decodedOwner.receiveItem
-		// Exact ordinary RX and recovery owners both pay a real predecessor.
-		// An arbitrary sibling, an outstanding loan or a returned owner does not.
-		if item.memoryBudget != budget && item.memoryBudget != self.receiveBufferSettings.ReceiveQueueBudget || item.sequenceNumber < floor || number <= item.sequenceNumber {
-			continue
+		var newest *ReceivePack
+		for pack := range self.receiveIngressWithNumberWithLock(floor + index) {
+			if pays(pack) {
+				newest = pack
+				break
+			}
 		}
-		present |= uint64(1) << (item.sequenceNumber - floor)
-		if present == required {
-			return true
+		if newest == nil {
+			return false
+		}
+		if oldest == nil || oldest.newerIngress(newest) {
+			oldest = newest
 		}
 	}
-	return false
+	// Only the newest 256 owners count. An older predecessor keeps the refusal.
+	return self.receiveIngressAmongNewestWithLock(oldest, 256)
 }
 
 // An unknown wire role cannot select the default local session for a newly
@@ -226,6 +258,17 @@ func receiveConsumerRecoverySession(scan receiveMemoryPackScan) bool {
 	}
 	_, ok := sequenceTlsRoleFromProtobuf(protocol.SequenceRole(scan.sessionRole))
 	return ok
+}
+
+// Whether the Pack can be the next message of the platform's own lane, which has
+// no contract. Refused under a root cut, it would hold up all the platform's news
+// behind it, and the platform may send a kind that this version doesn't know. Any
+// other lane needs its verified contract. The source is checked before: run takes
+// ControlId from the platform's carrier alone (platformAttributesSource).
+func receivePlatformNextScan(source TransferPath, scan receiveMemoryPackScan) bool {
+	return source.SourceId == ControlId && !scan.legacy && scan.sequenceNumber != ^uint64(0) &&
+		scan.frameCount != 0 && scan.consumerFrameCount == scan.frameCount &&
+		!scan.contractIdSet && !scan.contractFrameSet && receiveConsumerRecoverySession(scan)
 }
 
 // Only the actual empty full opening at zero can derive its consumer role
@@ -241,7 +284,7 @@ func receiveConsumerOpeningHeadScan(scan receiveMemoryPackScan) bool {
 // The copied role bit remains immutable until the paid owner unlinks under
 // this root lock. Its decoded frames may already have returned to their pool.
 func (self *ReceiveSequence) receiveConsumerOpeningBacklogWithLock() bool {
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(1) {
 		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.receiveConsumerData &&
 			pack.decodedOwner != nil && pack.decodedOwner.receiveItem.sequenceNumber > 0 {
 			return true
@@ -289,8 +332,8 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	promise := &self.holdPromise
 	state := &self.memoryPressure
 	loan := pack.ingressLoanByteCount
-	if promise.closed || self.ctx.Err() != nil || !promise.set || item.sequenceNumber != promise.ingressFloor ||
-		promise.boundary <= item.sequenceNumber || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
+	if promise.closed || self.ctx.Err() != nil || !self.receivesNextWithLock(item.sequenceNumber, item.head) ||
+		!self.receiveHoldsBeyondWithLock(item.sequenceNumber) || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
 		state.reclaimOwner == owner || loan < 0 || loan > item.QueueByteCount() ||
 		loan > promise.ingressLoanByteCount || full > budget.totalByteCount.Load() {
 		return false
@@ -309,7 +352,7 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 		return false
 	}
 	registered := false
-	for current := promise.ingressHead; current != nil; current = current.ingressNext {
+	for current := range self.receiveIngressFromWithLock(item.sequenceNumber) {
 		if current == pack {
 			registered = true
 			continue
@@ -331,8 +374,8 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// their common ancestors admit only the net growth. Validate every target
 	// counter first so neither a release/reacquire gap nor transient double
 	// payment can reject a final footprint that fits the unchanged hard caps.
-	// This exact promised head drains its hold, so a root cut does not refuse
-	// it: the root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
+	// This exact head drains its hold, so a root cut does not refuse it: the
+	// root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
 		if current == budget {
@@ -418,11 +461,28 @@ func receiveHeadRecoveryPack(pack *protocol.Pack) bool {
 		return false
 	}
 	for _, frame := range pack.Frames {
-		if frame == nil || frame.MessageType != protocol.MessageType_IpIpPacketFromProvider || len(frame.MessageBytes) == 0 {
+		if frame == nil || !receiveConsumerFrame(frame.MessageType, len(frame.MessageBytes)) {
 			return false
 		}
 	}
 	return true
+}
+
+// Whether a Pack with the frame may take the consumer's way past a root cut.
+// The exact next message of a lane pays in full and is delivered as it arrives,
+// so what it carries doesn't matter: refused, it would hold up all that follows.
+// A packet to the provider has its own way, with the bytes its delivery needs,
+// and the encryption's control may choose another session.
+func receiveConsumerFrame(kind protocol.MessageType, messageByteCount int) bool {
+	switch kind {
+	case protocol.MessageType_IpIpPacketToProvider,
+		protocol.MessageType_TransferEncryptedControl:
+		return false
+	case protocol.MessageType_IpIpPacketFromProvider:
+		return 0 < messageByteCount
+	default:
+		return true
+	}
 }
 
 // Secured protocol ordinals already completed delivery in this generation.
@@ -461,19 +521,23 @@ func (self *ReceiveBuffer) takeReceiveFreshOpeningOwner(scan receiveMemoryPackSc
 
 // A never-seen generation has no published backlog from which to derive
 // prefix permission. Its full-proof opening still needs physical memory
-// before the ordinary worker can validate it. Spend only available recovery
+// before the ordinary worker can validate it. The platform's lane opens without
+// a proof (receivePlatformNextScan). Spend only available recovery
 // and ancestor bytes; create no sequence, promise, ACK or pending queue here.
 func (self *ReceiveBuffer) takeReceiveFreshOpeningOwnerInSession(scan receiveMemoryPackScan, role sequenceTlsRole, companion, decrypted bool) *decodedPackOwner {
 	budget := self.receiveBufferSettings.receiveHeadRecoveryBudget()
 	opening := receiveConsumerOpeningHeadScan(scan)
 	consumer := scan.frameCount != 0 && scan.consumerFrameCount == scan.frameCount
+	proof := scan.contractFrameSet && scan.contractFrameType == int32(protocol.MessageType_TransferContract) && !scan.contractIdSet
+	if scan.path.SourceId == ControlId {
+		proof = receivePlatformNextScan(scan.path.SourceMask(), scan)
+	}
 	if budget == nil || self.client == nil || self.ctx == nil || !scan.loanSafe || scan.compatibility || scan.legacy ||
-		!scan.head || scan.nack || scan.contractAhead || scan.hasEncryptedControl ||
-		!scan.contractFrameSet || scan.contractFrameType != int32(protocol.MessageType_TransferContract) || scan.contractIdSet ||
+		!scan.head || scan.nack || scan.contractAhead || scan.hasEncryptedControl || !proof ||
 		!receiveConsumerRecoverySession(scan) || !opening && !consumer || scan.sequenceNumber == ^uint64(0) ||
 		!scan.pathMatches || scan.retainedByteCount <= 0 || scan.logicalLane > maxLogicalDataLaneCount ||
 		(role != sequenceTlsRoleClient && role != sequenceTlsRoleServer) ||
-		scan.path.DestinationId != self.client.ClientId() || scan.path.SourceId == ControlId ||
+		scan.path.DestinationId != self.client.ClientId() ||
 		scan.path.SourceId == self.client.ClientId() || scan.path.IsStream() {
 		return nil
 	}
@@ -528,13 +592,18 @@ func (self *ReceiveBuffer) takeReceiveFreshOpeningOwnerInSession(scan receiveMem
 // may each prepay bytes, but only the first exact live owner may register;
 // every refused caller retains its ordinary refund responsibility.
 func (self *ReceiveSequence) bindReceiveFreshOpeningWithLock(pack *ReceivePack) bool {
+	proof := func() bool {
+		if self.source.SourceId == ControlId {
+			return pack.Pack.ContractFrame == nil
+		}
+		return pack.Pack.ContractFrame != nil && pack.Pack.ContractFrame.MessageType == protocol.MessageType_TransferContract
+	}
 	if pack != &pack.decodedOwner.receivePack || pack.Pack == nil || !pack.Pack.Head ||
-		pack.Pack.SequenceNumber == ^uint64(0) || pack.Pack.ContractFrame == nil || pack.Pack.ContractId != nil ||
-		pack.Pack.ContractFrame.MessageType != protocol.MessageType_TransferContract ||
+		pack.Pack.SequenceNumber == ^uint64(0) || pack.Pack.ContractId != nil || !proof() ||
 		!receiveHeadRecoveryOpeningPack(pack.Pack) && !receiveHeadRecoveryPack(pack.Pack) ||
 		len(pack.Pack.Frames) != 0 && pack.Unwrapped && self.session != nil && self.session.RequireEncryption() ||
 		self.receiveQueue == nil || !self.receiveQueue.lifetimeBudget ||
-		self.holdPromise.ingressFloor != 0 || self.holdPromise.ingressHead != nil ||
+		self.holdPromise.ingressFloor != 0 || self.hasReceiveIngress() ||
 		self.holdPromise.establishedContract || pack.Source != self.source || pack.SequenceId != self.sequenceId ||
 		pack.EncryptionRole != self.encryptionRole || pack.EncryptionCompanion != self.encryptionCompanion ||
 		pack.Pack.LogicalLane != self.transferKey.LogicalLane || pack.Pack.ForceStream != self.transferKey.ForceStream ||

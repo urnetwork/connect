@@ -24,11 +24,27 @@ func (self *StreamManager) enrollStreamForwarding(ctx context.Context, grant str
 		return false
 	}
 	enrollment := streamForwardingEnrollment{ctx: ctx, grant: grant, keys: keys, destination: destination}
-	accepted := false
-	self.withStreamAuthorization(grant.path.StreamId, func() {
-		accepted = self.streamBuffer.enrollStreamForwarding(enrollment)
-	})
-	return accepted
+	streamId := grant.path.StreamId
+	state := self.authorization
+	state.Lock()
+	defer state.Unlock()
+	if self.streamAuthorizationActiveWithLock(streamId) {
+		return self.streamBuffer.enrollStreamForwarding(enrollment)
+	}
+	// A lease that waits for the platform clock opens its stream later, as a
+	// StreamOpen that has not come yet does. The proof waits for it too: its
+	// one delivery is acknowledged now, and nothing offers it again.
+	return !state.closed && state.pending[streamId] != nil && self.streamBuffer.stageStreamForwarding(enrollment)
+}
+
+// Keeps a proof for a stream that is not open yet. It confers nothing before
+// an authorized StreamOpen takes it (prepareOpenRequest).
+func (self *StreamBuffer) stageStreamForwarding(enrollment streamForwardingEnrollment) bool {
+	self.managementStateLock.Lock()
+	defer self.managementStateLock.Unlock()
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return !self.closed && self.ctx.Err() == nil && self.retainForwardingEnrollment(enrollment)
 }
 
 // The association is published against the exact indexed owner. When no

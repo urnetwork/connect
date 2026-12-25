@@ -145,6 +145,9 @@ func (self *SendSequence) resendEvictedItemWithLock(item *sendItem, now time.Tim
 	}
 	item.selectiveAcked = false
 	item.resendTime = now
+	if due := self.earlyResendAnswerDue(item); now.Before(due) {
+		item.resendTime = due
+	}
 	item.recoveryKind = sendRecoveryEviction
 	heap.Fix(self.resendQueue, item.HeapIndex())
 	heap.Fix(self.resendQueue.maxHeap, item.MaxHeapIndex())

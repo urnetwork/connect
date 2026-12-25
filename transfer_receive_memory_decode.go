@@ -6,8 +6,9 @@ package connect
 import "github.com/urnetwork/connect/protocol"
 
 // Borrows carrier; a successful Pack decoder owns copied roots, while the
-// caller continues to own carrier until its normal ReceivePack handoff. The
-// pressure result distinguishes safe refusal from malformed/authenticated data.
+// caller continues to own carrier, and returns it before its ReceivePack
+// handoff. The pressure result distinguishes safe refusal from
+// malformed/authenticated data.
 func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decodedTransferFrame, decodePath bool,
 	expectedPath TransferPath, decrypted bool, role sequenceTlsRole, companion bool) (decodedOk bool, pressure bool) {
 	if !self.settings.ReceiveBufferSettings.ownsDecodedReceiveMemory() {
@@ -62,10 +63,15 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 		return false, false
 	}
 	// Protocol ownership is bounded by its sequence/lifecycle state, not by
-	// application-memory permission. A mixed or ambiguous Pack stays DATA.
+	// application-memory permission: it is counted (countReceiveMemory). A mixed
+	// or ambiguous Pack stays DATA.
 	if scan.loanSafe && !scan.compatibility && scan.protocolFrameCount == scan.frameCount &&
 		(!scan.contractFrameSet || scan.contractFrameType == int32(protocol.MessageType_TransferContract)) {
-		return unmarshalOwnedTransferFrame(carrier, decoded, decodePath), false
+		if !unmarshalOwnedTransferFrame(carrier, decoded, decodePath) {
+			return false, false
+		}
+		decoded.packOwner.countReceiveMemory(self.settings.ReceiveBufferSettings.ReceiveQueueBudget, scan.retainedByteCount)
+		return true, false
 	}
 	if !decrypted {
 		role, companion = sequenceTlsRoleServer, false
@@ -107,7 +113,11 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 		owner = self.receiveBuffer.takeReceiveFreshOpeningOwnerInSession(scan, role, companion, decrypted)
 	}
 	if owner == nil {
+		if sequence != nil && sequence.repeatAnswer(scan, decrypted) {
+			return false, true
+		}
 		if sequence != nil {
+			sequence.noteRefusedPack(scan, decrypted)
 			sequence.requestReceiveMemoryPressure(scan, decrypted)
 		}
 		self.receivePackDecodeOwnerRefusalCount.Add(1)

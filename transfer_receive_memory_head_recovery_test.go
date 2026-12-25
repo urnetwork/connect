@@ -92,7 +92,8 @@ func (self *receiveHeadRecoveryFixture) decode() *decodedPackOwner {
 	}
 	pack := &owner.receivePack
 	pack.Pack = &owner.pack
-	pack.TransferFrameBytes = self.wire
+	pack.sequenceQueueByteCount = ByteCount(len(self.wire))
+	MessagePoolReturn(self.wire)
 	self.wire = nil
 	pack.MessageByteCount = MessageByteCount(pack.Pack.Frames)
 	owner.receiveItem.decodedOwner = owner
@@ -140,7 +141,7 @@ func TestReceiveMemoryHeadRecoveryAdoptionKeepsBudgetsSeparate(t *testing.T) {
 	}
 	owner.receivePack.messagePoolReturn()
 	f.owner = nil
-	if f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != f.foreign || f.sequence.holdPromise.ingressHead != nil {
+	if f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != f.foreign || f.sequence.hasReceiveIngress() {
 		t.Fatal("real child return did not unlink and release its own budget once")
 	}
 }
@@ -183,7 +184,7 @@ func TestReceiveMemoryHeadRecoveryCloseKeepsLiveOwnerPaid(t *testing.T) {
 	}
 	owner.receivePack.messagePoolReturn()
 	f.owner = nil
-	if f.recovery.UsedByteCount() != 0 || f.sequence.holdPromise.ingressHead != nil || f.root.UsedByteCount() != f.foreign {
+	if f.recovery.UsedByteCount() != 0 || f.sequence.hasReceiveIngress() || f.root.UsedByteCount() != f.foreign {
 		t.Fatal("late child return restored a closed RX promise or leaked")
 	}
 }
@@ -207,7 +208,7 @@ func TestReceiveMemoryHeadRecoveryFloorAdvanceKeepsOwnerPaid(t *testing.T) {
 	}
 	owner.receivePack.messagePoolReturn()
 	f.owner = nil
-	if f.recovery.UsedByteCount() != 0 || f.sequence.holdPromise.ingressHead != nil || f.root.UsedByteCount() != f.foreign {
+	if f.recovery.UsedByteCount() != 0 || f.sequence.hasReceiveIngress() || f.root.UsedByteCount() != f.foreign {
 		t.Fatal("obsolete child restored credit or released another owner's bytes")
 	}
 }
@@ -308,7 +309,7 @@ func TestReceiveMemoryPastDecodePreservesCurrentCredit(t *testing.T) {
 	f.owner = nil
 	if f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != beforeRoot || f.rx.UsedByteCount() != beforeRx ||
 		f.sequence.holdPromise.reservedByteCount != prefix || f.sequence.memoryPressure.reservedByteCount != escrow ||
-		f.sequence.holdPromise.ingressHead != nil {
+		f.sequence.hasReceiveIngress() {
 		t.Fatal("past owner return changed current credit or left a physical claim")
 	}
 	for _, mutate := range []func(*receiveMemoryPackScan){
@@ -392,7 +393,7 @@ func TestReceiveMemoryHeadRecoveryPackQuotaPreservesLocalRefusal(t *testing.T) {
 	defer f.root.Release(foreign)
 	before := f.root.UsedByteCount()
 	accepted, err := sequence.Pack(&owner.receivePack, 0)
-	wireCost := ByteCount(len(owner.receivePack.TransferFrameBytes))
+	wireCost := owner.receivePack.sequenceQueueByteCount
 	if !accepted || err != nil || packBudget.Stats().QuotaByteCount != wireCost || packBudget.UsedByteCount() != 0 ||
 		f.root.UsedByteCount() != before || f.recovery.UsedByteCount() != f.scan.retainedByteCount {
 		t.Fatal("sibling Pack did not reuse its owner's physical ancestor exactly once")
@@ -497,7 +498,7 @@ func TestReceiveMemoryHeadRecoveryEncryptedInnerKeepsScratchSeparate(t *testing.
 	if err != nil || role != sequenceTlsRoleServer || !bytes.Equal(inner, f.wire) {
 		t.Fatal("actual encrypted consumer unwrap failed")
 	}
-	defer func() { MessagePoolReturn(inner) }()
+	defer MessagePoolReturn(inner)
 	decoded := &decodedTransferFrame{}
 	ok, pressure := client.unmarshalReceiveMemoryFrame(inner, decoded, true, path, true, role, false)
 	if !ok || pressure {
@@ -510,8 +511,7 @@ func TestReceiveMemoryHeadRecoveryEncryptedInnerKeepsScratchSeparate(t *testing.
 		t.Fatal("decrypted child has no real owned roots")
 	}
 	f.owner = owner
-	owner.receivePack.TransferFrameBytes = inner
-	inner = nil
+	owner.receivePack.sequenceQueueByteCount = ByteCount(len(inner))
 	if owner.receiveItem.memoryBudget != f.recovery || owner.receivePack.ingressLoanByteCount != 0 ||
 		!f.sequence.bindReceiveMemoryOwner(&owner.receivePack) || f.root.UsedByteCount() != 2*f.scan.retainedByteCount+scratch ||
 		client.receiveDecodeReservedByteCount.Load() != scratch {

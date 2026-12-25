@@ -468,7 +468,7 @@ func receiveMemoryScanPackBody(body []byte, base int, scan *receiveMemoryPackSca
 				if protocolOnlyWireFrame(field.bytes) {
 					scan.protocolFrameCount++
 				}
-				if kind == int32(protocol.MessageType_IpIpPacketFromProvider) && size > 0 {
+				if receiveConsumerFrame(protocol.MessageType(kind), size) {
 					scan.consumerFrameCount++
 				}
 				if kind == int32(protocol.MessageType_IpIpPacketToProvider) && size > 0 {
@@ -756,10 +756,7 @@ func scanReceiveMemoryPack(carrier []byte, expectedPath TransferPath) (receiveMe
 			if !ok {
 				return receiveMemoryPackScan{}, receiveMemoryPackScanInvalid
 			}
-			header.retainedByteCount, ok = receiveMemoryScanAdd(MessagePoolRootByteCount(carrier), cost)
-			if !ok {
-				return receiveMemoryPackScan{}, receiveMemoryPackScanInvalid
-			}
+			header.retainedByteCount = cost
 		}
 		return header, receiveMemoryPackScanNotPack
 	}
@@ -817,11 +814,10 @@ func scanReceiveMemoryPack(carrier []byte, expectedPath TransferPath) (receiveMe
 	if !ok {
 		return receiveMemoryPackScan{}, receiveMemoryPackScanInvalid
 	}
+	// The carrier is not among them: it returns once the Pack is decoded
+	// (Client.run), and the pump's own slot accounts for it until then
+	// (prepareReceiveDecodeMemory).
 	selected.retainedByteCount, ok = receiveMemoryScanAdd(selected.retainedByteCount, extra)
-	if !ok {
-		return receiveMemoryPackScan{}, receiveMemoryPackScanInvalid
-	}
-	selected.retainedByteCount, ok = receiveMemoryScanAdd(selected.retainedByteCount, MessagePoolRootByteCount(carrier))
 	if !ok {
 		return receiveMemoryPackScan{}, receiveMemoryPackScanInvalid
 	}

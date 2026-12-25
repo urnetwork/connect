@@ -82,11 +82,12 @@ func dialUpstreamTestTcpConn(t *testing.T) *net.TCPConn {
 	return tcpConn
 }
 
-// A loopback address of its own for each connection. The kernel remembers the
-// congestion window that earlier connections to an address reached
-// (tcp_metrics), and gives the next one a send buffer for that window when it
-// is established. After enough traffic to 127.0.0.1 that is tcp_wmem's maximum,
-// which leaves a row on the buffer's growth nothing to see.
+// A loopback address of its own for each connection. The kernel remembers how
+// much reordering earlier connections to an address saw (tcp_metrics), and
+// sizes the next one's first send buffer for that many segments and one more
+// (tcp_sndbuf_expand). On 127.0.0.1, which carries all the host's local
+// traffic, 15 segments are enough for a stock tcp_wmem maximum, and then a row
+// on the buffer's growth has nothing to see.
 func unusedLoopbackAddress() string {
 	return net.IPv4(127, byte(64+mathrand.IntN(128)), byte(mathrand.IntN(256)), byte(1+mathrand.IntN(254))).String()
 }

@@ -1838,14 +1838,21 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	defer self.cancel()
 	// never wait on a flow's send queue (above)
 	const flowHandoffTimeout time.Duration = 0
+	var fragmentMemory *natFragmentMemory
+	if self.settings.MemoryBudget != nil {
+		fragmentMemory = &natFragmentMemory{budget: self.settings.MemoryBudget}
+	}
+	defer fragmentMemory.releaseRebuilt()
 	ipv4Fragments := newIpv4FragmentReassembler()
 	if self.settings.MemoryBudget != nil {
 		ipv4Fragments.maxRetainedBytes = natMemoryFragmentBytes
+		ipv4Fragments.memory = fragmentMemory
 	}
 	defer ipv4Fragments.close()
 	ipv6Fragments := newIpv6FragmentReassembler()
 	if self.settings.MemoryBudget != nil {
 		ipv6Fragments.maxRetainedBytes = natMemoryFragmentBytes
+		ipv6Fragments.memory = fragmentMemory
 	}
 	defer ipv6Fragments.close()
 
@@ -2209,6 +2216,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 		}
 		for _, ipPacket := range sendPacket.packets {
 			handleIpPacket(sendPacket.source, sendPacket.transferKey, sendPacket.provideMode, ipPacket)
+			fragmentMemory.releaseRebuilt()
 			if self.afterSendPacketForTest != nil {
 				self.afterSendPacketForTest()
 			}
@@ -2383,7 +2391,9 @@ func applyPathMtu(
 type UdpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
-	MemoryBudget       *TransferMemoryBudget
+	// what a flow leaves its nat's ledger for data (natFlowDataRoomBytes)
+	flowDataRoomByteCount ByteCount
+	MemoryBudget          *TransferMemoryBudget
 	// With a MemoryBudget, the heap of a flow's own state its claim covers
 	// (natUdpFlowMemoryByteCount): the sequence, its socket and its
 	// registration with the shared readers. A flow on the shared readers
@@ -3314,7 +3324,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(self.udpBufferSettings),
-				natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+				self.udpBufferSettings.flowRoom().ledgerByteCount(),
 			)
 			return nil
 		}
@@ -3345,9 +3355,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if sequence.sharedSocketLifecycle {
 			// its opener's stack, while its socket opens
 			openerBytes := natUdpFlowOpenerMemoryByteCount(self.udpBufferSettings)
-			if !sequence.memory.growLeaving(openerBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+			if !sequence.memory.growLeaving(openerBytes, self.udpBufferSettings.flowRoom()) {
 				self.flowCounters.flowLedgerRefused(
-					self.udpBufferSettings.MemoryBudget, openerBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+					self.udpBufferSettings.MemoryBudget, openerBytes, self.udpBufferSettings.flowRoom().ledgerByteCount(),
 				)
 				// never indexed and no opener started: it ends here,
 				// giving back its claim, and its datagram is refused
@@ -3365,9 +3375,9 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// the portable reader and send loop cost more than the shared
 			// readers the claim may have covered
 			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
-			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, self.udpBufferSettings.flowRoom()) {
 				self.flowCounters.flowLedgerRefused(
-					self.udpBufferSettings.MemoryBudget, fallbackBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+					self.udpBufferSettings.MemoryBudget, fallbackBytes, self.udpBufferSettings.flowRoom().ledgerByteCount(),
 				)
 				// never indexed and no worker started: it ends here, as a
 				// flow whose socket did not open, giving back its claim,
@@ -3750,7 +3760,7 @@ func newUdpSequenceWithTransferKey(
 ) *UdpSequence {
 	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory)
-	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), natFlowProgressByteCount(udpBufferSettings.Mtu))
+	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), udpBufferSettings.flowRoom())
 	if !admitted {
 		return nil
 	}
@@ -4182,12 +4192,12 @@ func (self *UdpSequence) openSharedSocket() {
 		return
 	}
 	fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
-	progressBytes := natFlowProgressByteCount(self.udpBufferSettings.Mtu)
-	if !self.memory.growLeaving(fallbackBytes-self.memory.bytes, progressBytes) {
+	room := self.udpBufferSettings.flowRoom()
+	if !self.memory.growLeaving(fallbackBytes-self.memory.bytes, room) {
 		// counted once its socket is closed, so a counted refusal holds no
 		// upstream
 		self.endSharedSocketOpen(socket, ErrNatMemoryBudget)
-		self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes, progressBytes)
+		self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes, room.ledgerByteCount())
 		return
 	}
 	if !self.startSharedSocketPortable() {
@@ -4765,7 +4775,9 @@ func (self *StreamState) udpPacket(payload []byte) []byte {
 type TcpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
-	MemoryBudget       *TransferMemoryBudget
+	// what a flow leaves its nat's ledger for data (natFlowDataRoomBytes)
+	flowDataRoomByteCount ByteCount
+	MemoryBudget          *TransferMemoryBudget
 	// With a MemoryBudget, the heap of a flow's own state its lifetime
 	// claim covers (natTcpFlowMemoryByteCount), apart from its read buffer
 	// and its queues' slots, which the claim adds: the sequence, its maps,
@@ -5540,7 +5552,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// the ledger refused the flow's claim
 			self.flowCounters.flowLedgerRefused(
 				self.tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(self.tcpBufferSettings),
-				natFlowProgressByteCount(self.tcpBufferSettings.Mtu),
+				self.tcpBufferSettings.flowRoom().ledgerByteCount(),
 			)
 			return nil
 		}
@@ -6044,6 +6056,9 @@ type TcpSequence struct {
 	receiveAckCondOnce sync.Once
 	receiveAckCond     *sync.Cond
 	established        bool // guarded by ConnectionState.mutex
+	// The flow closed its upstream (closeUpstream in Run), whose reader then
+	// ends with a reset to the source. Set under ConnectionState.mutex.
+	upstreamClosed atomic.Bool
 	// When the quiet that a keepalive must follow began (monotonicNanos):
 	// the last answered keepalive, or the source's last segment of a single
 	// sequence number. Zero before either. Guarded by ConnectionState.mutex.
@@ -6150,7 +6165,7 @@ func newTcpSequenceWithTransferKey(
 	// the flow's lifetime claim, leaving the flows' progress room free
 	// (reserveNatFlowMemory); the packets it returns are charged as it
 	// builds them
-	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), natFlowProgressByteCount(tcpBufferSettings.Mtu))
+	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), tcpBufferSettings.flowRoom())
 	if !admitted {
 		return nil
 	}
@@ -6832,7 +6847,8 @@ func (self *TcpSequence) Run() {
 	// half-closed the upstream; the upstream's EOF closes the download once
 	// the source has acknowledged its FIN and every byte before it. The flow
 	// goes on carrying the other direction until both have closed, and ends
-	// with the second. Each direction closes at most once.
+	// with the second. Each direction closes at most once. An upstream that
+	// fails or cannot half-close closes the upload too (closeUpstream).
 	var closedDirectionCount atomic.Int32
 	closeDirection := func() {
 		if closedDirectionCount.Add(1) == 2 {
@@ -6842,22 +6858,38 @@ func (self *TcpSequence) Run() {
 	// Set by the send loop before it closes `writePayloads` for the source's
 	// FIN, and read by the writer once it sees the close.
 	sourceFin := false
-	// The writer half-closes the upstream after the source's FIN. An upstream
-	// that cannot half-close is closed, which ends the flow as a full close.
-	halfCloseUpstream := func() bool {
+	// Closes an upstream that takes no more of the upload. Canceling the flow
+	// here would leave the source told nothing: instead the reader stops at
+	// once, resets the source behind what it has already returned, and so ends
+	// the flow. If the upstream's FIN was returned before, the flow ends once
+	// the source has acknowledged it.
+	closeUpstream := func() {
+		func() {
+			self.mutex.Lock()
+			defer self.mutex.Unlock()
+			// wakes a reader that waits for the source's window
+			self.upstreamClosed.Store(true)
+			receiveAckCond.Broadcast()
+		}()
+		socket.Close()
+	}
+	// Closes the upload after the source's FIN: the writer half-closes the
+	// upstream. An upstream that cannot half-close, or that has already failed,
+	// is closed. False when the flow ends for another reason.
+	closeUpload := func() bool {
 		if !sourceFin || self.ctx.Err() != nil {
 			return false
 		}
-		closeWriter, ok := socket.(interface{ CloseWrite() error })
-		if !ok {
-			return false
-		}
-		if err := closeWriter.CloseWrite(); err != nil {
+		if closeWriter, ok := socket.(interface{ CloseWrite() error }); ok {
+			err := closeWriter.CloseWrite()
+			if err == nil {
+				return true
+			}
 			if self.log.V(1).Enabled() {
 				self.log.Infof("[final]tcp half-close error = %s\n", err)
 			}
-			return false
 		}
+		closeUpstream()
 		return true
 	}
 
@@ -6875,11 +6907,11 @@ func (self *TcpSequence) Run() {
 				writePayload.memory.release()
 			}
 		}()
-		// Only a half-closed upstream leaves the flow running; every other end
-		// of the writer ends it.
-		halfClosed := false
+		// A closed upload leaves the flow to the reader, which tells the source
+		// how the flow ends; every other end of the writer ends it.
+		uploadClosed := false
 		defer func() {
-			if halfClosed {
+			if uploadClosed {
 				closeDirection()
 			} else {
 				self.cancel()
@@ -6899,7 +6931,7 @@ func (self *TcpSequence) Run() {
 				return
 			case writePayload, ok := <-writePayloads:
 				if !ok {
-					halfClosed = halfCloseUpstream()
+					uploadClosed = closeUpload()
 					return
 				}
 				batch = append(batch, writePayload)
@@ -6955,10 +6987,12 @@ func (self *TcpSequence) Run() {
 			clear(bufferStorage)
 			if err != nil {
 				// timeout or socket error
+				closeUpstream()
+				uploadClosed = true
 				return
 			}
 			if closed {
-				halfClosed = halfCloseUpstream()
+				uploadClosed = closeUpload()
 				return
 			}
 		}
@@ -7056,6 +7090,9 @@ func (self *TcpSequence) Run() {
 			for n == 0 && readDeadline.retry(readStart, err) {
 				n, err = socket.Read(buffer)
 			}
+			// some sockets read EOF once the flow has closed them, which is not
+			// the upstream's FIN
+			upstreamFin := err == io.EOF && !self.upstreamClosed.Load()
 
 			if err != nil {
 				if self.log.V(1).Enabled() {
@@ -7176,9 +7213,9 @@ func (self *TcpSequence) Run() {
 			}
 
 			if err != nil {
-				if err == io.EOF {
+				if upstreamFin {
 					// closed (FIN)
-					// propagate the FIN and close the sequence
+					// propagate the FIN and close the download
 					self.log.V(2).Infof("[final]FIN\n")
 					var finPacket []byte
 					var finErr error
@@ -9046,10 +9083,17 @@ type RemoteUserNatProvider struct {
 	// sourceLifecycles contains only active healthy sources and permanent
 	// terminal tombstones. Healthy entries disappear at their final admission;
 	// terminal entries never expire or evict within this provider generation.
-	sourceLifecycles            map[Id]*providerSourceLifecycle
-	terminalSourceCount         int
-	sourceLifecycleClosed       bool
-	sourceLifecycleSaturated    bool
+	// The two kinds are bounded apart (sourcePlacesTakenWithLock).
+	sourceLifecycles    map[Id]*providerSourceLifecycle
+	terminalSourceCount int
+	// the healthy sources and those whose release is in progress
+	sourcePlaceCount      int
+	sourceLifecycleClosed bool
+	// noted once and for good; the owner replaces this generation
+	sourceLifecycleSaturated bool
+	// a source found every place taken since one last came free, so the next
+	// that does wakes those who wait (wakeSourcePlaceWaiters)
+	sourcePlaceMissed           bool
 	sourceRetirementOwnerId     uint64
 	sourceRetirementNotify      chan struct{}
 	sourceRetirementHead        *providerSourceLifecycle
@@ -9241,7 +9285,9 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)
 		userNatProvider.ingressMemory = NewTransferMemoryBudget(natProviderIngressBytes)
 		userNatProvider.smtpIngressGuard.memoryBudget = memory.budget
-		userNatProvider.smtpIngressGuard.progressByteCount = natFlowProgressByteCount(natTcpMtu(localUserNat.settings))
+		userNatProvider.smtpIngressGuard.flowRoom = natFlowRoom{
+			progressByteCount: natFlowProgressByteCount(natTcpMtu(localUserNat.settings)), dataByteCount: natFlowDataRoomBytes,
+		}
 		userNatProvider.ingressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 		userNatProvider.egressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 	}
@@ -9369,13 +9415,76 @@ func (self *RemoteUserNatProvider) runSourceRetirementWorker() {
 	}
 }
 
+// Whether every place for a healthy source is taken. A tombstone takes none:
+// its source never comes back, so it must not crowd out those who do. The two
+// kinds are bounded apart.
+func (self *RemoteUserNatProvider) sourcePlacesTakenWithLock() bool {
+	return self.sourceLifecycleMaxCount() <= self.sourcePlaceCount
+}
+
+// Gives back a source's place: when its last producer finishes, when a verdict
+// makes it a tombstone, or, if it is being released, when that ends, so no more
+// release workers run than there are places. Returns what wakeSourcePlaceWaiters
+// takes.
+func (self *RemoteUserNatProvider) freeSourcePlaceWithLock() (missed bool) {
+	self.sourcePlaceCount -= 1
+	return self.takeSourcePlaceMissedWithLock()
+}
+
+// Whether only a place is missing to admit the source, noted as
+// acquireSourceLifecycleOrFull notes it.
+func (self *RemoteUserNatProvider) missSourcePlace(sourceId Id) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
+		self.sourceLifecycles[sourceId] != nil || !self.sourcePlacesTakenWithLock() {
+		return false
+	}
+	self.sourcePlaceMissed = true
+	return true
+}
+
+// Wakes who found every place taken, once one came free or none will again:
+// the reliable frames deferred on either workspace's edge
+// (deferReliableFrame), and the paused datagram readers (prepareReturnRead).
+// Both subscribe before they try. Called without stateLock, with what
+// takeSourcePlaceMissedWithLock said under it.
+func (self *RemoteUserNatProvider) wakeSourcePlaceWaiters(missed bool) {
+	if !missed {
+		return
+	}
+	if self.ingressMemory != nil {
+		self.ingressMemory.notifyCapacityChanged()
+	}
+	if self.ingressControlMemory != nil {
+		self.ingressControlMemory.notifyCapacityChanged()
+	}
+	self.localUserNat.providerReturnCapacity.notify()
+}
+
+// Takes the note that a source found every place taken. A source that had a
+// place and gives it back noted nothing itself, so it does not wake itself.
+func (self *RemoteUserNatProvider) takeSourcePlaceMissedWithLock() bool {
+	missed := self.sourcePlaceMissed
+	self.sourcePlaceMissed = false
+	return missed
+}
+
+// As acquireSourceLifecycleOrFull, for a caller that has nothing to wait with.
+func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *providerSourceLifecycle {
+	sourceLifecycle, _ := self.acquireSourceLifecycleOrFull(sourceId)
+	return sourceLifecycle
+}
+
 // Admits one exact source operation against the terminal verdict boundary.
 // The provider lock remains held through the gate admission, so a concurrent
 // Reliability status either observes this producer or wins first and rejects
-// it. Healthy entries at the concurrent cap recover when producers finish.
-func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *providerSourceLifecycle {
+// it. full says that only a place was missing: healthy sources have them all,
+// and one comes free when a source's last producer finishes. That is a moment
+// and never noted for good.
+func (self *RemoteUserNatProvider) acquireSourceLifecycleOrFull(sourceId Id) (admittedLifecycle *providerSourceLifecycle, full bool) {
 	if sourceId == (Id{}) {
-		return nil
+		return nil, false
 	}
 	if self.beforeSourceAdmissionForTest != nil {
 		self.beforeSourceAdmissionForTest(sourceId)
@@ -9383,39 +9492,33 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 	self.stateLock.Lock()
 	if self.sourceLifecycleClosed {
 		self.stateLock.Unlock()
-		return nil
+		return nil, false
 	}
 	if self.sourceLifecycles == nil {
 		self.sourceLifecycles = map[Id]*providerSourceLifecycle{}
 	}
 	sourceLifecycle := self.sourceLifecycles[sourceId]
 	if sourceLifecycle == nil {
-		if self.sourceLifecycleSaturated ||
-			self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
-			if self.memoryBudget() != nil && !self.sourceLifecycleSaturated {
-				self.sourceLifecycleSaturated = true
-				callback := self.settings.SourceLifecycleSaturated
-				self.retainSaturationCallbackWithLock(callback)
-				self.stateLock.Unlock()
-				if callback != nil {
-					go self.runSaturationCallback(callback)
-				}
-				return nil
-			}
+		if self.sourceLifecycleSaturated {
 			self.stateLock.Unlock()
-			return nil
+			return nil, false
+		}
+		if self.sourcePlacesTakenWithLock() {
+			self.sourcePlaceMissed = true
+			self.stateLock.Unlock()
+			return nil, true
 		}
 		sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
 	}
 	admitted := sourceLifecycle.admissions.start()
 	self.stateLock.Unlock()
 	if !admitted {
-		return nil
+		return nil, false
 	}
 	if self.afterSourceAdmissionForTest != nil {
 		self.afterSourceAdmissionForTest(sourceId)
 	}
-	return sourceLifecycle
+	return sourceLifecycle, false
 }
 
 // A new healthy generation for the source, indexed. The caller checked the
@@ -9430,6 +9533,7 @@ func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id) *prov
 		evidence:   self.sourceAckEvidenceWithLock(sourceId),
 	}
 	self.sourceLifecycles[sourceId] = sourceLifecycle
+	self.sourcePlaceCount += 1
 	return sourceLifecycle
 }
 
@@ -9442,6 +9546,7 @@ func (self *RemoteUserNatProvider) releaseSourceLifecycle(
 	if sourceLifecycle == nil {
 		return
 	}
+	missed := false
 	self.stateLock.Lock()
 	idle := sourceLifecycle.admissions.finishAndIdle()
 	// An unreachable-source worker owns its closed, nonterminal generation
@@ -9451,14 +9556,17 @@ func (self *RemoteUserNatProvider) releaseSourceLifecycle(
 		self.sourceLifecycles[sourceId] == sourceLifecycle {
 		delete(self.sourceLifecycles, sourceId)
 		sourceLifecycle.cancel()
+		missed = self.freeSourcePlaceWithLock()
 	}
 	self.stateLock.Unlock()
+	self.wakeSourcePlaceWaiters(missed)
 }
 
 // Receives one status on the provider-owned inline callback. Exact Reliability closes
 // only the source gate and context synchronously; all protocol cancellation
 // and joins run on a tracked source worker, so a stuck source cannot stall
-// later status delivery.
+// later status delivery. The verdict always finds room, so it is never lost; see
+// sourcePlacesTakenWithLock.
 func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	if status == nil || status.Error == nil ||
 		*status.Error != protocol.ContractError_Reliability {
@@ -9475,6 +9583,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	var saturationCallback func()
 	wakeRetirement := false
 	notifySaturated := false
+	missed := false
 	self.stateLock.Lock()
 	if !self.sourceLifecycleClosed {
 		if self.sourceLifecycles == nil {
@@ -9482,12 +9591,8 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 		}
 		sourceLifecycle = self.sourceLifecycles[sourceId]
 		if sourceLifecycle == nil {
-			if self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
-				if !self.sourceLifecycleSaturated {
-					self.sourceLifecycleSaturated = true
-					notifySaturated = true
-				}
-			} else {
+			// a saturated generation admits no unknown source anyway
+			if !self.sourceLifecycleSaturated {
 				sourceCtx, cancel := context.WithCancel(self.ctx)
 				sourceLifecycle = &providerSourceLifecycle{
 					sourceId:   sourceId,
@@ -9506,6 +9611,9 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			self.terminalSourceCount += 1
 			sourceLifecycle.admissions.close()
 			sourceLifecycle.cancel()
+			if !self.unreachableSourceReleases[sourceId] {
+				missed = self.freeSourcePlaceWithLock()
+			}
 		} else {
 			sourceLifecycle = nil
 		}
@@ -9513,6 +9621,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			self.sourceLifecycleMaxCount() <= self.terminalSourceCount {
 			self.sourceLifecycleSaturated = true
 			notifySaturated = true
+			missed = self.takeSourcePlaceMissedWithLock() || missed
 		}
 		if sourceLifecycle != nil {
 			if self.sourceRetirementNotify == nil {
@@ -9537,6 +9646,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	if wakeRetirement {
 		self.wakeSourceRetirementWorkers()
 	}
+	self.wakeSourcePlaceWaiters(missed)
 	if saturationCallback != nil {
 		// Ownership transfers to the external provider owner. This callback
 		// may need the owner's state lock while that owner is synchronously
@@ -9645,6 +9755,7 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 		defer self.unreachableSourceReleaseWorkers.Done()
 		ownerId := self.retireUnreachableSource(sourceId, sourceLifecycle)
 		keepOwner := false
+		missed := false
 		self.stateLock.Lock()
 		delete(self.unreachableSourceReleases, sourceId)
 		if sourceLifecycle.terminal {
@@ -9656,14 +9767,17 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 				self.unreachableTerminalOwnerIds = append(self.unreachableTerminalOwnerIds, ownerId)
 				keepOwner = true
 			}
+			missed = self.freeSourcePlaceWithLock()
 		} else if self.sourceLifecycles[sourceId] == sourceLifecycle {
 			// a later Reliability status finds no generation and retires anew
 			delete(self.sourceLifecycles, sourceId)
+			missed = self.freeSourcePlaceWithLock()
 		}
 		self.stateLock.Unlock()
 		if ownerId != 0 && !keepOwner {
 			self.localUserNat.releaseSourceRetirementOwner(ownerId)
 		}
+		self.wakeSourcePlaceWaiters(missed)
 		if self.afterUnreachableSourceReleaseForTest != nil {
 			self.afterUnreachableSourceReleaseForTest(sourceId)
 		}
@@ -9764,7 +9878,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		sourceLifecycle := self.sourceLifecycles[sourceId]
 		if sourceLifecycle == nil {
 			if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
-				self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
+				self.sourcePlacesTakenWithLock() {
 				continue
 			}
 			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
@@ -10090,7 +10204,7 @@ func (self *RemoteUserNatProvider) enqueueReturnItem(item *providerReturnItem) b
 	return self.enqueueReturnItemForSource(item, nil)
 }
 
-// A prepaid callback pins its exact source before waiting for workspace. Its
+// A prepaid callback pins its exact source once it holds its workspace. Its
 // outer lease keeps that generation mapped; this item retains it directly
 // through the same gate, without selecting a newer source by identity.
 // Borrows the callback's lease; the item owns only its successful added retain.
@@ -11464,18 +11578,20 @@ func (self *RemoteUserNatProvider) ClientReceive(source TransferPath, frames []*
 }
 
 // Ordinary DATA admission retains its callback workspace. Validated protocol
-// callbacks hold the same lifecycle gate without a packet-byte claim.
-func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, frames []*protocol.Frame, peer Peer) bool {
+// callbacks hold the same lifecycle gate without a packet-byte claim. full says
+// that only a place among the healthy sources was missing
+// (acquireSourceLifecycleOrFull); the frames are then untouched.
+func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, frames []*protocol.Frame, peer Peer) (admitted bool, full bool) {
 	// receive functions should be non-blocking
 	// clients should manage their own congestion protocols on top to avoid overflowing the sequence queues
 	if source.IsControlSource() {
 		self.retireDisconnectedSenders(frames)
-		return true
+		return true, false
 	}
 	source = source.LocalMask()
-	sourceLifecycle := self.acquireSourceLifecycle(source.SourceId)
+	sourceLifecycle, full := self.acquireSourceLifecycleOrFull(source.SourceId)
 	if sourceLifecycle == nil {
-		return false
+		return false, full
 	}
 	defer self.releaseSourceLifecycle(source.SourceId, sourceLifecycle)
 	transferKey := peer.TransferKey
@@ -11805,7 +11921,7 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 			c()
 		}
 	}
-	return true
+	return true, false
 }
 
 // RequestClose is safe from an inline stats callback. Cancellation schedules

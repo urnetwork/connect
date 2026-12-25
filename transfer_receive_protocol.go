@@ -124,6 +124,13 @@ func (self *ReceiveSequence) lastDataHeldItem() *receiveItem {
 	return last
 }
 
+// DATA pressure passes over a held protocol item: it stays, and the DATA below it
+// gives way all the same. One that was acknowledged ends the search as DATA does,
+// for what is below it was acknowledged too.
+func (self *receiveItem) staysUnderDataPressure() bool {
+	return self.noBudget && !self.committed
+}
+
 // Accounting for contracts remains in messageByteCount. These two queue views
 // only decide DATA windows and DATA memory, which protocol does not consume.
 func (self *receiveItem) MessageByteCount() ByteCount {

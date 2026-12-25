@@ -15,7 +15,7 @@ import (
 )
 
 const receiveConsumerBulkLeaf = ByteCount(2181038)
-const receiveConsumerBulkTails = 175
+const receiveConsumerBulkTails = 200
 
 // The census accounts each live physical claim once. Prefix and retry credits
 // are unused paid capacity; ingress loans are already part of the live owner.
@@ -288,7 +288,7 @@ func (self *receiveConsumerBulkFixture) census() receiveConsumerBulkCensus {
 	result.escrow, result.escrowBorrowed, result.pressureNumber = pressure.reservedByteCount, pressure.borrowedByteCount, pressure.active.sequenceNumber
 	result.repair, result.repairEligible = repair.reservedByteCount, repair.eligibleCount
 	eligible := 0
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range sequence.receiveIngressFromWithLock(0) {
 		owner := pack.decodedOwner
 		result.owners++
 		if owner == nil || owner.receiveItem.memoryBudget != self.rx && owner.receiveItem.memoryBudget != self.recovery {
@@ -399,7 +399,7 @@ func (self *receiveConsumerBulkFixture) close() {
 			self.t.Errorf("consumer bulk cleanup retained a physical claim: %+v", state)
 		}
 	}
-	if self.sequence != nil && (self.sequence.holdPromise.ingressHead != nil || self.sequence.holdPromise.reservedByteCount != 0 ||
+	if self.sequence != nil && (self.sequence.hasReceiveIngress() || self.sequence.holdPromise.reservedByteCount != 0 ||
 		self.sequence.memoryPressure.activeSet || self.sequence.memoryPressure.pendingSet || self.sequence.memoryPressure.reservedByteCount != 0 ||
 		self.sequence.heldHeadRepair != (receiveHeldHeadRepair{})) {
 		self.t.Error("consumer bulk cleanup retained a sequence credit or owner")
@@ -599,8 +599,8 @@ func TestReceiveMemoryConsumerBulkCensusRequiresRepairEscrow(t *testing.T) {
 		held := fixture.sequence.receiveQueue.GetBySequenceNumber(tail.pack.SequenceNumber)
 		sent := fixture.windowRoundFixture.sequence().resendQueue.GetByMessageId(RequireIdFromBytes(tail.pack.MessageId))
 		if held == nil || !held.committed || sent == nil || !sent.selectiveAcked ||
-			state.committed != 30544 || state.prefix != 30544 || state.repair != 17408 || state.repairCopy != 0 ||
-			state.repairEligible != 1 || state.root != 78496 || state.rx != state.root || fixture.ackedPacks != 0 {
+			state.committed != 18256 || state.prefix != 18256 || state.repair != 17408 || state.repairCopy != 0 ||
+			state.repairEligible != 1 || state.root != 53920 || state.rx != state.root || fixture.ackedPacks != 0 {
 			t.Fatalf("actual original/prefix/repair ownership changed: %+v", state)
 		}
 		omitted := state

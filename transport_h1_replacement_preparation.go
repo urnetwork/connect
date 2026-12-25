@@ -86,7 +86,7 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	preparation.budget = transportSettings.PlatformTransportBudget
 	preparation.byteCount = transportSettings.H1MemoryReservationByteCount()
 	if budget := preparation.budget; budget != nil {
-		preparation.reservation = budget.register(platformTransportBudgetH1, preparation.byteCount, true)
+		preparation.reservation = budget.registerWithPriority(platformTransportBudgetH1, preparation.byteCount, true, transportSettings.PlatformTransportBudgetPriority)
 		if !preparation.reservation.tryAcquire(true) {
 			preparation.reservation.Release()
 			cancel()

@@ -617,7 +617,8 @@ type TransferKey struct {
 	EncryptionCompanion bool
 	// LogicalLane is the bounded receiver-visible ordering lane. Zero is the
 	// legacy/control lane; values 1..8 are accepted only after capability
-	// negotiation and are reproduced on replies.
+	// negotiation and are reproduced on replies, except a provider's returns,
+	// whose lane is the provider's own choice.
 	LogicalLane uint32
 }
 
@@ -993,10 +994,12 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// (10ms) without variance tracking. 1.2 was tight enough that the
 		// floor always governed; 2.0 makes the rtt-scaled value meaningful
 		// on paths slower than the floor.
-		RttScale:         2.0,
-		RttWindowSize:    128,
-		RttWindowTimeout: 60 * time.Second,
-		AckTimeout:       60 * time.Second,
+		RttScale: 2.0,
+		// no extra copy; a positive value turns it on
+		EarlyResendRttScale: 0,
+		RttWindowSize:       128,
+		RttWindowTimeout:    60 * time.Second,
+		AckTimeout:          60 * time.Second,
 		// A live lossy datagram carrier can need longer than MultiClient's
 		// ordinary 30-second provider-failure bar to recover one Pack. The
 		// liveness watchdog owns early dead-exit conviction; this is only the
@@ -1064,7 +1067,12 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		DeferTimeoutResendWhileCumulativeProgress: true,
 		TimeoutResendDeferLimit:                   2,
 		// Bound proof work independently of NoBudget retained cardinality.
-		FifoRepairMaxItems:       256,
+		FifoRepairMaxItems: 256,
+		// A receiver with room for one message a round trip is slowed by less
+		// than a tenth; with room for more, four are a short delay.
+		FifoRepairSinglesAfterFailedPair:    4,
+		FifoRepairMaxSinglesAfterFailedPair: 16,
+
 		SequenceBufferSize:       bufferSize,
 		AckBufferSize:            bufferSize,
 		MinMessageByteCount:      ByteCount(1),
@@ -1127,9 +1135,13 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// an hour; a transfer reaches this within a few round trips.
 		ContractPrefetchMinUsedByteCount: kib(64),
 		CompactContractHead:              true,
+		// half a minute below ReceiveBufferSettings.IdleTimeout
+		CompactContractHeadMaxQuietTime: 90 * time.Second,
 		// Disabled until the 1/4/8-lane low-bar campaign selects a measured
-		// default. Receivers always understand and advertise bounded lanes, so a
-		// rollout can enable senders independently without breaking legacy peers.
+		// default; toward a device with full receive memory 8 was worse than 0
+		// (LOWBAR.md, 2026-12-24). Receivers always understand and advertise
+		// bounded lanes, so a rollout can enable senders independently without
+		// breaking legacy peers.
 		LogicalDataLaneCount: 0,
 		// a transfer's mark, as for the successor prefetch above
 		LogicalLaneOpenByteCount: kib(64),
@@ -1246,8 +1258,12 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		// One bounded proof-only decode can restore contract authority for a
 		// retained original even after ordinary RX capacity is exhausted.
 		ReceiveHeadContractRepairByteCount: kib(16) + decodedPackOwnerQueueByteCount,
-		// eight full H1 Packs of an in-order gap past a root cut a round trip
+		// fourteen full H1 Packs of an in-order gap past a root cut a round trip
 		ReceiveHeadRunMaxByteCount: kib(256),
+		// none where it comes to less than one full H1 Pack; downloads on
+		// a lossy link miss a larger room
+		ReceiveGapFreeDivisor:      224,
+		ReceiveGapFreeMinByteCount: kib(20),
 		// above one complete H1 Pack, so a root limit cut to nothing
 		// still leaves every sender a message per round trip
 		AdvertisedReceiveWindowRootFloorByteCount: kib(16),
@@ -1434,9 +1450,15 @@ type SendPack struct {
 	// pre-sequence slot, including while a logical group is between chunks.
 	admission    *sendPackAdmission
 	admissionKey sendSchedulingKey
-	// what the Pack counts in its admission's ledger while it holds the slot
-	// (countQueued)
+	// what the Pack holds while it waits, counted in its admission's ledger
+	// while it holds the slot (countQueued)
 	queuedByteCount ByteCount
+	// set while a packet of the tunnel waits at admission without a slot
+	// of it (enterBeyondPlaces): the bound it counts in
+	tunnelPackBound *tunnelPackBound
+	// what a ready offer let in past a root cut for this Pack
+	// (takeNextMessageOffer)
+	nextMessageClaim nextMessageClaim
 }
 
 func (self *SendPack) ackRecord() sendAckRecord {
@@ -1499,6 +1521,8 @@ func (self *SendPack) invokeAck(err error) {
 
 func (self *SendPack) releaseAdmission() {
 	if self.admission == nil {
+		self.queuedByteCount = 0
+		self.nextMessageClaim.release()
 		return
 	}
 	admission := self.admission
@@ -1507,31 +1531,63 @@ func (self *SendPack) releaseAdmission() {
 	self.admissionKey = sendSchedulingKey{}
 	admission.memoryBudget.Uncount(self.queuedByteCount)
 	self.queuedByteCount = 0
+	self.nextMessageClaim.release()
+	if bound := self.tunnelPackBound; bound != nil {
+		self.tunnelPackBound = nil
+		admission.leaveBeyond()
+		bound.release()
+		return
+	}
 	admission.release(admissionKey)
 }
 
 // Counts what an admitted Pack holds while it waits for its sequence, until
-// it gives up its slot (releaseAdmission): the envelope, and each frame with
-// the pool root of its message. A stalled route holds a sequence's whole
-// admission this way, and a no-acknowledgement Pack is charged for nothing
-// else. A Pack the fast path writes never waits and is not counted. The
-// caller owns the Pack: this comes before its handoff.
+// it gives up its slot (releaseAdmission), each object as the heap sizes it:
+// the envelope, the list of its frames, each frame with the pool root of its
+// message, and the group of packets it was made for, unless that counts itself
+// for as long as it lives (parsedPacketGroup.countHeld). A stalled route holds a
+// sequence's whole admission this way, and a no-acknowledgement Pack is
+// charged for nothing else. A Pack the fast path writes never waits and is not
+// counted. One whose sequence has no queue takes no slot: its bytes only count
+// in the share it takes past a root cut (reserveNextRawGroup). The caller owns
+// the Pack: this comes before its handoff.
 func (self *SendPack) countQueued() {
-	if self.admission == nil || self.admission.memoryBudget == nil {
-		return
+	self.queuedByteCount = self.ownMemoryByteCount()
+	if group, ok := self.ackTarget.(*parsedPacketGroup); ok {
+		if group.countsHeld() {
+			group.countHeld()
+		} else {
+			self.queuedByteCount += group.heldByteCount()
+		}
 	}
-	byteCount := ByteCount(unsafe.Sizeof(*self))
+	if self.admission != nil {
+		self.admission.memoryBudget.Count(self.queuedByteCount)
+	}
+}
+
+// What the Pack holds with its packet group, whichever of them counts it.
+func (self *SendPack) queuedMemoryByteCount() ByteCount {
+	byteCount := self.ownMemoryByteCount()
+	if group, ok := self.ackTarget.(*parsedPacketGroup); ok {
+		byteCount += group.heldByteCount()
+	}
+	return byteCount
+}
+
+// What the Pack holds without its packet group.
+func (self *SendPack) ownMemoryByteCount() ByteCount {
+	byteCount := HeapObjectByteCount(int(unsafe.Sizeof(*self))) +
+		HeapObjectByteCount(cap(self.Frames)*int(unsafe.Sizeof((*protocol.Frame)(nil))))
 	for _, frame := range self.frameList() {
 		if frame == nil {
 			continue
 		}
-		byteCount += MessagePoolRootByteCount(frame.MessageBytes)
+		byteCount += messageHeapByteCount(frame.MessageBytes)
 		if frame != &self.singleFrameValue {
-			byteCount += ByteCount(unsafe.Sizeof(*frame))
+			byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*frame)))
 		}
 	}
-	self.queuedByteCount = byteCount
-	self.admission.memoryBudget.Count(byteCount)
+	return byteCount
 }
 
 func (self *SendPack) releaseRaw() {
@@ -1578,17 +1634,20 @@ type ReceivePack struct {
 	// Pack takes ownership, closing that lane never revokes accepted work.
 	carrier *receivePackCarrier
 	// Client-relative monotonic ingress; zero means no timing provenance.
-	receivedAtNanos    int64
-	Source             TransferPath
-	SequenceId         Id
-	Pack               *protocol.Pack
-	decodedOwner       *decodedPackOwner
-	ReceiveCallback    ReceiveFunction
-	MessageByteCount   ByteCount
+	receivedAtNanos  int64
+	Source           TransferPath
+	SequenceId       Id
+	Pack             *protocol.Pack
+	decodedOwner     *decodedPackOwner
+	ReceiveCallback  ReceiveFunction
+	MessageByteCount ByteCount
+	// The message the Pack came in, when a caller hands it over with the Pack:
+	// it stays, and is charged, as long as the Pack. The receive pump leaves it
+	// nil, as it returns the message once the Pack is decoded.
 	TransferFrameBytes []byte
-	// A proof-only ingress supplies its observed encoded length here after
-	// returning the carrier. Successful Pack admission makes it a logical
-	// queue reservation; dequeue clears it. The packed flag distinguishes the
+	// The receive pump supplies the encoded length of the message here, after
+	// returning it. Successful Pack admission makes it a logical queue
+	// reservation; dequeue clears it. The packed flag distinguishes the
 	// supplied length from capacity already reserved for the channel.
 	sequenceQueueByteCount ByteCount
 	// sequenceQueueBudgetByteCount is the independently selected aggregate
@@ -1601,8 +1660,10 @@ type ReceivePack struct {
 	// boundary.
 	sequenceQueueBudget *TransferMemoryBudget
 	// Live original binding; all links and loans use the root admission lock.
+	// ingressListNext leads through one of several lists. Only
+	// transfer_receive_ingress.go follows it; its functions find the others.
 	ingressSequence      *ReceiveSequence
-	ingressNext          *ReceivePack
+	ingressListNext      *ReceivePack
 	ingressLoanByteCount ByteCount
 	TransportType        TransportType
 	Ctx                  context.Context
@@ -1612,6 +1673,8 @@ type ReceivePack struct {
 	// to our server session (the default); EncryptedControl carriers and
 	// server-session replies map to our client session.
 	EncryptionRole sequenceTlsRole
+	// When the owner joined its sequence's others (receiveIngress.order).
+	ingressOrder uint32
 	// Unwrapped is true when the inbound TransferFrame arrived as plaintext (no
 	// outer wrap). The ack for this pack (and any aggregated ack including it) is
 	// sent plaintext to mirror, so a peer whose cipher isn't up yet isn't handed
@@ -1649,8 +1712,9 @@ func addReceiveQueueByteCount(total ByteCount, value ByteCount) ByteCount {
 
 // receiveQueueByteCount is the retained allocation charge after a Pack moves
 // from the handoff channel into the reorder queue. MessageByteCount is only
-// payload/contract accounting: every queued Pack also holds the encrypted
-// carrier-frame root, one pooled root per decoded Frame, and its owner object.
+// payload/contract accounting: every queued Pack holds one pooled root per
+// decoded Frame, its owner object, and the message it came in if its caller
+// handed that over (TransferFrameBytes).
 func (self *ReceivePack) receiveQueueByteCount() ByteCount {
 	if self == nil {
 		return 0
@@ -2283,6 +2347,12 @@ func updateAtomicMaximum(target *atomic.Uint64, value uint64) {
 // An immutable view of Transfer recovery writes and unreliable-carrier flight
 // behavior. Counters are monotonic for one Client.
 type ClientSendRecoveryStatsSnapshot struct {
+	// The peers that acknowledged a message: those that showed that they may be
+	// asked for messages this client had no room for
+	// (transfer_receive_refused.go), and those that have not.
+	PeerAskableCount    uint64
+	PeerNotAskableCount uint64
+
 	InitialWriteCount            uint64
 	InitialFrameCount            uint64
 	InitialMessageByteCount      uint64
@@ -2455,6 +2525,9 @@ type Client struct {
 	settings *ClientSettings
 	// Paid transient decode capacity; no buffer or owner is retained here.
 	receiveDecodeReservedByteCount atomic.Int64
+	// What the receive pump of a client without encryption counts instead: the
+	// one message it reads (prepareReceiveDecodeMemory). Only the pump uses it.
+	receiveDecodeCountedByteCount  ByteCount
 	receiveDecodeMemoryBudget      *TransferMemoryBudget
 	receiveDecodePressureDropCount atomic.Uint64
 	memoryOwnerLedger              *TransferMemoryOwnerLedger
@@ -2531,6 +2604,8 @@ type Client struct {
 	receiveImmediateInOrderCount        atomic.Uint64
 	receiveGapTimeoutCount              atomic.Uint64
 	sendEvictionResendCount             atomic.Uint64
+	peerAnsweredCount                   atomic.Uint64
+	peerAskableCount                    atomic.Uint64
 	receiveAckHandoffDropCount          atomic.Uint64
 	receiveAckHandoffQueueFullCount     atomic.Uint64
 	receiveAckHandoffMissCount          atomic.Uint64
@@ -3037,7 +3112,11 @@ func (self *Client) ReceiveStats() ClientReceiveStatsSnapshot {
 
 // Reads recovery-write counters without stopping send processing.
 func (self *Client) SendRecoveryStats() ClientSendRecoveryStatsSnapshot {
+	// in this order, so that the difference is never negative
+	peerAskableCount := self.peerAskableCount.Load()
 	return ClientSendRecoveryStatsSnapshot{
+		PeerAskableCount:                       peerAskableCount,
+		PeerNotAskableCount:                    self.peerAnsweredCount.Load() - peerAskableCount,
 		InitialWriteCount:                      self.initialSendWriteCount.Load(),
 		InitialFrameCount:                      self.initialSendFrameCount.Load(),
 		InitialMessageByteCount:                self.initialSendMessageByteCount.Load(),
@@ -5617,6 +5696,13 @@ func (self *Client) run() {
 					!pack.Nack && pack.ContractFrame != nil {
 					decodedOwner = inboundDecodedPackOwners.take()
 				}
+				// The decoder copied everything a Pack keeps, so the message it
+				// came in returns now. A Pack held behind a gap would keep it for
+				// seconds and hold about twice the memory it needs. Its length
+				// stays: the handoff queue admits by encoded bytes.
+				encodedByteCount := ByteCount(len(transferFrameBytes))
+				MessagePoolReturn(transferFrameBytes)
+				transferFrameBytes = nil
 				c := func() bool {
 					var receivePack *ReceivePack
 					if decodedOwner != nil {
@@ -5632,27 +5718,23 @@ func (self *Client) run() {
 							receivePack.EncryptionRole != receiveRole || receivePack.EncryptionCompanion != receiveCompanion ||
 							receivePack.Unwrapped != unwrapped) {
 						self.recordReceivePackHandoffDrop(messageByteCount)
-						receivePack.TransferFrameBytes = transferFrameBytes
 						receivePack.messagePoolReturn()
 						return false
 					}
 					repairCopy := receivePack.ingressSequence != nil && receivePack.ingressSequence.receiveHeldHeadRepairCopy(receivePack)
-					encodedByteCount := ByteCount(0)
 					if repairCopy {
 						messageByteCount = receivePack.MessageByteCount
-						encodedByteCount = ByteCount(len(transferFrameBytes))
-						MessagePoolReturn(transferFrameBytes)
-						transferFrameBytes = nil
 					}
 					var paidRoot *TransferMemoryBudget
 					if paid {
 						paidRoot = decodedOwner.receiveItem.memoryBudget.admissionRoot()
 						paidRoot.admissionLock.Lock()
 					}
-					ingress, next, loan := receivePack.ingressSequence, receivePack.ingressNext, receivePack.ingressLoanByteCount
+					ingress, next, loan := receivePack.ingressSequence, receivePack.ingressListNext, receivePack.ingressLoanByteCount
+					ingressOrder := receivePack.ingressOrder
 					*receivePack = ReceivePack{
 						receiveMemoryOwned: paid,
-						ingressSequence:    ingress, ingressNext: next, ingressLoanByteCount: loan,
+						ingressSequence:    ingress, ingressListNext: next, ingressLoanByteCount: loan, ingressOrder: ingressOrder,
 						carrier:                  carrier,
 						receivedAtNanos:          receivedAtNanos,
 						sequenceQueueByteCount:   encodedByteCount,
@@ -5664,7 +5746,6 @@ func (self *Client) run() {
 						receivePublishedReliable: !pack.Nack,
 						ReceiveCallback:          self.receiveCallback,
 						MessageByteCount:         messageByteCount,
-						TransferFrameBytes:       transferFrameBytes,
 						TransportType:            transportType,
 						Unwrapped:                unwrapped,
 						EncryptionRole:           receiveRole,
@@ -6113,6 +6194,13 @@ func (self SendBufferChunkSettings) logicalGroupLimits(policy transferFlightPoli
 	return frames, byteCount
 }
 
+// The most that one message of a logical group takes on any carrier.
+func (self SendBufferChunkSettings) mostGroupLimits() (int, ByteCount) {
+	_, shared := self.sharedLimits()
+	_, unknown := self.chunkLimits(transferFlightPolicySnapshot{h1Only: true})
+	return sendPackH1GroupMaxFrames, max(shared, unknown, self.H1KnownMaxMessageByteCount, self.establishedByteLimit())
+}
+
 // Resolves the legacy established byte cap without raising a positive lower value.
 func (self SendBufferChunkSettings) establishedByteLimit() ByteCount {
 	if self.H1EstablishedMaxMessageByteCount > 0 {
@@ -6182,9 +6270,13 @@ type SendBufferSettings struct {
 	UnreliableMaxResendInterval time.Duration
 	// ResendBackoffScale float32
 
-	RttScale         float32
-	RttWindowSize    int
-	RttWindowTimeout time.Duration
+	RttScale float32
+	// A lane that has no round trip yet writes its oldest message once more after this
+	// many times the last answer from its destination took (startEarlyResend), at least
+	// RttMinResendInterval. Nonpositive: no extra copy.
+	EarlyResendRttScale float32
+	RttWindowSize       int
+	RttWindowTimeout    time.Duration
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
@@ -6372,6 +6464,12 @@ type SendBufferSettings struct {
 	// retain only the original single-successor proof scope.
 	// Settings are immutable after SendBuffer construction.
 	FifoRepairMaxItems int
+	// After a repair round of two messages failed, the next one waits until
+	// FifoRepairSinglesAfterFailedPair single messages were delivered. Each
+	// further failure doubles that, up to FifoRepairMaxSinglesAfterFailedPair.
+	// Zero tries two again after the next one.
+	FifoRepairSinglesAfterFailedPair    int
+	FifoRepairMaxSinglesAfterFailedPair int
 	// UnreliableFloorSingleFlight keeps at most one message in flight on an
 	// unreliable carrier whose flight limit has collapsed to its floor after
 	// repeated loss, while a reliable carrier takes everything else. The lossy
@@ -6740,6 +6838,15 @@ type SendBufferSettings struct {
 	// It activates only after the receiver advertises explicit missing-contract
 	// recovery, so legacy peers continue to receive complete contracts.
 	CompactContractHead bool
+	// How long after the sequence's last new message a head may name its
+	// contract by the id alone, the host's sleep counted. The receiver holds
+	// the contract for its own idle timeout (ReceiveBufferSettings.IdleTimeout)
+	// after a message, and one that no longer has it asks for it, which costs
+	// the message a round trip. Below that timeout by enough for the message's
+	// way and its first repeats. The complete contract is up to about 1.5 kB,
+	// once per quiet time. Nonpositive names it by the id however long the quiet
+	// time was.
+	CompactContractHeadMaxQuietTime time.Duration
 
 	// LogicalDataLaneCount enables a bounded number of five-tuple-hashed data
 	// ordering lanes after the peer advertises transferLogicalLaneVersion on a
@@ -6907,11 +7014,13 @@ type SendBuffer struct {
 
 	sendBufferSettings *SendBufferSettings
 
-	mutex                      sync.Mutex
-	closed                     bool
-	sendSequences              map[sendSequenceId]*SendSequence
-	wireSendSequences          map[sendSequenceWireId]*SendSequence
-	sendSequencesBySequenceId  map[Id]*SendSequence
+	mutex                     sync.Mutex
+	closed                    bool
+	sendSequences             map[sendSequenceId]*SendSequence
+	wireSendSequences         map[sendSequenceWireId]*SendSequence
+	sendSequencesBySequenceId map[Id]*SendSequence
+	// one for each destination with an open sequence (transfer_receive_refused.go)
+	peers                      map[Id]*sendPeer
 	sendSequencesByDestination map[Id]map[*SendSequence]bool
 	sendSequenceDestinations   map[*SendSequence]map[Id]bool
 	// activeSendSequences retains every lifecycle worker through its final
@@ -7068,11 +7177,10 @@ func (self *SendBuffer) selectLogicalLane(sendPack *SendPack) uint32 {
 		return lane
 	}
 	if sendPack.logicalLaneExplicit {
-		// The reply key decides. A provider's return carries the client's
-		// whole transfer key with only the companion bit changed, so a client
-		// at lane zero pins every return to lane zero whatever the provider's
-		// own count is, and the scheduling key below is never consulted
-		// (THROUGHPUTFIX §30.2).
+		// The transfer key states a data lane, and this send reproduces it. A
+		// provider's return never does: its reply key states no lane
+		// (providerReplyTransferKey), so the provider's own count and the
+		// scheduling key below decide (THROUGHPUTFIX §30.2).
 		return observe(
 			"explicit reply key",
 			0,
@@ -7370,6 +7478,7 @@ func (self *SendBuffer) createAdmittedSendSequence(
 	self.sendSequences[id] = sendSequence
 	self.wireSendSequences[wireId] = sendSequence
 	self.sendSequencesBySequenceId[sendSequence.sequenceId] = sendSequence
+	self.retainPeerWithLock(sendSequence)
 	self.activeSendSequences[sendSequence] = true
 	if opened := self.sequenceOpenedNotify[id]; opened != nil {
 		close(opened.notify)
@@ -7751,6 +7860,7 @@ func (self *SendBuffer) closeSendSequence(
 	if sendSequence == self.sendSequencesBySequenceId[sendSequence.sequenceId] {
 		delete(self.sendSequencesBySequenceId, sendSequence.sequenceId)
 	}
+	self.releasePeerWithLock(sendSequence)
 	if destinations, ok := self.sendSequenceDestinations[sendSequence]; ok {
 		for destination := range destinations {
 			if sendSequences, ok := self.sendSequencesByDestination[destination]; ok {
@@ -7764,18 +7874,7 @@ func (self *SendBuffer) closeSendSequence(
 	}
 	var cancelLogicalLanes []*SendSequence
 	if wasCurrent && id.LogicalLane == 0 {
-		base := id.logicalLaneBase()
-		self.clearLogicalLaneVersionWithLock(base)
-		if _, ok := self.logicalLaneOpeningHolds[base]; ok {
-			delete(self.logicalLaneOpeningHolds, base)
-			self.publishLogicalLaneOpeningHoldsWithLock()
-		}
-		for candidateId, candidate := range self.sendSequences {
-			if candidateId.LogicalLane != 0 &&
-				candidateId.logicalLaneBase() == base {
-				cancelLogicalLanes = append(cancelLogicalLanes, candidate)
-			}
-		}
+		cancelLogicalLanes = self.endLogicalLanesWithLock(id.logicalLaneBase())
 	}
 	self.mutex.Unlock()
 	if sendSequence.logicalLaneBasePinned {
@@ -7792,6 +7891,45 @@ func (self *SendBuffer) closeSendSequence(
 	// stalled destination must not prevent unrelated destinations from
 	// finding or creating their own send sequence.
 	sendSequence.Close()
+}
+
+// Ends the capability that lane zero advertised. Returns the data lanes opened
+// under it, for the caller to cancel outside the lock.
+func (self *SendBuffer) endLogicalLanesWithLock(base sendSequenceId) []*SendSequence {
+	self.clearLogicalLaneVersionWithLock(base)
+	if _, ok := self.logicalLaneOpeningHolds[base]; ok {
+		delete(self.logicalLaneOpeningHolds, base)
+		self.publishLogicalLaneOpeningHoldsWithLock()
+	}
+	var logicalLanes []*SendSequence
+	for candidateId, candidate := range self.sendSequences {
+		if candidateId.LogicalLane != 0 &&
+			candidateId.logicalLaneBase() == base {
+			logicalLanes = append(logicalLanes, candidate)
+		}
+	}
+	return logicalLanes
+}
+
+// Ends the data lanes of a lane zero that failed, before its senders are told: a
+// send they make replaces it, and its close then leaves the lanes to the
+// replacement, which did not open them.
+func (self *SendBuffer) endLogicalLanes(sendSequence *SendSequence) {
+	id := sendSequence.id()
+	if id.LogicalLane != 0 {
+		return
+	}
+	var logicalLanes []*SendSequence
+	func() {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if self.sendSequences[id] == sendSequence {
+			logicalLanes = self.endLogicalLanesWithLock(id.logicalLaneBase())
+		}
+	}()
+	for _, logicalLane := range logicalLanes {
+		logicalLane.Cancel()
+	}
 }
 
 func (self *SendBuffer) runSendSequence(id sendSequenceId, wireId sendSequenceWireId, sendSequence *SendSequence) {
@@ -8471,6 +8609,9 @@ type SendSequence struct {
 	sendContract                   *sequenceContract
 	sendContractAcked              bool
 	sendContractMetadataGeneration uint64
+	// When the last new message that expects an acknowledgement was written
+	// first, a time.Now reading. Owned by the sequence goroutine.
+	lastMessageTime time.Time
 	// contracts are closed when the data are acked
 	// these contracts are waiting for acks to close
 	openSendContracts map[Id]*sequenceContract
@@ -8561,9 +8702,13 @@ type SendSequence struct {
 	// packAdmission counts both channel-resident and scheduler-resident Packs,
 	// so flow isolation cannot expand the configured memory bound.
 	packAdmission *sendPackAdmission
+	// Orders the Packs that Run took from the channels. Only Run uses it.
+	packScheduler *sendPackScheduler
 	// Protocol retains an independent count-only raw handoff, released when
 	// serialized or disposed, never when its reliable original is ACKed.
 	protocolAdmission *sendPackAdmission
+	// The tunnel's own packets that wait beside packs (transfer_tunnel_packs.go).
+	tunnelPacks tunnelPackQueue
 	// Retained admission and ordinary ACK-timeout retirement arbitrate on one
 	// word. Once this generation has accepted non-regenerable ownership, an
 	// unrelated timeout can retire only its own item, including while the
@@ -8633,6 +8778,11 @@ type SendSequence struct {
 	// This sequence's place among the large next messages that pass a root cut.
 	// Owned by Run.
 	nextMessageTurn nextMessageTurn
+	// Whether one ready offer may be the next message that passes a root cut
+	// (nextMessageOfferOpen).
+	nextMessageOffer atomic.Uint32
+	// runs when an offer has its share, before and after it takes the door
+	nextMessageOfferForTest func(taken bool)
 	// The scratch and growth of a rewrite of one retained Pack, which each
 	// Pack's admission pays and moves here once its wire is built
 	// (sendRewriteReserve); made with the first, nil until then.
@@ -8676,6 +8826,8 @@ type SendSequence struct {
 	sendItems          []*sendItem
 	nextSequenceNumber uint64
 	flightController   *sendFlightController
+	// Set by endAdmission; only Run's goroutine uses it.
+	admissionEnded bool
 	// Set only after three-later-ACK evidence proves this sequence has holes.
 	// Tail probing stays off for reliable ordered carriers that show no gap.
 	selectiveGapRecoveryActive bool
@@ -8719,7 +8871,8 @@ type SendSequence struct {
 	// when it has not, or has been active since.
 	reclaimDeclinedModId atomic.Uint64
 
-	rttWindow *RttWindow
+	rttWindow   *RttWindow
+	earlyResend earlyResendState
 	// At most one physical write per send worker; protected by resendQueue.stateLock.
 	pendingReceiverRtt pendingReceiverRtt
 	pacingReadyWrite   windowPacingReadyWrite
@@ -8788,6 +8941,9 @@ type SendSequence struct {
 	// smaller window must not be allowed to drag the larger window back down
 	// (THROUGHPUTFIX §37.21).
 	receiveWindowSetAtNanos atomic.Int64
+	// What the destination's acknowledgements told, on any sequence to it; nil
+	// for the platform, and for a sequence no SendBuffer opened.
+	peer *sendPeer
 	// Encodes the latest advertised microseconds plus one, so immediate
 	// acknowledgements and a legacy receiver remain distinct. Sequence scoped.
 	receiveAckCompressMicros atomic.Uint64
@@ -8973,6 +9129,7 @@ func newSendSequenceWithLogicalLane(
 		protocolPacks:                  protocolPacks,
 		preparedHandoffWake:            make(chan struct{}, 1),
 		packAdmission:                  newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget),
+		packScheduler:                  newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget),
 		immediateSendLimit:             max(1, sequenceBufferSize),
 		fifoRepair:                     fifoRepairState{maxItems: max(2, sendBufferSettings.FifoRepairMaxItems)},
 		// A zero-buffer protocol handoff has one active raw owner and no
@@ -9148,6 +9305,8 @@ type sendPackWait struct {
 	timeout time.Duration
 	// fixed at the first admission wait that blocks; zero before
 	deadline time.Time
+	// the call took the sequence's one ready offer (takeNextMessageOffer)
+	nextMessageOffer bool
 }
 
 // Fires at deadline. The call's timer is created at its first wait and
@@ -9230,6 +9389,10 @@ func (self *SendSequence) awaitResendCapacityWithin(
 		return true, nil
 	}
 	if timeout == 0 {
+		if gate == &self.resendCapacityUnavailable && self.takeNextMessageOffer(sendPack) {
+			wait.nextMessageOffer = true
+			return true, nil
+		}
 		if group, ok := sendPack.ackTarget.(*parsedPacketGroup); ok && group.isSynRetry() {
 			group.noteSynRetryCapacityRefusal(self, gate)
 		}
@@ -9352,6 +9515,9 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 	}
 	if closed {
 		return false, errors.New("Done.")
+	}
+	if !acquired && self.packAdmission != nil && sendPack.enterBeyondPlaces(admission) {
+		return true, nil
 	}
 	if !acquired {
 		if sendPack.NoBudget && timeout == 0 {
@@ -9656,6 +9822,15 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 			return false, err
 		}
 	}
+	queued := false
+	defer func() {
+		if !queued {
+			sendPack.releaseAdmission()
+		}
+		if wait.nextMessageOffer {
+			self.endNextMessageOffer()
+		}
+	}()
 	admitted, err := self.acquirePackAdmissionWithin(sendPack, &wait)
 	if err != nil || !admitted {
 		if err == nil {
@@ -9664,18 +9839,17 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		return false, err
 	}
 	sendPack.countQueued()
-	queued := false
 	groupAdmissionTarget, _ := sendPack.ackTarget.(sendGroupAdmissionTarget)
 	sendPack.ackRecord().preparedHandoff().bindSequence(self.preparedHandoffWake)
-	defer func() {
-		if !queued {
-			sendPack.releaseAdmission()
-		}
-	}()
 	if sendPack.ackRecord().retainPastAckTimeout() && !self.protectRetainedAdmission() {
 		return false, errors.New("Done.")
 	}
 
+	if self.handOffTunnelPack(sendPack) {
+		queued = true
+		self.groupAdmitted(groupAdmissionTarget)
+		return true, nil
+	}
 	handoff := self.packs
 	if sendPack.NoBudget && self.protocolPacks != nil {
 		handoff = self.protocolPacks
@@ -10027,6 +10201,7 @@ func (self *SendSequence) coalesceReceivedAck(
 		)
 	}
 	self.observeReceiveWindowAdvertisement(ack)
+	self.peer.observe(self.client, ack, time.Now())
 	if ack.compactContractRecoverySupported && self.client != nil {
 		self.client.compactRecoveryAckCount.Add(1)
 	}
@@ -10156,8 +10331,12 @@ func (self *SendSequence) processLogicalGroupChunk(
 		if sendPack.groupFrameIndex == 0 && sendPack.groupCompletion == nil {
 			err = newUnwrittenSendPackError(err)
 		}
+		sequenceContinues := errors.Is(contractErr, errSendPackH1Envelope)
+		if !sequenceContinues {
+			self.endAfterContractFailure()
+		}
 		sendPack.disposeUnsentGroup(err)
-		return true, errors.Is(contractErr, errSendPackH1Envelope), false
+		return true, sequenceContinues, false
 	}
 	// Contract acquisition can wait through a carrier replacement. Only the
 	// current published ceiling may bound this still-unwritten chunk.
@@ -10214,6 +10393,10 @@ func (self *SendSequence) processLogicalGroupChunk(
 		// Disposal ends this group only, as the taking serializer's refusal
 		// did. A canceled sequence still finishes this iteration, so its next
 		// drain cleanup-receives the groups queued behind this one.
+		// As above, only a group with no earlier chunk is wholly unsent.
+		if start == 0 && sendPack.groupCompletion == nil {
+			prepareErr = newUnwrittenSendPackError(prepareErr)
+		}
 		sendPack.disposeUnsentGroup(prepareErr)
 		return true, true, false
 	}
@@ -10253,6 +10436,12 @@ func (self *SendSequence) processLogicalGroupChunk(
 	if !sendPack.Ack && self.client != nil {
 		self.client.sendNoAckWriteCount.Add(1)
 	}
+	// whether this is the message that passed a root cut, and what it keeps
+	nextMessage := self.nextMessageTurn.passed() && self.resendQueue.holdsNothing()
+	settledByteCount := ByteCount(0)
+	if nextMessage {
+		settledByteCount = item.settledMemoryByteCount(len(frames))
+	}
 	sendPack.groupFrameIndex = end
 	sendPack.serialized = end == len(sendPack.Frames)
 	ownPreparedItem = false
@@ -10260,6 +10449,10 @@ func (self *SendSequence) processLogicalGroupChunk(
 		frames, item, noAckSends, effectiveAck, false, sendPack.ForceUnwrapped,
 		sendPack.schedulingKey, nil, disposition, groupMemoryBytes,
 	)
+	if nextMessage {
+		self.resendQueue.budget.keepNextMessage(settledByteCount, sendPack.queuedByteCount,
+			&self.nextMessageTurn, &sendPack.nextMessageClaim)
+	}
 	if end < len(sendPack.Frames) {
 		return false, true, false
 	}
@@ -11443,7 +11636,7 @@ func (self *SendSequence) Run() {
 		}
 	}()
 	defer func() {
-		self.cancel()
+		self.endAdmission()
 		self.resendCapacityUnavailable.close()
 		self.preparedFlightUnavailable.close()
 		self.setResendBudgetBound(false)
@@ -11489,20 +11682,13 @@ func (self *SendSequence) Run() {
 			// self.client.ContractManager().FlushContractQueue(contractKey, true)
 		}
 
-		// flush queued contracts (used ids were closed above). Keyed by
-		// (EncryptionRole, EncryptionCompanion) so this exit-flush doesn't discard
-		// a peer-paired sequence's pending contracts — the EC carrier and normal
-		// data are separate sequences to the same destination. Before the
-		// Packs' callbacks: a send they make goes to this sequence's
-		// replacement, whose contracts queue under the same key.
-		self.client.ContractManager().FlushContractQueue(
-			self.contractMetadata().key,
-			true,
-		)
-
 		// Lifetime pointers must disappear before send-item pool ownership moves.
 		self.ackLifetimes.clear()
 		self.releaseRetainedSendItems(errors.New("Send sequence closed."))
+		if self.resendQueue.budget != nil {
+			// The share of a next message ends after the memory it stands for.
+			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
+		}
 
 		self.closeContractMultiRouteWriter()
 
@@ -11571,12 +11757,15 @@ func (self *SendSequence) Run() {
 	// and the idle start it last published for it.
 	idleReclaim := self.idleReclaim
 	envelopes := self.sharedEnvelopes()
+	// Set while resendMemoryGrant holds what a queued next message reserved
+	// past a root cut.
+	nextMessagePasses := false
 	// Set while this idle sequence waits for its handshake to end before it is
 	// offered to a waiting sender.
 	var handshakeEstablished, handshakeCanceled <-chan struct{}
 	publishedIdleSince := int64(0)
 
-	scheduler := newSendPackScheduler()
+	scheduler := self.packScheduler
 	// FLIGHTGATEFIX §22: when the reliable admission bound first blocks, this
 	// records the moment so the wait's duration is charged once.
 	reliableAdmissionWaitStart := time.Time{}
@@ -11597,9 +11786,6 @@ func (self *SendSequence) Run() {
 		if 0 < self.resendMemoryGrant {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
-		}
-		if self.resendQueue.budget != nil {
-			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
 		}
 		if reserve := self.rewriteReserve.Load(); reserve != nil {
 			reserve.drain()
@@ -11629,6 +11815,12 @@ func (self *SendSequence) Run() {
 			disposeScheduledPack(pendingIngress)
 		}
 	}()
+	defer func() {
+		// Those behind a turn that only waits don't wait for this teardown's callbacks.
+		if self.nextMessageTurn.waiting {
+			self.resendQueue.budget.endNextMessage(&self.nextMessageTurn)
+		}
+	}()
 	packsClosed := false
 	drainPreparedCancellation := false
 	defer func() {
@@ -11653,7 +11845,7 @@ func (self *SendSequence) Run() {
 	closeIdle := func(checkpointId uint64) bool {
 		return self.resendQueue.Len() == 0 && scheduler.Len() == 0 && len(self.packs) == 0 &&
 			(self.protocolPacks == nil || len(self.protocolPacks) == 0) &&
-			self.idleCondition.Close(checkpointId)
+			self.tunnelPacks.Len() == 0 && self.idleCondition.Close(checkpointId)
 	}
 	reclaimed := func() {
 		if self.logicalLaneBaseSequence != nil {
@@ -11683,7 +11875,7 @@ func (self *SendSequence) Run() {
 	// feedback accepted before cancellation settles before those later owners
 	// receive a canceled/closed result; callbacks run without ackMutex held.
 	defer func() {
-		self.cancel()
+		self.endAdmission()
 		if ackWorkerStarted {
 			<-ackWorkerDone
 		}
@@ -11743,6 +11935,14 @@ sendSequenceLoop:
 			scheduler.Push(pendingIngress)
 			pendingIngress = nil
 		}
+		if 0 < self.tunnelPacks.Len() {
+			// they came after what the channel holds of their connections
+			drainPacks()
+			for _, tunnelPack := range self.tunnelPacks.take() {
+				self.groupDequeued(tunnelPack)
+				scheduler.Push(tunnelPack)
+			}
+		}
 		select {
 		case <-self.preparedHandoffWake:
 			drainPreparedCancellation = true
@@ -11755,17 +11955,15 @@ sendSequenceLoop:
 			drainPreparedCancellation = false
 		}
 		for {
-			canceled := scheduler.TakeUnorderedEligible(func(pack *SendPack) bool {
-				return pack.ackRecord().preparedHandoff().cancellationRequested()
-			})
+			canceled := scheduler.TakeCanceled()
 			if canceled == nil {
 				break
 			}
 			canceled.disposeUnsentGroup(errPreparedSendCanceled)
 		}
-		if flightPolicy.flowIsolation {
-			// H3 alone drains into the bounded per-flow scheduler so a newly
-			// active flow can be discovered behind a saturated bulk flow.
+		if flightPolicy.flowIsolation || self.packAdmission != nil {
+			// A newly active flow has its turn only once it is in the scheduler.
+			// Admission slots bound what waits here and in the channel together.
 			drainPacks()
 		}
 
@@ -11811,7 +12009,11 @@ sendSequenceLoop:
 		if idle {
 			timeout = idleTimeout
 		} else {
-			timeout = self.sendBufferSettings.AckTimeout
+			var written bool
+			timeout, written = self.startEarlyResend(sendTime, self.sendBufferSettings.AckTimeout)
+			if written {
+				continue sendSequenceLoop
+			}
 
 			for {
 				item := self.resendQueue.PeekFirst()
@@ -11986,7 +12188,11 @@ sendSequenceLoop:
 			}
 		}
 		resendCapacity = resendCapacity && reliableAdmission && cohortAdmission
-		self.resendCapacityUnavailable.Store(!resendCapacity)
+		// Bytes that a queued next message reserved past a root cut are for it
+		// alone: nothing else enters beside it.
+		nextMessagePasses = nextMessagePasses && 0 < self.resendMemoryGrant
+		self.resendCapacityUnavailable.Store(!resendCapacity || nextMessagePasses)
+		self.publishNextMessageOffer(resendBudgetRefused && reliableAdmission && cohortAdmission)
 		preparedFlightAvailable := reliableAdmission && cohortAdmission &&
 			self.resendQueue.preparedWindowAvailable(self.sendWindowEstimate(sendTime).Window)
 		self.preparedFlightUnavailable.Store(!preparedFlightAvailable)
@@ -12007,9 +12213,18 @@ sendSequenceLoop:
 		// go first; it is taken once the introduction is acknowledged, or once
 		// its caller's budget has run out, for the deadline to drop.
 		held := func(candidate *SendPack) bool {
-			// Already-unordered pure TCP feedback owns no sequence-space
-			// dependency. Its separate receipt count cannot hold eligible DATA.
-			if candidate.pureTcpAck && !self.immediateSendAvailable(candidate, sendTime) {
+			// Already-unordered pure TCP feedback, and a SYN-ACK, which its own
+			// flow cannot pass, own no sequence-space dependency of another
+			// flow. Their separate receipt count cannot hold eligible DATA.
+			// DATA that asks for immediate delivery is not passed: it is no
+			// barrier in its flow, so later DATA of the flow would overtake it.
+			if (candidate.pureTcpAck || candidate.tcpOrderBarrier) && !self.immediateSendAvailable(candidate, sendTime) {
+				return true
+			}
+			// Nor can what may not pass a held Pack of its own flow, such as the
+			// FIN after a held acknowledgement. In turn order a Pack is met
+			// behind another of its flow only when that one is held.
+			if !scheduler.canPassTcpLifecycle(candidate) {
 				return true
 			}
 			if !self.noAckPackHeldAtContract(candidate, sendTime) {
@@ -12050,7 +12265,7 @@ sendSequenceLoop:
 					}
 				}
 			} else if resendCapacity {
-				sendPack = scheduler.TakeFifoEligibleAround(held, func(candidate *SendPack) bool {
+				sendPack = scheduler.TakeInTurn(held, func(candidate *SendPack) bool {
 					return flightEligible(candidate) &&
 						(self.noAckPackCanBypassRecoveryAdmission(candidate) || self.retainedSendPackFits(candidate))
 				})
@@ -12063,7 +12278,7 @@ sendSequenceLoop:
 				// could progress waited on packs that could not. That is the other
 				// half of the same composition defect admission had
 				// (THROUGHPUTFIX §38.11).
-				sendPack = scheduler.TakeFifoEligibleAround(held, func(candidate *SendPack) bool {
+				sendPack = scheduler.TakeInTurn(held, func(candidate *SendPack) bool {
 					return (candidate.NoBudget || self.noAckPackCanBypassRecoveryAdmission(candidate) ||
 						preparedFlightAvailable && self.preparedPackFits(candidate)) &&
 						flightEligible(candidate)
@@ -12080,7 +12295,25 @@ sendSequenceLoop:
 			// Only a genuine NoAck bypass suppresses contract promotion.
 			bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 		}
+		// The Pack that the memory is for when nothing could be taken: the one
+		// that is written next.
+		memoryHead := func(nothingInFlight bool) *SendPack {
+			if !flightPolicy.flowIsolation {
+				return scheduler.nextInTurn(func(candidate *SendPack) bool {
+					// as in fifoBudgetHead
+					return nothingInFlight && candidate.NoBudget || held(candidate)
+				})
+			}
+			if nothingInFlight {
+				return scheduler.fifoBudgetHead()
+			}
+			return scheduler.FifoHead()
+		}
 		if sendPack == nil && self.resendQueue.lifetimeBudget {
+			if self.reserveNextRawGroup(memoryHead(true)) {
+				nextMessagePasses = true
+				continue
+			}
 			// A charged raw group must not hold the very memory its serializer
 			// awaits. Dispose only its unmaterialized range, never its prefix.
 			unfunded := scheduler.TakeUnorderedEligible(func(candidate *SendPack) bool {
@@ -12134,6 +12367,14 @@ sendSequenceLoop:
 					self.client.observeUnreliableFlight(self.flightController)
 				}
 			}
+			// Returns a Pack that was taken and could not be written.
+			putBack := func(sendPack *SendPack) {
+				if flightPolicy.flowIsolation {
+					scheduler.PushFront(sendPack)
+				} else {
+					scheduler.PutBack(sendPack)
+				}
+			}
 			processPack := func() bool {
 				if sendPack.logicalGroup {
 					complete, success, deferForRecoveryAdmission :=
@@ -12143,7 +12384,7 @@ sendSequenceLoop:
 							flightPolicy,
 						)
 					if deferForRecoveryAdmission {
-						scheduler.PushFront(sendPack)
+						putBack(sendPack)
 						processingPacks[0] = nil
 						return !packsClosed
 					}
@@ -12153,6 +12394,7 @@ sendSequenceLoop:
 						// Requeueing at the tail stripes one TCP stream's segments
 						// across independently admitted provider-return groups.
 						scheduler.PushFront(sendPack)
+						scheduler.EndTurn(sendPack.schedulingKey)
 					}
 					processingPacks[0] = nil
 					return success && !packsClosed
@@ -12165,21 +12407,27 @@ sendSequenceLoop:
 				maxFrames, maxMessageByteCount := self.readyDrainChunkLimits(flightPolicy)
 
 				// H3's explicit flow reserve needs same-flow coalescing. Carriers
-				// without that reserve retain ingress-order coalescing. H1 drains
+				// without that reserve go on with the flows next in turn. H1 drains
 				// only Packs that are already ready; it never waits to fill a batch,
 				// so a sparse request or TCP ACK keeps its original latency.
 				for !bypassedRecoveryAdmission &&
 					sendPackCount < len(sendPacks) &&
 					frameCount < maxFrames {
 					var nextSendPack *SendPack
+					// It stays in the scheduler until it is known to join.
+					nextQueued := false
 					if flightPolicy.flowIsolation {
 						drainPacks()
 						nextSendPack = scheduler.TakeSameFlow(sendPack.schedulingKey)
 					} else {
-						nextSendPack = scheduler.TakeFifoEligible(func(*SendPack) bool {
-							return true
-						})
-						if nextSendPack == nil {
+						if self.packAdmission != nil {
+							drainPacks()
+						}
+						nextSendPack = scheduler.nextToJoin(sendPack.schedulingKey, held)
+						nextQueued = nextSendPack != nil
+						// What waits in the scheduler came before what is in the
+						// channel, also when none of it can join.
+						if nextSendPack == nil && self.packAdmission == nil && scheduler.Len() == 0 {
 							select {
 							case queuedSendPack, ok := <-self.packs:
 								if !ok {
@@ -12195,7 +12443,9 @@ sendSequenceLoop:
 					if nextSendPack == nil {
 						break
 					}
-					processingPacks[sendPackCount] = nextSendPack
+					if !nextQueued {
+						processingPacks[sendPackCount] = nextSendPack
+					}
 					nextFrameCount := len(nextSendPack.frameList())
 					nextMessageByteCount := messageByteCount + nextSendPack.serializedMessageByteCount()
 					contractSafe := self.client.ContractManager().SendNoContract(self.destination) ||
@@ -12226,13 +12476,19 @@ sendSequenceLoop:
 							self.sendBufferSettings.ProtocolVersion < 2) <= self.resendQueue.budget.Available()+self.resendMemoryGrant
 					}
 					if compatible {
+						if nextQueued {
+							scheduler.take(nextSendPack)
+							processingPacks[sendPackCount] = nextSendPack
+						}
 						sendPacks[sendPackCount] = nextSendPack
 						sendPackCount += 1
 						frameCount += nextFrameCount
 						messageByteCount = nextMessageByteCount
 					} else {
-						scheduler.PushFront(nextSendPack)
-						processingPacks[sendPackCount] = nil
+						if !nextQueued {
+							scheduler.PushFront(nextSendPack)
+							processingPacks[sendPackCount] = nil
+						}
 						break
 					}
 				}
@@ -12302,7 +12558,13 @@ sendSequenceLoop:
 							tail := sendPacks[sendPackCount]
 							frameCount -= len(tail.frameList())
 							messageByteCount -= tail.serializedMessageByteCount()
-							scheduler.PushFront(tail)
+							if tail.schedulingKey == sendPack.schedulingKey {
+								// the flow's turn goes to what is written now
+								scheduler.PushFront(tail)
+								scheduler.EndTurn(tail.schedulingKey)
+							} else {
+								putBack(tail)
+							}
 							processingPacks[sendPackCount] = nil
 							sendPacks[sendPackCount] = nil
 						}
@@ -12343,10 +12605,10 @@ sendSequenceLoop:
 							self.rollbackUnwrittenContractDebit(messageByteCount)
 							if self.ctx.Err() == nil && (errors.Is(prepareErr, ErrSendPackNotAdmitted) ||
 								errors.Is(prepareErr, errPreparedSendMemoryUnavailable)) {
-								// PushFront reverses insertion: restore every original in
+								// Each goes to the front: restore every original in
 								// reverse order so no same-flow member crosses its sibling.
 								for packIndex := sendPackCount - 1; packIndex >= 0; packIndex-- {
-									scheduler.PushFront(sendPacks[packIndex])
+									putBack(sendPacks[packIndex])
 									processingPacks[packIndex] = nil
 								}
 								return !packsClosed
@@ -12354,6 +12616,9 @@ sendSequenceLoop:
 							// Disposal ends these Packs only, as the taking serializer's
 							// refusal did. A canceled sequence still finishes this
 							// iteration, so its next drain cleanup-receives what is queued.
+							// None has a message number yet: each error says that its
+							// message never left, so its sender may send it again.
+							prepareErr = newUnwrittenSendPackError(prepareErr)
 							for packIndex := range sendPackCount {
 								sendPacks[packIndex].disposeUnsentGroup(prepareErr)
 								processingPacks[packIndex] = nil
@@ -12431,7 +12696,7 @@ sendSequenceLoop:
 						if heldAtContract {
 							self.markNoAckContractHeld(sendPacks[packIndex])
 						}
-						scheduler.PushFront(sendPacks[packIndex])
+						putBack(sendPacks[packIndex])
 						processingPacks[packIndex] = nil
 					}
 					return !packsClosed
@@ -12442,6 +12707,11 @@ sendSequenceLoop:
 					// Every current coalesced Pack still precedes serialization;
 					// retained siblings and later teardown keep their own errors.
 					err = newUnwrittenSendPackError(self.classifyContractCreationFailure(contractErr))
+				}
+				sequenceContinues := !packsClosed && (errors.Is(contractErr, errPreparedSendCanceled) ||
+					errors.Is(contractErr, errSendPackH1Envelope))
+				if !sequenceContinues {
+					self.endAfterContractFailure()
 				}
 				for packIndex := range sendPackCount {
 					// same silent discard as a failed write, by a different
@@ -12456,8 +12726,7 @@ sendSequenceLoop:
 					sendPacks[packIndex].releaseRaw()
 					processingPacks[packIndex] = nil
 				}
-				return (errors.Is(contractErr, errPreparedSendCanceled) ||
-					errors.Is(contractErr, errSendPackH1Envelope)) && !packsClosed
+				return sequenceContinues
 			}
 
 			if !processPack() {
@@ -12489,7 +12758,8 @@ sendSequenceLoop:
 		if budget := self.resendQueue.budget; self.resendQueue.lifetimeBudget && budget != nil {
 			blocked := !resendCapacity || scheduler.Len() > 0
 			producerWaiting := self.resendCapacityUnavailable.waiterCount.Load() != 0
-			head := scheduler.FifoHead()
+			nothingInFlight := self.resendQueue.holdsNothing()
+			head := memoryHead(nothingInFlight)
 			need := ByteCount(0)
 			if cohortAdmission && blocked && head != nil && !head.NoBudget && !self.noAckPackCanBypassRecoveryAdmission(head) &&
 				!self.noAckPackHeldAtContract(head, sendTime) {
@@ -12508,26 +12778,31 @@ sendSequenceLoop:
 				need = minimumRetainedByteCount
 			}
 			memoryShort := 0 < need && budget.Available()+self.resendMemoryGrant < need
-			if self.nextMessageTurn.waiting && (!memoryShort || self.resendQueue.Len() != 0) ||
-				0 < self.nextMessageTurn.passedByteCount && self.resendQueue.Len() == 0 && self.resendMemoryGrant == 0 {
-				// it needs no turn, or its large message is acknowledged
+			if self.nextMessageTurn.waiting && (!memoryShort || !nothingInFlight) ||
+				self.nextMessageTurn.passed() && nothingInFlight && self.resendMemoryGrant == 0 {
+				// it needs no turn, or its message is acknowledged
 				budget.endNextMessage(&self.nextMessageTurn)
 			}
-			if memoryShort && self.resendQueue.Len() == 0 {
-				// Nothing of this sequence is in flight, so no acknowledgement
-				// will free its room. Its next message may pass a root cut
+			if memoryShort && nothingInFlight {
+				// Nothing in flight holds memory, so no acknowledgement will
+				// free its room. Its next message may pass a root cut
 				// (transfer_send_next_message.go).
 				if 0 < self.resendMemoryGrant {
 					budget.Release(self.resendMemoryGrant)
 					self.resendMemoryGrant = 0
 				}
-				if budget.tryReserveNextMessage(need, &self.nextMessageTurn) {
+				var claim *nextMessageClaim
+				if head != nil {
+					claim = &head.nextMessageClaim
+				}
+				if budget.tryReserveNextMessage(need, &self.nextMessageTurn, claim) {
 					if memoryWaiter != nil {
 						// a grant that raced the abandon is released by it
 						memoryWaiter.abandon()
 						memoryWaiter = nil
 					}
 					self.resendMemoryGrant = need
+					nextMessagePasses = head != nil
 					continue sendSequenceLoop
 				}
 			}
@@ -12549,7 +12824,7 @@ sendSequenceLoop:
 			}
 			keepProducerTurn := producerWaiting && head == nil && preparedFlightAvailable && !flightBlocked
 			// The room of a next message past a cut would only be taken again.
-			keepNextMessage := 0 < need && self.resendQueue.Len() == 0 && budget.Available() < need
+			keepNextMessage := 0 < need && nothingInFlight && budget.Available() < need
 			if !memoryShort && !keepProducerTurn && !keepNextMessage {
 				// Something else holds this loop, or nothing does. A turn it
 				// cannot use passes on now instead of idling here.
@@ -12560,6 +12835,15 @@ sendSequenceLoop:
 				if 0 < self.resendMemoryGrant {
 					budget.Release(self.resendMemoryGrant)
 					self.resendMemoryGrant = 0
+					if nothingInFlight {
+						// The message these bytes were for is gone, and no
+						// other event may come to end its share.
+						budget.endNextMessage(&self.nextMessageTurn)
+					}
+					if nextMessagePasses {
+						// what this pass published still counted these bytes
+						continue sendSequenceLoop
+					}
 				}
 			}
 			if blocked && memoryCapacityNotify == nil {
@@ -12812,6 +13096,38 @@ sendSequenceLoop:
 		if packsClosed {
 			return
 		}
+	}
+}
+
+// Ends this sequence for new sends, on Run's goroutine: cancels it and flushes
+// its queued contracts, once. Before any callback of the sequence's end, of a
+// failed or a delivered Pack: a send it makes opens this sequence's replacement,
+// whose contracts queue under the same key. Told earlier, a sender had its next
+// send end with this sequence; flushed later, the replacement lost its first wait
+// for a contract, or the contract queued for it.
+//
+// Keyed by (EncryptionRole, EncryptionCompanion) so this flush doesn't discard a
+// peer-paired sequence's pending contracts — the EC carrier and normal data are
+// separate sequences to the same destination.
+//
+// The flush may come before this sequence closes its own contracts because each
+// contract answer reaches its queue once: a second answer with an open contract
+// would find the queue drained, and report that contract closed unused.
+func (self *SendSequence) endAdmission() {
+	self.cancel()
+	if self.admissionEnded {
+		return
+	}
+	self.admissionEnded = true
+	self.client.ContractManager().FlushContractQueue(self.contractMetadata().key, true)
+}
+
+// Ends this sequence, and with a lane zero its pair's data lanes, before the
+// senders of the Packs that found no contract are told.
+func (self *SendSequence) endAfterContractFailure() {
+	self.endAdmission()
+	if self.sendBuffer != nil {
+		self.sendBuffer.endLogicalLanes(self)
 	}
 }
 
@@ -14360,6 +14676,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 	compactContractHead := head && self.sendContract != nil &&
 		self.sendContractAcked && self.sendBufferSettings.CompactContractHead &&
 		self.sendContract.compactContractRecoverySupported &&
+		self.receiverHoldsContract(sendTime) &&
 		!setContract
 
 	// The contract this Pack carries a frame for, and why.
@@ -14576,6 +14893,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			item.immediateCounted = true
 		}
 		self.sendItems = append(self.sendItems, item)
+		self.lastMessageTime = sendTime
 		self.addResendItem(item)
 	}
 	ownDisposition = false
@@ -14653,6 +14971,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 				recoveryStart = self.firstPhysicalRecoveryTime(item)
 			}
 			self.setResendTime(item, recoveryStart.Add(self.resendIntervalForItem(item, 1)))
+			self.observeEarlyResendWrite(item)
 		}
 		if self.sendBuffer != nil && self.sendBuffer.afterInitialWriteQueuedForTest != nil {
 			self.sendBuffer.afterInitialWriteQueuedForTest(self.id(), sequenceNumber)
@@ -14671,6 +14990,18 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 	return true
 }
 
+// Whether the receiver of a new head can be taken to still have the contract it
+// acknowledged (CompactContractHeadMaxQuietTime). The message before a head was
+// acknowledged, so it reached the receiver after its first write, or it ran out
+// of time without an acknowledgement (expireSendItem). In that case the receiver
+// may have the contract no longer, and asks for it. A wall clock set forward
+// reads as a sleep and costs one complete contract; one set back changes nothing
+// (hostElapsed).
+func (self *SendSequence) receiverHoldsContract(now time.Time) bool {
+	maxQuietTime := self.sendBufferSettings.CompactContractHeadMaxQuietTime
+	return maxQuietTime <= 0 || hostElapsed(self.lastMessageTime, now) < maxQuietTime
+}
+
 func (self *SendSequence) setHead(
 	item *sendItem,
 	forceFullContract bool,
@@ -14679,10 +15010,38 @@ func (self *SendSequence) setHead(
 		self.log.Infof("[s]set head %s->%s...%s s(%s)\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
 	}
 
-	var transferFrame protocol.TransferFrame
-	err := ProtoUnmarshal(item.transferFrameBytes, &transferFrame)
+	// Only the head borrows the rewrite reserve: what a Pack behind it
+	// borrowed would be out until that Pack is acknowledged, after the head.
+	// Both callers rewrite only the head (receiveContractMissing ignores a
+	// Pack behind it); the check keeps the reserve the head's regardless.
+	var reserve *sendRewriteReserve
+	if 0 < len(self.sendItems) && self.sendItems[0] == item {
+		reserve = self.rewriteReserve.Load()
+	}
+	head, err := self.headFrame(item, forceFullContract, func(byteCount ByteCount) bool {
+		return item.reserveFrameRewrite(reserve, byteCount)
+	})
 	if err != nil {
 		return nil, false, err
+	}
+	self.prepareFifoRepair(item, head.originalTag, head.tag, forceFullContract)
+	return head.transferFrameBytes, head.hasContractFrame, nil
+}
+
+type sendHeadFrame struct {
+	transferFrameBytes []byte
+	hasContractFrame   bool
+	originalTag        sequenceTag
+	tag                sequenceTag
+}
+
+// The item's Pack as the head of the sequence, with a tag of its own. The item stays as
+// it is.
+func (self *SendSequence) headFrame(item *sendItem, forceFullContract bool, reserve func(ByteCount) bool) (head sendHeadFrame, err error) {
+	var transferFrame protocol.TransferFrame
+	err = ProtoUnmarshal(item.transferFrameBytes, &transferFrame)
+	if err != nil {
+		return head, err
 	}
 
 	var pack *protocol.Pack
@@ -14692,11 +15051,11 @@ func (self *SendSequence) setHead(
 		pack = &protocol.Pack{}
 		err = ProtoUnmarshal(transferFrame.Frame.MessageBytes, pack)
 		if err != nil {
-			return nil, false, err
+			return head, err
 		}
 	}
 
-	originalTag := sequenceTagFromProtocol(pack.Tag)
+	head.originalTag = sequenceTagFromProtocol(pack.Tag)
 	pack.Head = true
 	pack.Tag = self.rttWindow.OpenTag()
 	// A non-head promoted after cumulative progress references the contract the
@@ -14706,7 +15065,7 @@ func (self *SendSequence) setHead(
 	if item.contractId != nil && !item.hasContractFrame {
 		sendContract, ok := self.openSendContracts[*item.contractId]
 		if !ok {
-			return nil, false, errors.New("Missing send contract")
+			return head, errors.New("Missing send contract")
 		}
 		if !forceFullContract && self.sendBufferSettings.CompactContractHead &&
 			sendContract.compactContractRecoverySupported {
@@ -14714,7 +15073,7 @@ func (self *SendSequence) setHead(
 		} else {
 			contractMessageBytes, marshalErr := ProtoMarshal(sendContract.contract)
 			if marshalErr != nil {
-				return nil, false, marshalErr
+				return head, marshalErr
 			}
 			pack.ContractFrame = &protocol.Frame{
 				MessageType:  protocol.MessageType_TransferContract,
@@ -14729,30 +15088,22 @@ func (self *SendSequence) setHead(
 	} else {
 		packBytes, err := ProtoMarshal(pack)
 		if err != nil {
-			return nil, false, err
+			return head, err
 		}
 		defer MessagePoolReturn(packBytes)
 		transferFrame.Frame.MessageBytes = packBytes
 	}
 
-	// Only the head borrows the rewrite reserve: what a Pack behind it
-	// borrowed would be out until that Pack is acknowledged, after the head.
-	// Both callers rewrite only the head (receiveContractMissing ignores a
-	// Pack behind it); the check keeps the reserve the head's regardless.
-	var reserve *sendRewriteReserve
-	if 0 < len(self.sendItems) && self.sendItems[0] == item {
-		reserve = self.rewriteReserve.Load()
+	if !reserve(ByteCount(proto.Size(&transferFrame))) {
+		return head, ErrSendPackNotAdmitted
 	}
-	if !item.reserveFrameRewrite(reserve, ByteCount(proto.Size(&transferFrame))) {
-		return nil, false, ErrSendPackNotAdmitted
-	}
-	transferFrameBytesWithHead, err := ProtoMarshal(&transferFrame)
+	head.transferFrameBytes, err = ProtoMarshal(&transferFrame)
 	if err != nil {
-		return nil, false, err
+		return head, err
 	}
-
-	self.prepareFifoRepair(item, originalTag, sequenceTagFromProtocol(pack.Tag), forceFullContract)
-	return transferFrameBytesWithHead, pack.ContractFrame != nil, nil
+	head.hasContractFrame = pack.ContractFrame != nil
+	head.tag = sequenceTagFromProtocol(pack.Tag)
+	return head, nil
 }
 
 // Rebuilds the still-pending compact head after the receiver explicitly says
@@ -16149,6 +16500,8 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	// Any acknowledgement of an outstanding item proves the destination live.
 	self.retainedSilenceStart = time.Time{}
 
+	// the answer to an extra copy
+	earlyAnswer := !selective && self.takeEarlyResendAnswer(item, tag)
 	if item != nil && !receiverTiming {
 		self.observeAckRtt(item, tag)
 		// Legacy service residence starts at the physical write and excludes
@@ -16189,6 +16542,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		laneHeadAcked := self.laneOldestOutstanding(item.carrierRoute) == item
 		self.observeLaneAck(item, ackTime)
 		self.observeReliableLaneAck(item, ackTime)
+		self.keepEarlyResendOwnTime(item)
 		// refresh sendTime so the ack-timeout deadline includes the selective-ack window
 		item.sendTime = time.Now()
 		item.resendTime = item.sendTime.Add(self.sendBufferSettings.SelectiveAckTimeout)
@@ -16211,12 +16565,16 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	if item != nil {
 		ackSequenceNumber = item.sequenceNumber
 		fifoRepair = self.acknowledgedFifoRepair(item, tag)
+		self.observeLastAnswer(item, tag, earlyAnswer, receiverTiming, deliveryTime)
 	}
 	if self.log.V(1).Enabled() {
 		self.log.Infof("[s]ack %d %s->%s...%s s(%s)\n", ackSequenceNumber, self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
 	}
 
-	self.lastCumulativeAckTime = time.Now()
+	ackTime := time.Now()
+	if !earlyAnswer {
+		self.lastCumulativeAckTime = ackTime
+	}
 	// FLIGHTGATEFIX §22: what this lane delivered, the measure the reliable
 	// admission bound reads.
 	cumulativeByteCount := ByteCount(0)
@@ -16291,8 +16649,8 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			serviceCredit.add(self.takePacingServiceCredit(implicitItem))
 			implicitItem.deliveryObserved = true
 		}
-		self.observeLaneAck(implicitItem, self.lastCumulativeAckTime)
-		self.observeReliableLaneAck(implicitItem, self.lastCumulativeAckTime)
+		self.observeLaneAck(implicitItem, ackTime)
+		self.observeReliableLaneAck(implicitItem, ackTime)
 		self.observeFifoRepairDelivery(implicitItem)
 		if 1 < implicitItem.sendCount && implicitItem.carrierRoute != nil && !implicitItem.carrierChanged {
 			// Any recovered item in the prefix advances its lane. An earlier
@@ -16336,16 +16694,16 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	}
 	self.retireImmediateTerminalsThrough(ackSequenceNumber)
 	self.retireFifoRepairAdmission()
-	self.applyFifoRepair(fifoRepair, self.lastCumulativeAckTime)
+	self.applyFifoRepair(fifoRepair, ackTime)
 	if len(self.sendItems) > 0 && self.sendItems[0].sequenceNumber > ackSequenceNumber+1 {
 		// An expired interior control becomes a skippable prefix only after
 		// every older live owner has actually been acknowledged.
-		self.scheduleAckTimeoutHead(self.lastCumulativeAckTime)
+		self.scheduleAckTimeoutHead(ackTime)
 	}
 	if promoteLanes != 0 {
-		self.promoteLaneHeads(promoteLanes, self.lastCumulativeAckTime)
+		self.promoteLaneHeads(promoteLanes, ackTime)
 	}
-	if i > 0 && len(self.sendItems) > 0 && !self.sendBufferSettings.ReliableLaneProvenRecovery {
+	if i > 0 && len(self.sendItems) > 0 && !earlyAnswer && !self.sendBufferSettings.ReliableLaneProvenRecovery {
 		head := self.sendItems[0]
 		if head.sequenceNumber == ackSequenceNumber+1 && !head.selectiveAcked &&
 			(head.deferralOutstanding || head.sendCount > 1) && head.recoveryKind == sendRecoveryNone &&
@@ -16354,8 +16712,8 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			// An initial write gets one fresh probe interval to finish draining.
 			// A retried owner instead caps its inherited backoff at that interval,
 			// preserving an already earlier firing.
-			at := self.lastCumulativeAckTime
-			probeAt := at.Add(self.rttWindow.probeRtt(at))
+			at := ackTime
+			probeAt := at.Add(self.fifoRepairProbeInterval(head, at))
 			if head.sendCount > 1 && head.resendTime.Before(probeAt) {
 				probeAt = head.resendTime
 			}
@@ -17192,6 +17550,9 @@ func (self *SendSequence) Close() {
 			pack.disposeUnsentGroup(errors.New("Send sequence closed."))
 		}
 	}
+	for _, tunnelPack := range self.tunnelPacks.take() {
+		tunnelPack.disposeUnsentGroup(errors.New("Send sequence closed."))
+	}
 
 	// drain the channel
 	func() {
@@ -17604,8 +17965,8 @@ type ReceiveBufferSettings struct {
 	// cap; all other Packs retain both limits. Every physical owner stays charged
 	// until its actual return, independently of this handoff permission.
 	PackQueueBudget *TransferMemoryBudget
-	// PackQueueRetainedByteAccounting charges PackQueueBudget for pooled outer
-	// and decoded message roots plus the decoded-owner envelope. The per-flow
+	// PackQueueRetainedByteAccounting charges PackQueueBudget for the pooled
+	// decoded message roots plus the decoded-owner envelope. The per-flow
 	// SequenceBufferByteCount limits remain encoded logical bytes. This is an
 	// opt-in diagnostic; default mobile, desktop, and server paths avoid the
 	// extra scan.
@@ -17693,8 +18054,8 @@ type ReceiveBufferSettings struct {
 	// one binary.
 	EvictionNotice bool
 	// ReceiveQueueRetainedByteAccounting charges the shared queue budget for
-	// carrier/frame backing classes plus the decoded owner rather than payload
-	// bytes alone. Per-sequence ReceiveQueueMaxByteCount remains a logical
+	// frame backing classes plus the decoded owner rather than payload bytes
+	// alone. Per-sequence ReceiveQueueMaxByteCount remains a logical
 	// payload window. Constrained mobile profiles enable this; server/default
 	// paths retain their historical accounting and avoid the extra scan.
 	ReceiveQueueRetainedByteAccounting bool
@@ -17724,11 +18085,35 @@ type ReceiveBufferSettings struct {
 	// total, as the head does, until this sequence's run past the cut holds
 	// this many bytes; it never passes another budget's total, and the run
 	// stops 64 Packs past the delivery point. The bytes are transient: the run
-	// delivers as its head does. The default, 256 KiB, passes about eight full
-	// H1 Packs (eight 1280-byte packets each) or fifty single-packet Packs a
-	// round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
+	// delivers as its head does. The default, 256 KiB, passes about fourteen
+	// full H1 Packs (eight 1280-byte packets each) or all 64 single-packet
+	// Packs a round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
 	// head passes a root cut.
 	ReceiveHeadRunMaxByteCount ByteCount
+	// What a sequence with an open gap leaves free of the memory it shares with
+	// the other sequences, the admission root of ReceiveQueueBudget: one part in
+	// ReceiveGapFreeDivisor of the root's nominal total, so a lowered limit
+	// leaves the room as it is, but only a small part of the limit, or a very low
+	// one would leave nothing to hold messages in. A message past the last one
+	// held is refused where it would take that room, and asked for again only
+	// once it fits beside it. Where the part comes to less than
+	// ReceiveGapFreeMinByteCount nothing is left free: a room that the next
+	// message does not fit into helps nobody.
+	// Nothing held behind a gap can be delivered before the gap closes. Without
+	// the room, pages through the other exits stood still for as long as a
+	// download waited for its gap.
+	// A message below the last one held fills the gap or a later hole and may
+	// take the room, and so may a sequence without a gap, so a download that
+	// loses nothing is never held back. The later holes count too: on a lossy
+	// link much of what is sent again fills one, and a download that had to
+	// wait for those slowed down.
+	// The room lies below the root's live limit: the next message of every
+	// sequence passes a lowered limit by itself (ReceiveHeadRecoveryBudget),
+	// but not those that arrive with it.
+	// Nonpositive divisor: nothing is left free. Only where received messages
+	// are paid for as they are decoded (ownsDecodedReceiveMemory).
+	ReceiveGapFreeDivisor      int
+	ReceiveGapFreeMinByteCount ByteCount
 	// Positive caps the legacy encoded-byte permission advertised on ACKs,
 	// independently of logical hold and physical RX capacity. Nonpositive
 	// preserves the existing advertisement; it does not reserve shared rights.
@@ -18410,7 +18795,9 @@ type receiveSuccessor struct {
 type receiveSuccessorPack struct {
 	receivePack *ReceivePack
 	byteCount   ByteCount
-	budget      *TransferMemoryBudget
+	// none for a protocol Pack, which counts itself (countReceiveMemory)
+	countedByteCount ByteCount
+	budget           *TransferMemoryBudget
 }
 
 // Keeps a Pack for the sequence that follows on its lane, and reports whether
@@ -18441,7 +18828,9 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 	if budget == nil {
 		budget = settings.ReceiveQueueBudget
 	}
-	if !receivePack.receiveMemoryOwned && budget != nil && budget.Available() < byteCount {
+	// a protocol Pack counts itself (countReceiveMemory)
+	countsItself := receivePack.decodedOwner != nil && receivePack.decodedOwner.countedBudget != nil
+	if !receivePack.receiveMemoryOwned && !countsItself && budget != nil && budget.Available() < byteCount {
 		return false
 	}
 	if settings.SuccessorBudget == nil || !settings.SuccessorBudget.TryReserve(byteCount) {
@@ -18454,11 +18843,16 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 		item.memoryBudget = nil
 		budget.Release(byteCount)
 	}
-	budget.Count(byteCount)
+	countedByteCount := byteCount
+	if countsItself {
+		countedByteCount = 0
+	}
+	budget.Count(countedByteCount)
 	successor.packs = append(successor.packs, receiveSuccessorPack{
-		receivePack: receivePack,
-		byteCount:   byteCount,
-		budget:      budget,
+		receivePack:      receivePack,
+		byteCount:        byteCount,
+		countedByteCount: countedByteCount,
+		budget:           budget,
 	})
 	if self.receiveSuccessors == nil {
 		self.receiveSuccessors = map[receiveSequenceHeadKey]*receiveSuccessor{}
@@ -18473,7 +18867,7 @@ func (self *ReceiveBuffer) keepSuccessorPackWithLock(headKey receiveSequenceHead
 func (self *ReceiveBuffer) takeSuccessorPackWithLock(headKey receiveSequenceHeadKey, successor *receiveSuccessor) receiveSuccessorPack {
 	kept := successor.packs[0]
 	successor.packs = slices.Delete(successor.packs, 0, 1)
-	kept.budget.Uncount(kept.byteCount)
+	kept.budget.Uncount(kept.countedByteCount)
 	self.receiveBufferSettings.SuccessorBudget.Release(kept.byteCount)
 	peerId := headKey.Source.SourceId
 	if remaining := self.receiveSuccessorPeerByteCounts[peerId] - kept.byteCount; 0 < remaining {
@@ -18723,6 +19117,11 @@ type ReceiveSequence struct {
 	// writer, so it takes its own leaf lock.
 	evictedMutex           sync.Mutex
 	evictedSequenceNumbers []uint64
+	// The messages refused or let go of that are still missing
+	// (transfer_receive_refused.go); nil without any. The root budget's
+	// refusedMessages.stateLock guards it and refusedClosed.
+	refused       atomic.Pointer[refusedMessages]
+	refusedClosed bool
 	// the largest message the hold has taken, the conservative estimate of
 	// what a missing item below the boundary would cost
 	maxHeldByteCount ByteCount
@@ -18732,6 +19131,8 @@ type ReceiveSequence struct {
 	// what the committed prefix promised its missing predecessors (see
 	// transfer_receive_hold_promise.go)
 	holdPromise receiveHoldPromise
+	// finds the paid owners by number (see transfer_receive_ingress.go)
+	receiveIngress receiveIngress
 	// Bounded scalar pressure handoff; the RX root lock guards reservations.
 	memoryPressure receiveMemoryPressure
 	// One paid repair copy can restore authority for already-owned originals.
@@ -18826,6 +19227,10 @@ type ReceiveSequence struct {
 	// published to the client (publishReceiveGap); zero with no hole. Owned by
 	// Run.
 	publishedGapSince time.Time
+	// The number of the last message held behind the open gap, zero when no gap
+	// is open. Written by the worker, read as messages are admitted
+	// (leavesGapFreeRoomWithLock).
+	heldTailNumber atomic.Uint64
 
 	idleCondition *IdleCondition
 
@@ -19405,6 +19810,7 @@ func (self *ReceiveSequence) Pack(receivePack *ReceivePack, timeout time.Duratio
 		}
 	}
 	if timeout == 0 {
+		self.noteRefusedAtQueue(receivePack)
 		return false, nil
 	}
 
@@ -19625,6 +20031,7 @@ func (self *ReceiveSequence) Run() {
 		self.ackWindow.close()
 		// and what the hold reserved for the predecessors it promised
 		self.releaseHoldPromise()
+		self.closeRefused()
 
 		self.peerAudit.Complete()
 
@@ -19955,6 +20362,13 @@ func (self *ReceiveSequence) Run() {
 		defer ackCompressTimer.stop()
 		ackQuietTimer := newCensusSequenceDeadlineTimer(TimerCensusSiteAckCompressTimer)
 		defer ackQuietTimer.stop()
+		// the next look at the refused messages, armed only while there are any
+		var refusedTimer *sequenceDeadlineTimer
+		defer func() {
+			if refusedTimer != nil {
+				refusedTimer.stop()
+			}
+		}()
 		armAckCompressTimer := func(timer *sequenceDeadlineTimer, deadline time.Time) <-chan time.Time {
 			if timer.armBy(deadline) && self.receiveBufferSettings.afterAckCompressTimerArmForTest != nil {
 				self.receiveBufferSettings.afterAckCompressTimerArmForTest(self.id())
@@ -20051,6 +20465,25 @@ func (self *ReceiveSequence) Run() {
 			for writePending(false) {
 			}
 		}
+		// Asks for refused messages that are due, each in an acknowledgement of
+		// its own beside the pending ones.
+		writeRefusedAsks := func() {
+			var room [refusedAskWriteCount]refusedMessage
+			for {
+				now := time.Now()
+				if at := self.refusedLookTime(); at.IsZero() || now.Before(at) {
+					return
+				}
+				asks, unwrapped := self.takeRefusedAsks(room[:0], now)
+				for _, ask := range asks {
+					if writeAck(refusedAsk(ask, unwrapped, lastAck.transportType), []uint64{ask.sequenceNumber}) != nil {
+						// no carrier took it in all of the write's timeout: each
+						// is overdue by now, and asked for again
+						return
+					}
+				}
+			}
+		}
 		// ctxDone is disabled after its first edge. Cancellation may drain the
 		// ACKs already visible at that instant, but only ackWorkerStop may end
 		// this worker: Run cleanup can publish more ACKs while flushing its final
@@ -20133,6 +20566,14 @@ func (self *ReceiveSequence) Run() {
 						}
 					}
 				}
+				var refusedLook <-chan time.Time
+				if at := self.refusedLookTime(); !at.IsZero() && ctxDone != nil {
+					if refusedTimer == nil {
+						refusedTimer = newSequenceDeadlineTimer()
+					}
+					refusedTimer.armBy(at)
+					refusedLook = refusedTimer.wake
+				}
 				// wait for one ack
 				select {
 				case <-ctxDone:
@@ -20141,6 +20582,8 @@ func (self *ReceiveSequence) Run() {
 					drainAndStop()
 					return
 				case <-self.ackWindow.Notify():
+				case <-refusedLook:
+					refusedTimer.woke()
 				case <-resized:
 					continue
 				}
@@ -20219,7 +20662,12 @@ func (self *ReceiveSequence) Run() {
 				continue
 			}
 
-			writePending(keepBurstCredit)
+			if writePending(keepBurstCredit) {
+				self.lookAtRefusedSoon(time.Now())
+			}
+			if ctxDone != nil {
+				writeRefusedAsks()
+			}
 		}
 	}, self.cancel)
 
@@ -20429,6 +20877,7 @@ func (self *ReceiveSequence) Run() {
 		// the owner reads how long the peer's stream has been frozen behind
 		// this hole (transfer_receive_gap.go); stored only when it changes
 		self.publishReceiveGap(gapSince)
+		self.publishHeldTail(gapSince)
 
 		processPack := func(receivePack *ReceivePack, ok bool) bool {
 			if !ok {
@@ -20806,6 +21255,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		transportType:         receivePack.TransportType,
 		unwrapped:             receivePack.Unwrapped,
 		headRun:               paidHeadRun,
+		countedByteCount:      item.countedByteCount,
 	}
 	if paidBudget != nil {
 		paidBudget.admissionRoot().admissionLock.Unlock()
@@ -20990,6 +21440,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 				self.log.Infof("[r]drop past sequence number %d <> %d ack=%t %s<-%s s(%s)\n", sequenceNumber, self.nextSequenceNumber, item.ack, self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 			}
 			// this item is a resend of a previous item
+			self.noteCopyAgain(sequenceNumber, time.Now())
 			if item.ack {
 				self.sendDeliveredDuplicateAck(
 					sequenceNumber,
@@ -21013,6 +21464,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			item.memoryBudget != nil && item.memoryBudget == self.receiveBufferSettings.receiveHeadRecoveryBudget() {
 			self.client.receiveQueueDropCount.Add(1)
 			self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+			self.noteRefusedItem(item)
 			return false, nil
 		}
 		if !self.receiveDeliveryFits(item) {
@@ -21113,6 +21565,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 					self.client.receiveQueueTentativeEvictionCount.Add(1)
 					self.client.receiveQueueTentativeEvictionByteCount.Add(
 						uint64(max(lastItem.MessageByteCount(), 0)))
+					self.noteRefusedItem(lastItem)
 				}
 				lastItem.messagePoolReturn()
 			}
@@ -21397,8 +21850,9 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 		// nack items send no ack, so `unwrapped` was historically unused here;
 		// the EncryptionModeRequired receive gate in `receiveHead` now reads it
 		// to refuse plaintext application frames on this path too
-		unwrapped: receivePack.Unwrapped,
-		headRun:   paidHeadRun,
+		unwrapped:        receivePack.Unwrapped,
+		headRun:          paidHeadRun,
+		countedByteCount: item.countedByteCount,
 	}
 
 	if paidBudget != nil {
@@ -21564,7 +22018,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 		}
 	}
 	self.deliverPeer = peer
-	item.deliverFrameCount = len(appFrames)
+	item.deliverFrameCount = int32(len(appFrames))
 	item.deliverFrameCountSet = true
 	self.deliverItems = append(self.deliverItems, item)
 	self.workerItem = nil
@@ -22130,7 +22584,10 @@ type receiveItem struct {
 	receivedAtNanos   int64
 	receiveTime       time.Time
 	frames            []*protocol.Frame
-	deliverFrameCount int
+	deliverFrameCount int32
+	// What a protocol Pack counts in its owner's countedBudget
+	// (countReceiveMemory). Alive through both item rebuilds.
+	countedByteCount uint32
 	// Extra downstream ownership credit, separately added before any SACK.
 	// Only this exact portion may move to the NAT while receive roots live.
 	deliveryPrepaid    ByteCount

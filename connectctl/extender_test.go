@@ -534,10 +534,14 @@ func extenderPeerProbes(
 	// co-signed.
 	knownPeer := newPeer(250 * time.Millisecond)
 	unknownPeer := newPeer(0)
+	// The record lists no carrier, so nothing of the command dials the peer: the
+	// network client, the mesh and the pinger dial only what a record lists. A
+	// failed dial would put the peer's one address on hold, and the cap below
+	// neither counts nor evicts a held record.
 	record, err := connect.SignExtenderRecord(operator.rootPrivateKey, &protocol.ExtenderRecordBody{
 		PublicKey: knownPeer.ExtenderPublicKey,
 		Addresses: []*protocol.ExtenderAddress{
-			{Ip: "203.0.113.9", IpVersion: 4, Carriers: []string{connect.ExtenderCarrierTcp}},
+			{Ip: "203.0.113.9", IpVersion: 4},
 		},
 		TcpPort:      443,
 		CountryCode:  "zz",

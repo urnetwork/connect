@@ -191,6 +191,109 @@ func TestDnsPageOfManyNamesIsAnsweredWithoutARetry(t *testing.T) {
 	page("a phone of 64 MiB", 3*1024*1024)
 }
 
+// Runs f with a mux on the settings of a phone with 32 MiB: connect's defaults under the
+// packet tunnel's budget, and the dns share its device passes on (sdk
+// TestMemoryBoundIosDeviceDnsSettingsAreTheDnsPathTestsSettings holds the device to
+// both). Nothing here sets a limit of its own. Its servers answer each request after
+// roundTripTime.
+func withDnsPhoneMux(t *testing.T, roundTripTime time.Duration, f func(servers *dnsFailoverServers, harness *dnsFailoverMux)) {
+	t.Helper()
+	withMemoryBoundIosProcessMemoryBudget(t, func() {
+		dnsFailoverSynctest(t, func(t *testing.T) {
+			servers := newDnsFailoverServers(t)
+			servers.ride(dnsFailoverServerA, dnsFailoverHealthyExit)
+			servers.ride(dnsFailoverServerB, dnsFailoverHealthyExit)
+			harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA, dnsFailoverServerB}, nil, func(settings *UpgradeMuxSettings) {
+				settings.Dns.MemoryTarget = NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
+			})
+			defer harness.close()
+			harness.warm(9000)
+			harness.cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				select {
+				case <-time.After(roundTripTime):
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+				return servers.roundTrip(request)
+			})
+			f(servers, harness)
+		})
+	})
+}
+
+// Root cause: while a page's questions were out, a further question was dropped
+// unanswered, and the page a user opened next started only once its name was asked
+// again, a second and more later. Pinned, on the phone's own settings: a page asks for
+// its names, and the next page's own name is asked at a few moments after it, before
+// the first answer and after it. That name, and every question of the page before it,
+// is answered from its first query, sooner than a client asks again.
+func TestDnsNextPagesNameIsAnsweredWithoutARetryWhileAPagesNamesAreAsked(t *testing.T) {
+	const roundTripTime = 150 * time.Millisecond
+	const askAgainTime = time.Second
+	const nextId = uint16(8000)
+	for _, nameCount := range []int{16, 20, 32} {
+		for _, nextDelay := range []time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+			withDnsPhoneMux(t, roundTripTime, func(servers *dnsFailoverServers, harness *dnsFailoverMux) {
+				servers.answer("next-page.example", dnsFailoverAnswer{
+					addrs: []netip.Addr{netip.MustParseAddr("203.0.113.200")},
+					ttl:   300,
+				})
+				questions := dnsPageQuestions(servers, nameCount)
+				pageTime := time.Now()
+				for _, question := range questions {
+					harness.send(question.name, question.qType, question.id)
+				}
+				time.Sleep(nextDelay)
+				nextTime := time.Now()
+				harness.send("next-page.example", dnsmessage.TypeA, nextId)
+				time.Sleep(askAgainTime)
+				synctest.Wait()
+
+				if elapsed, ok := harness.answeredAfter(nextId, nextTime); !ok || askAgainTime <= elapsed {
+					t.Errorf("%v after a page's %d questions the next page's name was not answered within %v (answered %t, after %v)",
+						nextDelay, len(questions), askAgainTime, ok, elapsed)
+				}
+				lateCount := 0
+				for _, question := range questions {
+					if elapsed, ok := harness.answeredAfter(question.id, pageTime); !ok || askAgainTime <= elapsed {
+						lateCount += 1
+					}
+				}
+				if 0 < lateCount {
+					t.Errorf("%d of a page's %d questions were not answered within %v, the next page's name asked %v after them",
+						lateCount, len(questions), askAgainTime, nextDelay)
+				}
+			})
+		}
+	}
+}
+
+// An ordinary page's names are all there before a client would ask again: a page of 20
+// names asks three questions for each at once, on the phone's own settings, and no name
+// waits a second or more for the last of its answers.
+func TestDnsNamesOfAnOrdinaryPageAreAnsweredWithinASecond(t *testing.T) {
+	const nameCount = 20
+	const askAgainTime = time.Second
+	withDnsPhoneMux(t, 150*time.Millisecond, func(servers *dnsFailoverServers, harness *dnsFailoverMux) {
+		questions := dnsPageQuestions(servers, nameCount)
+		startTime := time.Now()
+		for _, question := range questions {
+			harness.send(question.name, question.qType, question.id)
+		}
+		time.Sleep(askAgainTime)
+		synctest.Wait()
+		lateNames := map[string]bool{}
+		for _, question := range questions {
+			if elapsed, ok := harness.answeredAfter(question.id, startTime); !ok || askAgainTime <= elapsed {
+				lateNames[question.name] = true
+			}
+		}
+		if 0 < len(lateNames) {
+			t.Errorf("%d of a page's %d names were not answered within %v", len(lateNames), nameCount, askAgainTime)
+		}
+	})
+}
+
 // The questions that wait are bounded and counted: each holds a responder's charge for
 // every query that asked it and no pipeline, a retransmit attaches nothing, a question
 // past MaxWaitingQueries is dropped, and once the path answers every question that

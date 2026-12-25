@@ -102,7 +102,7 @@ func testReceiveConsumerFinalHandoff(t *testing.T, mode string) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes, tailBytes = ByteCount(5120), ByteCount(1536)
+		const foreignBytes, tailBytes = ByteCount(3072), ByteCount(1280)
 		const rxBytes = foreignBytes + tailBytes
 		root := NewTransferMemoryBudget(2 * rxBytes)
 		client := NewTransferMemoryBudgetWithParent(2*rxBytes, root)
@@ -142,22 +142,12 @@ func testReceiveConsumerFinalHandoff(t *testing.T, mode string) {
 				refused++
 			}
 			receivePack := &owner.receivePack
-			carrier := receivePack.TransferFrameBytes
-			carrierPooled, _ := MessagePoolCheck(carrier)
-			roots := MessagePoolRootByteCount(carrier) + owner.metadataQueueByteCount()
-			exactRoots = carrierPooled && receivePack.Pack == &owner.pack && len(owner.pack.Frames) == 1
+			roots := owner.metadataQueueByteCount()
+			exactRoots = receivePack.TransferFrameBytes == nil && receivePack.Pack == &owner.pack && len(owner.pack.Frames) == 1
 			for _, frame := range owner.pack.Frames {
 				pooled, _ := MessagePoolCheck(frame.MessageBytes)
 				exactRoots = exactRoots && pooled && frame.Raw && frame.MessageType == protocol.MessageType_IpIpPacketFromProvider
-				if len(frame.MessageBytes) == 0 {
-					exactRoots = false
-				} else {
-					for index := range carrier {
-						if &carrier[index] == &frame.MessageBytes[0] {
-							exactRoots = false
-						}
-					}
-				}
+				exactRoots = exactRoots && 0 < len(frame.MessageBytes)
 				roots += MessagePoolRootByteCount(frame.MessageBytes)
 			}
 			paid = owner.inUse && receivePack.receiveMemoryOwned && owner.receiveItem.memoryBudget == recovery &&

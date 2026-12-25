@@ -41,7 +41,7 @@ func TestDnsWarmDialCapEndsAStalledDialAndSparesAColdOne(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		dial := dohCappedDialContext(settings.DohDialCap, stalledDial)
+		dial := dohCappedDialContext(settings, stalledDial)
 		startTime := time.Now()
 		_, err := dial(context.Background(), "tcp", "192.0.2.11:443")
 		if elapsed := time.Since(startTime); elapsed != 5*time.Second || !errors.Is(err, context.DeadlineExceeded) {
@@ -96,7 +96,7 @@ func TestDnsNetworkChangeCapsBoundAMidSessionChangeAndSpareAFirstConnect(t *test
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		dial := dohCappedDialContext(settings.DohDialCap, stalledDial)
+		dial := dohCappedDialContext(settings, stalledDial)
 		startTime := time.Now()
 		_, err := dial(context.Background(), "tcp", "192.0.2.11:443")
 		if elapsed := time.Since(startTime); elapsed != 8*time.Second || !errors.Is(err, context.DeadlineExceeded) {

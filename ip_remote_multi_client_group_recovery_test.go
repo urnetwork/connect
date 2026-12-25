@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -214,8 +215,19 @@ func (self *groupDispositionQueueFixture) requireParked() {
 // No callback result, cursor, or queue entry is treated as a physical write.
 func (self *groupDispositionQueueFixture) acknowledgeAll(templates ...[]byte) {
 	self.t.Helper()
+	self.acknowledgeConnections(templates)
+}
+
+// The same for the packets of several connections. They take turns on the wire,
+// and what each of them sends keeps its order.
+func (self *groupDispositionQueueFixture) acknowledgeConnections(connections ...[][]byte) {
+	self.t.Helper()
 	synctest.Wait()
-	seen := 0
+	seen, want := 0, 0
+	left := slices.Clone(connections)
+	for _, templates := range connections {
+		want += len(templates)
+	}
 	for len(self.route) != 0 {
 		wire := <-self.route
 		pack := decodeSendPackLifecycleWirePack(self.t, wire)
@@ -224,10 +236,14 @@ func (self *groupDispositionQueueFixture) acknowledgeAll(templates ...[]byte) {
 			self.t.Fatal("TCP group lost reliable retention")
 		}
 		for _, frame := range pack.Frames {
-			if seen >= len(templates) || !bytes.Equal(frame.MessageBytes, templates[seen]) {
+			index := slices.IndexFunc(left, func(templates [][]byte) bool {
+				return 0 < len(templates) && bytes.Equal(frame.MessageBytes, templates[0])
+			})
+			if index < 0 {
 				MessagePoolReturn(wire)
 				self.t.Fatalf("physical group frame %d differs from source order", seen)
 			}
+			left[index] = left[index][1:]
 			seen++
 		}
 		accepted := self.client.sendBuffer.Ack(self.peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0)
@@ -236,8 +252,8 @@ func (self *groupDispositionQueueFixture) acknowledgeAll(templates ...[]byte) {
 			self.t.Fatal("actual peer acknowledgement refused")
 		}
 	}
-	if seen != len(templates) {
-		self.t.Fatalf("physically wrote %d originals, want %d", seen, len(templates))
+	if seen != want {
+		self.t.Fatalf("physically wrote %d originals, want %d", seen, want)
 	}
 	synctest.Wait()
 }
@@ -479,7 +495,8 @@ func TestTcpGroupRecoveryRefusedDescriptorReuseKeepsChargeUntilReturn(t *testing
 func TestTcpGroupRecoveryJointReservationLossDisposesRawRemainder(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		budget := NewTransferMemoryBudget(kib(64))
+		// the limit of the sequences' owner, which its next message doesn't pass either
+		budget := NewTransferMemoryBudgetWithParent(kib(64), NewTransferMemoryBudget(kib(64)))
 		var reservations atomic.Int64
 		f := newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {
 			settings.SendBufferSettings.beforeGroupRetainForTest = func() {
@@ -917,7 +934,8 @@ func TestTcpGroupRecoverySecondReservationLossKeepsAckedPrefix(t *testing.T) {
 		capacityEntered, capacityRelease := make(chan struct{}), make(chan struct{})
 		var capacityOnce, capacityReleaseOnce sync.Once
 		unparkCapacity := func() { capacityReleaseOnce.Do(func() { close(capacityRelease) }) }
-		budget := NewTransferMemoryBudget(kib(64))
+		// the limit of the sequences' owner, which its next message doesn't pass either
+		budget := NewTransferMemoryBudgetWithParent(kib(64), NewTransferMemoryBudget(kib(64)))
 		var reservations, appliedAcks atomic.Int64
 		f := newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {
 			settings.SendBufferSettings.beforeResendCapacityWaitForTest = func(sendSequenceId) {
@@ -988,21 +1006,29 @@ func TestTcpGroupRecoverySecondReservationLossKeepsAckedPrefix(t *testing.T) {
 		budget.SetTotalByteCount(kib(64))
 		// A retune wakes Run but cannot synchronously change its published
 		// gate while that worker is deliberately held before the next loop.
-		if f.offer(templates[2]) != 0 || f.update.client.Load() != f.selected ||
+		// Nothing is in flight, so the gate lets one offer in as the next
+		// message, which only that worker can send, and refuses a further one.
+		further := groupRecoveryPacket(130, 500, 64, tcpFlagAck, make([]byte, 10))
+		if f.offer(templates[2]) != 1 || f.offer(further) != 0 || f.update.client.Load() != f.selected ||
 			f.terminal.Load() != 2 || budget.UsedByteCount() != 0 || len(f.route) != 0 {
 			t.Fatal("zero-timeout retry bypassed the held capacity publication or changed ownership")
 		}
-		f.requireLocalRefusalHealthy()
+		f.selected.stateLock.Lock()
+		count, bytes := f.selected.packetStats.sendNackCount, f.selected.packetStats.sendNackByteCount
+		f.selected.stateLock.Unlock()
+		if count != 1 || bytes != ByteCount(len(templates[2])) {
+			t.Fatalf("the refused offer left outstanding state beside the accepted one: count=%d bytes=%d", count, bytes)
+		}
 		unparkCapacity()
 		synctest.Wait()
 		if source.resendCapacityUnavailable.Load() || source.ctx.Err() != nil {
 			t.Fatal("budget notification did not reopen the same source admission gate")
 		}
-		if f.offer(templates[2]) != 1 {
+		if len(f.route) != 1 || f.offer(further) != 1 {
 			t.Fatal("actual refused suffix could not retry through the same public provider")
 		}
-		f.acknowledgeAll(templates[2])
-		if f.terminal.Load() != 3 || budget.UsedByteCount() != 0 {
+		f.acknowledgeAll(templates[2], further)
+		if f.terminal.Load() != 4 || budget.UsedByteCount() != 0 {
 			t.Fatal("identical suffix retry did not finish its independent ownership")
 		}
 	})
@@ -1430,7 +1456,8 @@ func TestTcpGroupRecoveryUnwrittenCandidateDoesNotRetainPromotionHistory(t *test
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		unpark := func() { releaseOnce.Do(func() { close(release) }) }
-		budget := NewTransferMemoryBudget(kib(64))
+		// the limit of the sequences' owner, which its next message doesn't pass either
+		budget := NewTransferMemoryBudgetWithParent(kib(64), NewTransferMemoryBudget(kib(64)))
 		f := newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {
 			settings.SendBufferSettings.beforeGroupRetainForTest = func() { budget.SetTotalByteCount(0) }
 			settings.SendBufferSettings.afterGroupAdmissionForTest = func(target sendGroupAdmissionTarget) {

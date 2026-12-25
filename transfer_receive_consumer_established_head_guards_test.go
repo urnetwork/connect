@@ -80,6 +80,7 @@ func newEstablishedHeadGuardFixtureWithShape(t *testing.T, shape string, copies 
 	queue.lifetimeBudget = true
 	sequence := &ReceiveSequence{ctx: ctx, source: path.SourceMask(), sequenceId: scan.sequenceId,
 		receiveQueue: queue, receiveBufferSettings: settings, nextSequenceNumber: scan.sequenceNumber,
+		ackWindow:   newSequenceAckWindow(),
 		transferKey: TransferKey{ForceStream: scan.forceStream, CompanionContract: scan.companionContract, LogicalLane: scan.logicalLane}}
 	sequence.holdPromise.ingressFloor = scan.sequenceNumber
 	sequence.holdPromise.establishedContract = true
@@ -105,7 +106,7 @@ func newEstablishedHeadGuardFixtureWithShape(t *testing.T, shape string, copies 
 		f.allocate(t, rx)
 	}
 	if rx.Available() != 0 || head.Available() != ByteCount(copies)*cost || parent.Available() < cost || root.Available() < cost ||
-		sequence.holdPromise.ingressHead != nil || sequence.holdPromise.set || sequence.holdPromise.reservedByteCount != 0 {
+		sequence.hasReceiveIngress() || sequence.holdPromise.set || sequence.holdPromise.reservedByteCount != 0 {
 		t.Fatal("established-head guard did not isolate foreign-only RX pressure")
 	}
 	return f
@@ -129,7 +130,7 @@ func (self *establishedHeadGuardFixture) allocate(t *testing.T, budget *Transfer
 
 func (self *establishedHeadGuardFixture) decode(t *testing.T, owner *decodedPackOwner, wire []byte) {
 	t.Helper()
-	owner.receivePack.TransferFrameBytes = wire
+	defer MessagePoolReturn(wire)
 	decoded, ok := decodePackOwned(wire[self.scan.packOffset:self.scan.packOffset+self.scan.packByteCount], owner)
 	if !ok || decoded != owner {
 		t.Fatal("guard owner could not decode its actual funded wire")
@@ -137,7 +138,7 @@ func (self *establishedHeadGuardFixture) decode(t *testing.T, owner *decodedPack
 	owner.receivePack.Pack = &owner.pack
 	owner.receivePack.MessageByteCount = MessageByteCount(owner.pack.Frames)
 	owner.receiveItem.decodedOwner = owner
-	physical := MessagePoolRootByteCount(wire) + owner.metadataQueueByteCount()
+	physical := owner.metadataQueueByteCount()
 	if owner.pack.ContractFrame != nil {
 		physical += MessagePoolRootByteCount(owner.pack.ContractFrame.MessageBytes)
 	}
@@ -176,7 +177,7 @@ func (self *establishedHeadGuardFixture) reject(t *testing.T, scan receiveMemory
 	if owner := self.take(scan, decrypted); owner != nil {
 		t.Fatal("guarded request acquired a child owner")
 	}
-	if self.counts() != before || self.sequence.holdPromise.ingressHead != nil {
+	if self.counts() != before || self.sequence.hasReceiveIngress() {
 		t.Fatal("refused request changed physical credit or registered target custody")
 	}
 }

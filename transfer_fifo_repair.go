@@ -18,6 +18,10 @@ type fifoRepairState struct {
 	passed               fifoPassedHead
 	admission            fifoRepairAdmission
 	round                fifoRepairRound
+	// A receiver that refused one of two messages is given singlesWanted
+	// single ones before it is given two again. singles were delivered so far.
+	singlesWanted int
+	singles       int
 }
 
 // The messages exposed together. Only the acknowledgement of all of them, and
@@ -26,7 +30,11 @@ type fifoRepairState struct {
 type fifoRepairRound struct {
 	through uint64
 	size    int
-	set     bool
+	// how many it exposed, at most size
+	count int
+	// when the first of them was written
+	writtenAt time.Time
+	set       bool
 	// One of its messages had to be written again, so the next round is one
 	// message.
 	again bool
@@ -184,6 +192,9 @@ func (self *SendSequence) observeFifoRepairWrite(item *sendItem, disposition tra
 		// An acknowledgement made this copy due. It says nothing about the copy,
 		// so it doesn't postpone the retry once more.
 		item.timeoutDeferAckTime = self.lastCumulativeAckTime
+		if state.round.writtenAt.IsZero() {
+			state.round.writtenAt = time.Now()
+		}
 	} else if item.fifoRepairMarks&fifoRepairWritten != 0 {
 		self.failFifoRepairRound()
 	}
@@ -292,8 +303,8 @@ func (self *SendSequence) exposeFifoRepairRound(head *sendItem, route Route, at 
 		return
 	}
 	size := 1
-	if round.set && round.through < head.sequenceNumber && !round.again && !round.held {
-		size = min(2*round.size, self.fifoRepair.maxItems)
+	if round.set && round.through < head.sequenceNumber {
+		size = self.nextFifoRepairRoundSize()
 	}
 	*round = fifoRepairRound{set: true, size: size, through: head.sequenceNumber}
 	window := ByteCount(0)
@@ -329,7 +340,55 @@ func (self *SendSequence) exposeFifoRepairRound(head *sendItem, route Route, at 
 		item.fifoRepairMarks = fifoRepairExposed
 		round.through = item.sequenceNumber
 		count++
+		round.count = count
 	}
+}
+
+// A round delivered whole lets the next be twice as large. A receiver that took
+// one message of two has room for one a round trip, and two cost it more time
+// than two single ones. So it is given single ones for a while, and for twice
+// as long after each further failure.
+func (self *SendSequence) nextFifoRepairRoundSize() int {
+	state := &self.fifoRepair
+	round := &state.round
+	switch {
+	case round.again:
+		if round.count == 2 {
+			state.singlesWanted = min(
+				max(self.sendBufferSettings.FifoRepairSinglesAfterFailedPair, 2*state.singlesWanted),
+				self.sendBufferSettings.FifoRepairMaxSinglesAfterFailedPair,
+			)
+			state.singles = 0
+		}
+		return 1
+	case round.held:
+		return 1
+	case round.count == 1:
+		state.singles++
+		if state.singles < state.singlesWanted {
+			return 1
+		}
+	default:
+		state.singlesWanted = 0
+	}
+	state.singles = 0
+	return min(2*round.size, state.maxItems)
+}
+
+// The messages of a round leave together, so their answers arrive together. The
+// one whose answer is missing after another's is due a quarter of a probe
+// interval later, and not a whole one: a receiver that took a part of the round
+// waits for the rest. On a slow or busy connection the answers follow each
+// other at a distance. What the last one took beyond the shortest round trip
+// shows how far, and is added.
+func (self *SendSequence) fifoRepairProbeInterval(head *sendItem, at time.Time) time.Duration {
+	interval := self.rttWindow.probeRtt(at)
+	round := &self.fifoRepair.round
+	if head.fifoRepairMarks&fifoRepairWritten == 0 || round.through < head.sequenceNumber {
+		return interval
+	}
+	late := at.Sub(round.writtenAt) - self.rttWindow.estimate(at).Min
+	return min(interval, interval/4+max(0, late))
 }
 
 // A message of the round was lost or refused again. The members not written yet

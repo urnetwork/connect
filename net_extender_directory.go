@@ -2,6 +2,7 @@ package connect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -209,6 +210,14 @@ type ExtenderDirectorySettings struct {
 	// the proofs it stored. Off, a directory keeps them only while a feed
 	// serves it (ServePostQuantumProofs) and never loads them.
 	KeepPostQuantumProofs bool
+
+	// What the status shows of an identity key and of an address beside the
+	// address itself, for ExtenderDirectoryEntry.PublicKeyText and .ColorHex.
+	// Each is called once for a key or an address, by the first snapshot that
+	// carries it, and the directory keeps the answer with the entry. Pure
+	// functions, called under the state lock as Now is. Nil leaves it empty.
+	PublicKeyText func(publicKey []byte) string
+	IpColorHex    func(ip string) string
 
 	// NetworkHosts are the hosts whose records this directory accepts (B2):
 	// the space host and its migration host. A record for any other host is
@@ -459,6 +468,9 @@ type extenderDirectoryRecord struct {
 	// the hex of publicKey, the key it is held under. Its addresses and the
 	// tier index hold this string, so the directory holds each hex once
 	keyHex string
+	// what the status shows of publicKey (ExtenderDirectorySettings.PublicKeyText),
+	// empty until a snapshot carries the key
+	publicKeyText string
 
 	record     *protocol.ExtenderRecord
 	recordBody *protocol.ExtenderRecordBody
@@ -670,6 +682,19 @@ type extenderDirectoryAddress struct {
 	latencyAttested   bool
 	latencyRefreshDue bool
 	probeCount        int
+
+	// nil until a snapshot carries the address
+	text *extenderAddressText
+}
+
+// What the status shows of one address, which never changes: the text of the
+// address, which orders the snapshot, and its color
+// (ExtenderDirectorySettings.IpColorHex). The first snapshot that carries the
+// address makes it and the directory keeps it with the address, so the later
+// ones make no text.
+type extenderAddressText struct {
+	ip       string
+	colorHex string
 }
 
 // One dialable endpoint handed to the strategy and to the network client. The
@@ -756,11 +781,19 @@ func (self *ExtenderCandidate) dnsCarrierPorts() []int {
 	return dnsPorts
 }
 
-// One address as the status reports it (F2).
+// One address as the status reports it (F2). The texts are the directory's
+// own, the same ones in every snapshot.
 type ExtenderDirectoryEntry struct {
-	Ip            netip.Addr
-	IpVersion     int
-	PublicKey     []byte
+	Ip netip.Addr
+	// The text of Ip.
+	IpText string
+	// ExtenderDirectorySettings.IpColorHex of IpText, empty without one.
+	ColorHex  string
+	IpVersion int
+	PublicKey []byte
+	// ExtenderDirectorySettings.PublicKeyText of PublicKey, empty without one
+	// and while the address is unverified.
+	PublicKeyText string
 	Carriers      []string
 	CountryCode   string
 	ContinentCode string
@@ -1921,7 +1954,7 @@ func (self *ExtenderDirectory) RecordFailure(ip netip.Addr, connectMode Extender
 	self.blockEvidenceFailedWithLock(address, now)
 	removed := self.shouldRemoveWithLock(address, now)
 	if removed {
-		delete(self.ipAddresses, ip)
+		self.deleteAddressWithLock(address)
 		self.pruneKeyRecordsWithLock()
 	}
 	self.tierUpdateAddressWithLock(address, now)
@@ -2338,9 +2371,9 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
-	for ip, address := range self.ipAddresses {
+	for _, address := range self.ipAddresses {
 		if self.shouldRemoveWithLock(address, now) {
-			delete(self.ipAddresses, ip)
+			self.deleteAddressWithLock(address)
 			changed = true
 		}
 	}
@@ -2579,7 +2612,7 @@ func (self *ExtenderDirectory) compareCandidateWithLock(
 		}
 		return 1
 	}
-	return strings.Compare(a.ip.String(), b.ip.String())
+	return compareIpText(a.ip, b.ip)
 }
 
 // The unheld addresses of one family whose identity is one of the retained
@@ -2639,6 +2672,16 @@ func (self *ExtenderDirectory) usableAddressesWithLock(
 		addresses = append(addresses, address)
 	}
 	return addresses
+}
+
+// The order of the texts of two valid addresses, strings.Compare of their
+// String, without making them: a sort compares each address many times.
+func compareIpText(a netip.Addr, b netip.Addr) int {
+	// the longest text of an address without a zone; a longer one is made
+	// on the heap
+	const maxIpTextByteCount = len("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+	var aText, bText [maxIpTextByteCount]byte
+	return bytes.Compare(a.AppendTo(aText[:0]), b.AppendTo(bText[:0]))
 }
 
 // The verified-first rule every candidate order starts with.
@@ -2775,7 +2818,7 @@ func (self *ExtenderDirectory) ProbeCandidates(
 		if a.consecutiveFailureCount != b.consecutiveFailureCount {
 			return a.consecutiveFailureCount - b.consecutiveFailureCount
 		}
-		return strings.Compare(a.ip.String(), b.ip.String())
+		return compareIpText(a.ip, b.ip)
 	})
 
 	candidates := []*ExtenderCandidate{}
@@ -2831,7 +2874,7 @@ func (self *ExtenderDirectory) candidateWithLock(
 	candidate := &ExtenderCandidate{
 		Ip:        address.ip,
 		IpVersion: addressIpVersion(address.ip),
-		Carriers:  []string{ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns},
+		Carriers:  defaultExtenderCarriers(),
 		TcpPort:   ExtenderTcpPort,
 		UdpPort:   ExtenderQuicPort,
 		DnsPort:   ExtenderDnsPort,
@@ -2861,7 +2904,7 @@ func (self *ExtenderDirectory) candidateWithLock(
 		candidate.RealityPublicKey = slices.Clone(body.RealityPublicKey)
 	}
 	candidate.CountryCode = body.CountryCode
-	candidate.ContinentCode = strings.ToUpper(strings.TrimSpace(body.ContinentCode))
+	candidate.ContinentCode = recordContinentCode(body)
 	candidate.DirectoryTier = int(body.DirectoryTier)
 	if 0 < body.TcpPort {
 		candidate.TcpPort = int(body.TcpPort)
@@ -2878,9 +2921,7 @@ func (self *ExtenderDirectory) candidateWithLock(
 	if body.DnsTld != "" {
 		candidate.DnsTld = body.DnsTld
 	}
-	if carriers := recordAddressCarriers(body, address.ip); carriers != nil {
-		candidate.Carriers = carriers
-	}
+	candidate.Carriers = self.recordCarriersWithLock(body, address.ip)
 	// an address whose ports are not the record's own -- one family a router
 	// maps to other ports (S10) -- is dialed on its own
 	if recordAddress := recordAddressEntry(body, address.ip); recordAddress != nil {
@@ -2899,18 +2940,35 @@ func (self *ExtenderDirectory) candidateWithLock(
 			candidate.DnsPorts = dnsPorts
 		}
 	}
-	// the webrtc carrier needs the record's rendezvous id and a signaling
-	// path on this host, which the enable says the owner has (S)
 	if webRtcClientId, err := IdFromBytes(body.WebRtcClientId); err == nil {
 		candidate.WebRtcClientId = webRtcClientId
 	}
-	if !self.webRtcCarrierEnabled || candidate.WebRtcClientId == (Id{}) {
-		candidate.Carriers = slices.DeleteFunc(
-			slices.Clone(candidate.Carriers),
-			func(carrier string) bool { return carrier == ExtenderCarrierWebRtc },
-		)
-	}
 	return candidate
+}
+
+// The carriers of an address no record names.
+func defaultExtenderCarriers() []string {
+	return []string{ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns}
+}
+
+// The carriers a record gives one of its addresses, a new slice: the ones it
+// lists, or the defaults when it does not name the address. The webrtc carrier
+// needs the record's rendezvous id and a signaling path on this host, which the
+// enable says the owner has (S).
+func (self *ExtenderDirectory) recordCarriersWithLock(body *protocol.ExtenderRecordBody, ip netip.Addr) []string {
+	carriers := recordAddressCarriers(body, ip)
+	if carriers == nil {
+		carriers = defaultExtenderCarriers()
+	}
+	if webRtcClientId, err := IdFromBytes(body.WebRtcClientId); !self.webRtcCarrierEnabled || err != nil || webRtcClientId == (Id{}) {
+		carriers = slices.DeleteFunc(carriers, func(carrier string) bool { return carrier == ExtenderCarrierWebRtc })
+	}
+	return carriers
+}
+
+// The continent a record names, upper case, empty for one that names none.
+func recordContinentCode(body *protocol.ExtenderRecordBody) string {
+	return strings.ToUpper(strings.TrimSpace(body.ContinentCode))
 }
 
 // SetWebRtcCarrierEnabled turns the webrtc carrier of every candidate on or
@@ -2994,7 +3052,7 @@ func recordAddressCarriers(body *protocol.ExtenderRecordBody, ip netip.Addr) []s
 	if recordAddress == nil {
 		return nil
 	}
-	carriers := []string{}
+	carriers := make([]string, 0, len(recordAddress.Carriers))
 	for _, carrier := range recordAddress.Carriers {
 		switch carrier {
 		case ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns, ExtenderCarrierWebRtc:
@@ -3229,7 +3287,7 @@ func (self *ExtenderDirectory) enforceRevokedRecordCapWithLock() (changed bool) 
 		evictedKeyHexes[keyHex] = true
 		self.deleteKeyRecordWithLock(keyHex)
 	}
-	for ip, address := range self.ipAddresses {
+	for _, address := range self.ipAddresses {
 		if !evictedKeyHexes[address.publicKeyHex] {
 			continue
 		}
@@ -3237,7 +3295,7 @@ func (self *ExtenderDirectory) enforceRevokedRecordCapWithLock() (changed bool) 
 			address.publicKeyHex = ""
 			continue
 		}
-		delete(self.ipAddresses, ip)
+		self.deleteAddressWithLock(address)
 	}
 	if self.log.V(1).Enabled() {
 		self.log.Infof("[extender]evicted %d revoked identities for the revoked cap\n", len(evictedKeyHexes))
@@ -3261,7 +3319,7 @@ func (self *ExtenderDirectory) evictExpiredWithLock(now time.Time) (changed bool
 		} else {
 			self.countKeyRecordWithLock(keyRecord)
 		}
-		for ip, address := range self.ipAddresses {
+		for _, address := range self.ipAddresses {
 			if address.publicKeyHex != keyHex {
 				continue
 			}
@@ -3269,7 +3327,7 @@ func (self *ExtenderDirectory) evictExpiredWithLock(now time.Time) (changed bool
 				address.publicKeyHex = ""
 				continue
 			}
-			delete(self.ipAddresses, ip)
+			self.deleteAddressWithLock(address)
 		}
 		changed = true
 	}
@@ -3374,13 +3432,13 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 				return 1
 			}
 		}
-		return strings.Compare(a.ip.String(), b.ip.String())
+		return compareIpText(a.ip, b.ip)
 	})
 	for _, address := range evictable {
 		if len(self.ipAddresses) <= self.settings.MaxAddressCount {
 			break
 		}
-		delete(self.ipAddresses, address.ip)
+		self.deleteAddressWithLock(address)
 		changed = true
 	}
 	if changed {
@@ -3428,23 +3486,23 @@ func (self *ExtenderDirectory) Snapshot() *ExtenderDirectorySnapshot {
 	return self.snapshotWithLock(now)
 }
 
-// The snapshot of `Snapshot`, under the state lock.
+// The snapshot of `Snapshot`, under the state lock. Its entries are one object
+// and are ordered by the text of their address.
 func (self *ExtenderDirectory) snapshotWithLock(now time.Time) *ExtenderDirectorySnapshot {
+	heldTextsByteCount := self.held.addressTextsByteCount
+	heldKeyRecordsByteCount := self.held.keyRecordsByteCount
+	entries := make([]ExtenderDirectoryEntry, 0, len(self.ipAddresses))
 	snapshot := &ExtenderDirectorySnapshot{
-		Entries: []*ExtenderDirectoryEntry{},
+		Entries: make([]*ExtenderDirectoryEntry, 0, len(self.ipAddresses)),
 	}
 	for _, address := range self.ipAddresses {
-		candidate := self.candidateWithLock(address, now)
+		text := self.addressTextWithLock(address)
 		state := self.addressStateWithLock(address, now)
-		entry := &ExtenderDirectoryEntry{
+		entries = append(entries, ExtenderDirectoryEntry{
 			Ip:              address.ip,
+			IpText:          text.ip,
+			ColorHex:        text.colorHex,
 			IpVersion:       addressIpVersion(address.ip),
-			PublicKey:       candidate.PublicKey,
-			Carriers:        candidate.Carriers,
-			CountryCode:     candidate.CountryCode,
-			ContinentCode:   candidate.ContinentCode,
-			DirectoryTier:   candidate.DirectoryTier,
-			Latency:         candidate.Latency,
 			State:           state,
 			Source:          address.source,
 			LastSuccessTime: address.lastSuccessTime,
@@ -3452,12 +3510,25 @@ func (self *ExtenderDirectory) snapshotWithLock(now time.Time) *ExtenderDirector
 			SuccessCount:    address.successCount,
 			FailureCount:    address.failureCount,
 			InUse:           self.ipInUseCounts[address.ip],
-			LimitedUntil:    candidate.LimitedUntil,
+		})
+		entry := &entries[len(entries)-1]
+		entry.Latency, _ = self.latencyWithLock(address, now, false)
+		if extenderBefore(now, address.limitedUntilTime) {
+			entry.LimitedUntil = address.limitedUntilTime
 		}
 		if keyRecord := self.keyHexRecords[address.publicKeyHex]; keyRecord != nil && keyRecord.recordBody != nil {
-			if 0 < keyRecord.recordBody.ExpireTimeMs {
-				entry.ExpireTime = time.UnixMilli(int64(keyRecord.recordBody.ExpireTimeMs))
+			body := keyRecord.recordBody
+			entry.PublicKey = slices.Clone(keyRecord.publicKey)
+			entry.PublicKeyText = self.publicKeyTextWithLock(keyRecord)
+			entry.Carriers = self.recordCarriersWithLock(body, address.ip)
+			entry.CountryCode = body.CountryCode
+			entry.ContinentCode = recordContinentCode(body)
+			entry.DirectoryTier = int(body.DirectoryTier)
+			if 0 < body.ExpireTimeMs {
+				entry.ExpireTime = time.UnixMilli(int64(body.ExpireTimeMs))
 			}
+		} else {
+			entry.Carriers = defaultExtenderCarriers()
 		}
 		snapshot.Entries = append(snapshot.Entries, entry)
 		snapshot.KnownCount += 1
@@ -3474,9 +3545,37 @@ func (self *ExtenderDirectory) snapshotWithLock(now time.Time) *ExtenderDirector
 		}
 	}
 	slices.SortFunc(snapshot.Entries, func(a *ExtenderDirectoryEntry, b *ExtenderDirectoryEntry) int {
-		return strings.Compare(a.Ip.String(), b.Ip.String())
+		return strings.Compare(a.IpText, b.IpText)
 	})
+	if heldTextsByteCount != self.held.addressTextsByteCount || heldKeyRecordsByteCount != self.held.keyRecordsByteCount {
+		// texts made above
+		self.settleHeldWithLock()
+	}
 	return snapshot
+}
+
+// What the status shows of an address, made by the first snapshot that carries
+// it.
+func (self *ExtenderDirectory) addressTextWithLock(address *extenderDirectoryAddress) *extenderAddressText {
+	if address.text == nil {
+		text := &extenderAddressText{ip: address.ip.String()}
+		if self.settings.IpColorHex != nil {
+			text.colorHex = self.settings.IpColorHex(text.ip)
+		}
+		address.text = text
+		self.held.addressTextsByteCount += text.byteCount()
+	}
+	return address.text
+}
+
+// What the status shows of an identity key, made by the first snapshot that
+// carries it.
+func (self *ExtenderDirectory) publicKeyTextWithLock(keyRecord *extenderDirectoryRecord) string {
+	if keyRecord.publicKeyText == "" && self.settings.PublicKeyText != nil {
+		keyRecord.publicKeyText = self.settings.PublicKeyText(keyRecord.publicKey)
+		self.countKeyRecordWithLock(keyRecord)
+	}
+	return keyRecord.publicKeyText
 }
 
 // Whether the newest record held for `publicKey` is valid -- neither revoked
@@ -3932,6 +4031,7 @@ func (self *ExtenderDirectory) clearEntriesWithLock() {
 	self.held.keyRecordsByteCount = 0
 	self.held.keyHexRecordPutCount = 0
 	self.held.ipAddressPutCount = 0
+	self.held.addressTextsByteCount = 0
 	self.tierPoolKeyHexes = [extenderTierPoolCount][]string{}
 	self.tierSweepTime = time.Time{}
 	self.tierNearVersion += 1

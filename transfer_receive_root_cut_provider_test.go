@@ -352,10 +352,10 @@ func testReceiveRootCutProviderTcpHead(t *testing.T, label string, payloads []in
 	})
 }
 
-// One 200-byte packet decodes in RX from the promise, and its prepayment moves
+// One 1240-byte packet decodes in RX from the promise, and its prepayment moves
 // it into the recovery sibling (recoverProviderReceiveDeliveryCredit).
 func TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx(t *testing.T) {
-	testReceiveRootCutProviderTcpHead(t, "rx-decode", []int{200}, false)
+	testReceiveRootCutProviderTcpHead(t, "rx-decode", []int{1240}, false)
 }
 
 // Four 1240-byte packets decode in the recovery sibling past the cut, and their

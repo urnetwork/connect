@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 // Distinct reliable protocol originals retain ordering and retry identity.
 // A missing DATA predecessor must not make the second future control depend
 // on its retransmission timer when the configured owner count has room.
@@ -44,6 +42,8 @@ func TestProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor(t *test
 				settings.ReceiveBufferSettings.AdvertiseReceiveWindow = true
 				if !receiver {
 					settings.SendBufferSettings.ResendQueueBudget = tx
+					// the budgets count queue bytes alone, without sequence envelopes
+					settings.SendBufferSettings.SequenceMemoryByteCount = 0
 					settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 					settings.SendBufferSettings.ResendQueueMinByteCount = 0
 					settings.SendBufferSettings.ResendQueueMaxByteCount = leafBytes

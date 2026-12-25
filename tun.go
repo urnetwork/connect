@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	// "github.com/gopacket/gopacket"
 	// "github.com/gopacket/gopacket/layers"
@@ -181,6 +182,9 @@ type TunSettings struct {
 
 	ChannelSize int
 	Mtu         int
+	// PacketMemoryTarget, when set, counts the packets that wait to be read
+	// from the tun (ChannelSize). It never holds one back.
+	PacketMemoryTarget *MemoryTarget
 
 	// Disables ipv6 addresses, routes, packet injection and dialing without
 	// reducing the link mtu. The zero value allows ipv6 when Mtu meets the
@@ -243,12 +247,20 @@ type TunSettings struct {
 	// held longer than a sender's floor is a spurious retransmission
 	// (THROUGHPUTFIX §22). Zero leaves the stack default.
 	TcpMinRto time.Duration
+	// TcpCongestionControl, when set, names the gVisor TCP congestion control
+	// of the tun's connections, such as "cubic". Creating a tun with a name
+	// that the stack does not know fails. Empty leaves the stack default.
+	TcpCongestionControl string
 
 	// TcpGro enables generic receive offload for Tun.WriteBatch: the tcp
 	// packets of one batch coalesce into super-segments before delivery,
 	// amortizing per-segment dispatch, endpoint enqueue, and ack generation.
 	// Tun.Write is unaffected.
 	TcpGro bool
+
+	// The clock of the tun's stack: its tcp timers run on it. nil, as in
+	// production, is the host's clock.
+	testingClock tcpip.Clock
 }
 
 // TcpBufferRange is a gVisor TCP buffer auto-tuning range in bytes.
@@ -267,6 +279,7 @@ func newTunStack(
 	tcpSend TcpBufferRange,
 	tcpMaxRto time.Duration,
 	tcpMinRto time.Duration,
+	clock tcpip.Clock,
 ) *stack.Stack {
 	opts := stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
@@ -287,6 +300,7 @@ func newTunStack(
 		},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		HandleLocal:        true,
+		Clock:              clock,
 	}
 	s := stack.New(opts)
 
@@ -793,12 +807,71 @@ type tunLinkEndpoint struct {
 	// unbounded backpressure.
 	waitTimeout time.Duration
 	dropCount   atomic.Uint64
+	queued      tunQueuedPackets
 
 	// dispatcher is the NIC's network dispatcher, captured at Attach so
 	// WriteBatch can deliver GRO-coalesced packets through the same path
 	// InjectInbound uses.
 	dispatcherMu sync.RWMutex
 	dispatcher   stack.NetworkDispatcher
+}
+
+// What the packets waiting in a tun's outbound queue count in the owner's
+// ledger (TunSettings.PacketMemoryTarget). Safe for concurrent use.
+type tunQueuedPackets struct {
+	memoryTarget *MemoryTarget
+	stateLock    sync.Mutex
+	byteCount    ByteCount
+	closed       bool
+}
+
+// A queued packet: its bytes, and the clone the queue holds.
+func tunQueuedPacketByteCount(packet *stack.PacketBuffer) ByteCount {
+	return ByteCount(unsafe.Sizeof(stack.PacketBuffer{})) + ByteCount(packet.Size())
+}
+
+func (self *tunQueuedPackets) add(byteCount ByteCount) {
+	if self.memoryTarget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.byteCount += byteCount
+	self.memoryTarget.Count(byteCount)
+}
+
+func (self *tunQueuedPackets) remove(byteCount ByteCount) {
+	if self.memoryTarget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.byteCount -= byteCount
+	self.memoryTarget.Release(byteCount)
+}
+
+// Takes what is left out of the ledger: the queue is closed and drained.
+func (self *tunQueuedPackets) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.closed = true
+	self.memoryTarget.Release(self.byteCount)
+	self.byteCount = 0
+}
+
+// Discards the packets still queued. Safe against a writer and a reader.
+func (self *tunLinkEndpoint) Close() {
+	self.Endpoint.Close()
+	self.queued.close()
 }
 
 func (self *tunLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
@@ -842,6 +915,7 @@ func (self *tunLinkEndpoint) notifySpace() {
 func (self *tunLinkEndpoint) Read() *stack.PacketBuffer {
 	packet := self.Endpoint.Read()
 	if packet != nil {
+		self.queued.remove(tunQueuedPacketByteCount(packet))
 		self.notifySpace()
 	}
 	return packet
@@ -850,6 +924,7 @@ func (self *tunLinkEndpoint) Read() *stack.PacketBuffer {
 func (self *tunLinkEndpoint) ReadContext(ctx context.Context) *stack.PacketBuffer {
 	packet := self.Endpoint.ReadContext(ctx)
 	if packet != nil {
+		self.queued.remove(tunQueuedPacketByteCount(packet))
 		self.notifySpace()
 	}
 	return packet
@@ -867,8 +942,15 @@ func (self *tunLinkEndpoint) WritePackets(packets stack.PacketBufferList) (int, 
 		}
 	}()
 	for {
+		// counted before they can be read
+		for _, packet := range packetSlice[written:] {
+			self.queued.add(tunQueuedPacketByteCount(packet))
+		}
 		n, err := self.Endpoint.WritePackets(remaining)
 		written += n
+		for _, packet := range packetSlice[written:] {
+			self.queued.remove(tunQueuedPacketByteCount(packet))
+		}
 		if 0 < n && waitedForSpace {
 			// Batch reads coalesce their space notifications into one token.
 			// Pass it on after making progress so other parked writers can
@@ -959,6 +1041,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		settings.TcpSendBuffer,
 		settings.TcpMaxRto,
 		settings.TcpMinRto,
+		settings.testingClock,
 	)
 
 	// v4 first: consumers that predate dual stack read the tun's address
@@ -977,6 +1060,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		tcpip.LinkAddress(fmt.Sprintf("%x", nicId)),
 		settings.OutboundQueueWaitTimeout,
 	)
+	ep.queued.memoryTarget = settings.PacketMemoryTarget
 
 	releaseOnError := func() {
 		ep.Close()
@@ -989,6 +1073,15 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 			}
 		}
 		cancel()
+	}
+
+	if settings.TcpCongestionControl != "" {
+		opt := tcpip.CongestionControlOption(settings.TcpCongestionControl)
+		if tcpipErr := tunStackInstance.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); tcpipErr != nil {
+			tunStackInstance.Close()
+			releaseOnError()
+			return nil, fmt.Errorf("Could not set tcp congestion control %q err=%s", settings.TcpCongestionControl, tcpipErr)
+		}
 	}
 
 	tun := &Tun{
@@ -1463,6 +1556,16 @@ func (self *Tun) dialUdp(laddr *tcpip.FullAddress, raddr *tcpip.FullAddress, pro
 	return conn, nil
 }
 
+// A TCP endpoint that can space its new writes by the round trip and window it
+// measures, which only our gvisor can (../gvisor). It is asked for rather than
+// called on the endpoint's type, because go ignores a dependency's replace
+// lines: a module that requires a published connect builds it with the public
+// gvisor, whose connections send unpaced. That our own builds have it is what
+// TestFramedTunDialIsPaced holds.
+type carrierPacingEndpoint interface {
+	EnableCarrierPacing()
+}
+
 // safe to call from multiple goroutines
 func (self *Tun) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
 	stagger := self.settings.DialRaceTimeout
@@ -1487,7 +1590,9 @@ func (self *Tun) DialContext(ctx context.Context, network string, address string
 		self.dialContext,
 	)
 	if tcpConn, ok := conn.(*TunTcpConn); framed && ok {
-		tcpConn.endpoint.(*tcp.Endpoint).EnableCarrierPacing()
+		if endpoint, ok := tcpConn.endpoint.(carrierPacingEndpoint); ok {
+			endpoint.EnableCarrierPacing()
+		}
 	}
 	return conn, err
 }
@@ -1760,7 +1865,8 @@ func udpDialAddr(addrs []netip.Addr) netip.Addr {
 // without an accessor the gonet adapter does not provide.
 type TunTcpConn struct {
 	*gonet.TCPConn
-	endpoint tcpip.Endpoint
+	endpoint    tcpip.Endpoint
+	waiterQueue *waiter.Queue
 }
 
 // TcpInfo reads the stack's TCP info for this connection.
@@ -1781,6 +1887,40 @@ func (self *TunTcpConn) TcpInfo() (tcpip.TCPInfoOption, error) {
 func (self *TunTcpConn) CloseWithReset() error {
 	self.endpoint.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true})
 	return self.TCPConn.Close()
+}
+
+// AfterRelease runs f once, when the stack has let go of the connection's
+// socket: at once after a reset, and after a Close when the other side has
+// answered the FIN and the socket's wait after it is over, when the stack gave
+// up, or when the tun closed. A closed socket holds memory until then, for the
+// owner's count. f runs inside the stack's own notification, so it must not
+// block, nor use the connection.
+func (self *TunTcpConn) AfterRelease(f func()) {
+	var releaseOnce sync.Once
+	releaseWhenGone := func() {
+		// the stack reports a hang-up at the start of TIME-WAIT too, through
+		// which it still holds the socket
+		switch tcp.EndpointState(self.endpoint.State()) {
+		case tcp.StateClose, tcp.StateError:
+			releaseOnce.Do(f)
+		}
+	}
+	entry := waiter.NewFunctionEntry(waiter.EventHUp, func(waiter.EventMask) {
+		releaseWhenGone()
+	})
+	self.waiterQueue.EventRegister(&entry)
+	// it may have gone before the entry was there
+	releaseWhenGone()
+}
+
+// Runs f when the socket of a closed conn holds no memory of this process any
+// more: at once for the host's own sockets, which the kernel keeps.
+func afterConnRelease(conn net.Conn, f func()) {
+	if tcpConn, ok := conn.(interface{ AfterRelease(f func()) }); ok {
+		tcpConn.AfterRelease(f)
+		return
+	}
+	f()
 }
 
 // A connection that can end with a reset (TunTcpConn).
@@ -1840,8 +1980,9 @@ func (self *Tun) dialTcp(
 		}
 	}
 	return &TunTcpConn{
-		TCPConn:  gonet.NewTCPConn(wq, ep),
-		endpoint: ep,
+		TCPConn:     gonet.NewTCPConn(wq, ep),
+		endpoint:    ep,
+		waiterQueue: wq,
 	}, nil
 }
 

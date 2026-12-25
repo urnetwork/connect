@@ -122,8 +122,12 @@ func providerFlowTxWrite(t *testing.T, fixture *windowRoundFixture, path *IpPath
 	return wire
 }
 
-// A full shared parentless TX ceiling grants no free per-lane data floor.
-// Reliable protocol originals still deliver and ACK without evicting data.
+// A full shared parentless TX grants no free per-lane data floor, also when its
+// ceiling was lowered: with its nominal total used up, a sibling's data is
+// refused. Reliable protocol originals still deliver and ACK without evicting
+// data. With room below the nominal total, the sibling has nothing of its own in
+// flight, so one message of it passes the lowered ceiling, and a second one does
+// not.
 func TestProviderFlowLanesKeepProtocolIndependentOfFullExactTx(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
@@ -137,10 +141,15 @@ func TestProviderFlowLanesKeepProtocolIndependentOfFullExactTx(t *testing.T) {
 		// part of it, and no second original's admission fits beside them.
 		reservedAfter, _ := tx.Counts()
 		admission := reservedAfter - reservedBefore
+		// Other owners fill what is left of the nominal total.
+		others := tx.TotalByteCount() - tx.UsedByteCount()
+		if !tx.TryReserve(others) {
+			t.Fatal("other owners did not fill the provider's TX")
+		}
 		tx.SetTotalByteCount(admission)
 		before := tx.Stats()
-		if before.UsedByteCount <= 0 || before.TotalByteCount != admission ||
-			admission <= before.TotalByteCount-before.UsedByteCount || tx.floorByteCount.Load() != 0 {
+		if before.UsedByteCount <= others || before.TotalByteCount != admission ||
+			admission <= before.TotalByteCount-(before.UsedByteCount-others) || tx.floorByteCount.Load() != 0 {
 			t.Fatal("actual provider data did not saturate an exact zero-floor TX ceiling")
 		}
 		fixture.sender.sendBuffer.mutex.Lock()
@@ -155,7 +164,7 @@ func TestProviderFlowLanesKeepProtocolIndependentOfFullExactTx(t *testing.T) {
 		if reserve := sequence.rewriteReserve.Load(); reserve != nil {
 			reserved = reserve.ReservedByteCount()
 		}
-		if owner == nil || owner.noBudget || owner.memoryBudget != tx || owner.QueueByteCount()+reserved != before.UsedByteCount || !sequence.resendQueue.lifetimeBudget {
+		if owner == nil || owner.noBudget || owner.memoryBudget != tx || owner.QueueByteCount()+reserved != before.UsedByteCount-others || !sequence.resendQueue.lifetimeBudget {
 			t.Fatal("actual data original was not the exact lifetime owner of the shared TX ceiling")
 		}
 		// Republish the unchanged route so every live lane observes the test's
@@ -195,6 +204,28 @@ func TestProviderFlowLanesKeepProtocolIndependentOfFullExactTx(t *testing.T) {
 				sequence.resendQueue.GetByMessageId(owner.messageId) != owner || tx.floorByteCount.Load() != 0 {
 				t.Fatal("control delivery/ACK changed unrelated full DATA custody, capacity or lifetime")
 			}
+		}
+		// The other owners end, and the ceiling stays below what the resident
+		// original holds.
+		tx.Release(others)
+		synctest.Wait()
+		var next, second protocolPressureCompletion
+		if accepted, err, _ := providerFlowTxOffer(t, fixture, sibling, tcpFlagAck, []byte{0x74}, false, &next, 0); !accepted || err != nil {
+			t.Fatalf("the sibling's next message did not pass the lowered ceiling: admitted=%t error=%v", accepted, err)
+		}
+		passed := fixture.take(fixture.senderOut)
+		if accepted, err, _ := providerFlowTxOffer(t, fixture, sibling, tcpFlagAck, []byte{0x75}, false, &second, 0); accepted || err != nil {
+			t.Fatalf("a second message passed the lowered ceiling beside the first: admitted=%t error=%v", accepted, err)
+		}
+		if above := tx.UsedByteCount() - (before.UsedByteCount - others); above <= 0 || nextMessageSmallByteCount < above ||
+			resident.calls.Load() != 0 || sequence.resendQueue.GetByMessageId(owner.messageId) != owner {
+			t.Fatalf("one next message holds %d above the lowered ceiling, or it changed the resident original", above)
+		}
+		fixture.forward(passed, fixture.receiverIn)
+		fixture.acknowledge()
+		synctest.Wait()
+		if next.success.Load() != 1 || second.calls.Load() != 0 || tx.UsedByteCount() != before.UsedByteCount-others {
+			t.Fatal("the sibling's acknowledged message kept its bytes above the ceiling")
 		}
 		fixture.forward(data, fixture.receiverIn)
 		fixture.acknowledge()

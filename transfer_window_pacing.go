@@ -644,6 +644,7 @@ type windowPacingService struct {
 	maxMessageByteCount      ByteCount
 	minRoundTrip             time.Duration
 	latestRoundTrip          time.Duration
+	lastAnswerTime           time.Duration // observeLastAnswer
 	compression              time.Duration
 	lastRoundTrip            time.Time
 	lastRecoveryWriteAt      time.Time

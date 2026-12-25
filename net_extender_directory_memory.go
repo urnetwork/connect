@@ -12,11 +12,12 @@ package connect
 //
 // Every part is counted at the slot the heap gives it: each identity with its
 // signed messages, their decoded bodies and the store's encodings, each known
-// address, the vouched keys, the tier index, the feed's partitions, the apply
-// times and the block evidence. A map keeps the size it grew to when entries
-// leave, until it is made again (putHeldEntry), and a slice its capacity, so
-// both are counted by that. An entry that leaves gives back its own bytes; a
-// reset and a close give back the maps' too.
+// address, the texts a snapshot made of both, the vouched keys, the tier index,
+// the feed's partitions, the apply times and the block evidence. A map keeps
+// the size it grew to when entries leave, until it is made again
+// (putHeldEntry), and a slice its capacity, so both are counted by that. An
+// entry that leaves gives back its own bytes; a reset and a close give back
+// the maps' too.
 //
 // An event settles what it moved, not the whole: an identity carries its own
 // count, which is taken again when one of its messages is replaced, dropped or
@@ -49,6 +50,8 @@ type extenderDirectoryHeld struct {
 	// the counts of the identities in keyHexRecords
 	// (extenderDirectoryRecord.heldByteCount)
 	keyRecordsByteCount ByteCount
+	// the texts of the addresses in ipAddresses (extenderAddressText)
+	addressTextsByteCount ByteCount
 	// the entries put in each map since it was made (putHeldEntry)
 	keyHexRecordPutCount int
 	ipAddressPutCount    int
@@ -136,6 +139,21 @@ func (self *ExtenderDirectory) putAddressWithLock(address *extenderDirectoryAddr
 	putHeldEntry(&self.ipAddresses, &self.held.ipAddressPutCount, address.ip, address)
 }
 
+// Lets go of a known address, with its texts.
+func (self *ExtenderDirectory) deleteAddressWithLock(address *extenderDirectoryAddress) {
+	if address.text != nil {
+		self.held.addressTextsByteCount -= address.text.byteCount()
+	}
+	delete(self.ipAddresses, address.ip)
+}
+
+// What the texts of one address hold.
+func (self *extenderAddressText) byteCount() ByteCount {
+	return heapSlotByteCount[extenderAddressText]() +
+		heapBlockByteCount(len(self.ip)) +
+		heapBlockByteCount(len(self.colorHex))
+}
+
 // Takes the count of one held identity again, and its place in the feed's
 // partitions, after what it holds changed. The change is published by the next
 // settleHeldWithLock.
@@ -163,6 +181,7 @@ func (self *ExtenderDirectory) settleHeldWithLock() {
 	byteCount += self.held.keyRecordsByteCount +
 		heldMapByteCount(self.held.keyHexRecordPutCount, stringByteCount+pointerByteCount)
 	byteCount += ByteCount(len(self.ipAddresses))*heapSlotByteCount[extenderDirectoryAddress]() +
+		self.held.addressTextsByteCount +
 		heldMapByteCount(self.held.ipAddressPutCount, ipByteCount+pointerByteCount)
 	byteCount += heldMapByteCount(self.held.ipInUsePutCount, ipByteCount+pointerByteCount)
 	byteCount += self.vouched.byteCount()
@@ -200,6 +219,7 @@ func (self *extenderVouchedKeys) byteCount() ByteCount {
 func (self *extenderDirectoryRecord) byteCount() ByteCount {
 	byteCount := heapSlotByteCount[extenderDirectoryRecord]() +
 		heapBlockByteCount(len(self.keyHex)) +
+		heapBlockByteCount(len(self.publicKeyText)) +
 		HeapObjectByteCount(cap(self.ips)*int(unsafe.Sizeof(netip.Addr{})))
 	if self.recordBody == nil || unsafe.SliceData(self.publicKey) != unsafe.SliceData(self.recordBody.PublicKey) {
 		// not the body's own

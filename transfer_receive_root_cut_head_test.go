@@ -22,16 +22,28 @@ type receiveRootCutFixture struct {
 	root, rx, head, pack *TransferMemoryBudget
 	// the highest sequence number the sender has written
 	written uint64
+	// Set, send keeps the sender's announcement of its next contract here
+	// instead of forwarding it.
+	keepAnnouncement bool
+	announcement     *windowRoundFrame
 }
 
 // The warm round delivers one Pack and returns every claim before the test.
 // configure adjusts the receiver's settings before its client starts.
 func newReceiveRootCutFixture(t *testing.T, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
 	t.Helper()
-	self := &receiveRootCutFixture{root: NewTransferMemoryBudget(receiveRootCutByteCount)}
-	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
-	self.head = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
-	self.pack = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
+	root := NewTransferMemoryBudget(receiveRootCutByteCount)
+	return newReceiveRootCutFixtureUnder(t, root, root, configure...)
+}
+
+// As newReceiveRootCutFixture, with the receiver's budgets under parent: the
+// root, or a part of its tree.
+func newReceiveRootCutFixtureUnder(t *testing.T, root *TransferMemoryBudget, parent *TransferMemoryBudget, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
+	t.Helper()
+	self := &receiveRootCutFixture{root: root}
+	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
+	self.head = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
+	self.pack = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
 	layout := consumerPaidPackByteLayout{label: "receive-root-cut", leafBytes: receiveRootCutLeafByteCount,
 		rootBytes: receiveRootCutByteCount, countLimit: 64, byteLimit: 1024 * 1024}
 	self.windowRoundFixture, _, _, _ = newConsumerPaidPackByteFixture(t, layout, self.rx, self.head, self.pack, nil,
@@ -59,11 +71,23 @@ func (self *receiveRootCutFixture) send(slot int, count int) *windowRoundFrame {
 	self.t.Helper()
 	frames := make([]*protocol.Frame, count)
 	for index := range frames {
-		packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck,
-			uint32(1000+slot*8+index), bytes.Repeat([]byte{0x58}, 1240))
-		frames[index] = &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider,
-			Raw: true, MessageBytes: MessagePoolCopy(packet)}
+		frames[index] = self.packetFrame(slot*8 + index)
 	}
+	return self.sendFrames(frames...)
+}
+
+// A raw 1280-byte packet to the consumer.
+func (self *receiveRootCutFixture) packetFrame(number int) *protocol.Frame {
+	packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck,
+		uint32(1000+number), bytes.Repeat([]byte{0x58}, 1240))
+	return &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider,
+		Raw: true, MessageBytes: MessagePoolCopy(packet)}
+}
+
+// As send, one Pack of the frames, which it takes.
+func (self *receiveRootCutFixture) sendFrames(frames ...*protocol.Frame) *windowRoundFrame {
+	self.t.Helper()
+	count := len(frames)
 	if !self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 		if err == nil {
 			self.ackedCount++
@@ -81,6 +105,10 @@ func (self *receiveRootCutFixture) send(slot int, count int) *windowRoundFrame {
 		}
 		// the sequence's signed opening is ordinary protocol traffic
 		if len(wire.pack.Frames) == 0 {
+			if self.keepAnnouncement && self.announcement == nil && wire.pack.GetContractAhead() {
+				self.announcement = wire
+				continue
+			}
 			self.forward(wire, self.receiverIn)
 			self.acknowledge()
 			continue

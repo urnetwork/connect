@@ -121,8 +121,8 @@ func (self *privateProviderHeadRecoveryReviewFixture) release(budget *TransferMe
 	budget.Release(count)
 }
 
-// Decode roots are materialized only after C is paid. The actual carrier root
-// belongs to receiveItem and all payload roots belong to the same decoded owner.
+// Decode roots are materialized only after C is paid. The carrier returns once
+// decoded, and all payload roots belong to the decoded owner.
 func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	self.t.Helper()
 	if self.owner != nil {
@@ -135,7 +135,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	self.owner = owner
 	owner.receiveItem.decodedOwner = owner
 	carrier := MessagePoolCopy(self.wire)
-	owner.receiveItem.transferFrameBytes = carrier
+	defer MessagePoolReturn(carrier)
 	decoded, ok := decodePackOwned(carrier[self.scan.packOffset:self.scan.packOffset+self.scan.packByteCount], owner)
 	if !ok || decoded != owner {
 		self.t.Fatal("actual provider decode lost its paid owner")
@@ -146,7 +146,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) take() *decodedPackOwner {
 	if !self.sequence.bindReceiveMemoryOwner(&owner.receivePack) {
 		self.t.Fatal("actual provider decode lost its generation binding")
 	}
-	physical := MessagePoolRootByteCount(carrier) + owner.metadataQueueByteCount()
+	physical := owner.metadataQueueByteCount()
 	for _, frame := range owner.pack.Frames {
 		physical += MessagePoolRootByteCount(frame.MessageBytes)
 	}
@@ -178,7 +178,7 @@ func (self *privateProviderHeadRecoveryReviewFixture) close() {
 			self.t.Errorf("review fixture leaked actual ownership: %+v", stats)
 		}
 	}
-	if self.sequence.holdPromise.ingressHead != nil || self.sequence.memoryPressure != (receiveMemoryPressure{}) {
+	if self.sequence.hasReceiveIngress() || self.sequence.memoryPressure != (receiveMemoryPressure{}) {
 		self.t.Error("review fixture retained a retired generation association")
 	}
 }
@@ -211,7 +211,7 @@ func TestPrivateProviderRecoverySettlesExactPressureOwner(t *testing.T) {
 				t.Fatal("adoption invalidated live child custody or retained old RX credit")
 			}
 			f.returnOwner()
-			if f.recovery.UsedByteCount() != 0 || f.sequence.holdPromise.ingressHead != nil {
+			if f.recovery.UsedByteCount() != 0 || f.sequence.hasReceiveIngress() {
 				t.Fatal("real provider root return did not release the same owner")
 			}
 		}()
@@ -258,11 +258,13 @@ func TestPrivateProviderRecoveryRetriesAfterRealCapacityRelease(t *testing.T) {
 
 // Refused migrations leave counters and all three accounting portions intact.
 // A later cap restoration can admit the same live owner without redecoding.
-// The root fences at its nominal total: a live limit cut below it does not
-// fence this exact promised head (TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx).
+// The root and the part below it fence at their nominal totals: a live limit cut
+// below them does not fence this exact promised head
+// (TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx,
+// TestPrivateProviderRecoveryPassesALoweredPart).
 func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	for _, fence := range []string{"child_shrink", "parent_shrink", "root_full", "child_above_rx", "later_number", "unregistered_provider", "committed", "foreign_pressure_identity"} {
+	for _, fence := range []string{"child_shrink", "parent_full", "root_full", "child_above_rx", "later_number", "unregistered_provider", "committed", "foreign_pressure_identity"} {
 		func() {
 			f := newPrivateProviderHeadRecoveryReviewFixture(t, true, true)
 			owner := f.take()
@@ -272,10 +274,10 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 				old := f.recovery.TotalByteCount()
 				f.recovery.SetTotalByteCount(f.full - 1)
 				restore = func() { f.recovery.SetTotalByteCount(old) }
-			case "parent_shrink":
-				old := f.parent.TotalByteCount()
-				f.parent.SetTotalByteCount(f.parent.UsedByteCount() + f.full - 1)
-				restore = func() { f.parent.SetTotalByteCount(old) }
+			case "parent_full":
+				occupied := f.parent.Available() - (f.full - 1)
+				f.reserve(f.parent, occupied)
+				restore = func() { f.release(f.parent, occupied) }
 			case "root_full":
 				occupied := f.root.Available() - (f.full - 1)
 				f.reserve(f.sibling, occupied)
@@ -312,6 +314,25 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 	}
 }
 
+// A part whose total is lowered below what it holds, as the client's is when a
+// device starts to provide, refuses other claims and takes the promised head of a
+// provider, as a cut root does.
+func TestPrivateProviderRecoveryPassesALoweredPart(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	f := newPrivateProviderHeadRecoveryReviewFixture(t, true, true)
+	owner := f.take()
+	old := f.parent.TotalByteCount()
+	f.parent.SetTotalByteCount(f.parent.UsedByteCount() + f.full - 1)
+	if f.parent.TryReserve(f.full) {
+		t.Fatal("premise: the lowered part has room for another owner")
+	}
+	if !f.sequence.prepareReceiveDeliveryCredit(&owner.receiveItem) || owner.receiveItem.memoryBudget != f.recovery {
+		t.Fatal("a lowered part refused the provider's promised head")
+	}
+	f.parent.SetTotalByteCount(old)
+	f.returnOwner()
+}
+
 // Closing the sequence revokes restoration authority while a previously
 // migrated owner keeps its actual child bytes through role shrink and return.
 func TestPrivateProviderRecoveryCancellationPreservesLiveChild(t *testing.T) {
@@ -330,7 +351,7 @@ func TestPrivateProviderRecoveryCancellationPreservesLiveChild(t *testing.T) {
 		t.Fatal("closed shrunken generation returned still-live child roots")
 	}
 	f.returnOwner()
-	if f.recovery.UsedByteCount() != 0 || f.parent.UsedByteCount() != f.claims[f.rx] || f.sequence.holdPromise.ingressHead != nil {
+	if f.recovery.UsedByteCount() != 0 || f.parent.UsedByteCount() != f.claims[f.rx] || f.sequence.hasReceiveIngress() {
 		t.Fatal("canceled provider child did not release exactly its paid bytes")
 	}
 }
@@ -415,7 +436,7 @@ func TestPrivateProviderRecoveryDuplicateCannotOccupyChild(t *testing.T) {
 	duplicate.receiveItem.decodedOwner = duplicate
 	defer duplicate.receiveItem.messagePoolReturn()
 	carrier := MessagePoolCopy(f.wire)
-	duplicate.receiveItem.transferFrameBytes = carrier
+	defer MessagePoolReturn(carrier)
 	decoded, ok := decodePackOwned(carrier[f.scan.packOffset:f.scan.packOffset+f.scan.packByteCount], duplicate)
 	if !ok || decoded != duplicate {
 		t.Fatal("funded duplicate did not materialize its actual independent roots")

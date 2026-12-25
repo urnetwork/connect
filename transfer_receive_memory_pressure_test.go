@@ -10,7 +10,7 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-const receivePressureTestCost = ByteCount(5120)
+const receivePressureTestCost = ByteCount(3072)
 
 type receivePressureTestFixture struct {
 	*windowRoundFixture
@@ -35,7 +35,7 @@ func newReceivePressureTestFixture(t *testing.T) *receivePressureTestFixture {
 		}
 		if sequence := fixture.sequence; sequence != nil && (sequence.memoryPressure.activeSet ||
 			sequence.memoryPressure.pendingSet || sequence.memoryPressure.reservedByteCount != 0 ||
-			sequence.memoryPressure.owner != nil || sequence.memoryPressure.reclaimOwner != nil || sequence.holdPromise.ingressHead != nil) {
+			sequence.memoryPressure.owner != nil || sequence.memoryPressure.reclaimOwner != nil || sequence.hasReceiveIngress()) {
 			t.Error("pressure fixture kept a retired sequence association")
 		}
 	})

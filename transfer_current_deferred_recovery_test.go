@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 // A real first-write cumulative prefix must not leave its newly current
 // missing original waiting on deferrals accumulated behind that prefix.
 package connect
@@ -55,6 +53,8 @@ func TestPublicInitialAckPrefixPromotesAlreadyDeferredCurrentData(t *testing.T) 
 				}
 				send := settings.SendBufferSettings
 				send.ResendQueueBudget = tx
+				// the budgets count queue bytes alone, without sequence envelopes
+				send.SequenceMemoryByteCount = 0
 				send.ResendQueueRetainedByteAccounting = true
 				send.ResendQueueMinByteCount = 0
 				send.ResendQueueMaxByteCount = leafBytes

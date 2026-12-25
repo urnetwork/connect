@@ -201,7 +201,7 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 		if item.immediateReceipt != nil {
 			q = self.immediateDeliveryQueue
 		}
-		count := item.deliverFrameCount
+		count := int(item.deliverFrameCount)
 		if !item.deliverFrameCountSet {
 			count = len(item.frames)
 		}

@@ -41,6 +41,7 @@ type tcpProviderRetirementPacket struct {
 	ack              bool
 	fin              bool
 	rst              bool
+	sequenceNumber   uint32
 	ackNumber        uint32
 	payloadByteCount int
 }
@@ -336,6 +337,7 @@ func (self *tcpProviderRetirementFixture) takeControls() []tcpProviderRetirement
 				}
 				controls = append(controls, tcpProviderRetirementPacket{
 					syn: path.Syn, ack: path.Ack, fin: path.Fin, rst: path.Rst,
+					sequenceNumber:   path.SequenceNumber,
 					ackNumber:        path.AckSequenceNumber,
 					payloadByteCount: path.TcpPayloadByteCount,
 				})

@@ -158,7 +158,7 @@ func testPressureContractAuthority(t *testing.T, mode string) {
 	t.Helper()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		const ownerBytes = ByteCount(5120)
+		const ownerBytes = ByteCount(3072)
 		required := mode == "required-plaintext"
 		rootBytes := 2 * ownerBytes
 		if required {

@@ -108,6 +108,16 @@ func (self *platformH1RetainedLane) release(byteCount ByteCount) {
 	}
 }
 
+// Whether every reservation has come back.
+func (self *platformH1RetainedLane) isReleased() bool {
+	if self == nil {
+		return true
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.usedByteCount == 0
+}
+
 // Final transport completion must not release its graph while an already
 // dequeued Client root still waits at the exact Pack ownership boundary.
 func (self *platformH1RetainedLane) waitReleased() {
@@ -116,10 +126,7 @@ func (self *platformH1RetainedLane) waitReleased() {
 	}
 	for {
 		notify := self.notifyChannel()
-		self.stateLock.Lock()
-		empty := self.usedByteCount == 0
-		self.stateLock.Unlock()
-		if empty {
+		if self.isReleased() {
 			return
 		}
 		<-notify

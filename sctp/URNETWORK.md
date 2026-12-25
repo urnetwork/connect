@@ -34,9 +34,11 @@ Every main module consuming Connect must explicitly replace
 from dependency modules. Connect, SDK main/build/cgo/js, server, proxy,
 and sn declare the replacement. Do not patch the Go module
 cache or rely on an untracked
-temporary modfile. Before distributing Connect outside this workspace,
-publish/pin the reviewed upstream or maintained fork revision, or carry an
-equivalent explicit replacement in that consumer.
+temporary modfile.
+
+A module that requires a published Connect or SDK and declares no replacement
+gets the unmodified v1.12.2. The two work with each other: the packet format is
+the same. `internal/publicmodules` checks that Connect builds with it.
 
 Run `go test -race -short ./...` here as well as Connect's
 `TestProviderUdpSctpCompactQueueAdmitsColdHighRttFixedOffer`,

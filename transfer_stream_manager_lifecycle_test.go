@@ -930,6 +930,15 @@ func TestManagedStreamOpenRegistrySurvivesSequentialUniqueChurn(t *testing.T) {
 	streamBuffer.afterStreamOpenProcessedForTest = func(request *streamOpenRequest) {
 		processedStreamIds <- request.streamId
 	}
+	// an open whose sequence is canceled tries a second one
+	publishedCount := 0
+	streamBuffer.afterStreamSequencePublishForTest = func(*StreamSequence) {
+		publishedCount += 1
+	}
+	removedStreamIds := make(chan Id, 2)
+	streamBuffer.afterStreamSequenceRemoveForTest = func(sequence *StreamSequence) {
+		removedStreamIds <- sequence.streamId
+	}
 
 	for index := 0; index < streamBuffer.managedOpenRequestLimit+1; index += 1 {
 		streamId := NewId()
@@ -955,6 +964,18 @@ func TestManagedStreamOpenRegistrySurvivesSequentialUniqueChurn(t *testing.T) {
 				managedCount,
 				pendingCount,
 			)
+		}
+		// each sequence's own worker takes it out of the live streams, and until
+		// then it counts toward their limit
+		for ; 0 < publishedCount; publishedCount -= 1 {
+			removedStreamId := waitForStreamLifecycleIdSignal(
+				t,
+				removedStreamIds,
+				"canceled stream stayed live",
+			)
+			if removedStreamId != streamId {
+				t.Fatalf("removed stream %s, expected %s", removedStreamId, streamId)
+			}
 		}
 	}
 }

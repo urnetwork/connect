@@ -21,10 +21,12 @@ package connect
 //     each at least spareMinTimeout. A name being resolved holds the spare:
 //     the spare's resolution would wait on the same lookup;
 //   - an attempt that ends without a connection is replaced at once;
-//   - at most two attempts with a tcp connection, or on their way to one,
-//     dial at once. An attempt whose tcp has not connected within its budget
-//     gives its place to the next and dials on: a path that drops the dial's
-//     packets reaches every dialer, and the extenders, as soon as before.
+//   - an attempt with a tcp connection, or on its way to one, holds a place,
+//     and none starts while two do. An attempt whose tcp has not connected
+//     within its budget gives its place to the next and dials on: a path that
+//     drops the dial's packets reaches every dialer, and the extenders, as
+//     soon as before. If it connects after all it holds a place again, so more
+//     than two can have a connection then.
 // So a dial on a fast link is one tcp connection, one tls handshake and one
 // upgrade, as fast as the race's fastest was. Each attempt keeps its own
 // address race (net_dial_race.go), and so its fallback across families.

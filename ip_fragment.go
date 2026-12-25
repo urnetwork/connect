@@ -66,12 +66,16 @@ type ipv4FragmentDatagram struct {
 	fragments             []ipv4RetainedFragment
 	firstHeaderByteCount  int
 	finalPayloadByteCount int
+	// counted for its fragments (natFragmentMemory)
+	memoryByteCount ByteCount
 }
 
 type ipv4FragmentReassembler struct {
 	maxRetainedBytes  int
 	datagrams         map[ipv4FragmentKey]*ipv4FragmentDatagram
 	retainedByteCount int
+	// a bounded nat's count of what the cache holds; nil counts nothing
+	memory *natFragmentMemory
 }
 
 // ipFragmentProcessResult is the result of processing one packet through a
@@ -376,6 +380,15 @@ func (self *ipv4FragmentReassembler) processResultAt(
 		return drop()
 	}
 
+	memoryByteCount := ByteCount(cap(packet)) + natFragmentRowBytes
+	if len(datagram.fragments) == 0 {
+		memoryByteCount += natFragmentDatagramBytes
+	}
+	if !self.memory.hold(memoryByteCount) {
+		return drop()
+	}
+	datagram.memoryByteCount += memoryByteCount
+
 	// Retain the original pool allocation rather than copying each fragment.
 	// cap is charged because it is the actual backing memory kept alive.
 	packet = packet[:totalByteCount]
@@ -412,6 +425,10 @@ func (self *ipv4FragmentReassembler) processResultAt(
 	}
 
 	packetByteCount := datagram.firstHeaderByteCount + datagram.finalPayloadByteCount
+	if !self.memory.holdRebuilt(packetByteCount) {
+		self.releaseDatagram(key)
+		return ipFragmentProcessResult{fragment: true}
+	}
 	reassembled := MessagePoolGet(packetByteCount)
 	for _, fragment := range datagram.fragments {
 		if fragment.offset == 0 {
@@ -522,6 +539,7 @@ func (self *ipv4FragmentReassembler) detachDatagram(key ipv4FragmentKey) []ipv4R
 	for _, fragment := range datagram.fragments {
 		self.retainedByteCount -= cap(fragment.packet)
 	}
+	self.memory.release(datagram.memoryByteCount)
 	return datagram.fragments
 }
 

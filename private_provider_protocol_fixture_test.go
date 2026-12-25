@@ -189,7 +189,7 @@ func privateProviderAssertProtocolReceiptCustody(t *testing.T, sequence *Receive
 		item := receipt.item
 		if item == nil || !item.noBudget || !item.deliverImmediately || item.decodedOwner == nil ||
 			item.memoryBudget != nil || item.MessageByteCount() != 0 || item.QueueByteCount() != 0 ||
-			item.deliveryPrepared || item.deliveryPrepaid != 0 || len(item.transferFrameBytes) == 0 || receipt.bytes != 0 {
+			item.deliveryPrepared || item.deliveryPrepaid != 0 || item.transferFrameBytes != nil || receipt.bytes != 0 {
 			t.Fatal("actual protocol receipt lost its decoded lifetime owner or acquired DATA prepayment")
 		}
 	}

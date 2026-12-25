@@ -14,6 +14,7 @@ package connect
 
 import (
 	"math"
+	"slices"
 )
 
 // receiveHoldPromise is what the committed prefix owes its missing
@@ -155,15 +156,12 @@ func (self *ReceiveSequence) settleHoldPromise(set bool, boundary uint64, requir
 	if !set {
 		boundary, requiredByteCount = 0, 0
 	}
+	// A loan is only given below the boundary.
+	lowered := !set || boundary < promise.boundary
 	promise.set, promise.boundary, promise.ingressFloor = set, boundary, self.nextSequenceNumber
 	// A returned old copy must never replenish a newer promise. Revoking only
 	// its association leaves the copy's already-paid physical owner intact.
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
-		if pack.ingressLoanByteCount != 0 && (!set || pack.decodedOwner.receiveItem.sequenceNumber < promise.ingressFloor || boundary <= pack.decodedOwner.receiveItem.sequenceNumber) {
-			promise.ingressLoanByteCount -= pack.ingressLoanByteCount
-			pack.ingressLoanByteCount = 0
-		}
-	}
+	self.endReceiveIngressLoansWithLock(lowered)
 	targetFree := max(0, requiredByteCount-promise.ingressLoanByteCount)
 	// Pressure may need the surplus a smaller promised arrival did not use.
 	// Keep that portion in this promise until its exact target adopts or retires.
@@ -192,6 +190,7 @@ func (self *ReceiveSequence) releaseHoldPromise() {
 		root.admissionLock.Lock()
 		self.holdPromise.closed = true
 		released := self.clearReceiveMemoryPressureWithLock() + self.releaseReceiveHeldHeadRepairWithLock()
+		self.dropReceiveIngressTableWithLock()
 		root.admissionLock.Unlock()
 		if released != 0 {
 			budget.notifyCapacityChanged()
@@ -253,8 +252,9 @@ func (self *ReceiveSequence) withdrawHeldCommitments() {
 // and in between one Pack per probe. Those items can only be delivered after
 // the gap, and the sender resends them with it, so the hold evicts all of them
 // anyway: commitHeldPrefix returns their bytes to the cut root, and the gap is
-// admitted as ordinary data. Returns how many of tail's newest items it
-// evicted. Worker only.
+// admitted as ordinary data. A protocol item in tail frees nothing and stays.
+// Returns how many items it evicted; the others are the first ones of tail then.
+// Worker only.
 func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveItem, requiredByteCount ByteCount, credit *ByteCount) int {
 	budget := self.receiveQueue.budget
 	if budget == nil || !self.receiveQueue.lifetimeBudget || len(tail) == 0 {
@@ -285,7 +285,13 @@ func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveI
 	need -= addReceiveQueueByteCount(*credit, budget.Available())
 	count := 0
 	total := ByteCount(0)
-	for index := len(tail) - 1; total < need && 0 <= index && reclaimable(tail[index]); index-- {
+	for index := len(tail) - 1; total < need && 0 <= index; index-- {
+		if tail[index].staysUnderDataPressure() {
+			continue
+		}
+		if !reclaimable(tail[index]) {
+			break
+		}
 		total = addReceiveQueueByteCount(total, tail[index].QueueByteCount())
 		count++
 	}
@@ -305,11 +311,19 @@ func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveI
 	if need <= 0 || closed || total < need && (count == 0 || !pinned) {
 		return 0
 	}
-	for evicted := 0; evicted < count; evicted++ {
-		held := tail[len(tail)-1-evicted]
+	index := len(tail) - 1
+	for range count {
+		for tail[index].staysUnderDataPressure() {
+			index--
+		}
+		held := tail[index]
+		// those that stay above it move down
+		tail = slices.Delete(tail, index, index+1)
+		index--
 		self.receiveQueue.RemoveByMessageId(held.messageId)
 		self.client.receiveQueueTentativeEvictionCount.Add(1)
 		self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(held.MessageByteCount(), 0)))
+		self.noteRefusedItem(held)
 		root.admissionLock.Lock()
 		if !reclaimable(held) {
 			root.admissionLock.Unlock()

@@ -248,77 +248,170 @@ func TestProviderProtocolProducerSeparatesRstAtFullData(t *testing.T) {
 	checkProviderProtocolTerminalPressure(t, tcpFlagAck|tcpFlagRst)
 }
 
-// Borrows a DATA/terminal batch through the real provider callback, queue,
-// Client serializer, consumer delivery and reliable acknowledgement.
+// A source that already publishes a full leaf refuses the DATA run at once,
+// because the callback never waits. The pure close behind it still passes alone.
+func TestProviderProtocolProducerFinPassesRefusedData(t *testing.T) {
+	checkProviderProtocolTerminalRefusedData(t, tcpFlagAck|tcpFlagFin)
+}
+
+// A pure reset behind the refused DATA run passes in the same way.
+func TestProviderProtocolProducerRstPassesRefusedData(t *testing.T) {
+	checkProviderProtocolTerminalRefusedData(t, tcpFlagAck|tcpFlagRst)
+}
+
+// One DATA/terminal batch for the real provider callback, queue, Client
+// serializer, consumer delivery and reliable acknowledgement.
+type providerTerminalPressure struct {
+	fixture        *nativeDuplicateAckFixture
+	data           []byte
+	control        []byte
+	delivered      [][]byte // data and control, as the consumer receives them
+	expectedSource sendSequenceId
+}
+
+func newProviderTerminalPressure(t *testing.T, flags byte) *providerTerminalPressure {
+	t.Helper()
+	fixture := newNativeDuplicateAckFixture(t, false)
+	// ReceiveBatch's compatibility API supplies TransferKey{}, hence a
+	// client-role lane-zero source. The real handshake's server-role reply
+	// is a different generation to this same destination and owns no batch.
+	settings := fixture.receiver.settings
+	if settings.SendBufferSettings.LogicalDataLaneCount != 0 || settings.DefaultTransferOpts.CompanionContract || settings.DefaultTransferOpts.ForceStream {
+		t.Fatal("provider batch fixture changed its explicit default transfer identity")
+	}
+	returnPath := fixture.providerSequence.Load().IpPath().Reverse()
+	self := &providerTerminalPressure{
+		fixture:        fixture,
+		data:           ipOosTcpPacketSequence(returnPath, tcpFlagAck, 9000, []byte("next")),
+		control:        ipOosTcpPacketSequence(returnPath, flags, 9004, nil),
+		expectedSource: sendSequenceId{Destination: fixture.sender.ClientId(), EncryptionRole: sequenceTlsRoleClient},
+	}
+	t.Cleanup(fixture.sender.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+		for _, frame := range frames {
+			if frame.MessageType != protocol.MessageType_IpIpPacketFromProvider {
+				continue
+			}
+			packet, err := ipPacketFromProviderBytes(frame)
+			if err == nil && (bytes.Equal(packet, self.data) || bytes.Equal(packet, self.control)) {
+				self.delivered = append(self.delivered, bytes.Clone(packet))
+			}
+		}
+	}))
+	return self
+}
+
+// Borrows the packets for one real provider callback.
+func (self *providerTerminalPressure) receiveBatch(packets ...[]byte) {
+	self.fixture.provider.ReceiveBatch(SourceId(self.fixture.sender.ClientId()), protocol.ProvideMode_Network,
+		self.fixture.providerSequence.Load().IpPath(), packets)
+}
+
+// The batch's own live source, with its two raw class owners.
+func (self *providerTerminalPressure) source(t *testing.T) *SendSequence {
+	t.Helper()
+	buffer := self.fixture.receiver.sendBuffer
+	buffer.mutex.Lock()
+	source := buffer.sendSequences[self.expectedSource]
+	indexed := source != nil && buffer.sendSequencesBySequenceId[source.sequenceId] == source
+	buffer.mutex.Unlock()
+	if source == nil || !indexed || source.id() != self.expectedSource || source.packAdmission == nil || source.protocolAdmission == nil {
+		t.Fatal("provider batch lost its actual source and separate raw class owners")
+	}
+	return source
+}
+
+// Raw DATA and protocol Packs admitted to the source and not yet serialized.
+func providerTerminalRawCounts(source *SendSequence) (dataCount int, protocolCount int) {
+	source.packAdmission.mutex.Lock()
+	dataCount = source.packAdmission.count
+	source.packAdmission.mutex.Unlock()
+	source.protocolAdmission.mutex.Lock()
+	protocolCount = source.protocolAdmission.count
+	source.protocolAdmission.mutex.Unlock()
+	return dataCount, protocolCount
+}
+
+// The batch creates its source, and the source reads the full leaf only after
+// both runs are in its queue: its worker waits for the callback. Without that
+// the worker could publish the full leaf first, and the DATA run would be
+// refused as in checkProviderProtocolTerminalRefusedData.
 func checkProviderProtocolTerminalPressure(t *testing.T, flags byte) {
 	t.Helper()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		fixture := newNativeDuplicateAckFixture(t, false)
+		batch := newProviderTerminalPressure(t, flags)
+		fixture := batch.fixture
 		pressure := newProtocolProducerPressure(t, fixture.receiver, fixture.reverse)
-		path := fixture.providerSequence.Load().IpPath()
-		returnPath := path.Reverse()
-		data := ipOosTcpPacketSequence(returnPath, tcpFlagAck, 9000, []byte("next"))
-		control := ipOosTcpPacketSequence(returnPath, flags, 9004, nil)
-		var delivered [][]byte
-		remove := fixture.sender.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
-			for _, frame := range frames {
-				if frame.MessageType != protocol.MessageType_IpIpPacketFromProvider {
-					continue
-				}
-				packet, err := ipPacketFromProviderBytes(frame)
-				if err == nil && (bytes.Equal(packet, data) || bytes.Equal(packet, control)) {
-					delivered = append(delivered, bytes.Clone(packet))
-				}
+		queued := make(chan struct{})
+		fixture.receiver.sendBuffer.beforeRunSendSequenceForTest = func(id sendSequenceId) {
+			if id == batch.expectedSource {
+				<-queued
 			}
-		})
-		t.Cleanup(remove)
+		}
 		before := fixture.returnTerminals.Load()
-		fixture.provider.ReceiveBatch(SourceId(fixture.sender.ClientId()), protocol.ProvideMode_Network, path, [][]byte{data, control})
+		batch.receiveBatch(batch.data, batch.control)
+		synctest.Wait()
+		close(queued)
 		synctest.Wait()
 		// Both actual producer runs own raw custody. The terminal is exempt
 		// from DATA bytes but cannot cross its same-flow DATA predecessor.
-		// ReceiveBatch's compatibility API supplies TransferKey{}, hence a
-		// client-role lane-zero source. The real handshake's server-role reply
-		// is a different generation to this same destination and owns no batch.
-		settings := fixture.receiver.settings
-		if settings.SendBufferSettings.LogicalDataLaneCount != 0 || settings.DefaultTransferOpts.CompanionContract || settings.DefaultTransferOpts.ForceStream {
-			t.Fatal("provider batch fixture changed its explicit default transfer identity")
-		}
-		expectedSource := sendSequenceId{Destination: fixture.sender.ClientId(), EncryptionRole: sequenceTlsRoleClient}
-		fixture.receiver.sendBuffer.mutex.Lock()
-		source := fixture.receiver.sendBuffer.sendSequences[expectedSource]
-		indexed := source != nil && fixture.receiver.sendBuffer.sendSequencesBySequenceId[source.sequenceId] == source
-		fixture.receiver.sendBuffer.mutex.Unlock()
-		if source == nil || !indexed || source.id() != expectedSource || source.packAdmission == nil || source.protocolAdmission == nil {
-			t.Fatal("provider batch lost its actual source and separate raw class owners")
-		}
-		source.packAdmission.mutex.Lock()
-		dataCount := source.packAdmission.count
-		source.packAdmission.mutex.Unlock()
-		source.protocolAdmission.mutex.Lock()
-		protocolCount := source.protocolAdmission.count
-		source.protocolAdmission.mutex.Unlock()
-		if dataCount != 1 || protocolCount != 1 || len(delivered) != 0 || fixture.returnTerminals.Load() != before {
-			t.Fatalf("PROVIDER_PROTOCOL_ORDERED_DATA_PRESSURE: flags=%x data_raw=%d protocol_raw=%d delivered=%d terminals=%d", flags, dataCount, protocolCount, len(delivered), fixture.returnTerminals.Load()-before)
+		source := batch.source(t)
+		dataCount, protocolCount := providerTerminalRawCounts(source)
+		if dataCount != 1 || protocolCount != 1 || len(batch.delivered) != 0 || fixture.returnTerminals.Load() != before || pressure.refusals.Load() != 0 {
+			t.Fatalf("PROVIDER_PROTOCOL_ORDERED_DATA_PRESSURE: flags=%x data_raw=%d protocol_raw=%d delivered=%d terminals=%d refusals=%d",
+				flags, dataCount, protocolCount, len(batch.delivered), fixture.returnTerminals.Load()-before, pressure.refusals.Load())
 		}
 		pressure.require(t)
 		pressure.release(t)
-		if len(delivered) != 2 || !bytes.Equal(delivered[0], data) || !bytes.Equal(delivered[1], control) ||
+		if len(batch.delivered) != 2 || !bytes.Equal(batch.delivered[0], batch.data) || !bytes.Equal(batch.delivered[1], batch.control) ||
 			fixture.returnTerminals.Load() != before+2 || source.ctx.Err() != nil ||
 			fixture.sender.ctx.Err() != nil || fixture.receiver.ctx.Err() != nil {
-			t.Fatalf("provider class split lost ordered delivery after exact pressure refund: flags=%x delivered=%d terminals=%d", flags, len(delivered), fixture.returnTerminals.Load()-before)
+			t.Fatalf("provider class split lost ordered delivery after exact pressure refund: flags=%x delivered=%d terminals=%d", flags, len(batch.delivered), fixture.returnTerminals.Load()-before)
 		}
-		source.packAdmission.mutex.Lock()
-		dataCount = source.packAdmission.count
-		source.packAdmission.mutex.Unlock()
-		source.protocolAdmission.mutex.Lock()
-		protocolCount = source.protocolAdmission.count
-		source.protocolAdmission.mutex.Unlock()
-		if dataCount != 0 || protocolCount != 0 {
+		if dataCount, protocolCount := providerTerminalRawCounts(source); dataCount != 0 || protocolCount != 0 {
 			t.Fatal("provider serialization retained a pre-sequence class slot")
 		}
-		remove()
+		fixture.close()
+	})
+}
+
+// The other order: an earlier delivered packet has opened the source, which
+// then publishes the full leaf before the batch is offered.
+func checkProviderProtocolTerminalRefusedData(t *testing.T, flags byte) {
+	t.Helper()
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		batch := newProviderTerminalPressure(t, flags)
+		fixture := batch.fixture
+		batch.receiveBatch(ipOosTcpPacketSequence(fixture.providerSequence.Load().IpPath().Reverse(), tcpFlagAck, 8996, []byte("prev")))
+		synctest.Wait()
+		source := batch.source(t)
+		pressure := newProtocolProducerPressure(t, fixture.receiver, fixture.reverse)
+		if !source.resendCapacityUnavailable.Load() {
+			t.Fatal("the open source did not publish the full DATA leaf")
+		}
+		before := fixture.returnTerminals.Load()
+		batch.receiveBatch(batch.data, batch.control)
+		synctest.Wait()
+		dataCount, protocolCount := providerTerminalRawCounts(source)
+		if dataCount != 0 || protocolCount != 0 || len(batch.delivered) != 1 || !bytes.Equal(batch.delivered[0], batch.control) ||
+			fixture.returnTerminals.Load() != before+1 || pressure.refusals.Load() != 1 {
+			t.Fatalf("PROVIDER_PROTOCOL_REFUSED_DATA_PRESSURE: flags=%x data_raw=%d protocol_raw=%d delivered=%d terminals=%d refusals=%d",
+				flags, dataCount, protocolCount, len(batch.delivered), fixture.returnTerminals.Load()-before, pressure.refusals.Load())
+		}
+		pressure.require(t)
+		pressure.release(t)
+		// The refused DATA left nothing behind: offered again, it passes on the
+		// same source.
+		batch.receiveBatch(batch.data)
+		synctest.Wait()
+		if len(batch.delivered) != 2 || !bytes.Equal(batch.delivered[1], batch.data) || fixture.returnTerminals.Load() != before+2 ||
+			batch.source(t) != source || source.ctx.Err() != nil || fixture.sender.ctx.Err() != nil || fixture.receiver.ctx.Err() != nil {
+			t.Fatalf("refused DATA did not pass after exact pressure refund: flags=%x delivered=%d terminals=%d", flags, len(batch.delivered), fixture.returnTerminals.Load()-before)
+		}
+		if dataCount, protocolCount := providerTerminalRawCounts(source); dataCount != 0 || protocolCount != 0 {
+			t.Fatal("provider serialization retained a pre-sequence class slot")
+		}
 		fixture.close()
 	})
 }

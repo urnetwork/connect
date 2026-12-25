@@ -3,6 +3,8 @@
 // used by ingress. Pending identities are intrusive in live owners, not history.
 package connect
 
+import "math"
+
 // Exact owned decoding is enabled by the established retained RX setting.
 // Standalone legacy/floor callers keep their existing admission contract.
 func (self *ReceiveBufferSettings) ownsDecodedReceiveMemory() bool {
@@ -56,8 +58,10 @@ func (self *ReceiveSequence) receiveMemoryIngressPrefixCreditWithLock(messageId 
 
 // Caller holds the shared root admission lock. Each live pending entry already
 // has a paid owner envelope; duplicate lookup cannot allocate a history map.
+// An id may come with another number, so this looks at all of them: only for a
+// message that a loan or a recovery depends on.
 func (self *ReceiveSequence) receiveIngressDuplicateWithLock(messageId Id, number uint64) bool {
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(number) {
 		item := &pack.decodedOwner.receiveItem
 		if item.messageId == messageId || item.sequenceNumber == number {
 			return true
@@ -76,8 +80,28 @@ func (self *ReceiveSequence) registerReceiveIngressWithLock(pack *ReceivePack) {
 		return
 	}
 	pack.ingressSequence = self
-	pack.ingressNext = self.holdPromise.ingressHead
-	self.holdPromise.ingressHead = pack
+	self.addReceiveIngressWithLock(pack)
+}
+
+// Root lock held. How much of a message's byteCount this sequence has already
+// paid for: in the promise of its missing prefix, and in the room made for this
+// very message after it was refused.
+func (self *ReceiveSequence) receiveMemoryLoansWithLock(messageId Id, number uint64, byteCount ByteCount) (loan ByteCount, pressureLoan ByteCount) {
+	promise, state := &self.holdPromise, &self.memoryPressure
+	pressed := state.activeSet && state.ready && state.owner == nil &&
+		state.active.messageId == messageId && state.active.sequenceNumber == number
+	promised := promise.set && number < promise.boundary
+	if !pressed && !promised || promise.closed || self.ctx.Err() != nil || number < promise.ingressFloor ||
+		self.receiveIngressDuplicateWithLock(messageId, number) {
+		return 0, 0
+	}
+	if pressed {
+		pressureLoan = min(byteCount, state.reservedByteCount)
+	}
+	if promised {
+		loan = min(byteCount-pressureLoan, self.receiveMemoryIngressPrefixCreditWithLock(messageId, number))
+	}
+	return loan, pressureLoan
 }
 
 // Allocates the owner only after the complete decode envelope is paid. Credit
@@ -91,20 +115,10 @@ func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, mes
 	root.admissionLock.Lock()
 	loan, pressureLoan := ByteCount(0), ByteCount(0)
 	if sequence != nil && sequence.receiveQueue.budget == budget {
-		promise := &sequence.holdPromise
-		state := &sequence.memoryPressure
-		if !promise.closed && sequence.ctx.Err() == nil && promise.ingressFloor <= number &&
-			!sequence.receiveIngressDuplicateWithLock(messageId, number) {
-			if state.activeSet && state.ready && state.owner == nil &&
-				state.active.messageId == messageId && state.active.sequenceNumber == number {
-				pressureLoan = min(byteCount, state.reservedByteCount)
-			}
-			if promise.set && number < promise.boundary {
-				loan = min(byteCount-pressureLoan, sequence.receiveMemoryIngressPrefixCreditWithLock(messageId, number))
-			}
-		}
+		loan, pressureLoan = sequence.receiveMemoryLoansWithLock(messageId, number, byteCount)
 	}
-	if remainder := byteCount - loan - pressureLoan; remainder > 0 && !budget.tryReserveWithLock(remainder) {
+	if remainder := byteCount - loan - pressureLoan; remainder > 0 &&
+		(sequence != nil && !sequence.leavesGapFreeRoomWithLock(root, number, remainder) || !budget.tryReserveWithLock(remainder)) {
 		root.admissionLock.Unlock()
 		return nil
 	}
@@ -171,7 +185,7 @@ func (self *ReceiveSequence) bindReceiveMemoryOwner(pack *ReceivePack) bool {
 			return false
 		}
 		registered := false
-		for current := self.holdPromise.ingressHead; current != nil; current = current.ingressNext {
+		for current := range self.receiveIngressWithNumberWithLock(pack.decodedOwner.receiveItem.sequenceNumber) {
 			if current == pack {
 				registered = true
 				break
@@ -248,12 +262,7 @@ func (self *ReceiveSequence) publishReceiveMemoryFloor() {
 	if state.pendingSet && state.pending.sequenceNumber < promise.ingressFloor {
 		state.pending, state.pendingSet = receiveMemoryPressureRequest{}, false
 	}
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
-		if pack.ingressLoanByteCount != 0 && pack.decodedOwner.receiveItem.sequenceNumber < promise.ingressFloor {
-			promise.ingressLoanByteCount -= pack.ingressLoanByteCount
-			pack.ingressLoanByteCount = 0
-		}
-	}
+	self.endReceiveIngressLoansWithLock(false)
 	root.admissionLock.Unlock()
 	if released != 0 {
 		budget.notifyCapacityChanged()
@@ -286,7 +295,7 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 					budget.totalByteCount.Load() <= sequence.receiveQueue.budget.totalByteCount.Load() &&
 					receiveProviderHeadRecoveryFrames(self.frames) && (budget.tryReserveWithLock(byteCount) ||
 					// the exact head of a held sequence prepays past a root cut, as it decoded
-					self.sequenceNumber == sequence.holdPromise.ingressFloor &&
+					sequence.receivesNextWithLock(self.sequenceNumber, self.head) &&
 						sequence.receiveHoldsBeyondWithLock(self.sequenceNumber) &&
 						budget.tryReserveHeadRecoveryWithLock(byteCount)) {
 					self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)
@@ -329,6 +338,21 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 	return true
 }
 
+// Counts what a protocol Pack holds, until its owner is released. It takes no
+// admission, so it is never refused (TransferMemoryBudget.Count).
+func (self *decodedPackOwner) countReceiveMemory(budget *TransferMemoryBudget, byteCount ByteCount) {
+	if self == nil || budget == nil {
+		return
+	}
+	self.countedBudget, self.countedByteCount = budget, uint32(min(byteCount, math.MaxUint32))
+	budget.Count(ByteCount(self.countedByteCount))
+}
+
+func (self *decodedPackOwner) uncountReceiveMemory() {
+	self.countedBudget.Uncount(ByteCount(self.countedByteCount))
+	self.countedBudget, self.countedByteCount = nil, 0
+}
+
 // Returning roots precedes this release. A refused decode may return its exact
 // still-live loan to the promise without opening a release/reacquire gap.
 // Retirement explicitly revokes that association before a new promise starts.
@@ -347,15 +371,10 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 	if sequence := pack.ingressSequence; sequence != nil {
 		byteCount = sequence.returnReceiveHeldHeadRepairWithLock(self, budget, byteCount)
 		promise := &sequence.holdPromise
-		previous := &promise.ingressHead
-		for *previous != nil && *previous != pack {
-			previous = &(*previous).ingressNext
-		}
-		if *previous == nil {
+		if !sequence.removeReceiveIngressWithLock(pack) {
 			root.admissionLock.Unlock()
 			panic("paid receive owner missing from its generation")
 		}
-		*previous = pack.ingressNext
 		loan := pack.ingressLoanByteCount
 		if budget != sequence.receiveQueue.budget && (loan != 0 ||
 			sequence.memoryPressure.owner == self || sequence.memoryPressure.reclaimOwner == self) {
@@ -378,7 +397,7 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 		if sequence.memoryPressure.pendingSet {
 			pressureWake = sequence
 		}
-		pack.ingressSequence, pack.ingressNext, pack.ingressLoanByteCount = nil, nil, 0
+		pack.ingressSequence, pack.ingressListNext, pack.ingressLoanByteCount = nil, nil, 0
 	}
 	budget.releaseWithLock(byteCount)
 	root.grantReserveWaitersWithLock()

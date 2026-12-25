@@ -32,9 +32,9 @@ type transferItem struct {
 	sequenceNumber uint64
 
 	// the index of the item in the heap
-	heapIndex int
+	heapIndex int32
 	// the index of the item in the max heap
-	maxHeapIndex int
+	maxHeapIndex int32
 }
 
 // transferQueueItem implementation
@@ -59,19 +59,19 @@ func (self *transferItem) SequenceNumber() uint64 {
 }
 
 func (self *transferItem) HeapIndex() int {
-	return self.heapIndex
+	return int(self.heapIndex)
 }
 
 func (self *transferItem) SetHeapIndex(heapIndex int) {
-	self.heapIndex = heapIndex
+	self.heapIndex = int32(heapIndex)
 }
 
 func (self *transferItem) MaxHeapIndex() int {
-	return self.maxHeapIndex
+	return int(self.maxHeapIndex)
 }
 
 func (self *transferItem) SetMaxHeapIndex(maxHeapIndex int) {
-	self.maxHeapIndex = maxHeapIndex
+	self.maxHeapIndex = int32(maxHeapIndex)
 }
 
 type TransferQueueCmpFunction[T transferQueueItem] func(a T, b T) int
@@ -238,9 +238,9 @@ func (self *transferQueue[T]) CanAdd(byteCount ByteCount, maxByteCount ByteCount
 
 // CanAddWithQueueByteCount keeps the per-sequence protocol window independent
 // from aggregate retained-allocation accounting. This matters for mobile H1:
-// a 1,500-byte frame may retain a 2-KiB packet root, a 4-KiB carrier root, and
-// an owner envelope, but it should still consume only 1,500 bytes of the
-// useful per-flow bandwidth-delay window.
+// a 1,500-byte frame may retain a 2-KiB packet root and an owner envelope, but
+// it should still consume only 1,500 bytes of the useful per-flow
+// bandwidth-delay window.
 func (self *transferQueue[T]) CanAddWithQueueByteCount(
 	byteCount ByteCount,
 	queueByteCount ByteCount,
@@ -332,6 +332,14 @@ func (self *transferQueue[T]) Clear() []T {
 		self.floorRegistered = false
 	}
 	return items
+}
+
+// Whether nothing in the queue holds bytes of the budget. What does not count
+// there, as SYNs and bare acknowledgements do not, may still be queued.
+func (self *transferQueue[T]) holdsNothing() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.queueByteCount == 0
 }
 
 func (self *transferQueue[T]) QueueSize() (int, ByteCount) {

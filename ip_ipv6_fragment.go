@@ -79,12 +79,16 @@ type ipv6FragmentDatagram struct {
 	firstNextHeaderFieldOffset int
 	firstNextHeader            byte
 	finalPayloadByteCount      int
+	// counted for its fragments (natFragmentMemory)
+	memoryByteCount ByteCount
 }
 
 type ipv6FragmentReassembler struct {
 	maxRetainedBytes  int
 	datagrams         map[ipv6FragmentKey]*ipv6FragmentDatagram
 	retainedByteCount int
+	// a bounded nat's count of what the cache holds; nil counts nothing
+	memory *natFragmentMemory
 }
 
 func newIpv6FragmentReassembler() *ipv6FragmentReassembler {
@@ -254,6 +258,15 @@ func (self *ipv6FragmentReassembler) processResultAt(
 		return drop()
 	}
 
+	memoryByteCount := ByteCount(cap(packet)) + natFragmentRowBytes
+	if len(datagram.fragments) == 0 {
+		memoryByteCount += natFragmentDatagramBytes
+	}
+	if !self.memory.hold(memoryByteCount) {
+		return drop()
+	}
+	datagram.memoryByteCount += memoryByteCount
+
 	// retain the original pool allocation rather than copying each fragment.
 	// cap is charged because it is the backing memory actually kept alive.
 	packet = packet[:walk.payloadEnd]
@@ -290,6 +303,10 @@ func (self *ipv6FragmentReassembler) processResultAt(
 	}
 
 	packetByteCount := datagram.firstUnfragmentableByteCount + datagram.finalPayloadByteCount
+	if !self.memory.holdRebuilt(packetByteCount) {
+		self.releaseDatagram(key)
+		return ipFragmentProcessResult{fragment: true}
+	}
 	reassembled := MessagePoolGet(packetByteCount)
 	for _, fragment := range datagram.fragments {
 		if fragment.offset == 0 {
@@ -391,6 +408,7 @@ func (self *ipv6FragmentReassembler) detachDatagram(key ipv6FragmentKey) []ipv6R
 	for _, fragment := range datagram.fragments {
 		self.retainedByteCount -= cap(fragment.packet)
 	}
+	self.memory.release(datagram.memoryByteCount)
 	return datagram.fragments
 }
 

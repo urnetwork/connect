@@ -103,7 +103,10 @@ func TestApiMultiClientRetirementOutlivesCloseWaiter(t *testing.T) {
 		}
 		oobEntered := make(chan struct{})
 		oob.beforeCloseWaitForTest = func() { close(oobEntered) }
-		client := NewClient(t.Context(), childId, oob, closeWaitClientSettings())
+		settings := closeWaitClientSettings()
+		// a client publishes its key in a request of its own, which is no retirement
+		settings.SkipClientKeyPublication = true
+		client := NewClient(t.Context(), childId, oob, settings)
 		generator.RemoveClientWithArgs(client, &MultiClientGeneratorClientArgs{ClientId: childId, ClientAuth: &ClientAuth{InstanceId: NewId()}})
 		client.Cancel()
 		<-oobEntered

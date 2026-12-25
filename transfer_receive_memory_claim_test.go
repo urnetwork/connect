@@ -30,7 +30,7 @@ func receiveMemoryLifecycleAttributionSample(gate *receiveMemoryLifecycleGate, s
 	result.budgetMatches = owner.receiveItem.memoryBudget == gate.rx && owner.receivePack.receiveMemoryOwned
 	if sequence != nil && owner.receivePack.ingressSequence == sequence {
 		matches := 0
-		for pack := sequence.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+		for pack := range sequence.receiveIngressFromWithLock(0) {
 			if pack == &owner.receivePack {
 				matches++
 			}

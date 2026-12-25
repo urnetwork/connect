@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 package connect
 
 import (
@@ -44,6 +42,8 @@ func TestPublicDeferredCurrentProbeKeepsHealthyFifoDrainSingleWrite(t *testing.T
 				if !receiver {
 					send := settings.SendBufferSettings
 					send.ResendQueueBudget = tx
+					// the budgets count queue bytes alone, without sequence envelopes
+					send.SequenceMemoryByteCount = 0
 					send.ResendQueueRetainedByteAccounting = true
 					send.ResendQueueMinByteCount = 0
 					send.ResendQueueMaxByteCount = leafBytes

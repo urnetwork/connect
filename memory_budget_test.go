@@ -173,10 +173,26 @@ func TestMemoryBudgetFloors(t *testing.T) {
 	AssertEqual(t, DefaultSendBufferSettings().ResendQueueMaxByteCount, mib(2))
 }
 
+// Puts the pools back to the sizes they have now once the test is over. Later tests
+// in the process count on them.
+func keepMessagePoolSizesForTest(t testing.TB) {
+	t.Helper()
+	pools := orderedMessagePools()
+	capacities := make([]int, len(pools))
+	for index, pool := range pools {
+		capacities[index] = pool.capacity()
+	}
+	t.Cleanup(func() {
+		for index, pool := range pools {
+			pool.Resize(capacities[index])
+		}
+	})
+}
+
 func TestResizeMessagePoolsSplitsBudget(t *testing.T) {
 	// The small/full packet classes split the packet budget 1:3; the large
 	// object classes preserve old floors and split only residual allowance.
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 
 	ResizeMessagePools(mib(4), mib(2))
 	pools := orderedMessagePools()
@@ -229,7 +245,7 @@ func TestResizeMessagePoolsSplitsBudget(t *testing.T) {
 // at least one buffer a shard. A burst past the capacity retains exactly the
 // capacity and drops the rest, counted.
 func TestResizeMessagePoolsForMemoryBudgetSplitsTheShare(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	pools := orderedMessagePools()
@@ -296,7 +312,7 @@ func TestResizeMessagePoolsForMemoryBudgetSplitsTheShare(t *testing.T) {
 }
 
 func TestTrimMessagePoolsToWarmPreservesCapacity(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	ResizeMessagePools(mib(4), mib(2))
@@ -344,7 +360,7 @@ func TestTrimMessagePoolsToWarmPreservesCapacity(t *testing.T) {
 }
 
 func TestMobileMessagePoolWarmSetIsParameterized(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	ResizeMessagePools(mib(4), mib(2))
@@ -388,7 +404,7 @@ func TestMobileMessagePoolWarmSetIsParameterized(t *testing.T) {
 }
 
 func TestTinyPacketPoolWarmsAndTrimsToItsFullCapacity(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	const tinyPacketByteCount = ByteCount(256 * 1024)

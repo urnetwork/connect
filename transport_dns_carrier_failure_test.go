@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
@@ -138,10 +139,50 @@ func TestPlatformDnsCarrierStaysUpOverALossyPath(t *testing.T) {
 	}
 }
 
-// A shape that loses each datagram with the chance, in thousandths.
+// A shape that loses each datagram with the chance, in thousandths. Each flow
+// draws its losses from a stream of its own, in the order of its datagrams.
+// Goroutines that send at one synthetic instant come in an order that differs
+// from run to run, so with one stream for the whole network the losses of a
+// dial changed with that order, and at 10% a rare run connected after the
+// test's bound.
+//
+// A flow is a direction, the front's address, and how many sockets sent to
+// that address before: the client's port only tells which racing dial opened
+// its socket first.
 func carrierTestLoss(permille int) carrierTestShape {
-	random := mathrand.New(mathrand.NewPCG(1, uint64(permille)))
-	return func(*simnet.Packet) []time.Duration {
+	type flow struct {
+		toFront bool
+		front   string
+		index   int
+	}
+	// the client sockets seen by each address of the front, in order. The
+	// network calls a shape under its lock
+	clientIndexes := map[string]map[string]int{}
+	randoms := map[flow]*mathrand.Rand{}
+	return func(packet *simnet.Packet) []time.Duration {
+		front, client := packet.From, packet.To
+		_, toFront := carrierTestFrontAddr(packet.To)
+		if toFront {
+			front, client = packet.To, packet.From
+		}
+		indexes := clientIndexes[front.String()]
+		if indexes == nil {
+			indexes = map[string]int{}
+			clientIndexes[front.String()] = indexes
+		}
+		index, ok := indexes[client.String()]
+		if !ok {
+			index = len(indexes)
+			indexes[client.String()] = index
+		}
+		key := flow{toFront: toFront, front: front.String(), index: index}
+		random := randoms[key]
+		if random == nil {
+			hash := fnv.New64a()
+			fmt.Fprintf(hash, "%t %s %d", key.toFront, key.front, key.index)
+			random = mathrand.New(mathrand.NewPCG(hash.Sum64(), uint64(permille)))
+			randoms[key] = random
+		}
 		if random.IntN(1000) < permille {
 			return nil
 		}

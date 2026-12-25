@@ -79,6 +79,10 @@ type dialAttemptMemory struct {
 	// the owner's memory backstop, over whose line the attempts go one at a
 	// time beside another dial; nil for none
 	backstop *MemoryBackstop
+	// the dial is one that nobody is to wait for: an attempt beyond the first
+	// takes only what the ledger has to spare (tryReserveSpare), or waits for the
+	// dial's own reservation. Set before the dial starts.
+	spare bool
 	// Nil outside package tests. Called each time an attempt waits for the
 	// ledger, right before it waits.
 	waitForTest func()
@@ -216,6 +220,20 @@ func (self *dialAttemptMemory) acquire(ctx context.Context) (attemptCtx context.
 				}
 				continue
 			}
+		}
+
+		if self.spare {
+			if _, reserved := self.budget.tryReserveSpare(self.byteCount); !reserved {
+				select {
+				case <-ownFree:
+				case <-ctx.Done():
+					return ctx, func() {}, false
+				}
+				continue
+			}
+			self.heldByteCount.Add(int64(self.byteCount))
+			hold := &dialAttemptHold{memory: self, byteCount: self.byteCount}
+			return context.WithValue(ctx, dialAttemptHoldKey{}, hold), hold.release, true
 		}
 
 		reserved, waiter := self.budget.tryReserveOrQueue(self.byteCount)

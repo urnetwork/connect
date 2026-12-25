@@ -654,7 +654,7 @@ func (self *PlatformTransport) updateHold() {
 // (transport_client_limit.go), or by a hold on its refused credential
 // (transport_credential_refusal.go). False means the transport is closing.
 func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
-	admitted, _ := self.waitDialAdmissionParked(ctx, nil)
+	admitted, _ := self.waitDialAdmissionParked(ctx, nil, nil)
 	return admitted
 }
 
@@ -664,12 +664,13 @@ func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
 // held back the dial, and holds end per device (see nextDialTime). The runner,
 // nil for none, reads refused while the hold on its credential parks it
 // (transport_refusal_hold.go), and idle after.
-func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner) (admitted bool, parked bool) {
+func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner, h1Claim *platformTransportBudgetReservation) (admitted bool, parked bool) {
 	defer runner.set(platformRunnerIdle)
 	for {
 		held, notify := self.held.Get()
 		if held {
 			parked = true
+			h1Claim.park()
 			if self.settings.heldParkForTest != nil {
 				self.settings.heldParkForTest()
 			}
@@ -686,6 +687,7 @@ func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runn
 			return true, parked
 		}
 		parked = true
+		h1Claim.park()
 		if clientLimitStatus.Exceeded && self.settings.clientLimitHoldForTest != nil {
 			self.settings.clientLimitHoldForTest()
 		}

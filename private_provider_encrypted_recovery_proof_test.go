@@ -123,7 +123,7 @@ func testPrivateProviderEncryptedRecoveryProof(t *testing.T, changed bool) {
 			if !f.sequence.rejectRetransmits || f.sequence.ctx.Err() == nil || len(f.entered) != 0 ||
 				f.tcp.returnByteCount != retained || f.natBudget.UsedByteCount() != natUsed ||
 				f.ackedCount != 1 || f.ackCounts[first] != 0 || queued.callbacks != 0 || f.deliveredCount != 1 ||
-				f.sequence.nextSequenceNumber != first || f.sequence.holdPromise.ingressHead != nil {
+				f.sequence.nextSequenceNumber != first || f.sequence.hasReceiveIngress() {
 				t.Fatal("changed signed proof used protocol exemption as authority or falsely completed its queued successor")
 			}
 		} else {
