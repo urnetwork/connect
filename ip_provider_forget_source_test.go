@@ -70,7 +70,11 @@ func requireOnlyNotesOf(t *testing.T, provider *RemoteUserNatProvider, sourceIds
 	t.Helper()
 	provider.stateLock.Lock()
 	noteCount, entryCount, releaseCount := provider.terminalSourceCount, len(provider.sourceLifecycles), len(provider.unreachableSourceReleases)
+	placeCount, broughtCount := provider.sourcePlaceCount, provider.returnPlaceCount
 	provider.stateLock.Unlock()
+	if placeCount != 0 || broughtCount != 0 {
+		t.Errorf("%d places and %d that downloads brought are taken by nobody", placeCount, broughtCount)
+	}
 	if noteCount != len(sourceIds) || entryCount != len(sourceIds) || releaseCount != 0 {
 		t.Errorf("the exit has %d notes, %d entries and %d releases, want %d notes and entries alone",
 			noteCount, entryCount, releaseCount, len(sourceIds))
@@ -166,6 +170,44 @@ func TestForgottenClientIsNotedAgain(t *testing.T) {
 		if replaced.Load() != 0 {
 			t.Error("the exit is to be replaced though its gone clients are cleaned up")
 		}
+	})
+}
+
+// Uploads have every place, and a download brought its own when its client is
+// gone. What it brought is free for other downloads again, the client is refused,
+// and once its note is given up its download goes on as before.
+func TestGoneClientsDownloadLeavesWhatItBrought(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		provider, replaced := newSourcePlaceProvider(t, NewTransferMemoryBudget(mib(2)))
+		uploadIds, end := takeEverySourcePlace(t, provider)
+		downloadId := NewId()
+		turns, _, finish := startDownloadsInLine(t, provider, []Id{downloadId})
+		if len(turns) != 1 {
+			t.Fatal("premise: the download doesn't go on beside the uploads")
+		}
+		provider.contractStatus(providerSourceReliabilityStatus(downloadId))
+		finish()
+		synctest.Wait()
+		requireDownloads := func(sourceIds []Id, wantRefusedCount int) {
+			t.Helper()
+			turns, refused, finish := startDownloadsInLine(t, provider, sourceIds)
+			finish()
+			if len(refused) != wantRefusedCount || len(turns) != len(sourceIds)-wantRefusedCount {
+				t.Errorf("of %d downloads %d go on and %d are refused, want %d refused", len(sourceIds), len(turns), len(refused), wantRefusedCount)
+			}
+		}
+		requireDownloads([]Id{downloadId, NewId(), NewId()}, 1)
+
+		goneIds := noteGoneClients(t, provider, natProviderSourceLimit)
+		requireDownloads([]Id{downloadId, NewId()}, 0)
+		if replaced.Load() != 0 {
+			t.Error("the exit is to be replaced though its gone clients are cleaned up")
+		}
+		for index := range uploadIds {
+			end(index)
+		}
+		requireOnlyNotesOf(t, provider, goneIds)
 	})
 }
 
