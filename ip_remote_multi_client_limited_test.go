@@ -63,8 +63,8 @@ func capabilityTestParent(ctx context.Context, cancel context.CancelFunc, genera
 		windows:            windows,
 		ip4PathUpdates:     map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:     map[Ip6Path]*multiClientChannelUpdate{},
-		affinityIp4Paths:   map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths:   map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths:   affinityIndex[Ip4Path]{},
+		affinityIp6Paths:   affinityIndex[Ip6Path]{},
 		clientUpdates:      map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 		reliabilityMetrics: newReliabilityMetrics(),
 	}
@@ -756,7 +756,7 @@ func TestNamedLookupsTakeTheFreshLabels(t *testing.T) {
 	}
 	sticky.setRequestSizing(1, 1)
 	sticky.stickyRedial.Remember(destination, remembered)
-	redial, ok, err := sticky.enumerateStickyRedial(nil, "quality")
+	redial, ok, _, err := sticky.enumerateStickyRedial(nil, "quality")
 	if err != nil || !ok {
 		t.Fatalf("redial %v %v", ok, err)
 	}

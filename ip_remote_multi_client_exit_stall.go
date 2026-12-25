@@ -22,6 +22,14 @@ package connect
 //     filled hole clears the gap, and nothing is latched. The last-resort
 //     offer still holds it, so a window whose every exit is stalled keeps
 //     placing flows.
+//   - One frozen sequence. The send stall clock restarts on any ack, so an
+//     exit that kept acknowledging some sends while one of its sequences sat
+//     behind a hole at its head was never held: the Android phone storms of
+//     2026-12-16/17 had such exits in the offer for a minute and more, until
+//     the exit's own 60 s gap timeout withdrew what it held. An exit that has
+//     acknowledged a sequence's later items and not its head for
+//     SendStallTimeout (transfer_send_hole.go) is held like a stalled one, and
+//     is back when the head moves.
 //   - The hole. A receive gap that outlives GapTimeout ends its sequence, and
 //     the stream behind it never resumes on that sequence. The Client's notice
 //     (Client.receiveGapTimedOut) now errors the channel, and the resize pass
@@ -62,6 +70,10 @@ const (
 	exitStallAck
 	// a receive hole open past ReceiveGapStallTimeout
 	exitStallGap
+	// a send hole at the exit open past SendStallTimeout: the exit
+	// acknowledged a sequence's later items and not its head
+	// (transfer_send_hole.go)
+	exitStallHole
 )
 
 // The error a channel ends with when a receive hole from its exit outlived
@@ -77,8 +89,9 @@ func receiveGapTimeoutErr(err error) bool {
 // Whether a tunnel whose last return traffic arrived at lastIngress is warm at
 // now: inside the uplink freshness bar (UplinkStalenessGate, else the ack
 // freshness interval), so that one exit's silence is evidence about that exit.
-// A tunnel that has received nothing yet is cold.
-func windowWarmAt(lastIngress time.Time, now time.Time, reliabilitySettings *ReliabilitySettings) bool {
+// A tunnel that has received nothing yet is cold, and so is one after the host
+// slept, until it receives again.
+func windowWarmAt(lastIngress hostTime, now time.Time, reliabilitySettings *ReliabilitySettings) bool {
 	if lastIngress.IsZero() {
 		return false
 	}
@@ -86,7 +99,7 @@ func windowWarmAt(lastIngress time.Time, now time.Time, reliabilitySettings *Rel
 	if freshness <= 0 {
 		freshness = blackholeAckFreshnessInterval
 	}
-	return now.Sub(lastIngress) < freshness
+	return lastIngress.elapsed(now) < freshness
 }
 
 // windowWarmAt over the parent's ingress stamp, for the placement reads that
@@ -111,12 +124,15 @@ func (self *multiClientWindow) windowWarm(now time.Time) bool {
 // Whether this exit has stopped making progress, and how, in a window the
 // caller judged warm: outstanding sends with no ack progress for
 // SendStallTimeout, measured from the start of the unacked run (a busy-probe
-// answer is not delivery), or a receive hole open for ReceiveGapStallTimeout.
+// answer is not delivery), a send hole at the exit open for SendStallTimeout
+// (it acknowledged a sequence's later items and not its head, however much
+// else it acknowledges), or a return stream that has stood behind a hole for
+// ReceiveGapStallTimeout.
 // A cold window holds no exit stalled. A channel whose own carrier is down is
 // not stalled: its silence is ours, and sendStalled rebases its clock for the
-// outage. Takes this channel's stateLock, the client's gap registry leaf lock
-// and the route manager's lock, one at a time; callable with the parent
-// stateLock held, never with this channel's.
+// outage. Takes this channel's stateLock, the client's hole and gap registry
+// leaf locks and the route manager's lock, one at a time; callable with the
+// parent stateLock held, never with this channel's.
 func (self *multiClientChannel) exitStall(now time.Time, warm bool) exitStallKind {
 	if !warm || self.dataOnlyProviderProbe {
 		return exitStallNone
@@ -137,6 +153,15 @@ func (self *multiClientChannel) exitStall(now time.Time, warm bool) exitStallKin
 		}()
 		if ackStalled && self.hasActiveTransport() {
 			return exitStallAck
+		}
+		// the exit acknowledges the sends past a hole and not the hole: every
+		// flow on that sequence waits while acks of the rest keep restarting
+		// the clock above
+		if self.client != nil {
+			if holeSince := self.client.oldestSendHole(); !holeSince.IsZero() &&
+				ackStallTimeout <= now.Sub(holeSince) && self.hasActiveTransport() {
+				return exitStallHole
+			}
 		}
 	}
 	if 0 < gapStallTimeout && self.client != nil {
@@ -177,21 +202,31 @@ func (self *multiClientChannel) restoreUnsafe(now time.Time, warm bool) bool {
 	return false
 }
 
-// The Client's notice that a receive hole from this exit outlived GapTimeout
-// and ended its sequence (Client.receiveGapTimedOut): every flow behind it is
-// frozen. In a warm window the channel ends with errReceiveGapTimeout and the
-// resize pass removes it, so its flows re-home now. In a cold window the
-// silence may be ours, and the exit is kept. Runs on the receive sequence's
-// worker with no lock held.
-func (self *multiClientChannel) receiveGapTimedOut(source TransferPath) {
+// The Client's notice that a receive hole from this exit outlived gapTimeout,
+// the gap timer that fired, and ended its sequence (Client.receiveGapTimedOut):
+// every flow behind it is frozen. In a warm window the channel ends with
+// errReceiveGapTimeout and the resize pass removes it, so its flows re-home
+// now. In a cold window the silence may be ours, and the exit is kept. The
+// eviction's evidence began when the stream came to stand still: the oldest
+// receive gap the Client still holds open, which the ending sequence clears
+// only after this returns, else gapTimeout ago. The cool-off reads it against
+// a network change (ip_remote_multi_client_cooloff.go). The error names the
+// timer, and the line also gives the hole's age, which differs where the
+// device's link evidence moved the deadline (transfer_link_evidence.go). Runs
+// on the receive sequence's worker with no lock held.
+func (self *multiClientChannel) receiveGapTimedOut(source TransferPath, gapTimeout time.Duration) {
 	if self.IsDone() {
 		return
 	}
-	gapTimeout := time.Duration(0)
-	if self.client != nil && self.client.settings != nil && self.client.settings.ReceiveBufferSettings != nil {
-		gapTimeout = self.client.settings.ReceiveBufferSettings.GapTimeout
+	now := time.Now()
+	gapSince := time.Time{}
+	if self.client != nil {
+		gapSince = self.client.oldestReceiveGap()
 	}
-	if !self.windowWarm(time.Now()) {
+	if gapSince.IsZero() && 0 < gapTimeout {
+		gapSince = now.Add(-gapTimeout)
+	}
+	if !self.windowWarm(now) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"gap_timeout",
 			"exit", self.ClientId(),
@@ -203,13 +238,16 @@ func (self *multiClientChannel) receiveGapTimedOut(source TransferPath) {
 	}
 	// the removal line (event=removal) counts the flows; reading them here
 	// would take the parent lock on a transfer worker
-	self.addError(fmt.Errorf("%w: the return stream from %s stayed frozen for %s", errReceiveGapTimeout, source.SourceId, gapTimeout))
-	loggerOrDefault(self.log).Infof("%s\n", relEvent(
-		"gap_timeout",
+	self.addVerdictError(fmt.Errorf("%w: the return stream from %s stayed frozen for %s", errReceiveGapTimeout, source.SourceId, gapTimeout), gapSince)
+	keyValues := []any{
 		"exit", self.ClientId(),
 		"action", "evict",
 		"timeout", gapTimeout,
-	))
+	}
+	if !gapSince.IsZero() {
+		keyValues = append(keyValues, "age", now.Sub(gapSince))
+	}
+	loggerOrDefault(self.log).Infof("%s\n", relEvent("gap_timeout", keyValues...))
 	self.resizeWake()
 }
 

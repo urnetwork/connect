@@ -172,7 +172,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 	var result consumerEstablishedWireHeadResult
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes = ByteCount(5120)
+		const foreignBytes = ByteCount(3072)
 		root := NewTransferMemoryBudget(2 * foreignBytes)
 		client := NewTransferMemoryBudgetWithParent(2*foreignBytes, root)
 		rx := NewTransferMemoryBudgetWithParent(foreignBytes, client)
@@ -330,7 +330,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		beforeDebit := contract.ackedByteCount + contract.unackedByteCount
 		beforeForeign := foreign.holdPromise
 		beforeRepair := foreign.heldHeadRepair
-		beforeRoot, beforeRx := root.UsedByteCount(), rx.Stats()
+		beforeRoot, beforeRx := root.UsedByteCount(), transferMemoryAdmissionStats(rx)
 		beforeReserved, beforeReleased := recovery.Counts()
 		beforeDrop := fixture.receiver.receivePackHandoffDropCount.Load()
 		beforeDropBytes := fixture.receiver.receivePackHandoffDropByteCount.Load()
@@ -360,7 +360,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 			wantCharge = 0
 		}
 		if afterReserved-beforeReserved != wantCharge || afterReleased-beforeReleased != wantCharge || recovery.UsedByteCount() != 0 ||
-			root.UsedByteCount() != beforeRoot || rx.Stats() != beforeRx || client.UsedByteCount() != beforeRoot ||
+			root.UsedByteCount() != beforeRoot || transferMemoryAdmissionStats(rx) != beforeRx || client.UsedByteCount() != beforeRoot ||
 			foreign.receiveQueue.GetByMessageId(foreignId) != foreignOwner || foreignOwner.committed || foreignOwner.memoryBudget != rx ||
 			foreign.holdPromise != beforeForeign || foreign.heldHeadRepair != beforeRepair || foreign.ctx.Err() != nil || target.ctx.Err() != nil ||
 			target.receiveContract != contract || packBudget.UsedByteCount() != 0 || packBudget.Stats().QuotaByteCount != 0 {

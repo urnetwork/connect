@@ -186,7 +186,7 @@ func TestUdpFlowNeverInheritsATcpDonor(t *testing.T) {
 			update := newMultiClientChannelUpdate(context.Background(), path)
 			defer update.Close()
 			parent.stateLock.Lock()
-			parent.inheritAffinityClient4WithLock(update, donorPaths)
+			parent.inheritAffinityClient4WithLock(update, affinityGroupTestOf(donorPaths))
 			parent.stateLock.Unlock()
 			return update.client.Load()
 		}
@@ -458,7 +458,7 @@ func TestEveryPlacementSiteReadsTheFlowLabels(t *testing.T) {
 		"self.crossTierRaceField(window, need)",
 		"self.lastResortRaceField(window, need)",
 		"case <-limitedOfferChanged:",
-		"self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pin.appId))",
+		"self.flowUnroutable(flowNeedOf(ipPath), self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId))",
 	} {
 		if !strings.Contains(body, contains) {
 			t.Errorf("the send path is missing %q", contains)
@@ -521,7 +521,7 @@ func TestDnsExitHintSkipsAnExitThatCannotCarryTheFlow(t *testing.T) {
 	if !parent.bindDnsResultToExit(dohPath, "media.example.test", []netip.Addr{address}) {
 		t.Fatal("the answer was not joined to its DoH exit")
 	}
-	affinityPaths := []*IpPath{{ServerName: affinityNameForServerName("media.example.test")}}
+	affinityPaths := []IpPath{{ServerName: affinityNameForServerName("media.example.test")}}
 
 	quic := destinationServiceTestPath(4, address.String(), 443)
 	quic.Protocol = IpProtocolUdp

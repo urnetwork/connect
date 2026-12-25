@@ -68,12 +68,20 @@ func TestPlatformH3ReceiveLaneSplitKeepsOnePayloadQueue(t *testing.T) {
 	}
 }
 
+// The DATAGRAM lane of H3 over DNS and a lane of unknown reliability refuse at
+// once and count it. The DATAGRAM lane of H3 itself waits
+// (TestPlatformTransportH3DatagramLaneBackpressuresWithoutDropping).
 func TestPlatformTransportH3DatagramLanesRefuseWithoutWaiting(t *testing.T) {
-	for _, mode := range []TransportMode{
-		TransportModeH3,
-		TransportModeH3Dns,
-		TransportModeH3DnsPump,
+	for _, c := range []struct {
+		mode        TransportMode
+		reliability CarrierReliability
+	}{
+		{TransportModeH3Dns, CarrierReliabilityUnreliable},
+		{TransportModeH3DnsPump, CarrierReliabilityUnreliable},
+		{TransportModeH1, CarrierReliabilityUnknown},
+		{TransportModeH3, CarrierReliabilityUnknown},
 	} {
+		mode := c.mode
 		stats := &PlatformTransportReceiveStats{}
 		transport := &PlatformTransport{receiveStats: stats}
 		receive := make(chan []byte, 1)
@@ -85,7 +93,7 @@ func TestPlatformTransportH3DatagramLanesRefuseWithoutWaiting(t *testing.T) {
 			open, delivered = transport.offerReceive(
 				make(chan struct{}),
 				mode,
-				CarrierReliabilityUnreliable,
+				c.reliability,
 				receive,
 				MessagePoolGet(137),
 			)
@@ -101,6 +109,63 @@ func TestPlatformTransportH3DatagramLanesRefuseWithoutWaiting(t *testing.T) {
 			t.Fatalf("%s DATAGRAM queue-drop stats = %+v", mode, modeStats)
 		}
 		MessagePoolReturn(<-receive)
+	}
+}
+
+// The DATAGRAM reader of H3 keeps the one message it has read while its route
+// is full, hands the same one on once there is room, and gives it back to the
+// pool when its connection ends first. It dropped it at once: quic-go's receive
+// queue behind the reader is where a client that reads too slowly now loses
+// messages.
+func TestPlatformTransportH3DatagramLaneBackpressuresWithoutDropping(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	for _, ends := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			stats := &PlatformTransportReceiveStats{}
+			transport := &PlatformTransport{receiveStats: stats}
+			receive := make(chan []byte, 1)
+			receive <- MessagePoolGet(1)
+			pending := MessagePoolGet(137)
+			witness := MessagePoolShareReadOnly(pending)
+			done := make(chan struct{})
+			type offerResult struct {
+				open      bool
+				delivered bool
+			}
+			result := make(chan offerResult, 1)
+			go func() {
+				open, delivered := transport.offerReceive(done, TransportModeH3, CarrierReliabilityUnreliable, receive, pending)
+				result <- offerResult{open: open, delivered: delivered}
+			}()
+			synctest.Wait()
+			select {
+			case got := <-result:
+				MessagePoolReturn(<-receive)
+				MessagePoolReturn(witness)
+				t.Fatalf("a full DATAGRAM route returned %+v instead of waiting", got)
+			default:
+			}
+
+			if ends {
+				close(done)
+			} else {
+				MessagePoolReturn(<-receive)
+			}
+			if got := <-result; got.open == ends || got.delivered == ends {
+				t.Errorf("the connection ends=%t: offer result %+v", ends, got)
+			}
+			got := <-receive
+			if !ends && &got[0] != &pending[0] {
+				t.Error("the waiting message changed while it was held")
+			}
+			MessagePoolReturn(got)
+			if !MessagePoolReturn(witness) {
+				t.Errorf("the connection ends=%t: the message's pooled bytes are still held", ends)
+			}
+			if h3 := stats.Snapshot().H3; h3.QueueBackpressureMessageCount != 1 || h3.QueueBackpressureByteCount != 137 || h3.QueueDropMessageCount != 0 {
+				t.Errorf("the connection ends=%t: receive stats %+v, want the one wait", ends, h3)
+			}
+		})
 	}
 }
 
@@ -459,9 +524,9 @@ func TestP2pFastReceiveRefusesFullQueueWithoutWaiting(t *testing.T) {
 }
 
 // This inventory deliberately targets the carrier readers rather than relying
-// only on timing tests. Reliable stream/SCTP lanes and the H1 control echo each
-// own one cancellation-bounded handoff; H3 DATAGRAM and native P2P retain
-// bounded zero-wait admission.
+// only on timing tests. Reliable stream/SCTP lanes, the H3 DATAGRAM lane and
+// the H1 control echo each own one cancellation-bounded handoff; H3 over DNS's
+// DATAGRAM lane and native P2P retain bounded zero-wait admission.
 func TestProductionCarrierReadersUseModeSpecificReceiveAdmission(t *testing.T) {
 	checks := []struct {
 		path              string
@@ -518,7 +583,8 @@ func TestProductionCarrierReadersUseModeSpecificReceiveAdmission(t *testing.T) {
 			}
 			offerSource := source[offerStart:offerEnd]
 			for _, required := range []string{
-				"if reliability == CarrierReliabilityReliable",
+				"if reliability == CarrierReliabilityReliable ||",
+				"mode == TransportModeH3 && reliability == CarrierReliabilityUnreliable",
 				"case <-done:",
 				"case receive <- message:",
 				"recordQueueDrop(mode",

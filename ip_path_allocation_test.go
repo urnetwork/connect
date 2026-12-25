@@ -4,8 +4,6 @@ import (
 	"context"
 	"net"
 	"testing"
-
-	"github.com/urnetwork/connect/protocol"
 )
 
 var ipPathAllocationSink *IpPath
@@ -105,80 +103,5 @@ func TestMultiClientFlowPathOwnsBorrowedPacketAddresses(t *testing.T) {
 		!update.ipPath.DestinationIp.Equal(net.ParseIP("203.0.113.7")) {
 		t.Fatalf("retained flow path aliases packet storage: %s -> %s",
 			update.ipPath.SourceIp, update.ipPath.DestinationIp)
-	}
-}
-
-func TestMultiClientCommittedIngressUsesOwnedFlowPathWithoutAllocating(t *testing.T) {
-	// the reliability checkpoint's receive path resolves each packet through
-	// receiveClientPath and delivers the reversed per-packet path; the
-	// zero-alloc retained-flow-path reuse this test pinned is not carried.
-	// The ownership half of the invariant (the flow path never aliasing
-	// packet storage) is still pinned by
-	// TestMultiClientFlowPathOwnsBorrowedPacketAddresses above.
-	t.Skip("retained-flow-path reuse is not part of the reliability receive path")
-	outboundPacket := testingUdp4Packet("10.0.0.1", "203.0.113.7", 443, []byte("out"))
-	var outbound IpPath
-	if _, err := parseIpPathWithPayloadBorrowed(outboundPacket, &outbound); err != nil {
-		t.Fatal(err)
-	}
-
-	inboundPath := outbound.ReverseValue()
-	inboundPacket := ipOosPacket(&inboundPath, []byte("in"))
-	var inbound IpPath
-	if _, err := parseIpPathWithPayloadBorrowed(inboundPacket, &inbound); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	update := newMultiClientChannelUpdate(ctx, &outbound)
-	defer update.Close()
-	sourceClient := &multiClientChannel{}
-	update.client.Store(sourceClient)
-
-	var receivedPath *IpPath
-	multi := &RemoteUserNatMultiClient{
-		ctx:                 ctx,
-		log:                 NewNoopLogger(),
-		settings:            DefaultMultiClientSettings(),
-		securityPolicy:      DisableSecurityPolicy(),
-		packetStatsCounters: &packetStatsCounters{},
-		ip4PathUpdates: map[Ip4Path]*multiClientChannelUpdate{
-			outbound.ToIp4Path(): update,
-		},
-	}
-	multi.receivePacketCallback.Store(&receivePacketCallbackHolder{callback: func(
-		source TransferPath,
-		provideMode protocol.ProvideMode,
-		ipPath *IpPath,
-		packet []byte,
-	) {
-		receivedPath = ipPath
-	}})
-
-	allocs := testing.AllocsPerRun(1000, func() {
-		multi.clientReceivePacket(
-			sourceClient,
-			TransferPath{},
-			protocol.ProvideMode_Network,
-			TransportTypeUnknown,
-			&inbound,
-			inboundPacket,
-		)
-	})
-	if allocs != 0 {
-		t.Fatalf("committed ingress allocated %.0f times, want 0", allocs)
-	}
-	if receivedPath != update.ipPath {
-		t.Fatal("committed ingress did not reuse the retained flow path")
-	}
-
-	for i := range inboundPacket {
-		inboundPacket[i] = 0
-	}
-	if !receivedPath.SourceIp.Equal(net.ParseIP("10.0.0.1")) ||
-		!receivedPath.DestinationIp.Equal(net.ParseIP("203.0.113.7")) {
-		t.Fatalf("committed ingress callback path aliases packet storage: %s -> %s",
-			receivedPath.SourceIp, receivedPath.DestinationIp)
 	}
 }

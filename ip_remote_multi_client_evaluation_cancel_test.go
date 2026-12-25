@@ -152,7 +152,7 @@ func requireChannelCreationState(
 	if got := int(generator.removals.Load()); got != 1 {
 		t.Fatalf("generator removals=%d, want 1", got)
 	}
-	counts := window.failures.counts(time.Now())
+	counts := window.failureCounts(time.Now())
 	if got := counts[windowFailureProvider]; got != wantProviderFailures {
 		t.Fatalf("provider failure count=%d, want %d", got, wantProviderFailures)
 	}
@@ -269,10 +269,10 @@ func TestEvaluationEpochCancellationDoesNotBecomeProviderFailure(t *testing.T) {
 	if !errors.Is(evaluationCtx.Err(), context.Canceled) {
 		t.Fatalf("replaced evaluation epoch error=%v, want context canceled", evaluationCtx.Err())
 	}
-	if window.recordEvaluationPingFailure(evaluationCtx, args, nil, context.Canceled) {
+	if window.recordEvaluationPingFailure(evaluationCtx, args, nil, time.Now(), context.Canceled) {
 		t.Fatal("rebuild-owned ping cancellation was recorded as provider failure")
 	}
-	if got := window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
+	if got := window.failureCounts(time.Now())[windowFailureProvider]; got != 0 {
 		t.Fatalf("provider failures=%d after rebuild-owned cancellation, want 0", got)
 	}
 	if lines := log.linesWith("[multi]evaluation ping error"); len(lines) != 0 {
@@ -319,10 +319,10 @@ func TestEvaluationPingFailurePreservesLiveAndNonmatchingErrors(t *testing.T) {
 				Destination:                    RequireMultiHopId(NewId()),
 			}
 
-			if !window.recordEvaluationPingFailure(evaluationCtx, args, nil, test.err) {
+			if !window.recordEvaluationPingFailure(evaluationCtx, args, nil, time.Now(), test.err) {
 				t.Fatal("genuine provider error was suppressed")
 			}
-			if got := window.failures.counts(time.Now())[windowFailureProvider]; got != 1 {
+			if got := window.failureCounts(time.Now())[windowFailureProvider]; got != 1 {
 				t.Fatalf("provider failures=%d, want 1", got)
 			}
 			if lines := log.linesWith("[multi]evaluation ping error"); len(lines) != 1 {

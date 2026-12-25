@@ -171,6 +171,11 @@ func (s *SendSequence) returnSendItem(item *sendItem) {
 			bytes = int64(cap(item.transferFrameBytes))
 		}
 	}
+	// a rewrite's growth the rewrite reserve lent goes back to it, and the
+	// last Pack it counts drains it
+	if reserve := s.rewriteReserve.Load(); reserve != nil {
+		reserve.release(item)
+	}
 	item.messagePoolReturn()
 	if ledger != nil {
 		ledger.update(transferPayloadOwnerSendAck, s.sequenceId[15], -1, -bytes)

@@ -21,7 +21,7 @@ Please concentrate on the provider's actual useful bytes in flight: its retained
 
 ## What the real phone currently shows
 
-The latest pair used allowlisted Pixel `3B161FDJG001KT`, Wi-Fi, the same attested N6 app source, and Android64. The connected run verified US/H1, provider disabled, and API-alt disabled. All owned instrumentation/Chrome-forward processes joined and cleanup completed.
+The latest pair used allowlisted Pixel 8 Pro, Wi-Fi, the same attested N6 app source, and Android64. The connected run verified US/H1, provider disabled, and API-alt disabled. All owned instrumentation/Chrome-forward processes joined and cleanup completed.
 
 | Observation | Direct | Connected |
 | --- | --- | --- |

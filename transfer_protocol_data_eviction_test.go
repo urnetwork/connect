@@ -35,6 +35,8 @@ func TestProtocolFutureOwnerSurvivesDataWindowEviction(t *testing.T) {
 		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.ProtocolVersion = 2
 			settings.ResendQueueBudget = tx
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			settings.ResendQueueMinByteCount = 0
 			settings.ResendQueueMaxByteCount = leafBytes

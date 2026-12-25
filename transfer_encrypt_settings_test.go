@@ -29,7 +29,7 @@ func TestEncryptionSettingsDefaultsAreTheFormerConstants(t *testing.T) {
 		{name: "PeerClientPublicKeyFetchMinInterval", value: defaults.PeerClientPublicKeyFetchMinInterval, want: 1 * time.Second},
 		{name: "GeneratedTlsCertificateBackdate", value: defaults.GeneratedTlsCertificateBackdate, want: 1 * time.Hour},
 		{name: "GeneratedTlsCertificateLifetime", value: defaults.GeneratedTlsCertificateLifetime, want: 24 * time.Hour},
-		{name: "PeerCertificateReadLogThreshold", value: defaults.PeerCertificateReadLogThreshold, want: 2 * time.Second},
+		{name: "PeerCertificateBlockLogThreshold", value: defaults.PeerCertificateBlockLogThreshold, want: 2 * time.Second},
 	}
 	for _, c := range cases {
 		if c.value != c.want {
@@ -248,14 +248,14 @@ func (self peerCertificateWatchVerbose) Enabled() bool                    { retu
 func (self peerCertificateWatchVerbose) Info(args ...any)                 {}
 func (self peerCertificateWatchVerbose) Infof(format string, args ...any) {}
 
-// With V(2) on, a read of an epoch's peer certificates that waits on a
-// handshake in progress is logged once it has waited the settings' threshold.
+// With V(2) on, a read of an epoch's peer certificates that waits on a real
+// handshake in progress for the settings' threshold is logged once it returns.
 func TestPeerCertificateReadWatchLogsAtItsThreshold(t *testing.T) {
 	logger := &peerCertificateWatchLogger{lines: make(chan string, 1)}
 	settings := DefaultClientSettings()
 	settings.Log = logger
 	settings.EncryptionSettings.Mode = EncryptionModeRequired
-	settings.EncryptionSettings.PeerCertificateReadLogThreshold = time.Millisecond
+	settings.EncryptionSettings.PeerCertificateBlockLogThreshold = time.Millisecond
 	sess, cleanup := newEarlyHelloSession(t, settings)
 	defer cleanup()
 
@@ -284,11 +284,17 @@ func TestPeerCertificateReadWatchLogsAtItsThreshold(t *testing.T) {
 		sess.peerCertificatesOfEpoch(&tlsHandshakeEpoch{tlsConn: tlsConn})
 	}()
 	select {
+	case <-readDone:
+		t.Fatal("the read did not wait on the handshake")
+	case <-time.After(50 * time.Millisecond):
+	}
+	conn.Release()
+	select {
 	case line := <-logger.lines:
-		if !strings.Contains(line, ">1ms") {
-			t.Fatalf("the watch logged %q, want its threshold of 1ms", line)
+		if !strings.Contains(line, "blocked ") {
+			t.Fatalf("the read logged %q, want how long it was blocked", line)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the watch logged nothing while the read waited on the handshake")
+		t.Fatal("the read logged nothing though it waited past its threshold of 1ms")
 	}
 }

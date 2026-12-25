@@ -29,7 +29,6 @@ func affinityJoinLogTestRead4(parent *RemoteUserNatMultiClient, group Ip4Path) m
 	for path, joinTime := range affinityDonorMembers(
 		parent.affinityIp4Paths[group],
 		parent.staleAffinityIp4Paths[group],
-		parent.affinityIp4JoinLogs[group],
 		false,
 		time.Now(),
 		parent.reliabilitySettings().AffinityMaxTime,
@@ -74,15 +73,15 @@ func TestAffinityGroupScanReadsOnlyTheLastMinute(t *testing.T) {
 			var memberCount, recordCount, readCount int
 			var covers bool
 			if version == 4 {
-				paths, joinLog := parent.affinityIp4Paths[group4], parent.affinityIp4JoinLogs[group4]
-				memberCount, recordCount, covers = len(paths), joinLog.recordCount(), joinLog.covers(paths, now, maxTime)
-				for range affinityDonorMembers(paths, parent.staleAffinityIp4Paths[group4], joinLog, false, now, maxTime) {
+				group := parent.affinityIp4Paths[group4]
+				memberCount, recordCount, covers = group.size(), group.recordCount(), group.joinLog.covers(group.paths, now, maxTime)
+				for range affinityDonorMembers(group, parent.staleAffinityIp4Paths[group4], false, now, maxTime) {
 					readCount += 1
 				}
 			} else {
-				paths, joinLog := parent.affinityIp6Paths[group6], parent.affinityIp6JoinLogs[group6]
-				memberCount, recordCount, covers = len(paths), joinLog.recordCount(), joinLog.covers(paths, now, maxTime)
-				for range affinityDonorMembers(paths, parent.staleAffinityIp6Paths[group6], joinLog, false, now, maxTime) {
+				group := parent.affinityIp6Paths[group6]
+				memberCount, recordCount, covers = group.size(), group.recordCount(), group.joinLog.covers(group.paths, now, maxTime)
+				for range affinityDonorMembers(group, parent.staleAffinityIp6Paths[group6], false, now, maxTime) {
 					readCount += 1
 				}
 			}
@@ -115,7 +114,8 @@ func TestAffinityGroupScanReadsOnlyTheLastMinute(t *testing.T) {
 // A record no longer names its entry once its tuple is written again with a
 // later join time, or leaves the group; the scan passes over it, reading each
 // young member once, with its entry's join time. A leave and a join again at
-// the same instant leave one record.
+// the same instant leave one record. The group has a list's worth of other
+// entries, so it has a log.
 func TestAffinityJoinLogPassesOverSupersededRecords(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent := affinityTimeTestParent(t)
@@ -130,12 +130,16 @@ func TestAffinityJoinLogPassesOverSupersededRecords(t *testing.T) {
 		first := time.Now()
 		join(a, first)
 		join(b, first)
+		for i := range affinityGroupListEntryCount {
+			join(affinityTimeTestPath(4, 45010+i).ToIp4Path(), first)
+		}
+		const memberCount = 2 + affinityGroupListEntryCount
 		time.Sleep(10 * time.Second)
 		second := time.Now()
 		join(a, second)
 
 		members := affinityJoinLogTestRead4(parent, group)
-		if len(members) != 2 || len(members[a]) != 1 || !members[a][0].Equal(second) || len(members[b]) != 1 || !members[b][0].Equal(first) {
+		if len(members) != memberCount || len(members[a]) != 1 || !members[a][0].Equal(second) || len(members[b]) != 1 || !members[b][0].Equal(first) {
 			t.Fatalf("after a's second write: %v", members)
 		}
 
@@ -145,21 +149,21 @@ func TestAffinityJoinLogPassesOverSupersededRecords(t *testing.T) {
 			parent.leaveAffinityIp4WithLock(group, a)
 		}()
 		members = affinityJoinLogTestRead4(parent, group)
-		if _, ok := members[a]; ok || len(members) != 1 {
+		if _, ok := members[a]; ok || len(members) != memberCount-1 {
 			t.Fatalf("after a left: %v", members)
 		}
 
 		join(a, second)
 		join(a, second)
 		members = affinityJoinLogTestRead4(parent, group)
-		if len(members) != 2 || len(members[a]) != 1 || !members[a][0].Equal(second) {
+		if len(members) != memberCount || len(members[a]) != 1 || !members[a][0].Equal(second) {
 			t.Fatalf("after a joined again at the same instant: %v", members)
 		}
 		parent.stateLock.Lock()
-		recordCount := parent.affinityIp4JoinLogs[group].recordCount()
+		recordCount := parent.affinityIp4Paths[group].recordCount()
 		parent.stateLock.Unlock()
-		if recordCount != 3 {
-			t.Fatalf("records = %d, want a's two writes and b's", recordCount)
+		if recordCount != memberCount+1 {
+			t.Fatalf("records = %d, want a's two writes and one of each of the %d others", recordCount, memberCount-1)
 		}
 	})
 }
@@ -182,15 +186,22 @@ func TestAffinityJoinLogHoldsTheLastMinuteOfWrites(t *testing.T) {
 				parent.stateLock.Lock()
 				defer parent.stateLock.Unlock()
 				parent.joinAffinityIp4WithLock(group, affinityTimeTestPath(4, 46000+i).ToIp4Path(), time.Now())
-				joinLog := parent.affinityIp4JoinLogs[group]
+				recordCount := parent.affinityIp4Paths[group].recordCount()
+				if want := min(i+1, 60); recordCount != want {
+					t.Fatalf("write %d: records = %d, want %d", i, recordCount, want)
+				}
+				joinLog := parent.affinityIp4Paths[group].joinLog
+				if i < affinityGroupListEntryCount {
+					if joinLog != nil {
+						t.Fatalf("write %d: a group that fits a list has a log", i)
+					}
+					return
+				}
 				now := time.Now()
 				for _, join := range joinLog.joins[joinLog.headIndex:] {
 					if maxTime <= now.Sub(join.joinTime) {
 						t.Fatalf("write %d: a record %v old outlived the write", i, now.Sub(join.joinTime))
 					}
-				}
-				if want := min(i+1, 60); joinLog.recordCount() != want {
-					t.Fatalf("write %d: records = %d, want %d", i, joinLog.recordCount(), want)
 				}
 				if 256 < cap(joinLog.joins) {
 					t.Fatalf("write %d: the log's array grew to %d records", i, cap(joinLog.joins))
@@ -203,8 +214,8 @@ func TestAffinityJoinLogHoldsTheLastMinuteOfWrites(t *testing.T) {
 		for i := range writeCount {
 			parent.leaveAffinityIp4WithLock(group, affinityTimeTestPath(4, 46000+i).ToIp4Path())
 		}
-		if _, ok := parent.affinityIp4JoinLogs[group]; ok {
-			t.Fatal("the log outlived its group")
+		if _, ok := parent.affinityIp4Paths[group]; ok {
+			t.Fatal("the group outlived its entries")
 		}
 	})
 }
@@ -224,23 +235,26 @@ func TestAffinityGroupScanReadsTheGroupWhenAffinityMaxTimeGrows(t *testing.T) {
 		}
 		first.selectAffinityClient(donor)
 		parent.bindClientFlow(first, donor)
-		// two minutes on, a write drops the first member's record
+		// two minutes on, the write that makes the group's log drops the first
+		// member's record
 		time.Sleep(2 * time.Minute)
-		if second, _, _ := parent.sendUpdate(affinityTimeTestPath(4, 47001), flowPin{}); second == nil {
-			t.Fatal("the second flow was not admitted")
+		for i := range affinityGroupListEntryCount {
+			if later, _, _ := parent.sendUpdate(affinityTimeTestPath(4, 47001+i), flowPin{}); later == nil {
+				t.Fatal("a later flow was not admitted")
+			}
 		}
 		parent.stateLock.Lock()
-		recordCount := parent.affinityIp4JoinLogs[group].recordCount()
+		recordCount := parent.affinityIp4Paths[group].recordCount()
 		parent.stateLock.Unlock()
-		if recordCount != 1 {
-			t.Fatalf("records = %d, want the second member's", recordCount)
+		if recordCount != affinityGroupListEntryCount {
+			t.Fatalf("records = %d, want the later members'", recordCount)
 		}
 
 		settings := *parent.reliabilitySettings()
 		settings.AffinityMaxTime = 5 * time.Minute
 		parent.SetReliabilitySettings(&settings)
 		parent.stateLock.Lock()
-		covers := parent.affinityIp4JoinLogs[group].covers(parent.affinityIp4Paths[group], time.Now(), settings.AffinityMaxTime)
+		covers := parent.affinityIp4Paths[group].joinLog.covers(parent.affinityIp4Paths[group].paths, time.Now(), settings.AffinityMaxTime)
 		parent.stateLock.Unlock()
 		if covers {
 			t.Fatal("the log covers its group past a dropped record that is young again")
@@ -250,7 +264,7 @@ func TestAffinityGroupScanReadsTheGroupWhenAffinityMaxTimeGrows(t *testing.T) {
 		if !same {
 			t.Fatalf("the grown AffinityMaxTime: %s", summary)
 		}
-		probe := newMultiClientChannelUpdate(parent.ctx, affinityTimeTestPath(4, 47009))
+		probe := newMultiClientChannelUpdate(parent.ctx, affinityTimeTestPath(4, 47101))
 		defer probe.Close()
 		parent.stateLock.Lock()
 		verdict, _ := parent.inheritAffinityGroupClient4WithLock(probe, group)
@@ -269,15 +283,18 @@ func TestAffinityGroupScanReadsTheGroupWrittenAroundItsLog(t *testing.T) {
 		parent := affinityTimeTestParent(t)
 		donor := affinityGroupScanTestDonor(parent)
 		group, _ := affinityJoinLogTestGroups(parent)
-		if update, _, _ := parent.sendUpdate(affinityTimeTestPath(4, 48000), flowPin{}); update == nil {
-			t.Fatal("the first flow was not admitted")
+		// one more than a list holds, so the group has a log
+		for i := range affinityGroupListEntryCount + 1 {
+			if update, _, _ := parent.sendUpdate(affinityTimeTestPath(4, 48000+i), flowPin{}); update == nil {
+				t.Fatal("a first flow was not admitted")
+			}
 		}
-		written := affinityTimeTestPath(4, 48001)
+		written := affinityTimeTestPath(4, 48100)
 		update := newMultiClientChannelUpdate(parent.ctx, written)
 		update.selectAffinityClient(donor)
 		parent.stateLock.Lock()
 		parent.setIp4PathUpdateWithLock(written.ToIp4Path(), update)
-		parent.affinityIp4Paths[group][written.ToIp4Path()] = time.Now()
+		parent.affinityIp4Paths[group].paths[written.ToIp4Path()] = time.Now()
 		parent.stateLock.Unlock()
 		defer update.Close()
 
@@ -285,7 +302,7 @@ func TestAffinityGroupScanReadsTheGroupWrittenAroundItsLog(t *testing.T) {
 		if !same {
 			t.Fatalf("an entry written around the log: %s", summary)
 		}
-		probe := newMultiClientChannelUpdate(parent.ctx, affinityTimeTestPath(4, 48009))
+		probe := newMultiClientChannelUpdate(parent.ctx, affinityTimeTestPath(4, 48101))
 		defer probe.Close()
 		parent.stateLock.Lock()
 		verdict, _ := parent.inheritAffinityGroupClient4WithLock(probe, group)
@@ -305,7 +322,7 @@ func TestAffinityIndexHasCanonicalWriters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write := regexp.MustCompile(`self\.(affinityIp[46]Paths|affinityIp[46]JoinLogs)(\[[^\]]*\])*\s*=[^=]|(delete|clear)\(self\.(affinityIp[46]Paths|affinityIp[46]JoinLogs)\b`)
+	write := regexp.MustCompile(`self\.affinityIp[46]Paths((\[[^\]]*\])*\s*=[^=]|\.(join|leave)\()|(delete|clear)\(self\.affinityIp[46]Paths\b`)
 	allowed := map[string]bool{
 		"joinAffinityIp4WithLock":             true,
 		"leaveAffinityIp4WithLock":            true,

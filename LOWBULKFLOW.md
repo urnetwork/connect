@@ -157,7 +157,7 @@ Baseline live TUN 15-second write timeouts were 3/2/0; candidate had zero. Workl
 
 ### Physical observations: corroboration, not matched causal proof
 
-Only these phones are permitted: Pixel `3B161FDJG001KT`, Galaxy `R5CX21FY6ND`.
+Only these phones are permitted: Pixel 8 Pro, Galaxy S24 Ultra.
 
 Representative public Fast.com observations include direct 520–670 Mbps, baseline H1 13–41 Mbps, candidate iOS-profile 46 Mbps and candidate Android-profile 36 Mbps. Provider/CDN cohorts were not pinned, and the candidate46 run lacked the independent OS-route observer. Do not interpret these as a controlled performance gain.
 

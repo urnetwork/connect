@@ -105,9 +105,15 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		// how long the carrier has been up at the deadline; negative is down
 		carrierUp        time.Duration
 		mayHaveConnected bool
-		evidence         *linkEvidence
-		share            float64
-		want             string
+		// how long before the deadline the system last had no room for the
+		// candidate's packets, zero for never
+		refused time.Duration
+		// how long before the deadline the device last had no memory to open
+		// an answer of the provider, zero for never
+		unopened time.Duration
+		evidence *linkEvidence
+		share    float64
+		want     string
 	}{
 		{name: "a fair evaluation", carrierUp: 20 * time.Second, share: 0.5, want: ""},
 		{name: "a carrier up for 5 s", carrierUp: 5 * time.Second, share: 0.5, want: "carrier registered late"},
@@ -117,6 +123,10 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		{name: "a resume", carrierUp: 20 * time.Second, evidence: &linkEvidence{silent: true}, share: 0.5, want: "device link silent"},
 		{name: "a network change 10 s before", carrierUp: 20 * time.Second, evidence: &linkEvidence{freshSince: deadline.Add(-10 * time.Second)}, share: 0.5, want: "device link silent"},
 		{name: "a network change 20 s before", carrierUp: 20 * time.Second, evidence: &linkEvidence{freshSince: deadline.Add(-20 * time.Second)}, share: 0.5, want: ""},
+		{name: "a packet refused 10 s before", carrierUp: 20 * time.Second, refused: 10 * time.Second, share: 0.5, want: "device had no room to send"},
+		{name: "a packet refused 20 s before", carrierUp: 25 * time.Second, refused: 20 * time.Second, share: 0.5, want: ""},
+		{name: "an answer unopened 10 s before", carrierUp: 25 * time.Second, unopened: 10 * time.Second, share: 0.5, want: "device had no memory to receive"},
+		{name: "an answer unopened 20 s before", carrierUp: 25 * time.Second, unopened: 20 * time.Second, share: 0.5, want: ""},
 		{name: "no share", carrierUp: time.Second, share: 0, want: ""},
 	} {
 		settings := DefaultMultiClientSettings()
@@ -134,9 +144,17 @@ func TestCandidateLinkLateReasons(t *testing.T) {
 		}
 		routeManager := NewRouteManager(t.Context(), "late-carrier-test")
 		if 0 <= c.carrierUp {
-			routeManager.carrierUpSinceNanos.Store(deadline.Add(-c.carrierUp).UnixNano())
+			routeManager.carrierUpSinceTime.Store(deadline.Add(-c.carrierUp))
 		}
-		channel := &multiClientChannel{client: &Client{routeManager: routeManager}}
+		if 0 < c.refused {
+			routeManager.carriersRefusedTime.Store(int64(monotonicTimeOf(deadline.Add(-c.refused))))
+		}
+		channel := &multiClientChannel{client: &Client{routeManager: routeManager}, args: &multiClientChannelArgs{
+			providerEvaluation: &providerEvaluationAttempt{},
+		}}
+		if 0 < c.unopened {
+			channel.args.providerEvaluation.receiveRefusedTime.Store(int64(monotonicTimeOf(deadline.Add(-c.unopened))))
+		}
 		if got := window.candidateLinkLate(channel, deadline.Add(-settings.PingTimeout), deadline); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}

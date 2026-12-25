@@ -649,7 +649,14 @@ func requireProtocolViolationAbort(t *testing.T, br *test.Bridge, assoc *Associa
 
 			return
 		case <-assoc.abortSentCh:
-			require.Fail(t, "abort was sent without captured protocol violation reason")
+			// The bridge captures the reason in the write that abortSentCh
+			// follows, so both can be ready here and select takes either.
+			select {
+			case reason := <-reasons:
+				require.Equal(t, expectedReason, reason)
+			default:
+				require.Fail(t, "abort was sent without captured protocol violation reason")
+			}
 
 			return
 		case <-ticker.C:

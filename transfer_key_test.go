@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -188,4 +189,27 @@ func TestCanonicalCertChainBytes(t *testing.T) {
 	// Empty chain → empty bytes (and nil-safe).
 	AssertEqual(t, 0, len(canonicalCertChainBytes(nil)))
 	AssertEqual(t, 0, len(canonicalCertChainBytes([][]byte{})))
+}
+
+// SignTo writes the signature Sign returns, which is Ed25519's under the
+// manager's key, and leaves nothing of an earlier signature behind.
+func TestClientKeyManagerSignToMatchesSign(t *testing.T) {
+	ctx := context.Background()
+	settings := DefaultClientSettings()
+	settings.EncryptionSettings.Mode = EncryptionModeOff
+	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+	defer client.Cancel()
+
+	m, err := NewClientKeyManager(ctx, client)
+	AssertEqual(t, nil, err)
+	privateKey := ed25519.NewKeyFromSeed(m.Seed())
+
+	var signature [ed25519.SignatureSize]byte
+	for _, data := range [][]byte{nil, {}, []byte("identity proof exporter material"), bytes.Repeat([]byte{0xa5}, 4096)} {
+		signature = [ed25519.SignatureSize]byte(bytes.Repeat([]byte{0xff}, ed25519.SignatureSize))
+		m.SignTo(&signature, data)
+		AssertEqual(t, ed25519.Sign(privateKey, data), signature[:])
+		AssertEqual(t, m.Sign(data), signature[:])
+		AssertEqual(t, true, VerifyClientKeySignature(m.PublicKey(), data, signature[:]))
+	}
 }

@@ -15,7 +15,7 @@ package connect
 //     at their backoff, up to MaxResendInterval.
 //
 // The receive-buffer tests run on the synctest clock, with barriers on the
-// workers' real exit and wait points. The restart tests use real clients on
+// workers' real exit point. The restart tests use real clients on
 // conditioned loopback routes, so their bounds are real time, each one a broken
 // run's, and never a sleep.
 
@@ -35,7 +35,7 @@ import (
 )
 
 // A receive buffer whose workers can be held at their exit, as a worker parked
-// in a callback holds it, and whose replacements report reaching their wait.
+// in a callback holds it.
 type replacementFixture struct {
 	t         *testing.T
 	ctx       context.Context
@@ -48,8 +48,6 @@ type replacementFixture struct {
 	stateLock sync.Mutex
 	// a sequence id whose worker's exit waits for its release
 	holds map[Id]chan struct{}
-	// sequence ids whose workers reached their predecessor wait
-	waiting map[Id]bool
 	// called for each delivered payload with the delivering sequence's id
 	onDeliver func(string)
 }
@@ -63,7 +61,6 @@ func newReplacementFixture(t *testing.T) *replacementFixture {
 		source:    SourceId(NewId()),
 		delivered: make(chan string, 16),
 		holds:     map[Id]chan struct{}{},
-		waiting:   map[Id]bool{},
 	}
 	settings := closeWaitClientSettings()
 	settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
@@ -79,11 +76,6 @@ func newReplacementFixture(t *testing.T) *replacementFixture {
 			case <-ctx.Done():
 			}
 		}
-	}
-	settings.ReceiveBufferSettings.beforePredecessorWaitForTest = func(id receiveSequenceId) {
-		f.stateLock.Lock()
-		defer f.stateLock.Unlock()
-		f.waiting[id.SequenceId] = true
 	}
 	f.client = NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	f.client.ContractManager().AddNoContractPeer(f.source.SourceId)
@@ -183,10 +175,18 @@ func (self *replacementFixture) releaseAll() {
 	}
 }
 
-func (self *replacementFixture) reachedWait(sequenceId Id) bool {
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	return self.waiting[sequenceId]
+// How many Packs the buffer keeps for the sequence that follows the one still
+// exiting on the fixture's lane, and which sequence that is.
+func (self *replacementFixture) kept() (sequenceId Id, count int) {
+	buffer := self.client.receiveBuffer
+	buffer.mutex.Lock()
+	defer buffer.mutex.Unlock()
+	for headKey, successor := range buffer.receiveSuccessors {
+		if headKey.Source.SourceId == self.source.SourceId {
+			return successor.sequenceId, len(successor.packs)
+		}
+	}
+	return Id{}, 0
 }
 
 // Hands pack to the buffer as the shared receive pump does, with a zero handoff
@@ -297,9 +297,9 @@ func (self *replacementFixture) takeDelivered() []string {
 
 // A newer sequence's first Packs reach the buffer while the worker it replaces
 // is still exiting. The shared pump hands them off at once with a zero timeout
-// and drops none: the replacement is installed as the lane's head and holds
-// them, reading nothing until the old worker has exited, and then delivers them
-// in order. Before, each was dropped as a handoff and waited for its sender's
+// and drops none: the buffer keeps them for the replacement, which it opens once
+// the old worker has exited and which then delivers them in order. Before, each
+// was dropped as a handoff and waited for its sender's
 // resend, which a client restarted in place sends only at its cold
 // MinResendInterval.
 func TestReceiveBufferReplacementTakesPacksWhileItsPredecessorExits(t *testing.T) {
@@ -332,17 +332,17 @@ func TestReceiveBufferReplacementTakesPacksWhileItsPredecessorExits(t *testing.T
 		f.offer(newSequenceId, 0, "new-0")
 		f.offer(newSequenceId, 1, "new-1")
 		synctest.Wait()
-		replacement := f.sequence(newSequenceId)
 		if stats := f.client.ReceiveStats(); stats.PackHandoffDropCount != 0 {
 			t.Fatalf("the replacement's first Packs were dropped: %d handoff drops", stats.PackHandoffDropCount)
 		}
 		if old.ctx.Err() == nil {
 			t.Fatal("the newer sequence did not retire the old worker")
 		}
-		if replacement == nil || !f.reachedWait(newSequenceId) ||
-			replacement.predecessorExit != (<-chan struct{})(old.exit) ||
-			replacement.packQueueCount.Load() != 2 {
-			t.Fatal("the replacement is not waiting for the old worker with both Packs queued")
+		if f.sequence(newSequenceId) != nil {
+			t.Fatal("the replacement runs while the old worker is still exiting")
+		}
+		if sequenceId, count := f.kept(); sequenceId != newSequenceId || count != 2 {
+			t.Fatalf("%d Packs of %s kept while the old worker exits, want the 2 of %s", count, sequenceId, newSequenceId)
 		}
 		if got := f.takeDelivered(); len(got) != 0 {
 			t.Fatalf("delivered %v while the replaced worker still ran", got)
@@ -352,6 +352,12 @@ func TestReceiveBufferReplacementTakesPacksWhileItsPredecessorExits(t *testing.T
 		synctest.Wait()
 		if got := f.takeDelivered(); len(got) != 2 || got[0] != "new-0" || got[1] != "new-1" {
 			t.Fatalf("after the old worker exited the replacement delivered %v", got)
+		}
+		if replacement := f.sequence(newSequenceId); replacement == nil || !replacement.replacedLivePredecessor {
+			t.Fatal("the sequence opened with the kept Packs does not say it replaced a live one")
+		}
+		if _, count := f.kept(); count != 0 {
+			t.Fatalf("%d Packs still kept once the replacement ran", count)
 		}
 		if n := deliveredBeforeExit.Load(); n != 0 {
 			t.Fatalf("the replacement delivered %d payloads before the old worker's exit", n)
@@ -364,9 +370,10 @@ func TestReceiveBufferReplacementTakesPacksWhileItsPredecessorExits(t *testing.T
 
 // A third sequence replaces a replacement that is still waiting for the worker
 // it replaced. The waiting one never ran, so the newest waits for the worker
-// that did, not for the waiting one, and no chain of waiting workers forms. The
-// waiting one exits without reading the Packs it held, which their sender
-// resends, and the newest reads nothing until the running worker has exited.
+// that did, and no chain of waiting workers forms. The Packs kept for the
+// waiting one are dropped unread, each counted as a handoff drop, for their
+// sender to resend, and the newest reads nothing until the running worker has
+// exited.
 func TestReceiveBufferReplacementOfAWaitingReplacementWaitsForTheRunningWorker(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -378,29 +385,32 @@ func TestReceiveBufferReplacementOfAWaitingReplacementWaitsForTheRunningWorker(t
 		synctest.Wait()
 		f.takeDelivered()
 		first := f.sequence(firstSequenceId)
+		if first == nil {
+			t.Fatal("the first sequence has no worker")
+		}
 		releaseFirst := f.hold(firstSequenceId)
 
 		f.offer(secondSequenceId, 0, "second-0")
 		synctest.Wait()
-		second := f.sequence(secondSequenceId)
-		if second == nil || !f.reachedWait(secondSequenceId) {
-			t.Fatal("the second sequence is not waiting for the first")
+		if sequenceId, count := f.kept(); sequenceId != secondSequenceId || count != 1 || f.sequence(secondSequenceId) != nil {
+			t.Fatalf("the second sequence is not waiting for the first: %d Packs of %s kept", count, sequenceId)
 		}
 
 		f.offer(thirdSequenceId, 0, "third-0")
 		synctest.Wait()
-		third := f.sequence(thirdSequenceId)
-		if third == nil || !f.reachedWait(thirdSequenceId) ||
-			third.predecessorExit != (<-chan struct{})(first.exit) {
-			t.Fatal("the third sequence does not wait for the running first worker")
+		if sequenceId, count := f.kept(); sequenceId != thirdSequenceId || count != 1 || f.sequence(thirdSequenceId) != nil {
+			t.Fatalf("the third sequence does not wait for the running first worker: %d Packs of %s kept", count, sequenceId)
 		}
 		select {
-		case <-second.exit:
+		case <-first.exit:
+			t.Fatal("the held first worker exited before its release")
 		default:
-			t.Fatal("the replaced waiting sequence did not exit while the first still ran")
+		}
+		if stats := f.client.ReceiveStats(); stats.PackHandoffDropCount != 1 {
+			t.Fatalf("handoff drops once the waiting second was replaced: %d, want its one Pack", stats.PackHandoffDropCount)
 		}
 		if f.sequence(secondSequenceId) != nil {
-			t.Fatal("the replaced waiting sequence is still indexed")
+			t.Fatal("the replaced waiting sequence is indexed")
 		}
 		if got := f.takeDelivered(); len(got) != 0 {
 			t.Fatalf("delivered %v while the first worker still ran", got)
@@ -411,8 +421,11 @@ func TestReceiveBufferReplacementOfAWaitingReplacementWaitsForTheRunningWorker(t
 		if got := f.takeDelivered(); len(got) != 1 || got[0] != "third-0" {
 			t.Fatalf("after the first worker exited the lane delivered %v", got)
 		}
-		if stats := f.client.ReceiveStats(); stats.PackHandoffDropCount != 0 {
-			t.Fatalf("handoff drops: %d", stats.PackHandoffDropCount)
+		if f.sequence(secondSequenceId) != nil {
+			t.Fatal("the replaced waiting sequence ran after all")
+		}
+		if stats := f.client.ReceiveStats(); stats.PackHandoffDropCount != 1 {
+			t.Fatalf("handoff drops: %d, want the second's one", stats.PackHandoffDropCount)
 		}
 	})
 }
@@ -462,8 +475,8 @@ func TestReceiveBufferMarksASequenceThatReplacedALiveOne(t *testing.T) {
 }
 
 // Closing the buffer ends a replacement still waiting for the worker it
-// replaced. It exits at once without reading its Packs, since it never ran,
-// and the buffer's join returns only once the held worker has exited too.
+// replaced: it never opens and its Packs are never read, and the buffer's join
+// returns only once the held worker has exited and given them back.
 func TestReceiveBufferCloseEndsAWaitingReplacement(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -477,19 +490,16 @@ func TestReceiveBufferCloseEndsAWaitingReplacement(t *testing.T) {
 		releaseOld := f.hold(oldSequenceId)
 		f.offer(newSequenceId, 0, "new-0")
 		synctest.Wait()
-		replacement := f.sequence(newSequenceId)
-		if replacement == nil || !f.reachedWait(newSequenceId) {
-			t.Fatal("the replacement is not waiting")
+		if sequenceId, count := f.kept(); sequenceId != newSequenceId || count != 1 {
+			t.Fatalf("the replacement is not waiting: %d Packs of %s kept", count, sequenceId)
 		}
 		joined := make(chan error, 1)
 		go func() {
 			joined <- f.client.receiveBuffer.closeAndWait(context.Background())
 		}()
 		synctest.Wait()
-		select {
-		case <-replacement.done:
-		default:
-			t.Fatal("the closed replacement did not exit")
+		if f.sequence(newSequenceId) != nil {
+			t.Fatal("the replacement opened on a closed buffer")
 		}
 		select {
 		case <-old.done:
@@ -503,13 +513,19 @@ func TestReceiveBufferCloseEndsAWaitingReplacement(t *testing.T) {
 		}
 		releaseOld()
 		synctest.Wait()
+		if got := f.takeDelivered(); len(got) != 0 || f.sequence(newSequenceId) != nil {
+			t.Fatalf("the replacement opened after the close and delivered %v", got)
+		}
+		if _, count := f.kept(); count != 0 {
+			t.Fatalf("%d Packs still kept once the held worker exited", count)
+		}
 		select {
 		case err := <-joined:
 			if err != nil {
 				t.Fatalf("the buffer's join: %v", err)
 			}
 		default:
-			t.Fatal("the buffer's join did not return once both workers exited")
+			t.Fatal("the buffer's join did not return once the held worker exited")
 		}
 	})
 }
@@ -880,8 +896,8 @@ func (self *restartFirstStreamPair) runToRestart() (*restartedResponderIdentity,
 // worker for the edge's old sequence is still exiting, held at its exit
 // barrier, and without the restarted edge's resend, which comes only at its
 // cold interval, far past ReachTimeout: the listener keeps the new sequence's
-// head and ClientHello in the replacement worker, which reads them once the
-// old worker has exited. Before, the listener dropped them while the old worker
+// head and ClientHello for the sequence it opens once the old worker has
+// exited. Before, the listener dropped them while the old worker
 // exited, and the open waited for that resend.
 func TestRestartedClientsFirstOpenReachesItsListenerWithoutItsResend(t *testing.T) {
 	settings := defaultRestartFirstStreamTestSettings()
@@ -893,7 +909,6 @@ func TestRestartedClientsFirstOpenReachesItsListenerWithoutItsResend(t *testing.
 	var edgeId Id
 	held := make(chan struct{}, 8)
 	release := make(chan struct{})
-	replacementWaiting := make(chan struct{}, 8)
 	pair := newRestartFirstStreamPair(t, ctx, settings, func(s *ClientSettings) {
 		s.ReceiveBufferSettings.beforeAckWorkerStopForTest = func(id receiveSequenceId) {
 			holdLock.Lock()
@@ -906,14 +921,6 @@ func TestRestartedClientsFirstOpenReachesItsListenerWithoutItsResend(t *testing.
 			select {
 			case <-release:
 			case <-ctx.Done():
-			}
-		}
-		s.ReceiveBufferSettings.beforePredecessorWaitForTest = func(id receiveSequenceId) {
-			holdLock.Lock()
-			watch := holding && id.Source.SourceId == edgeId
-			holdLock.Unlock()
-			if watch {
-				replacementWaiting <- struct{}{}
 			}
 		}
 	}, func(s *ClientSettings) {
@@ -950,11 +957,14 @@ func TestRestartedClientsFirstOpenReachesItsListenerWithoutItsResend(t *testing.
 	case <-time.After(settings.StepTimeout):
 		t.Fatal("the restarted edge's sequence did not replace the listener's worker for its old one")
 	}
-	select {
-	case <-replacementWaiting:
-	case <-time.After(settings.ReachTimeout):
-		t.Fatalf("no replacement took the restarted edge's first Packs while the old worker exited (%d handoff drops)",
-			pair.listener.ReceiveStats().PackHandoffDropCount)
+	for deadline := time.Now().Add(settings.ReachTimeout); ; time.Sleep(time.Millisecond) {
+		if count, _ := keptSuccessorPacks(pair.listener.receiveBuffer, edgeId); 0 < count {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("the listener kept none of the restarted edge's first Packs while the old worker exited (%d handoff drops)",
+				pair.listener.ReceiveStats().PackHandoffDropCount)
+		}
 	}
 	releaseHeld()
 	if _, ok := restartFirstStreamWait(pair.listenerGot, "open after the restart", startTime.Add(settings.ReachTimeout)); !ok {

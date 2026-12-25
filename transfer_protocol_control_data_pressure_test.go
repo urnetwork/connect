@@ -68,6 +68,8 @@ func newProtocolDataPressureFixture(t *testing.T, version int, flowIsolation boo
 	self := &protocolDataPressureFixture{version: version}
 	self.wire = newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 		settings.ResendQueueBudget = tx
+		// the budgets count queue bytes alone, without sequence envelopes
+		settings.SequenceMemoryByteCount = 0
 		settings.ResendQueueRetainedByteAccounting = true
 		settings.ResendQueueMinByteCount = 0
 		settings.ResendQueueMaxByteCount = 1024 * 1024

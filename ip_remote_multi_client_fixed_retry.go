@@ -99,6 +99,8 @@ func (self *multiClientWindow) noteFixedDestinationFailed(destination MultiHopId
 		if retry == nil {
 			retry = &fixedDestinationRetry{}
 			self.fixedRetries[destination] = retry
+			self.fixedRetryPeakCount = max(self.fixedRetryPeakCount, len(self.fixedRetries))
+			self.settleFixedRetryMemoryWithLock()
 		}
 		retry.failureCount += 1
 		delay = fixedDestinationRetryDelay(retry.failureCount, retryMin, retryMax)
@@ -129,6 +131,22 @@ func (self *multiClientWindow) noteFixedDestinationAdmitted(destination MultiHop
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	delete(self.fixedRetries, destination)
+	self.settleFixedRetryMemoryWithLock()
+}
+
+// Drops the retries' map once it holds none, which gives its slots back, and
+// counts what the retries hold in the window's ledger
+// (ip_remote_multi_client_window_records.go): each destination's key, kept
+// outside its slot, and its retry, and the slots at the most destinations the
+// map held.
+//
+// called with stateLock
+func (self *multiClientWindow) settleFixedRetryMemoryWithLock() {
+	if len(self.fixedRetries) == 0 {
+		self.fixedRetries = nil
+		self.fixedRetryPeakCount = 0
+	}
+	self.fixedRetryMemory.settleWithLock(windowRecordMapByteCount(self.fixedRetryPeakCount, len(self.fixedRetries), fixedRetryMapBaseByteCount, fixedRetrySlotByteCount, fixedRetryEntryByteCount))
 }
 
 // Whether a fixed destination must not be attempted at `now`.

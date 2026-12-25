@@ -20,7 +20,6 @@ const (
 	p2pFastPathFragmentPayloadByteCount = 1188
 	p2pFastPathMaximumFragmentCount     = 64
 	p2pFastPathReassemblySlotCount      = 64
-	p2pFastPathReassemblyTimeout        = 2 * time.Second
 	p2pFastPathRtpClockRate             = 90000
 	p2pFastPathRtpPayloadType           = 127
 	// The unchanged codec name lets mixed-version peers establish WebRTC and
@@ -71,7 +70,8 @@ type P2pDataPlaneStatsSnapshot struct {
 	// FLIGHTGATEFIX §8 (M5). Fragments per sent message, bucketed
 	// 1, 2-4, 5-8, 9-16, 17+; one lost fragment loses the whole message.
 	FastSendFragmentHistogram [p2pFastPathFragmentHistogramBucketCount]uint64
-	// Incomplete reassembly slots discarded on expiry or slot reuse.
+	// Incomplete reassembly slots discarded on expiry, slot reuse or the
+	// byte bound (WebRtcSettings.DatagramFastPathReassemblyByteCount).
 	FastReassemblyEvictionCount uint64
 	// SelectedCandidatePair is "local->remote" ICE candidate types
 	// (host, srflx, prflx, relay) of the pair the last-written P2P
@@ -266,7 +266,8 @@ func parseP2pFastPathFragmentHeader(packet []byte) (p2pFastPathFragmentHeader, e
 }
 
 // One p2pFastPathReassemblySlot owns a pooled complete-message buffer until
-// all fragments arrive, the slot collides, or its deadline expires.
+// all fragments arrive, the slot collides, its deadline expires, or the
+// reassembler's byte bound evicts it.
 type p2pFastPathReassemblySlot struct {
 	messageId      uint32
 	message        []byte
@@ -278,12 +279,27 @@ type p2pFastPathReassemblySlot struct {
 
 // p2pFastPathReassembler bounds incomplete messages without a map allocation
 // on the receive path. Message ids select fixed slots; a collision drops only
-// the older incomplete message.
+// the older incomplete message. A slot allocates its whole message at the
+// first fragment it sees, so the incomplete messages are bounded in bytes too
+// (WebRtcSettings.DatagramFastPathReassemblyByteCount), oldest evicted first,
+// and every accept frees the slots past their timeout
+// (WebRtcSettings.DatagramFastPathReassemblyTimeout), not only a colliding one.
 type p2pFastPathReassembler struct {
 	maximumMessageByteCount int
-	slots                   [p2pFastPathReassemblySlotCount]p2pFastPathReassemblySlot
+	// the most bytes (the capacity of each pooled message) the incomplete
+	// messages may hold together; non-positive is no byte bound
+	maximumIncompleteByteCount int
+	// how long an incomplete message waits for its fragments; non-positive
+	// keeps it until its slot is reused or the byte bound evicts it
+	timeout time.Duration
+	slots   [p2pFastPathReassemblySlotCount]p2pFastPathReassemblySlot
+	// what the incomplete messages hold, the capacity of each
+	incompleteByteCount int
+	// the earliest deadline of an incomplete message, or earlier: an accept at
+	// or past it frees every expired slot. Zero when no slot can expire.
+	nextExpirationTime time.Time
 	// dataPlaneStats, when set, counts incomplete messages this reassembler
-	// discards on slot reuse or expiry.
+	// discards on slot reuse, expiry or the byte bound.
 	dataPlaneStats *P2pDataPlaneStats
 
 	// Tests retain the exact allocated buffer before ownership can move to the
@@ -291,19 +307,84 @@ type p2pFastPathReassembler struct {
 	afterMessageAllocatedForTest func([]byte)
 }
 
-// newP2pFastPathReassembler creates a generation-local reassembler.
-func newP2pFastPathReassembler(maximumMessageByteCount int) *p2pFastPathReassembler {
+// newP2pFastPathReassembler creates a generation-local reassembler for
+// messages of up to maximumMessageByteCount, whose incomplete messages hold at
+// most maximumIncompleteByteCount together and wait at most timeout
+// (WebRtcSettings.DatagramFastPathReassemblyByteCount and
+// DatagramFastPathReassemblyTimeout).
+func newP2pFastPathReassembler(
+	maximumMessageByteCount int,
+	maximumIncompleteByteCount int,
+	timeout time.Duration,
+) *p2pFastPathReassembler {
 	return &p2pFastPathReassembler{
-		maximumMessageByteCount: maximumMessageByteCount,
+		maximumMessageByteCount:    maximumMessageByteCount,
+		maximumIncompleteByteCount: maximumIncompleteByteCount,
+		timeout:                    timeout,
 	}
 }
 
-// clearP2pFastPathReassemblySlot releases any incomplete owning buffer.
-func clearP2pFastPathReassemblySlot(slot *p2pFastPathReassemblySlot) {
+// clearSlot releases any incomplete owning buffer.
+func (self *p2pFastPathReassembler) clearSlot(slot *p2pFastPathReassemblySlot) {
 	if slot.message != nil {
+		self.incompleteByteCount -= cap(slot.message)
 		MessagePoolReturn(slot.message)
 	}
 	*slot = p2pFastPathReassemblySlot{}
+}
+
+// evictSlot drops an incomplete message before it completed, counted.
+func (self *p2pFastPathReassembler) evictSlot(slot *p2pFastPathReassemblySlot) {
+	if slot.message != nil && self.dataPlaneStats != nil {
+		self.dataPlaneStats.fastReassemblyEvictionCount.Add(1)
+	}
+	self.clearSlot(slot)
+}
+
+// Whether slot holds a message whose deadline passed before now.
+func (self *p2pFastPathReassembler) expired(slot *p2pFastPathReassemblySlot, now time.Time) bool {
+	return slot.messageId != 0 && 0 < self.timeout && slot.expirationTime.Before(now)
+}
+
+// expire evicts every incomplete message whose deadline passed before now,
+// once now is past the earliest deadline, so a message whose fragments stopped
+// does not wait for a colliding id. Most accepts compare one time.
+func (self *p2pFastPathReassembler) expire(now time.Time) {
+	if self.nextExpirationTime.IsZero() || !self.nextExpirationTime.Before(now) {
+		return
+	}
+	self.nextExpirationTime = time.Time{}
+	for slotIndex := range self.slots {
+		slot := &self.slots[slotIndex]
+		if self.expired(slot, now) {
+			self.evictSlot(slot)
+		} else if slot.messageId != 0 && 0 < self.timeout &&
+			(self.nextExpirationTime.IsZero() || slot.expirationTime.Before(self.nextExpirationTime)) {
+			self.nextExpirationTime = slot.expirationTime
+		}
+	}
+}
+
+// fit evicts the oldest incomplete messages other than keep until what the
+// incomplete messages hold fits maximumIncompleteByteCount. A message larger
+// than the bound is kept alone.
+func (self *p2pFastPathReassembler) fit(keep *p2pFastPathReassemblySlot) {
+	for 0 < self.maximumIncompleteByteCount && self.maximumIncompleteByteCount < self.incompleteByteCount {
+		var oldest *p2pFastPathReassemblySlot
+		for slotIndex := range self.slots {
+			slot := &self.slots[slotIndex]
+			if slot == keep || slot.messageId == 0 {
+				continue
+			}
+			if oldest == nil || slot.expirationTime.Before(oldest.expirationTime) {
+				oldest = slot
+			}
+		}
+		if oldest == nil {
+			return
+		}
+		self.evictSlot(oldest)
+	}
 }
 
 // accept copies one authenticated fragment and returns a complete pooled
@@ -313,28 +394,36 @@ func (self *p2pFastPathReassembler) accept(packet []byte, now time.Time) ([]byte
 	if err != nil || self.maximumMessageByteCount < header.messageLength {
 		return nil, errP2pFastPathPacket
 	}
+	self.expire(now)
 	slot := &self.slots[int(header.messageId)%len(self.slots)]
 	if slot.messageId != 0 &&
-		(slot.messageId != header.messageId || slot.expirationTime.Before(now)) {
-		if slot.message != nil && self.dataPlaneStats != nil {
-			self.dataPlaneStats.fastReassemblyEvictionCount.Add(1)
-		}
-		clearP2pFastPathReassemblySlot(slot)
+		(slot.messageId != header.messageId || self.expired(slot, now)) {
+		self.evictSlot(slot)
 	}
 	if slot.messageId == 0 {
 		*slot = p2pFastPathReassemblySlot{
-			messageId:      header.messageId,
-			message:        MessagePoolGet(header.messageLength),
-			fragmentCount:  header.fragmentCount,
-			expirationTime: now.Add(p2pFastPathReassemblyTimeout),
+			messageId:     header.messageId,
+			message:       MessagePoolGet(header.messageLength),
+			fragmentCount: header.fragmentCount,
+		}
+		self.incompleteByteCount += cap(slot.message)
+		if 0 < self.timeout {
+			slot.expirationTime = now.Add(self.timeout)
+			if self.nextExpirationTime.IsZero() || slot.expirationTime.Before(self.nextExpirationTime) {
+				self.nextExpirationTime = slot.expirationTime
+			}
+		} else {
+			// no deadline: the byte bound evicts by arrival instead
+			slot.expirationTime = now
 		}
 		if self.afterMessageAllocatedForTest != nil {
 			self.afterMessageAllocatedForTest(slot.message)
 		}
+		self.fit(slot)
 	}
 	if len(slot.message) != header.messageLength ||
 		slot.fragmentCount != header.fragmentCount {
-		clearP2pFastPathReassemblySlot(slot)
+		self.clearSlot(slot)
 		return nil, errP2pFastPathPacket
 	}
 	bit := uint64(1) << uint(header.fragmentIndex)
@@ -350,7 +439,7 @@ func (self *p2pFastPathReassembler) accept(packet []byte, now time.Time) ([]byte
 		return nil, nil
 	}
 	message := slot.message
-	slot.message = nil
+	self.incompleteByteCount -= cap(message)
 	*slot = p2pFastPathReassemblySlot{}
 	return message, nil
 }
@@ -358,8 +447,9 @@ func (self *p2pFastPathReassembler) accept(packet []byte, now time.Time) ([]byte
 // close releases every incomplete message owned by the reassembler.
 func (self *p2pFastPathReassembler) close() {
 	for slotIndex := range self.slots {
-		clearP2pFastPathReassemblySlot(&self.slots[slotIndex])
+		self.clearSlot(&self.slots[slotIndex])
 	}
+	self.nextExpirationTime = time.Time{}
 }
 
 // webRtcFastPathConn is the optional native capability used by P2P transport.

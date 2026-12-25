@@ -40,6 +40,9 @@ const (
 	sendAdmissionResendCapacity
 	sendAdmissionPack
 	sendAdmissionHandoff
+	// a new send sequence the client's sequence count or envelope budget
+	// could not admit (SendBuffer.openSendSequence)
+	sendAdmissionSequence
 )
 
 // Limits diagnostics to a fixed vocabulary even for an invalid enum value.
@@ -53,6 +56,8 @@ func (self sendAdmissionBoundary) String() string {
 		return "pack-admission"
 	case sendAdmissionHandoff:
 		return "queue-handoff"
+	case sendAdmissionSequence:
+		return "sequence-capacity"
 	default:
 		return "unknown"
 	}

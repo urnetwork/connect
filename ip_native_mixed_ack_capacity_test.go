@@ -9,8 +9,11 @@ import (
 	"time"
 )
 
-// Pins the original census's 128-KiB limit without scheduler timing or a timer.
-func TestNativeMixedAckAllocationOriginalBudgetDisposesRawSuffix(t *testing.T) {
+// Pins the original census's 128-KiB limit without scheduler timing or a
+// timer. It funds the whole flight now that each chunk keeps what it holds
+// once its wire is built; while each kept its whole admission, it refused the
+// last chunk and disposed of its raw suffix.
+func TestNativeMixedAckAllocationOriginalBudgetFundsTheWholeFlight(t *testing.T) {
 	checkNativeMixedAckAllocationCapacity(t, "original")
 }
 
@@ -94,23 +97,21 @@ func checkNativeMixedAckAllocationCapacity(t *testing.T, mode string) {
 		switch mode {
 		case "original":
 		case "exact":
-			limit = flightCost.total
+			limit = flightCost.settledTotal()
 		case "one-byte-short":
-			limit = flightCost.total - 1
+			limit = flightCost.settledTotal() - 1
 		default:
 			t.Fatalf("unknown retained-capacity control %q", mode)
 		}
 		budget.SetTotalByteCount(limit)
-		wantBytes, wantChunks, wantMembers := flightCost.metadata, 0, 0
-		for index, bytes := range flightCost.chunks {
-			if limit < wantBytes+bytes {
-				break
-			}
-			wantBytes += bytes
-			wantChunks++
-			wantMembers = flightCost.ends[index]
+		// each admitted chunk keeps what it holds, and the sequence one
+		// rewrite's scratch and growth
+		wantChunks, wantBytes := flightCost.settledAdmission(limit)
+		wantMembers := 0
+		if 0 < wantChunks {
+			wantMembers = flightCost.ends[wantChunks-1]
 		}
-		if mode == "exact" && wantMembers != 32 || mode != "exact" && wantMembers != 30 {
+		if mode == "one-byte-short" && wantMembers != 30 || mode != "one-byte-short" && wantMembers != 32 {
 			t.Fatalf("capacity precondition changed: mode=%s limit=%d flight=%d funded_members=%d", mode, limit, flightCost.total, wantMembers)
 		}
 		fixture.unpark()

@@ -570,8 +570,8 @@ func TestLocalUserNatNoEgressOpensNoEchoSocket(t *testing.T) {
 
 // The first port 25 packet a client with no local route refuses calls
 // NeverLocalSmtpAttempt once, with nothing of the packet. Later port 25
-// packets, to any destination and through either entry, are blocked as before
-// and call nothing more.
+// packets within its interval, to any destination and through either entry,
+// are blocked as before and call nothing more.
 func TestMultiClientNeverRouteLocallySmtpAttemptCallsOnce(t *testing.T) {
 	attemptCount := atomic.Int64{}
 	client := newNeverLocalSweepClient(t, true, func(settings *MultiClientSettings) {
@@ -594,6 +594,82 @@ func TestMultiClientNeverRouteLocallySmtpAttemptCallsOnce(t *testing.T) {
 		}
 	}
 	client.requireNoDial(t)
+}
+
+// A client with no local route that lives on reports a repeated port 25
+// attempt: the first refused packet NeverLocalSmtpAttemptInterval or more
+// after the last call calls NeverLocalSmtpAttempt again, and every packet is
+// blocked throughout. Before, a client called it once in its life, so its host
+// never learned of an attempt that repeated on it (a hosted proxy warns its
+// network first and bans it on a repeat).
+func TestMultiClientNeverRouteLocallySmtpAttemptRepeatsAfterInterval(t *testing.T) {
+	attemptCount := atomic.Int64{}
+	client := newNeverLocalSweepClient(t, true, func(settings *MultiClientSettings) {
+		settings.NeverLocalSmtpAttempt = func() {
+			attemptCount.Add(1)
+		}
+		settings.NeverLocalSmtpAttemptInterval = time.Hour
+	})
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	now := atomic.Pointer[time.Time]{}
+	now.Store(&start)
+	client.multi.neverLocalSmtpAttemptNowForTest = func() time.Time {
+		return *now.Load()
+	}
+
+	destination := neverLocalSweepDestinations[0]
+	sourcePort := 52000
+	sendAt := func(offset time.Duration, wantCount int64) {
+		t.Helper()
+		at := start.Add(offset)
+		now.Store(&at)
+		for _, batch := range []bool{false, true} {
+			sourcePort += 1
+			localCount, blockCount := client.send(neverLocalSweepPacket(IpProtocolTcp, destination.ip, smtpLocalPort, sourcePort, true, nil), batch)
+			if localCount != 0 || blockCount != 1 {
+				t.Fatalf("smtp at +%s: local %d block %d, want blocked", offset, localCount, blockCount)
+			}
+		}
+		if count := attemptCount.Load(); count != wantCount {
+			t.Fatalf("smtp at +%s: the attempt was called %d times, want %d", offset, count, wantCount)
+		}
+	}
+	sendAt(0, 1)
+	sendAt(59*time.Minute, 1)
+	sendAt(time.Hour, 2)
+	sendAt(time.Hour+time.Minute, 2)
+	sendAt(3*time.Hour, 3)
+	client.requireNoDial(t)
+}
+
+// A nonpositive NeverLocalSmtpAttemptInterval calls NeverLocalSmtpAttempt
+// once per client, however long after it a port 25 packet is refused.
+func TestMultiClientNeverRouteLocallySmtpAttemptNonpositiveIntervalCallsOnce(t *testing.T) {
+	attemptCount := atomic.Int64{}
+	client := newNeverLocalSweepClient(t, true, func(settings *MultiClientSettings) {
+		settings.NeverLocalSmtpAttempt = func() {
+			attemptCount.Add(1)
+		}
+		settings.NeverLocalSmtpAttemptInterval = 0
+	})
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	now := atomic.Pointer[time.Time]{}
+	now.Store(&start)
+	client.multi.neverLocalSmtpAttemptNowForTest = func() time.Time {
+		return *now.Load()
+	}
+
+	destination := neverLocalSweepDestinations[0]
+	for i, offset := range []time.Duration{0, time.Hour, 24 * time.Hour, 365 * 24 * time.Hour} {
+		at := start.Add(offset)
+		now.Store(&at)
+		if localCount, blockCount := client.send(neverLocalSweepPacket(IpProtocolTcp, destination.ip, smtpLocalPort, 53000+i, true, nil), false); localCount != 0 || blockCount != 1 {
+			t.Fatalf("smtp at +%s: local %d block %d, want blocked", offset, localCount, blockCount)
+		}
+	}
+	if count := attemptCount.Load(); count != 1 {
+		t.Fatalf("the attempt was called %d times, want once", count)
+	}
 }
 
 // Nothing but port 25 over tcp calls NeverLocalSmtpAttempt: blocked and allowed

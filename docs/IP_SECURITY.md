@@ -575,6 +575,7 @@ false, `inspect` always returns `cfaaPass`.
 | 443, 853, 465, 993, 995                | any      | `cfaaPass`  | HTTPS/QUIC, DoT, secure email → DPI's privileged-port rule (§4.0): stateless BitTorrent signatures → Incident, anything else Allow |
 | 587                                    | TCP      | `cfaaPass`  | SMTP submission → DPI's privileged-port rule (§4.0), as for 465; the SMTP guard (below) runs first and holds the flow to STARTTLS and TLS |
 | 587                                    | UDP      | `cfaaDrop`  | not SMTP |
+| 2465, 2525, 2587, 3535                 | TCP      | `cfaaPass`  | alternate SMTP submission, as any port ≥ 1024 → DPI; the SMTP guard (below) runs first and holds each to the rules of 465 (2465) or 587 (2525, 2587, 3535) |
 | 80                                     | TCP      | `cfaaPass`  | HTTP → DPI (catches HTTP-tracker announces; plaintext web passes; FIXME upgrade to HTTPS inline) |
 | 80                                     | UDP      | `cfaaDrop`  | not HTTP |
 | < 1024 (any other privileged port)     | any      | `cfaaDrop`  | e.g. 22 (SSH), 179 (BGP) — insecure low ports stay blocked |
@@ -587,13 +588,79 @@ false, `inspect` always returns `cfaaPass`.
 
 **The SMTP guard.** `ip_smtp_policy.go` runs before this policy on the client
 egress paths (`RemoteUserNatClient.SendPacket`, `RemoteUserNatMultiClient.SendPacket`)
-and, for 465 and 587, again on the provider (`RemoteUserNatProvider.ClientReceive`).
+and, for 465 and 587 and their alternates, again on the provider
+(`RemoteUserNatProvider.ClientReceive`).
 TCP/25 goes out over the device's own connection with the kill switch on or off
 (a block rule or the blocker can still stop it), so it never reaches a provider;
 a provider that is sent TCP/25 drops it here as a privileged port. TCP/465 must
 open with a TLS ClientHello. TCP/587 may carry only `EHLO`, `HELO`, `QUIT` and
 `STARTTLS` (2 KiB at most) until `STARTTLS`, and then a TLS ClientHello. A
 segment that breaks these rules is dropped and the connection is reset.
+
+Mail services also offer submission on alternate ports for networks that
+block 465 and 587, and each alternate takes the rules of the standard port it
+stands in for (owner decisions, 2026-12-18; `smtpStandardPort`): TCP/2525,
+which most mail services offer, TCP/2587, and TCP/3535, which some hosting
+mail relays offer, follow 587's rules, and TCP/2465 follows 465's (Amazon SES
+documents 2587 and 2465). They count toward the
+same mail connection limit below. Tests:
+`TestSmtpAlternateSubmissionPortsTakeTheirStandardPortsEncryptionRule`,
+`TestMultiClientRejectsPlaintextOnAlternateSubmissionPortsBeforeCFAA`,
+`TestProviderRefusesPlaintextMailOnAlternateSubmissionPorts`.
+
+**Mail connection limit.** Mail through providers is for people's own mail
+apps, not bulk sending (owner decision, 2026-12-17, after a provider's hosting
+company warned it for bulk mail: 349 and then 2,491 mail connections an hour,
+to 114 and 569 mail servers). The SMTP guard counts each connection to TCP/465
+or 587 or one of their alternates (2465, 2525, 2587, 3535), toward one count, a SYN
+that opens a flow (a retransmitted SYN is the same connection),
+and allows at most 60 in any rolling hour (`SmtpGuardSettings`
+`MaxOwnerConnectionCount` and `OwnerConnectionWindow`, the same for everyone):
+on the device for all its providers together, and on each provider again for
+each remote client (the authenticated source), which is all a provider can see
+and holds against a modified client. The device's guard runs before routing,
+as its encryption rule does, so a mail connection a block rule routes
+locally counts toward the device's limit too. Past the limit the connection is reset at
+once (block action `security-smtp`, log `smtp connection limit`) and the app
+retries later. A refused connection is not counted, so retrying does not
+lengthen the wait; the client may connect again once its oldest connection in
+the window is an hour old. A client's count outlives its disconnects and
+reconnects. A provider keeps the times of at most 1,024 clients
+(`MaxConnectionOwnerCount`, charged to its memory budget): with the table full
+a new client's mail connection is refused, never another client's times
+dropped. TCP/25 stays outside the limit because it never reaches a provider.
+
+Why 60: a mail app opens one submission connection per message it sends, two
+when IPv4 and IPv6 race on a slow path, and a few more to set up an account or
+to retry. A busy office worker sends a few dozen messages a day, and the
+mailboxes people send from cap a day's sending well below bulk volumes (Gmail
+about 500 recipients, iCloud Mail 1,000 messages), so even a whole day's mail
+sent within one hour stays under 60. The bulk mail above was 6 and 40 times
+the limit. Tests: `TestSmtpGuardLimitsEachOwnersMailConnectionsPerHour`,
+`TestProviderLimitsEachClientsMailConnectionsPerHour`,
+`TestMultiClientLimitsTheDevicesMailConnectionsPerHour`, and for the
+alternates' share of the one count
+`TestSmtpAlternateSubmissionPortsShareTheMailConnectionLimit`,
+`TestProviderCountsAlternateSubmissionPortsTowardEachClientsMailLimit`,
+`TestMultiClientCountsAlternateSubmissionPortsTowardTheDevicesMailLimit`.
+
+**Providers may refuse mail ports.** A provider may block outbound TCP 465 and
+587, their alternates 2465, 2525, 2587 and 3535 (and 25, which never leaves a
+provider anyway) on its own host with no
+effect on its SN25 score, eligibility, quality pools or payout: no probe,
+check or score input dials a mail port (checked 2026-12-17). The quality and
+egress URL probes, the validator's trails and the extender probe use HTTPS on
+443 (and HTTP/3 on UDP 443), and the probe tunnel's DNS is DoH on 443. The
+server refuses a probe destination, or a redirect, on any port but 443
+(server `TestProbeDestinationsNeverUseMailPorts`,
+`TestProviderUrlProbeNeverDialsMailPorts`). Nothing a client notices about a
+provider's refused dials reaches the server. Inside a client, a mail
+connection the provider's host rejects with a TCP reset fails at once (the
+provider's dial-failure signal; a silent drop is inferred only after a wait),
+the multi client tries another exit for that connection, and the refusal is
+remembered for that destination only; one connection that succeeds through the
+provider clears its strikes. The provider docs give the firewall
+rules.
 
 The exhaustive, authoritative port→verdict table is `TestCfaaPortClassification`.
 

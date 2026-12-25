@@ -22,6 +22,34 @@ import (
 // routes are expected to have flow control and error detection and rejection
 type Route = chan []byte
 
+// A bounded queue behind one route that allocates as it fills, in place of a
+// channel made at its bound. It keeps the channel's semantics: the bound, FIFO
+// order, a full route refusing a non-blocking write and holding a blocking
+// writer until it has room, blocked writers entering in the order they began
+// to wait, and close. A server resident publishes its routes this way, so an
+// idle route holds a few slots instead of its whole bound.
+//
+// The route stays the channel the selector reads, writes and keys on:
+//   - a send route is the queue's tail, which holds at most one message. A
+//     writer sends with TrySend; only a writer that found the queue full sends
+//     on the route, which waits as on a full channel, and every send on the
+//     route is followed by Sent, which moves the tail into the queue while it
+//     has room;
+//   - a receive route is the queue's head, which holds the queue's oldest
+//     message. Every receive from the route is followed by Received, which
+//     moves the next message into the head.
+//
+// The methods are safe for concurrent use and never wait.
+type RouteQueue interface {
+	// True takes the message; false leaves it with the caller, as a full
+	// channel would.
+	TrySend(message []byte) bool
+	// Follows a send on the route.
+	Sent()
+	// Follows a receive from the route.
+	Received()
+}
+
 // H1 ACK priority routes are an optional companion to an ordinary platform
 // send route. Route intentionally remains a channel alias on the packet hot
 // path, so the narrow registry carries the extra writer lane without changing
@@ -137,6 +165,12 @@ type TransferCarrierProperties struct {
 	forwardingReceive    *streamForwardingReceiveLane
 	forwardingSend       *streamForwardingBinding
 	forwardingInnerLimit int
+	// The packets the system refused this transport's connection
+	// (transport_send_room.go), shared by the transports of one connection. Nil
+	// for a carrier that does not say, which counts as one with room.
+	sendRoom *carrierSendRoom
+	// The queue behind the transport's one route. Nil is a channel route.
+	RouteQueue RouteQueue
 }
 
 // Bind a custom receive lane to the single peer
@@ -536,18 +570,24 @@ type RouteManager struct {
 	// critical section that changes the transport set, so a consumer can wait
 	// for its carrier to change instead of polling it.
 	activeTransport *MonitorValue[bool]
-	// The unix nanos at which the transport set last turned non-empty, zero
-	// while it is empty (CarrierUpSince). Written in the same critical section
-	// as activeTransport; an atomic so the exit timers read it lock-free.
-	carrierUpSinceNanos atomic.Int64
+	// When the transport set last turned non-empty, zero while it is empty
+	// (CarrierUpSince). Written in the same critical section as
+	// activeTransport; an atomic so the exit timers read it lock-free.
+	carrierUpSinceTime atomicHostTime
 	// When a carrier last read anything from the platform, its heartbeats
-	// included, and when its current run of reads began, in unix nanos
+	// included, and when its current run of reads began
 	// (transfer_route_carrier_receive.go). Zero until a carrier reads.
-	carrierReceivedNanos       atomic.Int64
-	carrierReceivingSinceNanos atomic.Int64
+	carrierReceivedTime       atomicHostTime
+	carrierReceivingSinceTime atomicHostTime
 	// A gap between reads longer than this ends a carrier's run of reads
 	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
 	carrierReceiveRunBreak time.Duration
+	// The send rooms of the registered carriers, nil when one of them keeps
+	// none, written in the same critical section as activeTransport; and the
+	// last moment none of them had room, a monotonicTime, zero for none
+	// (transport_send_room.go).
+	carrierSendRooms    atomic.Pointer[[]*carrierSendRoom]
+	carriersRefusedTime atomic.Int64
 
 	// Only snapshots with admitted writers enter these indexes. Physical route
 	// teardown joins by transport, while writer close joins by selector; an
@@ -589,7 +629,10 @@ type writerStreamAliasScope struct {
 const maxPendingWriterStreamAliases = 32
 
 // Bounds authoritative stream generations retained between StreamOpen and
-// StreamClose/StreamReset controls.
+// StreamClose/StreamReset controls. A generation lives while its open request
+// is in lifecycle work, so the StreamBuffer's managed open request bound
+// (StreamBufferSettings.MaxManagedOpenRequestCount, 1024 by default) binds
+// first.
 const maxWriterStreamAliasGenerations = 1024
 
 // Bounds authenticated final peers retained from any one remotely supplied
@@ -600,7 +643,9 @@ const maxWriterStreamAliasDestinationsPerStream = 32
 // RouteManager.
 const maxWriterStreamAliasDestinations = 4096
 
-// Matches the live StreamBuffer sequence bound.
+// The default live StreamBuffer sequence bound
+// (StreamBufferSettings.MaxLiveSequenceCount); each live endpoint sequence
+// owns at most one scope, so a smaller setting binds first.
 const maxWriterStreamAliasScopes = 1024
 
 func NewRouteManager(ctx context.Context, clientTag string) *RouteManager {
@@ -608,14 +653,21 @@ func NewRouteManager(ctx context.Context, clientTag string) *RouteManager {
 }
 
 func NewRouteManagerWithLogger(ctx context.Context, clientTag string, log Logger) *RouteManager {
+	return newRouteManager(ctx, clientTag, log, DefaultRouteRecoverySettings())
+}
+
+// Each receive selector creates independent budgets with this client's limits.
+func newRouteManager(ctx context.Context, clientTag string, log Logger, recoverySettings RouteRecoverySettings) *RouteManager {
 	log = loggerOrDefault(log)
+	readerMatchState := NewMatchState(ctx, clientTag, log, false, Transport.MatchesReceive)
+	readerMatchState.recoverySettings = recoverySettings
 	return &RouteManager{
 		ctx:              ctx,
 		clientTag:        clientTag,
 		log:              log,
 		writerMatchState: NewMatchState(ctx, clientTag, log, true, Transport.MatchesSend),
 		// `weightedRoutes=false` because unless there is a cpu limit this is not needed
-		readerMatchState:                      NewMatchState(ctx, clientTag, log, false, Transport.MatchesReceive),
+		readerMatchState:                      readerMatchState,
 		activeTransport:                       NewMonitorValue(false),
 		writerStreamAuthenticatedDestinations: map[Id]map[TransferPath]bool{},
 		writerStreamAliasScopes:               map[Id]*writerStreamAliasScope{},
@@ -1268,6 +1320,10 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	routes []Route,
 	properties TransferCarrierProperties,
 ) {
+	if properties.RouteQueue != nil && 1 < len(routes) {
+		// a queue backs exactly one route
+		panic("Route queue with more than one route.")
+	}
 	if len(routes) != 0 && (properties.h1ReceiveDone != nil || properties.platformReceive != nil) {
 		properties.receivePackCarrier = &receivePackCarrier{
 			done:       properties.h1ReceiveDone,
@@ -1295,10 +1351,11 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	active := self.hasActiveTransportWithLock()
 	self.activeTransport.Set(active)
 	if !active {
-		self.carrierUpSinceNanos.Store(0)
-	} else if self.carrierUpSinceNanos.Load() == 0 {
-		self.carrierUpSinceNanos.Store(time.Now().UnixNano())
+		self.carrierUpSinceTime.Clear()
+	} else if self.carrierUpSinceTime.Load().IsZero() {
+		self.carrierUpSinceTime.Store(time.Now())
 	}
+	self.carrierSendRooms.Store(self.carrierSendRoomsWithLock())
 	self.mutex.Unlock()
 	self.transportUpdateLock.Unlock()
 
@@ -1340,13 +1397,10 @@ func (self *RouteManager) ActiveTransportNotify() (bool, <-chan struct{}) {
 // When the transport set last turned non-empty: since when this client has had
 // a carrier without a break. Zero while it has none. A swap of carriers that
 // overlap keeps the time; one that empties the set for a moment, as a dropped
-// connection and its re-dial do, starts it again. Lock-free.
+// connection and its re-dial do, starts it again. A time.Now reading, which a
+// step of the wall clock does not move against another. Lock-free.
 func (self *RouteManager) CarrierUpSince() time.Time {
-	nanos := self.carrierUpSinceNanos.Load()
-	if nanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, nanos)
+	return self.carrierUpSinceTime.Load().time()
 }
 
 // HasActiveUnreliableSendTransport reports whether an active writer carrier
@@ -1384,9 +1438,10 @@ func (self *RouteManager) getTransportStats(transport Transport) (writerStats *R
 }
 
 type MatchState struct {
-	ctx       context.Context
-	clientTag string
-	log       Logger
+	recoverySettings RouteRecoverySettings
+	ctx              context.Context
+	clientTag        string
+	log              Logger
 
 	weightedRoutes bool
 	matches        func(Transport, TransferPath) bool
@@ -1446,6 +1501,7 @@ func (self *MatchState) getTransportStats(transport Transport) *RouteStats {
 func (self *MatchState) openMultiRouteSelector(destination TransferPath) *MultiRouteSelector {
 	multiRouteSelector := NewMultiRouteSelector(self.ctx, self.clientTag, self.log, destination, self.weightedRoutes)
 	multiRouteSelector.directAffinity = self.directAffinity
+	multiRouteSelector.recoverySettings = self.recoverySettings
 
 	multiRouteSelectors, ok := self.destinationMultiRouteSelectors[destination]
 	if !ok {
@@ -1677,10 +1733,11 @@ func (self *MatchState) Downgrade(source TransferPath) {
 }
 
 type MultiRouteSelector struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	clientTag string
-	log       Logger
+	recoverySettings RouteRecoverySettings
+	ctx              context.Context
+	cancel           context.CancelFunc
+	clientTag        string
+	log              Logger
 
 	destination    TransferPath
 	weightedRoutes bool
@@ -1750,8 +1807,11 @@ type MultiRouteSelector struct {
 	// stream; serialization preserves that order and lets blocked writes reuse
 	// one bounded timer instead of allocating two runtime timer objects per
 	// backpressured transfer frame.
-	readMutex  sync.Mutex
-	readTimer  *time.Timer
+	readMutex sync.Mutex
+	readTimer *time.Timer
+	// the copy each read shuffles the active routes into (shuffledInto),
+	// guarded by readMutex
+	readRoutes []Route
 	writeMutex sync.Mutex
 	writeTimer *time.Timer
 	closeOnce  sync.Once
@@ -1799,6 +1859,8 @@ type routeSnapshot struct {
 	// can share affinity without allocating on the write path.
 	affinityWriteRoutesByTransport map[TransportType][]Route
 	routeCarrierProperties         map[Route]TransferCarrierProperties
+	// the queues behind queue routes (RouteQueue); nil when no route has one
+	routeQueues map[Route]RouteQueue
 	// reliableRoutes is the subset of routes whose carrier is not potentially
 	// unreliable, in route order. Reliable-only writes use it when non-empty.
 	reliableRoutes               []Route
@@ -2000,11 +2062,37 @@ func waitForRouteSnapshotWriters(snapshots []*routeSnapshot) {
 // it returns a freshly shuffled copy so the immutable snapshot is never
 // mutated.
 func (self *routeSnapshot) shuffled() []Route {
+	return self.shuffledInto(nil)
+}
+
+// shuffledInto is shuffled with the copy made in *buffer, grown when it is
+// too small, so a caller that owns a buffer allocates no copy. The routes
+// returned for two or more are the buffer's, valid until its next use.
+func (self *routeSnapshot) shuffledInto(buffer *[]Route) []Route {
 	n := len(self.routes)
+	if buffer != nil && n < len(*buffer) {
+		// A single route uses the immutable slice too. The scratch array
+		// need not keep any channel alive in that case.
+		used := n
+		if n <= 1 {
+			used = 0
+		}
+		clear((*buffer)[used:])
+		*buffer = (*buffer)[:used]
+	}
 	if n <= 1 {
 		return self.routes
 	}
-	routes := make([]Route, n)
+	var routes []Route
+	if buffer != nil && n <= cap(*buffer) {
+		routes = (*buffer)[:n]
+		*buffer = routes
+	} else {
+		routes = make([]Route, n)
+		if buffer != nil {
+			*buffer = routes
+		}
+	}
 	copy(routes, self.routes)
 	if self.weight != nil {
 		// prioritize the routes (weighted shuffle)
@@ -2108,6 +2196,40 @@ func (self *routeSnapshot) transportType(route Route) TransportType {
 	return TransportTypeUnknown
 }
 
+// Sends without waiting, through the route's queue when it has one. Takes the
+// message on success.
+func (self *routeSnapshot) tryWrite(route Route, message []byte) bool {
+	lane := self.routeCarrierProperties[route].h1SendRetained
+	queue := self.routeQueues[route]
+	if queue == nil {
+		return tryWriteH1RetainedRoute(route, lane, message)
+	}
+	byteCount := ByteCount(cap(message))
+	if !lane.tryReserve(byteCount) {
+		return false
+	}
+	if queue.TrySend(message) {
+		return true
+	}
+	lane.release(byteCount)
+	return false
+}
+
+// Follows a send on the route, before the writer releases the snapshot, so a
+// writer joined by the route's removal has moved its message into the queue.
+func (self *routeSnapshot) sent(route Route) {
+	if queue := self.routeQueues[route]; queue != nil {
+		queue.Sent()
+	}
+}
+
+// Follows a receive from the route.
+func (self *routeSnapshot) received(route Route) {
+	if queue := self.routeQueues[route]; queue != nil {
+		queue.Received()
+	}
+}
+
 func (self *routeSnapshot) receiveDisposition(route Route, message []byte) transferReceiveDisposition {
 	// one lookup per frame: this runs for every frame of every client
 	properties := self.routeCarrierProperties[route]
@@ -2175,6 +2297,8 @@ func (self *MultiRouteSelector) transferRouteActive(route Route) bool {
 
 // The immutable snapshot supplies count and, for accounted h1, byte capacity.
 // This is advisory only; the actual send reserves its complete backing root.
+// A queue route's channel is its tail, which is empty while the route has room
+// for a message.
 func (self *MultiRouteSelector) reliableRouteHasCapacity() bool {
 	snapshot := self.activeRoutesSnapshot.Load()
 	if snapshot == nil {
@@ -2320,6 +2444,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 	activeRoutesByTransport := map[TransportType][]Route{}
 	routePriorities := map[Route]int{}
 	routeCarrierProperties := map[Route]TransferCarrierProperties{}
+	var routeQueues map[Route]RouteQueue
 	reliableRoutes := []Route{}
 	hasForwardingRoute := false
 	unreliableTransferPath := false
@@ -2352,10 +2477,16 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 						properties.recoveryBudget = previousSnapshot.routeCarrierProperties[route].recoveryBudget
 					}
 					if properties.recoveryBudget == nil {
-						properties.recoveryBudget = &routeRecoveryBudget{}
+						properties.recoveryBudget = newRouteRecoveryBudget(self.recoverySettings)
 					}
 				}
 				routeCarrierProperties[route] = properties
+				if properties.RouteQueue != nil {
+					if routeQueues == nil {
+						routeQueues = map[Route]RouteQueue{}
+					}
+					routeQueues[route] = properties.RouteQueue
+				}
 				if !self.transportProperties[transport].Unreliable {
 					reliableRoutes = append(reliableRoutes, route)
 				}
@@ -2511,6 +2642,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 		routeTransportTypes:            routeTransportTypes,
 		affinityWriteRoutesByTransport: affinityWriteRoutesByTransport,
 		routeCarrierProperties:         routeCarrierProperties,
+		routeQueues:                    routeQueues,
 		reliableRoutes:                 reliableRoutes,
 		generation:                     self.nextRouteGeneration,
 		unreliableTransferPath:         unreliableTransferPath,
@@ -3277,7 +3409,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		self.log.Infof("[mrw] %s->%s s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(initialRoutes))
 	}
 	for _, route := range initialRoutes {
-		if tryWriteH1RetainedRoute(route, initialSnapshot.routeCarrierProperties[route].h1SendRetained, transferFrameBytes) {
+		if initialSnapshot.tryWrite(route, transferFrameBytes) {
 			self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 			initialSnapshot.observeDirectAffinityWrite(route)
 			initialSnapshot.releaseWriter()
@@ -3351,7 +3483,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 
 		// non-blocking priority
 		for _, route := range activeRoutes {
-			if tryWriteH1RetainedRoute(route, snapshot.routeCarrierProperties[route].h1SendRetained, transferFrameBytes) {
+			if snapshot.tryWrite(route, transferFrameBytes) {
 				self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(route)
 				snapshot.releaseWriter()
@@ -3389,6 +3521,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 			selected, outcome := waitH1RetainedRouteWrite(ctx, self.ctx.Done(), notify, timeoutChan, activeRoutes, snapshot.routeCarrierProperties, transferFrameBytes)
 			switch outcome {
 			case h1WriteAccepted:
+				snapshot.sent(selected)
 				self.updateSendStats(selected, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(selected)
 				snapshot.releaseWriter()
@@ -3450,6 +3583,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				snapshot.releaseWriter()
 				return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, enterTime, true), nil
 			}
+			snapshot.sent(selectedRoute)
 			self.updateSendStats(selectedRoute, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 			snapshot.observeDirectAffinityWrite(selectedRoute)
 			snapshot.releaseWriter()
@@ -3540,6 +3674,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				// a route
 				routeIndex := chosenIndex - routeStartIndex
 				route := activeRoutes[routeIndex]
+				snapshot.sent(route)
 				self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(route)
 				snapshot.releaseWriter()
@@ -3600,7 +3735,7 @@ func (self *MultiRouteSelector) readWithCarrier(
 		// on every packet
 		snapshot := self.activeRoutesSnapshot.Load()
 		notify := snapshot.notify
-		activeRoutes := snapshot.shuffled()
+		activeRoutes := snapshot.shuffledInto(&self.readRoutes)
 
 		if self.log.V(2).Enabled() {
 			self.log.Infof("[mrr] %s/%s<- s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(activeRoutes))
@@ -3615,6 +3750,7 @@ func (self *MultiRouteSelector) readWithCarrier(
 					if self.log.V(2).Enabled() {
 						self.log.Infof("[mrr]nb %s/%s<- s(%s)\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId)
 					}
+					snapshot.received(route)
 					self.updateReceiveStats(route, 1, ByteCount(len(transferFrameBytes)))
 					return transferFrameBytes, snapshot.receiveDisposition(route, transferFrameBytes), nil
 				} else {
@@ -3661,6 +3797,7 @@ func (self *MultiRouteSelector) readWithCarrier(
 				continue
 			case transferFrameBytes, ok := <-route0:
 				if ok {
+					snapshot.received(route0)
 					self.updateReceiveStats(route0, 1, ByteCount(len(transferFrameBytes)))
 					return transferFrameBytes, snapshot.receiveDisposition(route0, transferFrameBytes), nil
 				}
@@ -3669,6 +3806,7 @@ func (self *MultiRouteSelector) readWithCarrier(
 				continue
 			case transferFrameBytes, ok := <-route1:
 				if ok {
+					snapshot.received(route1)
 					self.updateReceiveStats(route1, 1, ByteCount(len(transferFrameBytes)))
 					return transferFrameBytes, snapshot.receiveDisposition(route1, transferFrameBytes), nil
 				}
@@ -3760,6 +3898,7 @@ func (self *MultiRouteSelector) readWithCarrier(
 			route := activeRoutes[routeIndex]
 			if ok {
 				transferFrameBytes := value.Bytes()
+				snapshot.received(route)
 				self.updateReceiveStats(route, 1, ByteCount(len(transferFrameBytes)))
 				return transferFrameBytes, snapshot.receiveDisposition(route, transferFrameBytes), nil
 			} else {
@@ -3939,18 +4078,43 @@ func platformGatewayAttributesSource(transport Transport) bool {
 	}
 }
 
-// Bound failed-wrap recovery on the delivering physical lane before consulting
-// the session manager. The single Client receive worker owns this budget.
-type routeRecoveryBudget struct {
-	window time.Time
-	count  int
+// Bounds failed recovery work independently for each receive route.
+type RouteRecoverySettings struct {
+	// Failures permitted per window to absorb a short burst while bounding
+	// repeated work. Non-positive uses the default.
+	MaxAttempts int
+	// Time from the first failure until the allowance renews. Non-positive
+	// uses the default.
+	WindowDuration time.Duration
 }
 
-const routeRecoveryPerSecond = 32
+// A fresh policy for each client.
+func DefaultRouteRecoverySettings() RouteRecoverySettings {
+	return RouteRecoverySettings{MaxAttempts: 32, WindowDuration: time.Second}
+}
+
+// The single client receive worker owns each lane's budget.
+type routeRecoveryBudget struct {
+	settings RouteRecoverySettings
+	window   time.Time
+	count    int
+}
+
+// Copy the limits so a live route keeps its own policy across refreshes.
+func newRouteRecoveryBudget(settings RouteRecoverySettings) *routeRecoveryBudget {
+	defaults := DefaultRouteRecoverySettings()
+	if settings.MaxAttempts <= 0 {
+		settings.MaxAttempts = defaults.MaxAttempts
+	}
+	if settings.WindowDuration <= 0 {
+		settings.WindowDuration = defaults.WindowDuration
+	}
+	return &routeRecoveryBudget{settings: settings}
+}
 
 // Successful records do not spend the failure allowance.
 func (self *routeRecoveryBudget) canTry(now time.Time) bool {
-	return self != nil && (self.count < routeRecoveryPerSecond || now.Sub(self.window) >= time.Second)
+	return self != nil && (self.count < self.settings.MaxAttempts || now.Sub(self.window) >= self.settings.WindowDuration)
 }
 
 // The single receive worker charges one failed attempt.
@@ -3958,7 +4122,7 @@ func (self *routeRecoveryBudget) allow(now time.Time) bool {
 	if !self.canTry(now) {
 		return false
 	}
-	if self.window.IsZero() || now.Sub(self.window) >= time.Second {
+	if self.count == 0 || now.Sub(self.window) >= self.settings.WindowDuration {
 		self.window = now
 		self.count = 0
 	}

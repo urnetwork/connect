@@ -644,7 +644,7 @@ func (self *PlatformTransport) State() PlatformTransportState {
 func (self *PlatformTransport) updateHold() {
 	held := !self.enabled.Load() || self.familyHold.Load() != int32(PlatformTransportStateConnecting)
 	if self.held.Set(held) && held {
-		self.kickMonitor.NotifyAll()
+		self.notifyKick()
 	}
 }
 
@@ -653,7 +653,7 @@ func (self *PlatformTransport) updateHold() {
 // (transport_client_limit.go), or by a hold on its refused credential
 // (transport_credential_refusal.go). False means the transport is closing.
 func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
-	admitted, _ := self.waitDialAdmissionParked(ctx, nil)
+	admitted, _ := self.waitDialAdmissionParked(ctx, nil, nil)
 	return admitted
 }
 
@@ -663,12 +663,13 @@ func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
 // held back the dial, and holds end per device (see nextDialTime). The runner,
 // nil for none, reads refused while the hold on its credential parks it
 // (transport_refusal_hold.go), and idle after.
-func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner) (admitted bool, parked bool) {
+func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner, h1Claim *platformTransportBudgetReservation) (admitted bool, parked bool) {
 	defer runner.set(platformRunnerIdle)
 	for {
 		held, notify := self.held.Get()
 		if held {
 			parked = true
+			h1Claim.park()
 			if self.settings.heldParkForTest != nil {
 				self.settings.heldParkForTest()
 			}
@@ -685,6 +686,7 @@ func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runn
 			return true, parked
 		}
 		parked = true
+		h1Claim.park()
 		if clientLimitStatus.Exceeded && self.settings.clientLimitHoldForTest != nil {
 			self.settings.clientLimitHoldForTest()
 		}
@@ -1320,10 +1322,31 @@ type h3DialAttempt struct {
 	// an extender relays the attempt's datagrams and resolves its destination
 	// name itself
 	relayed bool
+	// the first close sets the write deadline (closeConn)
+	closeWriteOnce sync.Once
 	// API alt dials own a separate carrier claim. Ordinary platform attempts
 	// use their long-lived transport's claim instead.
 	budgetReservation      *platformTransportBudgetReservation
 	translationReservation *platformTransportBudgetReservation
+}
+
+// h3CloseWriteTimeout bounds how long the close of a connection behind an
+// extender waits for the write it finds in progress.
+const h3CloseWriteTimeout = 250 * time.Millisecond
+
+// closeConn closes the attempt's QUIC connection, and returns once it is
+// closed. QUIC finishes the packet write in progress before it closes. A host
+// socket never holds one up, but an extender's carrier does while its flow
+// control has no room, and on a path that went silent under an upload it gets
+// none until the carrier's idle timeout, with the reconnect waiting behind it.
+// So the write gets a deadline first.
+func (self *h3DialAttempt) closeConn(reason string) {
+	if self.relayed && self.packetConn != nil {
+		self.closeWriteOnce.Do(func() {
+			self.packetConn.SetWriteDeadline(time.Now().Add(h3CloseWriteTimeout))
+		})
+	}
+	self.conn.CloseWithError(0, reason)
 }
 
 func (self *h3DialAttempt) close() {
@@ -1345,7 +1368,7 @@ func (self *h3DialAttempt) close() {
 		<-self.handshakeWatchDone
 	}()
 	if self.conn != nil {
-		self.conn.CloseWithError(0, "")
+		self.closeConn("")
 	}
 	if self.quicTransport != nil {
 		self.quicTransport.Close()
@@ -1981,12 +2004,22 @@ func (self *FamilyPlatformTransportGroup) IsWaitingForBudget() bool {
 // CanMakeBeforeBreakFrom pairs each transport with its counterpart in the
 // group it replaces, so a policy migration keeps the old group alive until
 // the new one connects without a second full working set escaping the budget.
+// A group of one carrier that replaces a family group, as when its provider
+// stops providing, may pair its carrier with a pinned transport it retires
+// instead: the standby it replaces may never have claimed the budget
+// (PlatformTransportSettings.AcquireH1ClaimWhileDisabled).
 func (self *FamilyPlatformTransportGroup) CanMakeBeforeBreakFrom(previous *FamilyPlatformTransportGroup) bool {
 	if self == nil || previous == nil {
 		return true
 	}
 	if !self.standbyTransport.CanMakeBeforeBreakFrom(previous.standbyTransport) {
-		return false
+		hasPinned := self.ipv4Transport != nil || self.ipv6Transport != nil
+		pairsPinned := func(pinned *PlatformTransport) bool {
+			return pinned != nil && self.standbyTransport.CanMakeBeforeBreakFrom(pinned)
+		}
+		if hasPinned || !(pairsPinned(previous.ipv4Transport) || pairsPinned(previous.ipv6Transport)) {
+			return false
+		}
 	}
 	if self.ipv4Transport != nil && previous.ipv4Transport != nil &&
 		!self.ipv4Transport.CanMakeBeforeBreakFrom(previous.ipv4Transport) {
@@ -2504,6 +2537,7 @@ func (self *PlatformTransport) dialH3(
 		handshakeAttempt.clock = clock
 		attemptQuicConfig.Tracer = self.settings.H3QuicPacketStats.tracerForAttempt(handshakeAttempt)
 	}
+	attemptQuicConfig.SendNoRoomHook = carrierSendRoomHook(ctx)
 	if self.settings.h3RetainedByteAccounting {
 		installQuicSendFlightWithLimits(attemptQuicConfig, self.settings.h3SendFlightLimits())
 	}

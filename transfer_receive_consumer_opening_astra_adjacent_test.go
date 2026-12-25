@@ -41,14 +41,14 @@ func findConsumerAdjacentSequence(t *testing.T, fixture *windowRoundFixture, fra
 	return nil
 }
 
-// Foreign custody consumes 5120 before the target's genuine first application
-// consumes 1536. The target's original empty opening remains off the receiver.
+// Foreign custody consumes 3072 before the target's genuine first application
+// consumes 1280. The target's original empty opening remains off the receiver.
 func newConsumerOpeningAdjacentFixture(t *testing.T, kind protocol.MessageType) *consumerOpeningAdjacentFixture {
 	t.Helper()
 	assertMessagePoolOwnership(t)
-	root := NewTransferMemoryBudget(2 * 6656)
-	rx := NewTransferMemoryBudgetWithParent(6656, root)
-	child := NewTransferMemoryBudgetWithParent(6656, root)
+	root := NewTransferMemoryBudget(2 * 4352)
+	rx := NewTransferMemoryBudgetWithParent(4352, root)
+	child := NewTransferMemoryBudgetWithParent(4352, root)
 	t.Cleanup(func() {
 		for _, budget := range []*TransferMemoryBudget{rx, child, root} {
 			assertRetainedBudgetBalance(t, budget)
@@ -64,7 +64,7 @@ func newConsumerOpeningAdjacentFixture(t *testing.T, kind protocol.MessageType) 
 	foreign := findConsumerAdjacentSequence(t, fixture, foreignHead)
 	fixture.forward(foreignTail, fixture.receiverIn)
 	if item := foreign.receiveQueue.GetByMessageId(RequireIdFromBytes(foreignTail.pack.MessageId)); item == nil ||
-		item.committed || item.QueueByteCount() != 5120 || foreign.holdPromise.set || rx.UsedByteCount() != 5120 {
+		item.committed || item.QueueByteCount() != 3072 || foreign.holdPromise.set || rx.UsedByteCount() != 3072 {
 		t.Fatal("opening adjacent foreign owner premise failed")
 	}
 	var packet []byte
@@ -107,18 +107,18 @@ func newConsumerOpeningAdjacentFixture(t *testing.T, kind protocol.MessageType) 
 	last[0] = tail.pack.SequenceNumber
 	path := TransferPath{SourceId: fixture.sender.ClientId(), DestinationId: fixture.receiver.ClientId()}
 	scan, status := scanReceiveMemoryPack(tail.bytes, path)
-	if status != receiveMemoryPackScanReady || scan.retainedByteCount != 1536 {
+	if status != receiveMemoryPackScanReady || scan.retainedByteCount != 1280 {
 		t.Fatalf("opening adjacent target physical cost premise failed: kind=%v scan_status=%v retained=%d", kind, status, scan.retainedByteCount)
 	}
 	fixture.forward(tail, fixture.receiverIn)
 	sequence := findConsumerAdjacentSequence(t, fixture, tail)
 	original := sequence.receiveQueue.GetByMessageId(RequireIdFromBytes(tail.pack.MessageId))
-	if original == nil || original.committed || original.QueueByteCount() != 1536 || original.decodedOwner == nil ||
+	if original == nil || original.committed || original.QueueByteCount() != 1280 || original.decodedOwner == nil ||
 		original.memoryBudget != rx || !original.decodedOwner.receivePack.receiveMemoryOwned ||
 		original.decodedOwner.receivePack.ingressSequence != sequence ||
 		original.decodedOwner.receivePack.receiveConsumerData != (kind == protocol.MessageType_IpIpPacketFromProvider) ||
 		sequence.receiveContract != nil || sequence.nextSequenceNumber != 0 || sequence.holdPromise.set ||
-		sequence.holdPromise.reservedByteCount != 0 || rx.UsedByteCount() != 6656 || root.UsedByteCount() != 6656 ||
+		sequence.holdPromise.reservedByteCount != 0 || rx.UsedByteCount() != 4352 || root.UsedByteCount() != 4352 ||
 		child.UsedByteCount() != 0 || len(fixture.receiverOut) != 0 || fixture.deliveredCount != 0 || fixture.ackedCount != 0 {
 		originalBytes, hasOwner, consumer, committed := ByteCount(0), false, false, false
 		if original != nil {
@@ -324,7 +324,7 @@ func TestReceiveProtocolOpeningAdjacentNeedsNoDataConsumerClaim(t *testing.T) {
 				f.original.messagePoolReturn()
 				foreign := writeConsumerFutureHeldData(t, f.fixture, 1, 32, f.lastApplication)
 				f.fixture.forward(foreign, f.fixture.receiverIn)
-				if f.rx.UsedByteCount() != 6656 || f.sequence.holdPromise.ingressHead != nil {
+				if f.rx.UsedByteCount() != 4352 || f.sequence.holdPromise.ingressHead != nil {
 					t.Fatal("returned local owner was not replaced by actual foreign custody")
 				}
 			}
@@ -419,7 +419,7 @@ func TestReceiveProtocolOpeningAdjacentDuplicateCloseAndRefund(t *testing.T) {
 		}()
 		cost := pack.decodedOwner.receiveItem.QueueByteCount()
 		if cost != 0 || pack.receiveMemoryOwned || pack.decodedOwner.receiveItem.memoryBudget != nil || f.child.UsedByteCount() != 0 ||
-			f.rx.UsedByteCount() != 6656 || f.root.UsedByteCount() != 6656 || pack.ingressLoanByteCount != 0 {
+			f.rx.UsedByteCount() != 4352 || f.root.UsedByteCount() != 4352 || pack.ingressLoanByteCount != 0 {
 			t.Fatal("opening copy did not retain its whole independent child claim")
 		}
 		requireProtocolOpeningDecodeWithoutDataClaims(t, f.fixture, f.root, f.child, f.opening.bytes, "parallel protocol decode")
@@ -436,13 +436,13 @@ func TestReceiveProtocolOpeningAdjacentDuplicateCloseAndRefund(t *testing.T) {
 			t.Fatal("closed generation acquired another child owner")
 		}
 		accepted, admissionErr := f.sequence.Pack(pack, 0)
-		if f.rx.UsedByteCount() != 5120 || f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 5120 ||
+		if f.rx.UsedByteCount() != 3072 || f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 3072 ||
 			accepted || admissionErr == nil || f.fixture.deliveredCount != 0 || f.fixture.ackedCount != 0 {
 			t.Fatal("closure released live opening bytes or accepted a closed generation")
 		}
 		pack.messagePoolReturn()
 		pack = nil
-		if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 5120 || f.sequence.holdPromise.ingressHead != nil {
+		if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 3072 || f.sequence.holdPromise.ingressHead != nil {
 			t.Fatal("last opening return did not refund only its child")
 		}
 	})

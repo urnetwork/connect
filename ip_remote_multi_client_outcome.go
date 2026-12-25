@@ -45,7 +45,23 @@ const (
 	WindowStallProvidersUnresponsive = "providers-unresponsive"
 	WindowStallRateLimited           = "rate-limited"
 	WindowStallAuthFailing           = "auth-failing"
+	// platform-unreachable while the device's clock is measured wrong
+	// (MultiClientSettings.PlatformClock, PlatformClockSkew.Wrong): the app
+	// asks the user to set the clock right, not to pick a connection region.
+	// A clock wrong by more than PlatformClockSettings.MaxOffset leaves every
+	// contract judged on it; a clock wrong by less still fails the checks that
+	// stay on the device clock (the extender records, the platform's
+	// post-quantum certificates, other apps' TLS), and is the first thing to
+	// fix whatever else is wrong.
+	WindowStallDeviceClockWrong = "device-clock-wrong"
 )
+
+// Whether a stall reason says the platform cannot be reached: by the network,
+// or for the device's clock. Both turn only after
+// MultiClientSettings.WindowPlatformUnreachableHold.
+func windowStallUnreachable(reason string) bool {
+	return reason == WindowStallPlatformUnreachable || reason == WindowStallDeviceClockWrong
+}
 
 // windowFailureClass buckets one evaluation failure for the dominance count.
 type windowFailureClass int
@@ -84,6 +100,8 @@ func (self windowFailureClass) reason() string {
 // (MergedMultiClientMonitor.WindowExpandEvent), never by rank.
 func stallReasonRank(reason string) int {
 	switch reason {
+	case WindowStallDeviceClockWrong:
+		return 5
 	case WindowStallPlatformUnreachable:
 		return 4
 	case WindowStallAuthFailing:
@@ -130,57 +148,90 @@ func suppressedSuffix(suppressed int64) string {
 	return " (" + strconv.FormatInt(suppressed, 10) + " suppressed)"
 }
 
-// windowFailureHorizon is how far back the dominance count looks. Longer than
-// both outcome deadlines' default (45s) so the reason reported at rebuild/fail
-// time reflects the whole empty-window period, not just its tail.
-const windowFailureHorizon = 60 * time.Second
-
-// windowFailureMaxPerClass bounds each class's timestamp list. The forensic
-// failure rate is a few lines per 15s timeout cycle; 256 covers minutes of the
-// worst observed storm, and past the cap the oldest entries are the ones
-// dropped — exactly the ones the horizon trim would discard next anyway.
-const windowFailureMaxPerClass = 256
-
-// windowFailureRecorder counts recent evaluation failures per class. Its own
-// small lock, never held while logging or dispatching.
+// windowFailureRecorder counts recent evaluation failures per class, at most
+// MultiClientSettings.WindowFailureClassMaxCount of each, over the last
+// MultiClientSettings.WindowFailureHorizon; the window passes both in. What
+// the lists hold is counted in the window's ledger until the window closes
+// (ip_remote_multi_client_window_records.go). Its own small lock, never held
+// while logging or dispatching.
 type windowFailureRecorder struct {
 	lock  sync.Mutex
 	times [windowFailureClassCount][]time.Time
+	// the capacity each class's list was given when it last grew: a trim at
+	// its front keeps the backing array until an append outgrows it
+	allocatedCounts [windowFailureClassCount]int
+	memory          windowRecordMemory
 }
 
-func (self *windowFailureRecorder) record(class windowFailureClass, now time.Time) {
+// Records a failure of class at now, keeping the newest maxCount of the
+// class; non-positive keeps none.
+func (self *windowFailureRecorder) record(class windowFailureClass, now time.Time, maxCount int) {
 	if self == nil || class < 0 || windowFailureClassCount <= class {
 		// a bare fixture window has no recorder; a diagnosis must never panic
 		return
 	}
 	self.lock.Lock()
 	defer self.lock.Unlock()
-	times := append(self.times[class], now)
-	if windowFailureMaxPerClass < len(times) {
-		times = times[len(times)-windowFailureMaxPerClass:]
+	times := self.times[class]
+	times, self.allocatedCounts[class] = appendWindowRecordTime(times, self.allocatedCounts[class], now)
+	maxCount = max(0, maxCount)
+	if maxCount < len(times) {
+		times = times[len(times)-maxCount:]
 	}
 	self.times[class] = times
+	self.settleMemoryWithLock()
 }
 
-func (self *windowFailureRecorder) counts(now time.Time) [windowFailureClassCount]int {
+// Drops a class's list once it holds no failure, which gives its backing
+// array back, and counts what the lists hold in the window's ledger.
+//
+// called with lock
+func (self *windowFailureRecorder) settleMemoryWithLock() {
+	byteCount := ByteCount(0)
+	for class := range self.times {
+		if len(self.times[class]) == 0 {
+			self.times[class] = nil
+			self.allocatedCounts[class] = 0
+		}
+		byteCount += windowRecordSliceByteCount(self.allocatedCounts[class], timeByteCount)
+	}
+	self.memory.settleWithLock(byteCount)
+}
+
+// Gives back what the lists count in the window's ledger, for the window's
+// close; the recorder counts nothing after.
+func (self *windowFailureRecorder) endMemory() {
+	if self == nil {
+		return
+	}
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	self.memory.endWithLock()
+}
+
+// Counts the failures of each class over the horizon before now, and drops
+// the older ones. A non-positive horizon counts none and drops them all.
+func (self *windowFailureRecorder) counts(now time.Time, horizon time.Duration) [windowFailureClassCount]int {
 	var counts [windowFailureClassCount]int
 	if self == nil {
 		return counts
 	}
-	horizonStart := now.Add(-windowFailureHorizon)
+	horizonStart := now.Add(-horizon)
 	self.lock.Lock()
 	defer self.lock.Unlock()
 	for class := range self.times {
 		times := self.times[class]
+		if horizon <= 0 {
+			times = nil
+		}
 		i := 0
 		for ; i < len(times) && times[i].Before(horizonStart); i += 1 {
 		}
-		if 0 < i {
-			times = times[i:]
-			self.times[class] = times
-		}
+		times = times[i:]
+		self.times[class] = times
 		counts[class] = len(times)
 	}
+	self.settleMemoryWithLock()
 	return counts
 }
 
@@ -197,6 +248,7 @@ func (self *windowFailureRecorder) clear(class windowFailureClass) bool {
 	defer self.lock.Unlock()
 	cleared := 0 < len(self.times[class])
 	self.times[class] = nil
+	self.settleMemoryWithLock()
 	return cleared
 }
 
@@ -340,7 +392,7 @@ func (self *multiClientWindow) noteClientAdded(client *multiClientChannel) {
 // 1s as for any other error. See WindowRateLimitBackoffMin.
 func (self *multiClientWindow) recordEvaluationFailure(fallback windowFailureClass, err error) windowFailureClass {
 	class := classifyWindowFailure(err, fallback)
-	self.failures.record(class, time.Now())
+	self.failures.record(class, time.Now(), self.windowFailureClassMaxCount())
 	self.publishStallStatus()
 	return class
 }
@@ -472,9 +524,10 @@ func (self *multiClientWindow) notifyNetworkChanged() {
 	self.errorStreak.Store(0)
 	// a discovery window's expansion backoff grew on the old path too
 	self.clearDiscoveryExpandRetry()
-	// and the providers it found failing failed on the old path
+	// and the providers it found failing failed on the old path, but for a
+	// verdict whose failure already outlived an earlier change
 	// (ip_remote_multi_client_cooloff.go)
-	self.clearCooloff("network_change")
+	self.clearCooloffForNetworkChange()
 	if self.networkChangeMonitor != nil {
 		self.networkChangeMonitor.NotifyAll()
 	}
@@ -499,10 +552,45 @@ func (self *multiClientWindow) stallReason() string {
 			}
 		}
 		if !anyTransport {
-			return WindowStallPlatformUnreachable
+			return self.clockStallReason(WindowStallPlatformUnreachable)
 		}
 	}
-	return deriveStallReason(self.failures.counts(time.Now()))
+	return self.clockStallReason(deriveStallReason(self.failureCounts(time.Now())))
+}
+
+// The window's evaluation failures of each class over its horizon before now
+// (windowFailureHorizon).
+func (self *multiClientWindow) failureCounts(now time.Time) [windowFailureClassCount]int {
+	return self.failures.counts(now, self.windowFailureHorizon())
+}
+
+// The most failures of each class the window keeps for its diagnosis
+// (MultiClientSettings.WindowFailureClassMaxCount). A bare window with no
+// settings keeps none.
+func (self *multiClientWindow) windowFailureClassMaxCount() int {
+	if self.settings == nil {
+		return 0
+	}
+	return self.settings.WindowFailureClassMaxCount
+}
+
+// How far back the window's diagnosis counts its failures
+// (MultiClientSettings.WindowFailureHorizon). A bare window with no settings
+// counts none.
+func (self *multiClientWindow) windowFailureHorizon() time.Duration {
+	if self.settings == nil {
+		return 0
+	}
+	return self.settings.WindowFailureHorizon
+}
+
+// A platform-unreachable diagnosis on a device whose clock is measured wrong
+// names the clock (WindowStallDeviceClockWrong).
+func (self *multiClientWindow) clockStallReason(reason string) string {
+	if reason == WindowStallPlatformUnreachable && self.settings != nil && self.settings.PlatformClock.Skew().Wrong {
+		return WindowStallDeviceClockWrong
+	}
+	return reason
 }
 
 // publishStallStatus pushes the current reason (and the failed latch) to the
@@ -535,7 +623,7 @@ func (self *multiClientWindow) publishStallStatus() {
 		self.outcomeLock.Lock()
 		defer self.outcomeLock.Unlock()
 		failed = self.outcomeFailed
-		if reason != WindowStallPlatformUnreachable || hold <= 0 {
+		if !windowStallUnreachable(reason) || hold <= 0 {
 			self.platformUnreachableSince = time.Time{}
 			return
 		}
@@ -598,6 +686,17 @@ func (self *multiClientWindow) watchPlatformUnreachable() {
 			return
 		}
 	}
+}
+
+// windowOutcomeArms reports whether a window of the type ever arms its outcome
+// clock. The limited window does not: the clock exists for the user's
+// connection, which the normal windows carry, and a location with no tcp
+// provider leaves the limited window empty by design. Its clock never armed,
+// a watchOutcome would only poll, never publish a stall status, rebuild or
+// fail (windowOutcomeAction decides nothing unarmed, and only watchOutcome's
+// own rebuild re-arms), so the limited window gets none.
+func windowOutcomeArms(windowType WindowType) bool {
+	return windowType != WindowTypeLimited
 }
 
 // outcomeAction is what one watchdog pass decided.

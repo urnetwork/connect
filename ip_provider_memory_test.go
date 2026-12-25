@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -66,11 +67,24 @@ func waitNatProviderMemoryUsed(t *testing.T, budget *TransferMemoryBudget, want 
 	}
 }
 
+// The counts are the refusals' own. The client's and the nat's goroutines
+// start with them, and allocate inside AllocsPerRun's runs whenever the
+// measuring goroutine yields (see TestSubprotocolSendAllocations), so the
+// counts are taken in a process of their own and in a bubble, each once every
+// one of them is durably blocked.
 func TestNatProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, natProviderMemoryConstructorRefusesBeforeAllocation)
+}
+
+func natProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
 	budget := NewTransferMemoryBudget(natMemoryFixedBytes + natProviderMemoryByteCount(natProviderSourceLimit) - 1)
 	client := newNatProviderMemoryClient(t)
 	nat := newNatProviderMemoryNat(t, budget)
 	settings := DefaultRemoteUserNatProviderSettings()
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() {
 		provider, err := TryNewRemoteUserNatProvider(client, nat, settings)
 		if provider != nil || !errors.Is(err, ErrNatMemoryBudget) {
@@ -84,6 +98,7 @@ func TestNatProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
 		factoryCalls.Add(1)
 		return DisableSecurityPolicy()
 	}
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() {
 		provider, err := TryNewRemoteUserNatProvider(client, nat, settings)
 		if provider != nil || err != ErrNatMemoryPolicy {
@@ -97,6 +112,7 @@ func TestNatProviderMemoryConstructorRefusesBeforeAllocation(t *testing.T) {
 	}
 	budget.SetTotalByteCount(natMemoryFixedBytes + natProviderMemoryByteCount(natProviderSourceLimit))
 	settings.SecurityPolicyGenerator = DefaultProviderSecurityPolicyWithStats
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() {
 		provider, sub, err := TryNewRemoteUserNatProviderWithPacketStats(client, nat, settings, func(*RemoteUserNatProvider, *PacketStats) {})
 		if provider != nil || sub != nil || err != ErrNatMemoryBudget {
@@ -240,7 +256,7 @@ func TestNatProviderMemorySourceChurnAndPolicyBounds(t *testing.T) {
 	}
 	provider.stateLock.Unlock()
 	policy := provider.securityPolicy.(*reverseSecurityPolicy).policy.(*securityPolicy)
-	if policy.dmca.settings.MaxFlows != 64 || policy.stats.maxDestinationsPerResult != 32 {
+	if policy.dmca.settings.MaxFlows != 64 || policy.stats.settings.MaxDestinationsPerResult != 32 {
 		t.Fatal("DPI/stat floors escaped")
 	}
 	for i := 0; i < 1024; i++ {
@@ -441,7 +457,9 @@ func TestNatProviderMemoryConcurrentTlsScratchFollowsFlow(t *testing.T) {
 			t.Fatal("supported TLS flow refused")
 		}
 	}
-	if budget.UsedByteCount() != baseline+flowCount*natSmtpFlowBytes {
+	// the owner's connection times, kept for the window past its flows
+	ownerConnectionsByteCount := smtpOwnerConnectionsByteCount(DefaultSmtpGuardSettings().MaxOwnerConnectionCount)
+	if budget.UsedByteCount() != baseline+flowCount*natSmtpFlowBytes+ownerConnectionsByteCount {
 		t.Fatal("TLS heap scratch was not retained by each flow")
 	}
 	fill := budget.Available()
@@ -477,7 +495,7 @@ func TestNatProviderMemoryConcurrentTlsScratchFollowsFlow(t *testing.T) {
 	}
 	budget.Release(fill)
 	provider.smtpIngressGuard.retireOwner(owner)
-	if budget.UsedByteCount() != baseline {
+	if budget.UsedByteCount() != baseline+ownerConnectionsByteCount {
 		t.Fatal("TLS scratch claim outlived flow")
 	}
 }
@@ -491,7 +509,9 @@ func TestNatProviderMemorySmtpAndCallbackClaimsBoundConcurrency(t *testing.T) {
 	if got := provider.smtpIngressGuard.inspectForOwner(owner, path, nil); got != smtpEgressAllow {
 		t.Fatal("SMTP SYN refused")
 	}
-	if budget.UsedByteCount() != baseline+natSmtpFlowBytes {
+	// the owner's connection times, kept for the window past its flows
+	ownerConnectionsByteCount := smtpOwnerConnectionsByteCount(DefaultSmtpGuardSettings().MaxOwnerConnectionCount)
+	if budget.UsedByteCount() != baseline+natSmtpFlowBytes+ownerConnectionsByteCount {
 		t.Fatal("SMTP prefix/parse scratch not prepaid")
 	}
 	fill := budget.Available()
@@ -508,7 +528,7 @@ func TestNatProviderMemorySmtpAndCallbackClaimsBoundConcurrency(t *testing.T) {
 	}
 	budget.Release(fill)
 	provider.smtpIngressGuard.retireForOwner(owner, path)
-	if budget.UsedByteCount() != baseline {
+	if budget.UsedByteCount() != baseline+ownerConnectionsByteCount {
 		t.Fatal("SMTP claim did not retire")
 	}
 }

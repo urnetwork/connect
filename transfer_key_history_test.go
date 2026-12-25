@@ -292,3 +292,55 @@ func TestTombstonedHeadRejected(t *testing.T) {
 		t.Log("tombstone digest computable, as expected")
 	}
 }
+
+// Verifying a peer's signed key history, two generations recovered from their
+// secp256k1 signatures, allocated 46.7 KB in 219 allocations: each record
+// decoded through encoding/json twice (its schema, then its shape) and
+// encoded again for the canonical check, the predecessor re-verified and
+// encoded again for its content hash, the signing encodings built by append,
+// the recovery's big.Int bounds, public key, serialized point and Keccak
+// state, and the chain kept on the heap. With the canonical bytes read in
+// place, the encodings and the recovery on the stack, the predecessor's
+// content hash taken from its bytes, and only the chain's facts the pin check
+// reads kept, a verification allocates nothing: at first contact, pinned at
+// the head, and pinned below it. Counted in a process of its own
+// (allocationsInFreshProcess).
+func TestVerifyClientKeyHistoryAllocatesNothing(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	clientId := goldenClientKeyId()
+	history := goldenClientKeyHistory()
+	policy := goldenClientKeyPolicy(t)
+	_, headPin, err := VerifyClientKeyHistory(clientId, history, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, firstPin, err := VerifyClientKeyHistory(clientId, history[:1], policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedAtHead := policy
+	pinnedAtHead.Pin = &headPin
+	pinnedBelowHead := policy
+	pinnedBelowHead.Pin = &firstPin
+	for _, c := range []struct {
+		name   string
+		policy ClientKeyHistoryPolicy
+	}{
+		{name: "first contact", policy: policy},
+		{name: "pinned at the head", policy: pinnedAtHead},
+		{name: "pinned below the head", policy: pinnedBelowHead},
+	} {
+		verify := func() {
+			head, pin, err := VerifyClientKeyHistory(clientId, history, c.policy)
+			if err != nil || head.Generation != 2 || pin != headPin {
+				t.Fatalf("%s: head generation %d, pin %v: %v", c.name, head.Generation, pin, err)
+			}
+		}
+		verify()
+		if allocations := testing.AllocsPerRun(100, verify); allocations != 0 {
+			t.Errorf("%s: a key history verification allocates %g times, want none", c.name, allocations)
+		}
+	}
+}

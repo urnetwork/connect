@@ -12,11 +12,14 @@ import (
 // synchronous, deadline-bounded send owner, never a child of the old flow.
 // It keeps no packet, channel queue or historical ancestor chain.
 type multiClientAffinityTransition struct {
-	parent    *RemoteUserNatMultiClient
-	previous  *multiClientChannelUpdate
-	next      *multiClientChannelUpdate
-	deadline  time.Time
-	admitted  atomic.Bool
+	parent   *RemoteUserNatMultiClient
+	previous *multiClientChannelUpdate
+	next     *multiClientChannelUpdate
+	deadline time.Time
+	admitted atomic.Bool
+	// the admission put next in the parent's tables, which own it from then
+	// on; until then the transition owns it
+	published bool
 	finished  bool
 	retireFor string
 }
@@ -78,12 +81,22 @@ func (self *RemoteUserNatMultiClient) reserveAffinityTransition(
 	if self.ctx.Err() != nil || previous == nil || previous.isProbe() ||
 		self.affinityUpdateWithLock(path) != previous || self.affinityTransitions[previous] != nil ||
 		self.affinityDeliveryActiveWithLock(path) ||
-		!time.Now().Before(deadline) || !previous.closeAffinityDelivery() {
+		!time.Now().Before(deadline) {
+		return nil
+	}
+	// the renewal's generation is counted in the flows' ledger before it is
+	// built (ip_remote_multi_client_flow_memory.go)
+	flowMemoryByteCount := self.countFlowRenewal()
+	if !previous.closeAffinityDelivery() {
+		if 0 < flowMemoryByteCount {
+			self.settings.FlowMemoryBudget.Uncount(flowMemoryByteCount)
+		}
 		return nil
 	}
 	previous.stateLock.Lock()
 	previous.affinitySources.closed = true
 	next := newMultiClientChannelUpdate(self.ctx, path)
+	next.holdFlowMemory(self.settings.FlowMemoryBudget, flowMemoryByteCount)
 	// Renewal starts an ordinary race, including previous healthy candidates.
 	// Keep first-answer SYN authority without inheriting historical source bans.
 	next.affinitySources.renewal = true
@@ -124,8 +137,10 @@ func (self *multiClientAffinityTransition) admit() {
 		// non-owning observer may not reopen its finished reservation.
 		return
 	}
-	// Parent shutdown owns both generations and clears all canonical routes.
-	// An accepted source still owns its packet, but cannot reopen that parent.
+	// Parent shutdown owns both generations while it can still read this
+	// transition, and clears all canonical routes. A renewal admitted once
+	// shutdown began stays unpublished, and finish closes it. An accepted
+	// source still owns its packet, but cannot reopen that parent.
 	if parent.ctx.Err() == nil {
 		switch self.next.ipPath.Version {
 		case 4:
@@ -133,14 +148,15 @@ func (self *multiClientAffinityTransition) admit() {
 		case 6:
 			parent.setIp6PathUpdateWithLock(self.next.ipPath.ToIp6Path(), self.next)
 		}
-		self.next.activityTime = time.Now()
-		if parent.flowUpdates == nil {
-			parent.flowUpdates = map[*multiClientChannelUpdate]bool{}
-		}
-		parent.flowUpdates[self.next] = true
+		// A renewal replaces the generation it cancels below, so it takes no
+		// room under the flow table's cap
+		// (ip_remote_multi_client_flow_table_cap.go).
+		self.next.activityTime = monotonicTimeOf(time.Now())
+		parent.addFlowUpdateWithLock(self.next)
 		parent.joinRenewedAffinityWithLock(self.next)
 		parent.reliabilityMetrics.flowOpened()
 		parent.notifyFlowReaper()
+		self.published = true
 	}
 	self.previous.cancel()
 	self.admitted.Store(true)
@@ -149,25 +165,28 @@ func (self *multiClientAffinityTransition) admit() {
 // A new generation joins measurement/donor indexes only after real admission.
 // It deliberately performs no inheritance: its fresh race creates its origin.
 func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiClientChannelUpdate) {
-	var paths []*IpPath
+	// the keys are values in an array of this stack (see sendUpdate)
+	var pathArray [4]IpPath
+	var paths []IpPath
 	if self.settings.DestinationAffinity {
-		paths = self.affinityIpPathsWithLock(update.ipPath)
+		paths = self.appendAffinityIpPathsWithLock(pathArray[:0], update.ipPath)
 	}
 	if update.pinAppId != "" {
-		paths = []*IpPath{{ServerName: appAffinityName(update.pinAppId)}}
+		paths = append(pathArray[:0], IpPath{ServerName: appAffinityName(update.pinAppId)})
 	}
+	self.countFlowGroupsWithLock(update, len(paths))
 	hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
 	for _, path := range paths {
 		switch update.ipPath.Version {
 		case 4:
 			key := path.ToIp4Path()
-			update.affinityIp4Paths[key] = true
+			update.affinityIp4Paths.add(key)
 			if hardAffinity {
 				self.joinAffinityIp4WithLock(key, update.ipPath.ToIp4Path(), time.Now())
 			}
 		case 6:
 			key := path.ToIp6Path()
-			update.affinityIp6Paths[key] = true
+			update.affinityIp6Paths.add(key)
 			if hardAffinity {
 				self.joinAffinityIp6WithLock(key, update.ipPath.ToIp6Path(), time.Now())
 			}
@@ -179,6 +198,10 @@ func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiC
 // Public offer completion joins every racing candidate before releasing this
 // reservation. Exactly one finish can reopen a refused incumbent; no stale
 // completion may reopen a committed or subsequently reserved generation.
+// A renewal admitted once the parent's close had begun was never published,
+// and this finish can drop the transition before the close reads it, so the
+// finish closes it with the incumbent: nothing else would give back what it
+// holds in the flows' ledger.
 func (self *multiClientAffinityTransition) finish() {
 	parent := self.parent
 	parent.stateLock.Lock()
@@ -190,7 +213,7 @@ func (self *multiClientAffinityTransition) finish() {
 	if parent.affinityTransitions[self.previous] == self {
 		delete(parent.affinityTransitions, self.previous)
 	}
-	admitted := self.admitted.Load()
+	admitted, published := self.admitted.Load(), self.published
 	if !admitted {
 		self.previous.stateLock.Lock()
 		self.previous.affinitySources.closed = false
@@ -201,6 +224,9 @@ func (self *multiClientAffinityTransition) finish() {
 	parent.stateLock.Unlock()
 	if admitted {
 		self.previous.Close()
+		if !published {
+			self.next.Close()
+		}
 	} else {
 		self.next.Close()
 		if retireFor == "bench" {

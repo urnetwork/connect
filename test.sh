@@ -70,6 +70,38 @@ GORACE="log_path=profile/race.out halt_on_error=1" go test -timeout 0 -v -race -
 pipeline_status=("${pipestatus[@]}")
 test_pipeline_status "${pipeline_status[1]}" "${pipeline_status[2]}" || exit $?
 
+# Run the race-relaxed tests next, without -race, each package directory in
+# its own process. The race detector doubles goroutine stacks, drops a quarter
+# of sync.Pool puts and adds its own allocations, so these tests skip or relax
+# their stack, heap, allocation and full-size checks under -race, and only a
+# run without it judges them. race_relaxed_tests.txt lists them, and
+# TestRaceRelaxedTestsRunWithoutRace keeps the list complete. -race=false
+# overrides a -race in GOFLAGS. It goes before the script's arguments, since a
+# -args among them hands what follows to the test binary, so a -race among
+# the arguments still wins.
+race_relaxed_list="$connect_dir/race_relaxed_tests.txt"
+typeset -A race_relaxed_dir_names
+if [[ -f "$race_relaxed_list" ]]; then
+    while IFS=' ' read -r test_dir test_name || [[ -n "$test_dir" ]]; do
+        [[ -n "$test_dir" && "$test_dir" != \#* ]] || continue
+        race_relaxed_dir_names[$test_dir]+="${race_relaxed_dir_names[$test_dir]:+|}$test_name"
+    done < "$race_relaxed_list"
+fi
+# connect has race-relaxed tests, so finding none there means the list broke;
+# a module without the list, as the launcher's own test fixtures are, has none
+if (( ${#race_relaxed_dir_names} == 0 )) && [[ "$(go list -m)" == github.com/urnetwork/connect ]]; then
+    echo "connect race-relaxed test list names no tests: $race_relaxed_list" >&2
+    exit 1
+fi
+for d in ${(ok)race_relaxed_dir_names}; do
+    pushd "$connect_dir/$d" || exit $?
+    match="/${PWD##*/}/\\S*\.go\|^\\S*_test.go"
+    go test -timeout 0 -v -race=false -run "^(${race_relaxed_dir_names[$d]})\$" "$@" | grep --binary-files=text --line-buffered --color=always -e "^" -e "$match"
+    pipeline_status=("${pipestatus[@]}")
+    test_pipeline_status "${pipeline_status[1]}" "${pipeline_status[2]}" || exit $?
+    popd
+done
+
 # Run the js tests next, under node, as a browser runs connect: the test files
 # GOOS=js builds and the host does not (a _js name or a js build constraint),
 # which no host run compiles. go_js_wasm_exec_fetch.sh keeps net/http on fetch,

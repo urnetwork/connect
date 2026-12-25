@@ -35,17 +35,12 @@ func bindH1MediaFlow(
 	update := newMultiClientChannelUpdate(parent.ctx, path)
 	update.selectAffinityClient(client)
 	update.receivedInbound.Store(true)
-	update.activityTime = now
+	update.activityTime = monotonicTimeOf(now)
 	pathKey := path.ToIp4Path()
-	update.affinityIp4Paths[affinityKey] = true
+	update.affinityIp4Paths.add(affinityKey)
 	parent.ip4PathUpdates[pathKey] = update
 	parent.flowUpdates[update] = true
-	paths := parent.affinityIp4Paths[affinityKey]
-	if paths == nil {
-		paths = map[Ip4Path]time.Time{}
-		parent.affinityIp4Paths[affinityKey] = paths
-	}
-	paths[pathKey] = now
+	parent.affinityIp4Paths.join(affinityKey, pathKey, now, time.Minute)
 	parent.bindClientFlow(update, client)
 	return update
 }
@@ -160,7 +155,7 @@ func TestH1DashBlackholeQuarantineResetsAndRebinds(t *testing.T) {
 	legacyRetry := newMultiClientChannelUpdate(ctx, retryPath)
 	defer legacyRetry.Close()
 	parent.stateLock.Lock()
-	legacyBound := parent.inheritDnsExitHintWithLock(legacyRetry, retryPath, []*IpPath{{ServerName: affinityName}})
+	legacyBound := parent.inheritDnsExitHintWithLock(legacyRetry, retryPath, []IpPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if legacyBound || legacyRetry.client.Load() != nil {
 		t.Fatal("healthy-looking DNS hint without selection provenance bound a new flow")
@@ -183,7 +178,7 @@ func TestH1DashBlackholeQuarantineResetsAndRebinds(t *testing.T) {
 	retry := newMultiClientChannelUpdate(ctx, retryPath)
 	defer retry.Close()
 	parent.stateLock.Lock()
-	bound := parent.inheritDnsExitHintWithLock(retry, retryPath, []*IpPath{{ServerName: affinityName}})
+	bound := parent.inheritDnsExitHintWithLock(retry, retryPath, []IpPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if !bound || retry.client.Load() != healthy || retry.client.loadSelection() != selection {
 		t.Fatal("CNN retry did not bind to the healthy resolver exit")
@@ -234,8 +229,8 @@ func TestH1OpaqueTlsResponseIsProgressNotBlackhole(t *testing.T) {
 		settings:                  settings,
 		packetStats:               &clientWindowStats{log: NewNoopLogger()},
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 	}
 	exit.clientReceivePacketCallback = parent.clientReceivePacket
 
@@ -334,8 +329,8 @@ func TestH1OpaqueTlsResponseIsProgressNotBlackhole(t *testing.T) {
 	if manifest.IsDone() || manifest.client.Load() != exit {
 		t.Fatal("established Bloomberg H1 flow moved or closed after an opaque TLS response")
 	}
-	if paths := parent.affinityIp4Paths[affinityKey]; len(paths) != 1 {
-		t.Fatalf("Bloomberg affinity changed after an opaque TLS response: %+v", paths)
+	if group := parent.affinityIp4Paths[affinityKey]; group.size() != 1 {
+		t.Fatalf("Bloomberg affinity changed after an opaque TLS response: %+v", group)
 	}
 	if quarantineReason, _ := exit.quarantineState(); quarantineReason != blackholeNone {
 		t.Fatalf("exit quarantined after an opaque TLS response: %q", quarantineReason)
@@ -368,7 +363,7 @@ func TestFreshHandshakeNeverFollowsQuarantinedAffinityDonor(t *testing.T) {
 	fresh := newMultiClientChannelUpdate(context.Background(), cnnDashPath(44101, "198.51.100.31"))
 	defer fresh.Close()
 	parent.stateLock.Lock()
-	verdict, _ := parent.inheritAffinityClient4WithLock(fresh, map[Ip4Path]time.Time{pathKey: time.Now()})
+	verdict, _ := parent.inheritAffinityClient4WithLock(fresh, affinityGroupTestOf(map[Ip4Path]time.Time{pathKey: time.Now()}))
 	parent.stateLock.Unlock()
 	if fresh.client.Load() != nil || verdict == donorQuarantineFollowed {
 		t.Fatal("a fresh H1 handshake followed the quarantined affinity donor")

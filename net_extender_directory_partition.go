@@ -115,29 +115,34 @@ func extenderPartitionSum(secret []byte, channel string, parts ...[]byte) []byte
 }
 
 // The leading 64 bits of a sum, reduced to [0, n).
-func extenderPartitionIndex(sum []byte, n int) int {
+func extenderPartitionIndex(sum uint64, n int) int {
 	if n <= 1 {
 		return 0
 	}
-	return int(binary.BigEndian.Uint64(sum[0:8]) % uint64(n))
+	return int(sum % uint64(n))
+}
+
+// The leading 64 bits of the sum of one record on one channel, whatever the
+// partition count.
+func extenderRecordPartitionSum(secret []byte, channel string, keyHex string) uint64 {
+	return binary.BigEndian.Uint64(extenderPartitionSum(secret, channel, []byte("record"), []byte(strings.ToLower(keyHex))))
+}
+
+// The leading 64 bits of the sum of one vantage on one channel.
+func extenderVantagePartitionSum(secret []byte, channel string, vantage []byte) uint64 {
+	return binary.BigEndian.Uint64(extenderPartitionSum(secret, channel, []byte("vantage"), vantage))
 }
 
 // The partition of one record on one channel.
 func ExtenderRecordPartition(secret []byte, channel string, keyHex string, partitionCount int) int {
-	return extenderPartitionIndex(
-		extenderPartitionSum(secret, channel, []byte("record"), []byte(strings.ToLower(keyHex))),
-		partitionCount,
-	)
+	return extenderPartitionIndex(extenderRecordPartitionSum(secret, channel, keyHex), partitionCount)
 }
 
 // The partition of one vantage on one channel. A nil vantage is a vantage of
 // its own, so a channel that cannot tell its callers apart still serves one
 // bounded partition.
 func ExtenderVantagePartition(secret []byte, channel string, vantage []byte, partitionCount int) int {
-	return extenderPartitionIndex(
-		extenderPartitionSum(secret, channel, []byte("vantage"), vantage),
-		partitionCount,
-	)
+	return extenderPartitionIndex(extenderVantagePartitionSum(secret, channel, vantage), partitionCount)
 }
 
 // The records of a vantage's partition on one channel, in key order, with the

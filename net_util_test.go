@@ -3,7 +3,10 @@ package connect
 import (
 	"net"
 	"net/netip"
+	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 )
 
 func TestIpsInNet(t *testing.T) {
@@ -51,16 +54,86 @@ func TestAddrGenerator(t *testing.T) {
 	AssertEqual(t, addr, netip.MustParseAddr("169.254.0.4"))
 }
 
-// Cancellation is a stop request; closing an unconsumed generator must join
-// its producer before returning so a short-lived allocator cannot retain one
-// blocked goroutine per lifetime.
-func TestAddrGeneratorCloseJoinsBlockedProducer(t *testing.T) {
-	g := NewAddrGenerator(netip.MustParsePrefix("169.254.0.0/16"))
-	g.Close()
-	g.Close()
-	select {
-	case <-g.done:
-	default:
-		t.Fatal("address generator close returned before its producer exited")
+// A generator is a counter with no goroutine of its own: building one, taking
+// from it and leaving it unclosed, as the process-wide tun allocators do,
+// retains no stack.
+func TestAddrGeneratorStartsNoGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewAddrGenerator(netip.MustParsePrefix("192.0.2.0/24"))
+		defer g.Close()
+		addr, ok := g.Next()
+		AssertEqual(t, ok, true)
+		AssertEqual(t, addr, netip.MustParseAddr("192.0.2.1"))
+		synctest.Wait()
+		if count := memoryBoundBubbleGoroutines("connect.(*AddrGenerator).", "connect.NewAddrGenerator"); count != 0 {
+			t.Errorf("%d address generator goroutines, want none", count)
+		}
+	})
+}
+
+// The generator hands out exactly the walk of AddrsInPrefix, in order, then
+// reports the prefix exhausted, every time it is asked.
+func TestAddrGeneratorFollowsAddrsInPrefixToExhaustion(t *testing.T) {
+	prefix := netip.MustParsePrefix("192.0.2.0/30")
+	want := slices.Collect(AddrsInPrefix(prefix))
+	AssertEqual(t, len(want), 4)
+	g := NewAddrGenerator(prefix)
+	t.Cleanup(g.Close)
+	for _, wantAddr := range want {
+		addr, ok := g.Next()
+		AssertEqual(t, ok, true)
+		AssertEqual(t, addr, wantAddr)
 	}
+	for range 2 {
+		addr, ok := g.Next()
+		AssertEqual(t, ok, false)
+		AssertEqual(t, addr, netip.Addr{})
+	}
+}
+
+// Close ends the generator: an unconsumed generator hands out nothing after
+// it, and closing again is safe.
+func TestAddrGeneratorCloseEndsTheWalk(t *testing.T) {
+	g := NewAddrGenerator(netip.MustParsePrefix("192.0.2.0/24"))
+	addr, ok := g.Next()
+	AssertEqual(t, ok, true)
+	AssertEqual(t, addr, netip.MustParseAddr("192.0.2.1"))
+	g.Close()
+	g.Close()
+	addr, ok = g.Next()
+	AssertEqual(t, ok, false)
+	AssertEqual(t, addr, netip.Addr{})
+}
+
+// Concurrent takers each get a distinct address: the walk is shared, not
+// repeated per caller.
+func TestAddrGeneratorConcurrentTakersGetDistinctAddrs(t *testing.T) {
+	const takerCount = 8
+	const takeCount = 64
+	g := NewAddrGenerator(netip.MustParsePrefix("198.51.100.0/22"))
+	t.Cleanup(g.Close)
+	var stateLock sync.Mutex
+	seen := map[netip.Addr]bool{}
+	var takers sync.WaitGroup
+	for range takerCount {
+		takers.Add(1)
+		go func() {
+			defer takers.Done()
+			for range takeCount {
+				addr, ok := g.Next()
+				if !ok {
+					t.Error("generator exhausted early")
+					return
+				}
+				stateLock.Lock()
+				if seen[addr] {
+					t.Errorf("address %s handed out twice", addr)
+				}
+				seen[addr] = true
+				stateLock.Unlock()
+			}
+		}()
+	}
+	takers.Wait()
+	AssertEqual(t, len(seen), takerCount*takeCount)
 }

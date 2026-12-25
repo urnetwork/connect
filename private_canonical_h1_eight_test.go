@@ -79,6 +79,8 @@ func runH1EightOriginalCustody(t *testing.T, logical bool) {
 		leaf := NewTransferMemoryBudgetWithParent(2*1024*1024, root)
 		fixture := newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 			settings.ResendQueueBudget = leaf
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			settings.ResendQueueMaxByteCount = 2 * 1024 * 1024
 			settings.ResendQueueMinByteCount = 0
@@ -245,6 +247,8 @@ func TestCanonicalH1EightFullContractRewriteAndEncryptionKeepRetainedCharge(t *t
 			settings := DefaultSendBufferSettings()
 			settings.ProtocolVersion = version
 			settings.ResendQueueBudget = leaf
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SequenceMemoryByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true
 			sequence := NewSendSequence(context.Background(), &Client{log: NewNoopLogger()}, nil, NewId(), MultiHopId{}, false, false, false, sequenceTlsRoleClient, false, settings)
 			defer sequence.Close()
@@ -289,9 +293,13 @@ func TestCanonicalH1EightFullContractRewriteAndEncryptionKeepRetainedCharge(t *t
 			if err != nil || !fullContract {
 				t.Fatal("full-budget actual rewrite failed", fullContract, err)
 			}
+			// the item still owns the old root here: its replacement returns it
+			if !bytes.Equal(original, originalCopy) || &original[0] == &rewritten[0] {
+				t.Fatal("rewrite mutated a live old root")
+			}
 			sequence.replaceSendItemFrame(item, rewritten)
-			if !bytes.Equal(original, originalCopy) || &original[0] == &rewritten[0] || leaf.UsedByteCount() != charge || parent.UsedByteCount() != charge {
-				t.Fatal("rewrite mutated a live old root or released/reborrowed its prepaid charge")
+			if leaf.UsedByteCount() != charge || parent.UsedByteCount() != charge {
+				t.Fatal("rewrite released/reborrowed its prepaid charge")
 			}
 			block, err := aes.NewCipher(bytes.Repeat([]byte{byte(version)}, 32))
 			if err != nil {
@@ -334,7 +342,9 @@ func TestCanonicalH1EightFullContractRewriteAndEncryptionKeepRetainedCharge(t *t
 }
 
 // Large ordinary messages may overshoot the drain threshold by one atomic
-// message. They must not change the eight-ACK quantum or grow writer scratch.
+// message. They must not change the eight-ACK quantum or grow writer scratch
+// past its 16 KiB (each flush here fits the largest pool class, so the writer
+// encodes it in a pooled buffer and makes no scratch of its own).
 func TestCanonicalH1EightLargeFramedFlushPreservesByteBoundAndAckFairness(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -357,7 +367,7 @@ func TestCanonicalH1EightLargeFramedFlushPreservesByteBoundAndAckFairness(t *tes
 		before := time.Now()
 		sent := 0
 		open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ })
-		if err != nil || !open || sent != 18 || len(priority) != 25 || len(ordinary) != 2 || cap(conn.storage) != webSocketWriteBatchMaxByteCount || raw.writeCalls != 2 {
+		if err != nil || !open || sent != 18 || len(priority) != 25 || len(ordinary) != 2 || webSocketWriteBatchMaxByteCount < cap(conn.storage) || raw.writeCalls != 2 {
 			t.Fatalf("large framed batch changed its bound/queue ownership: open=%t sent=%d priority=%d ordinary=%d scratch=%d writes=%d err=%v", open, sent, len(priority), len(ordinary), cap(conn.storage), raw.writeCalls, err)
 		}
 		reader := bytes.NewReader(raw.output.Bytes())

@@ -1513,6 +1513,7 @@ func TestLogicalDataLaneReusesEncryptionSessionWithoutHandshakeRestart(t *testin
 		false,
 		false,
 		0,
+		false,
 	)
 	if laneZero == nil {
 		t.Fatal("lane zero did not acquire an encryption session")
@@ -1525,6 +1526,7 @@ func TestLogicalDataLaneReusesEncryptionSessionWithoutHandshakeRestart(t *testin
 		false,
 		false,
 		4,
+		false,
 	)
 	if dataLane != laneZero {
 		t.Fatal("logical data lane created a different peer encryption session")

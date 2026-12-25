@@ -117,9 +117,9 @@ func TestExtenderDirectoryRestartUsesTheStoredCountry(t *testing.T) {
 	if countryCode := directory.SpoofCountryCode(); countryCode != "ru" {
 		t.Fatalf("after a restart the country = %q, expected the stored one", countryCode)
 	}
-	if spoofDomains, countryCode := directorySpoofDomains(directory); !slices.Equal(spoofDomains, ruSpoofDomains) ||
+	if spoofDomains, countryCode := directorySpoofDomains(directory); !slices.Equal(spoofDomains.domains(), ruSpoofDomains) ||
 		countryCode != "ru" {
-		t.Fatalf("after a restart the list = %v (%q), expected the ru list", spoofDomains, countryCode)
+		t.Fatalf("after a restart the list = %v (%q), expected the ru list", spoofDomains.domains(), countryCode)
 	}
 
 	clientStrategy := newTestCountryStoreStrategy(t, directory)
@@ -167,7 +167,7 @@ func TestExtenderDirectoryStoredCountryExpires(t *testing.T) {
 	if countryCode := expired.SpoofCountryCode(); countryCode != "" {
 		t.Fatalf("a start %s after the answer is in %q, expected no country", maxAge, countryCode)
 	}
-	if spoofDomains, _ := directorySpoofDomains(expired); slices.Equal(spoofDomains, ruSpoofDomains) {
+	if spoofDomains, _ := directorySpoofDomains(expired); slices.Equal(spoofDomains.domains(), ruSpoofDomains) {
 		t.Fatal("a start past the max age drew from the stored country's list")
 	}
 	// and nothing it saves brings the country back
@@ -261,8 +261,8 @@ func TestExtenderDirectoryNetworkCountryOutranksTheStoredCountry(t *testing.T) {
 	if countryCode := directory.SpoofCountryCode(); countryCode != "kz" {
 		t.Fatalf("with a reported country the country = %q, expected the reported one", countryCode)
 	}
-	if spoofDomains, _ := directorySpoofDomains(directory); !slices.Equal(spoofDomains, []string{"one.kz.example"}) {
-		t.Fatalf("with a reported country the list = %v, expected the kz list", spoofDomains)
+	if spoofDomains, _ := directorySpoofDomains(directory); !slices.Equal(spoofDomains.domains(), []string{"one.kz.example"}) {
+		t.Fatalf("with a reported country the list = %v, expected the kz list", spoofDomains.domains())
 	}
 	SetNetworkCountryCode("")
 	if countryCode := directory.SpoofCountryCode(); countryCode != "ru" {
@@ -590,8 +590,8 @@ func TestExtenderNetworkClientStartsInTheStoredCountry(t *testing.T) {
 		if countryCode := directory.SpoofCountryCode(); countryCode != c.expectedCountryCode {
 			t.Fatalf("%s: before the hint answers the country = %q, expected %q", c.name, countryCode, c.expectedCountryCode)
 		}
-		if spoofDomains, _ := directorySpoofDomains(directory); slices.Equal(spoofDomains, ruSpoofDomains) != (c.expectedCountryCode == "ru") {
-			t.Fatalf("%s: before the hint answers the list = %v", c.name, spoofDomains)
+		if spoofDomains, _ := directorySpoofDomains(directory); slices.Equal(spoofDomains.domains(), ruSpoofDomains) != (c.expectedCountryCode == "ru") {
+			t.Fatalf("%s: before the hint answers the list = %v", c.name, spoofDomains.domains())
 		}
 
 		close(hint.release)

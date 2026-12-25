@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"time"
 )
 
 // platformTransportBudgetBytes keeps live claim sums exact even when they
@@ -100,7 +101,44 @@ type PlatformTransportBudget struct {
 	activeHandoff           *platformTransportBudgetReservation
 	handoffAcquisitionCount uint64
 	reservations            map[*platformTransportBudgetReservation]bool
-	nextSequence            uint64
+	// how many of them are h1 claims that kept or waited for the room of an
+	// extender's carrier, once or now (noteCarrierRoomLocked)
+	carrierClaimCount int
+	nextSequence      uint64
+	// how often a transport proved that tcp works without an extender, and
+	// whether no transport leaves its extender now, since a direct connection was
+	// lost soon (platform_transport_budget_extender_move.go). The stop ends with
+	// the timer, after a delay that is zero while no stop was needed since a
+	// direct connection last held.
+	directProofCount uint64
+	movesStopped     bool
+	moveStopTimer    *time.Timer
+	moveStopDelay    time.Duration
+	// the platform answered an h1 dial that it had too many, and has taken none since
+	rateLimited bool
+	// the connection that proves it when no transport has the memory for one, and
+	// from when on, and after which delay, the next one is made
+	probe      *platformTransportBudgetProbe
+	probeTime  time.Time
+	probeDelay time.Duration
+	// the claims waiting to be admitted with no goroutine of their own
+	// (whenAdmitted), each given one pass at admission on every change. Kept
+	// on the root, guarded by its mutex.
+	admissionWaits map[*platformTransportBudgetAdmissionWait]bool
+	// the waits are being passed, and a pass changed the claims
+	admissionWaitsPassing bool
+	admissionWaitsChanged bool
+	// the claims of closed carriers that live on only to deliver what was
+	// written before their close, each with what ends it early (setClosing).
+	// Kept on the root, guarded by its mutex.
+	closingClaims map[*platformTransportBudgetReservation]context.CancelFunc
+
+	// the capacity its owner withholds from admission (SetWithheld): claims
+	// the owner has decided not to spend, such as a provider's family
+	// carriers while it does not provide. Admission sees the limits less
+	// these; the configured limits and the live claims stay as they are.
+	withheldByteCount      ByteCount
+	withheldTransportCount int
 }
 
 type platformTransportBudgetClass uint8
@@ -153,18 +191,65 @@ type platformTransportBudgetReservation struct {
 	// bounded by the H1 reservation rather than a second full H3 working set.
 	handoffFrom *platformTransportBudgetReservation
 	handoffTo   *platformTransportBudgetReservation
+
+	// The room an h1 claim keeps, or waits for, for the extender carrier under
+	// it, and how much of it the live carriers use
+	// (platform_transport_budget_carrier_room.go).
+	carrierByteCount     ByteCount
+	carrierUsedByteCount ByteCount
+	// it is one of the budget's carrierClaimCount
+	countsCarrierRoom bool
+	// the place of this h1 claim in the queue: its last turn, or its transport's
+	// age
+	roomSequence uint64
+	// the transport of this h1 claim is connected
+	connected bool
+	// the owner of this h1 claim or Auto h3 lease is waiting for it, or asking
+	// for it now. One that has not asked yet, as a held transport's, is behind
+	// nobody and ahead of nobody.
+	waiting bool
+	// the transport of this h1 claim dials with it, or is about to, so its memory
+	// goes to a connection or comes free soon. On the claim of owner.
+	dialing bool
+	// the h1 claim whose room this extender carrier's claim uses
+	carrierOf *platformTransportBudgetReservation
+	// The turns that h1 claims and h3 leases take
+	// (platform_transport_budget_h3_lease.go), on the claim of owner: this h1
+	// claim was given back, for a carrier of that size; its last dial failed, or
+	// this h3 lease had its turn and is not connected; the lease's connected
+	// modes; its turn follows the end of a connection; the count of its turns;
+	// and the Auto h3 lease of this h1 claim's transport.
+	givenBack            bool
+	turnCarrierByteCount ByteCount
+	turnOver             bool
+	connectedModeCount   int
+	reconnecting         bool
+	leaseTurn            uint64
+	transportLease       *platformTransportBudgetReservation
+	transportH1Claim     *platformTransportBudgetReservation
+	// this h1 claim waits in the queue for a carrier's room, and dials without one
+	// when there is memory for that before it is the next, on the claim of owner
+	acceptsDirect bool
+	move          platformTransportBudgetExtenderMove
 }
 
 // PlatformTransportBudgetStats projects byte sums into the public signed
 // range. Byte counters saturate at MaxInt64; live/pending accounting remains
 // exact internally, so saturated cumulative counters are not a balance proof.
+// TotalByteCount and MaxTransportCount are the configured limits; the withheld
+// counts are what the owner keeps from admission beside them (SetWithheld).
 type PlatformTransportBudgetStats struct {
-	TotalByteCount              ByteCount
-	UsedByteCount               ByteCount
-	MaxTransportCount           int
-	UsedTransportCount          int
-	PendingH1ByteCount          ByteCount
-	PendingH1Count              int
+	TotalByteCount         ByteCount
+	UsedByteCount          ByteCount
+	MaxTransportCount      int
+	UsedTransportCount     int
+	WithheldByteCount      ByteCount
+	WithheldTransportCount int
+	PendingH1ByteCount     ByteCount
+	PendingH1Count         int
+	// what the h1 claims keep free for extender carriers they do not have now:
+	// no memory in use, but no other claim is admitted into it
+	CarrierRoomByteCount        ByteCount
 	ReservedByteCount           ByteCount
 	ReleasedByteCount           ByteCount
 	PreemptedH3Count            uint64
@@ -234,6 +319,8 @@ func newPlatformTransportBudget(
 		budget.root = parent.root
 	} else {
 		budget.notify = make(chan struct{})
+		budget.admissionWaits = map[*platformTransportBudgetAdmissionWait]bool{}
+		budget.closingClaims = map[*platformTransportBudgetReservation]context.CancelFunc{}
 	}
 	return budget
 }
@@ -347,6 +434,8 @@ func (self *PlatformTransportBudget) statsLocked() PlatformTransportBudgetStats 
 		UsedByteCount:           self.usedByteCount.statsByteCount(),
 		MaxTransportCount:       self.maxTransportCount,
 		UsedTransportCount:      self.usedTransportCount,
+		WithheldByteCount:       self.withheldByteCount,
+		WithheldTransportCount:  self.withheldTransportCount,
 		PendingH1ByteCount:      self.pendingH1ByteCount.statsByteCount(),
 		PendingH1Count:          self.pendingH1SlotCount,
 		ReservedByteCount:       self.reservedByteCount,
@@ -355,6 +444,9 @@ func (self *PlatformTransportBudget) statsLocked() PlatformTransportBudgetStats 
 		HandoffAcquisitionCount: self.handoffAcquisitionCount,
 	}
 	for reservation := range self.reservations {
+		if reservation.acquired {
+			stats.CarrierRoomByteCount += reservation.carrierRoomLocked()
+		}
 		if reservation.handoffFrom != nil && reservation.pending && !reservation.closed {
 			stats.PendingHandoffCount += 1
 		}
@@ -372,9 +464,70 @@ func (self *PlatformTransportBudget) statsLocked() PlatformTransportBudgetStats 
 	return stats
 }
 
+// Withholds capacity of this limit from admission, in place of what it
+// withheld before: claims are admitted against its bytes less byteCount and,
+// when its carrier slots are capped, its slots less transportCount. Nothing is
+// revoked: a withholding larger than what is free
+// leaves the live claims as they are, and new claims wait until enough is
+// released. Withholding less wakes the claims waiting for capacity.
+// Nonpositive values withhold nothing.
+func (self *PlatformTransportBudget) SetWithheld(byteCount ByteCount, transportCount int) {
+	if self == nil {
+		return
+	}
+	self.root.mutex.Lock()
+	defer self.root.mutex.Unlock()
+	byteCount = max(0, byteCount)
+	transportCount = max(0, transportCount)
+	if self.withheldByteCount == byteCount && self.withheldTransportCount == transportCount {
+		return
+	}
+	self.withheldByteCount = byteCount
+	self.withheldTransportCount = transportCount
+	self.notifyChangedLocked()
+}
+
+// The bytes admission may fill: the total less what the owner withholds.
+func (self *PlatformTransportBudget) admissionByteCountLocked() ByteCount {
+	return max(0, self.totalByteCount-self.withheldByteCount)
+}
+
+// The carrier slots admission may fill, and whether the slots are capped at
+// all: a cap less what the owner withholds, at least none.
+func (self *PlatformTransportBudget) admissionTransportCountLocked() (int, bool) {
+	if self.maxTransportCount <= 0 {
+		return 0, false
+	}
+	return max(0, self.maxTransportCount-self.withheldTransportCount), true
+}
+
 func (self *PlatformTransportBudget) notifyChangedLocked() {
 	close(self.root.notify)
 	self.root.notify = make(chan struct{})
+	self.root.passAdmissionWaitsLocked()
+}
+
+// Gives each claim waiting with no goroutine (whenAdmitted) one pass at
+// admission after a change, as an Acquire the change wakes makes, and again
+// while a pass admits a claim. Called on the root with its mutex held. A pass
+// that admits a claim notifies the change, which the passing loop takes up
+// rather than a nested one.
+func (self *PlatformTransportBudget) passAdmissionWaitsLocked() {
+	if self.admissionWaitsPassing {
+		self.admissionWaitsChanged = true
+		return
+	}
+	self.admissionWaitsPassing = true
+	defer func() {
+		self.admissionWaitsPassing = false
+	}()
+	for changed := 0 < len(self.admissionWaits); changed; {
+		self.admissionWaitsChanged = false
+		for wait := range self.admissionWaits {
+			wait.passLocked()
+		}
+		changed = self.admissionWaitsChanged
+	}
 }
 
 // CapacityNotify closes after any claim changes within this hierarchy. Read
@@ -451,6 +604,8 @@ func (self *PlatformTransportBudget) registerLocked(
 		sequence:  self.nextSequence,
 		pending:   true,
 		deferred:  deferred,
+
+		roomSequence: self.nextSequence,
 	}
 	if owner == nil {
 		owner = reservation
@@ -512,22 +667,39 @@ func (self *platformTransportBudgetReservation) pendingH1CapacityLocked(
 	baseTransportCount int,
 ) (byteCount platformTransportBudgetBytes, transportCount int) {
 	budget := self.budget
-	if budget.maxTransportCount <= 0 {
-		return budget.pendingH1ByteCount, budget.pendingH1SlotCount
+	availableSlots := math.MaxInt
+	if admissionTransportCount, capped := budget.admissionTransportCountLocked(); capped {
+		availableSlots = max(0, admissionTransportCount-baseTransportCount)
 	}
-
-	availableSlots := max(0, budget.maxTransportCount-baseTransportCount)
+	// Of the claims that wait for a carrier's room only the first can be
+	// admitted next, so only its capacity is preserved.
+	first := budget.firstH1WaiterLocked()
+	turnRoomCounted := false
 	slotByteCounts := []ByteCount{}
 	for candidate := range budget.reservations {
 		if candidate.closed || candidate.acquired || !candidate.pending ||
 			candidate.class != platformTransportBudgetH1 {
 			continue
 		}
-		if !candidate.usesSlot {
-			byteCount = byteCount.addByteCount(candidate.byteCount)
+		if 0 < candidate.carrierByteCount && candidate != first {
 			continue
 		}
-		slotByteCounts = append(slotByteCounts, candidate.byteCount)
+		if self.class == platformTransportBudgetH3Auto && candidate.isTurnOverLocked() {
+			// one h1 dial at a time (platform_transport_budget_h3_lease.go)
+			if turnRoomCounted || first != nil && candidate != first || candidate.isTurnTakenLocked() {
+				continue
+			}
+			turnRoomCounted = true
+			if turnCarrierByteCount := max(candidate.carrierByteCount, candidate.owner.turnCarrierByteCount); candidate.canHaveRoomLocked(turnCarrierByteCount, platformTransportBudgetConnected{}) {
+				// the turn after this one may need the carrier's room again
+				byteCount = byteCount.addByteCount(turnCarrierByteCount - candidate.carrierByteCount)
+			}
+		}
+		if !candidate.usesSlot {
+			byteCount = byteCount.addByteCount(candidate.byteCount).addByteCount(candidate.carrierByteCount)
+			continue
+		}
+		slotByteCounts = append(slotByteCounts, candidate.byteCount+candidate.carrierByteCount)
 	}
 	slices.SortFunc(slotByteCounts, func(a ByteCount, b ByteCount) int {
 		if b < a {
@@ -550,12 +722,16 @@ func (self *platformTransportBudgetReservation) requiredCapacityLocked() (
 	transportCount int,
 ) {
 	budget := self.budget
-	byteCount = budget.usedByteCount.addByteCount(self.byteCount)
+	byteCount = budget.usedByteCount.addByteCount(self.byteCount).add(self.keptCarrierRoomLocked())
 	transportCount = budget.usedTransportCount
 	if self.usesSlot {
 		transportCount += 1
 	}
-	if self.class == platformTransportBudgetH3Auto || self.class == platformTransportBudgetExtender {
+	if self.class == platformTransportBudgetH1 {
+		byteCount = byteCount.addByteCount(self.carrierByteCount)
+	}
+	if self.class == platformTransportBudgetH3Auto ||
+		self.class == platformTransportBudgetExtender && !self.hasCarrierRoomLocked() {
 		// H1 claims are registered at construction, before any carrier goroutine
 		// runs. Preserve the pending claims that can structurally fit alongside
 		// this claim, so required H1 remains ahead of optional Auto H3 without
@@ -564,6 +740,16 @@ func (self *platformTransportBudgetReservation) requiredCapacityLocked() (
 			self.pendingH1CapacityLocked(transportCount)
 		byteCount = byteCount.add(pendingH1ByteCount)
 		transportCount += pendingH1TransportCount
+	}
+	if self.hasCarrierRoomLocked() {
+		// admitted with its transport's h1 claim
+		return
+	}
+	if takeover := self.takeoverClaimLocked(); takeover != nil {
+		byteCount = byteCount.addByteCount(takeover.byteCount)
+		if takeover.usesSlot {
+			transportCount += 1
+		}
 	}
 	// Preserve one higher-priority H3 claimant. Reserving one, rather than the
 	// sum of every window's identical claim, guarantees progress without
@@ -582,10 +768,10 @@ func (self *platformTransportBudgetReservation) capacityFitsLocked(
 	transportCount int,
 ) bool {
 	budget := self.budget
-	if !byteCount.fits(budget.totalByteCount) || transportCount < 0 {
+	if !byteCount.fits(budget.admissionByteCountLocked()) || transportCount < 0 {
 		return false
 	}
-	if 0 < budget.maxTransportCount && budget.maxTransportCount < transportCount {
+	if admissionTransportCount, capped := budget.admissionTransportCountLocked(); capped && admissionTransportCount < transportCount {
 		return false
 	}
 	return true
@@ -608,6 +794,8 @@ func (self *platformTransportBudgetReservation) handoffCapacityLocked() (
 		self.closed || self.acquired || !self.pending ||
 		(self.class != platformTransportBudgetH1 &&
 			previous.class != platformTransportBudgetH1) ||
+		// the overage is bounded by an h1 claim, not by its carrier too
+		0 < self.carrierByteCount ||
 		(budget.activeHandoff != nil && budget.activeHandoff != self) {
 		return platformTransportBudgetBytes{}, 0, false
 	}
@@ -625,7 +813,7 @@ func (self *platformTransportBudgetReservation) admissionLocked() (
 	usesHandoff bool,
 ) {
 	byteCount, transportCount := self.requiredCapacityLocked()
-	if self.capacityFitsLocked(byteCount, transportCount) {
+	if self.capacityFitsLocked(byteCount, transportCount) && !self.isBehindLocked() {
 		return true, false
 	}
 	byteCount, transportCount, ok := self.handoffCapacityLocked()
@@ -728,7 +916,9 @@ func (self *platformTransportBudgetReservation) canPreemptLocked(
 		return false
 	}
 	switch self.class {
-	case platformTransportBudgetH1, platformTransportBudgetH3Explicit:
+	case platformTransportBudgetH1:
+		return self.canRevokeLeaseLocked(victim)
+	case platformTransportBudgetH3Explicit:
 		return true
 	case platformTransportBudgetH3Auto:
 		return self.priority < victim.priority
@@ -744,6 +934,10 @@ func (self *platformTransportBudgetReservation) canPreemptLocked(
 // the deficit at every level. requireSufficient revokes nothing unless they
 // do, as a required H1 claim always does.
 func (self *platformTransportBudgetReservation) requestPreemptionLocked(requireSufficient bool) bool {
+	if self.isBehindLocked() {
+		// what a revoked lease returns is the first h1 claim's
+		return false
+	}
 	planned := map[*platformTransportBudgetReservation]bool{}
 	allSufficient := true
 	for claim := self; claim != nil; claim = claim.parent {
@@ -789,10 +983,10 @@ func (self *platformTransportBudgetReservation) preemptionPlanLocked(
 		requiredTransports = handoffTransports
 		discounted = self.handoffFrom
 	}
-	byteDeficit := requiredBytes.subtractDeficit(budget.totalByteCount)
+	byteDeficit := requiredBytes.subtractDeficit(budget.admissionByteCountLocked())
 	transportDeficit := 0
-	if 0 < budget.maxTransportCount {
-		transportDeficit = max(0, requiredTransports-budget.maxTransportCount)
+	if admissionTransportCount, capped := budget.admissionTransportCountLocked(); capped {
+		transportDeficit = max(0, requiredTransports-admissionTransportCount)
 	}
 	if byteDeficit.fits(0) && transportDeficit == 0 {
 		return nil, true
@@ -877,6 +1071,7 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 			budget.root.mutex.Unlock()
 			return true
 		}
+		waitsNow := self.setWaitingLocked(true)
 		if self.canAcquireHierarchyLocked() {
 			for claim := self; claim != nil; claim = claim.parent {
 				_, usesHandoff := claim.admissionLocked()
@@ -887,6 +1082,10 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 			return true
 		}
 		self.requestPreemptionLocked(false)
+		budget.root.endClosingClaimsLocked()
+		if waitsNow {
+			self.wakeMovesLocked()
+		}
 		notify := budget.root.notify
 		budget.root.mutex.Unlock()
 
@@ -896,6 +1095,87 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 			return false
 		case <-notify:
 		}
+	}
+}
+
+// One claim's wait to be admitted (whenAdmitted). Guarded by the root's
+// mutex.
+type platformTransportBudgetAdmissionWait struct {
+	reservation *platformTransportBudgetReservation
+	ctx         context.Context
+	then        func()
+	finished    bool
+	stopCtx     func() bool
+}
+
+// Calls then once the claim is admitted, or once it is closed or ctx has ended
+// first; at once when that is already so. Meanwhile the claim waits with no
+// goroutine: each change of the budget gives it one pass at admission, with
+// the preemption requests a pass of Acquire makes, on the goroutine that
+// changed the budget, and the end of ctx gives it one on a goroutine that
+// ends with the pass. A carrier past the budget's claims starts its
+// goroutines from then (NewPlatformTransportWithTargetMode), so it holds
+// none while it waits.
+//
+// then runs once, with the budget's mutex held: it must not block or call
+// the budget, as starting a goroutine does not. It does not release a claim
+// whose ctx ended: its owner's Acquire, which returns at once after then,
+// does, as it would have had it waited there.
+func (self *platformTransportBudgetReservation) whenAdmitted(ctx context.Context, then func()) {
+	if self == nil {
+		then()
+		return
+	}
+	wait := &platformTransportBudgetAdmissionWait{
+		reservation: self,
+		ctx:         ctx,
+		then:        then,
+	}
+	root := self.budget.root
+	root.mutex.Lock()
+	defer root.mutex.Unlock()
+	wait.stopCtx = context.AfterFunc(ctx, func() {
+		root.mutex.Lock()
+		defer root.mutex.Unlock()
+		wait.passLocked()
+	})
+	wait.passLocked()
+}
+
+// One pass at admission, as one turn of Acquire's loop. A pass that finds the
+// claim admitted, closed or ctx ended, or admits it, finishes the wait and
+// calls then; otherwise the wait stays for the next change.
+func (self *platformTransportBudgetAdmissionWait) passLocked() {
+	if self.finished {
+		return
+	}
+	reservation := self.reservation
+	budget := reservation.budget
+	root := budget.root
+	admitted := false
+	if self.ctx.Err() == nil && !reservation.closed && !reservation.acquired {
+		waitsNow := reservation.setWaitingLocked(true)
+		if !reservation.canAcquireHierarchyLocked() {
+			reservation.requestPreemptionLocked(false)
+			root.endClosingClaimsLocked()
+			root.admissionWaits[self] = true
+			if waitsNow {
+				reservation.wakeMovesLocked()
+			}
+			return
+		}
+		for claim := reservation; claim != nil; claim = claim.parent {
+			_, usesHandoff := claim.admissionLocked()
+			claim.acquireLocked(usesHandoff)
+		}
+		admitted = true
+	}
+	self.finished = true
+	delete(root.admissionWaits, self)
+	self.stopCtx()
+	self.then()
+	if admitted {
+		budget.notifyChangedLocked()
 	}
 }
 
@@ -931,7 +1211,8 @@ func (self *platformTransportBudgetReservation) tryAcquire(leaveH1Capacity bool)
 			byteCount = byteCount.addByteCount(claim.byteCount)
 			transportCount++
 		}
-		if !claim.capacityFitsLocked(byteCount, transportCount) {
+		if !claim.capacityFitsLocked(byteCount, transportCount) || claim.isBehindLocked() {
+			budget.root.endClosingClaimsLocked()
 			return false
 		}
 	}
@@ -940,6 +1221,66 @@ func (self *platformTransportBudgetReservation) tryAcquire(leaveH1Capacity bool)
 	}
 	budget.notifyChangedLocked()
 	return true
+}
+
+// setClosing marks an acquired claim whose carrier has been closed and lives on
+// only to deliver what was written before the close. The claim stays charged,
+// since the carrier still holds its memory, but it holds nobody up: the first
+// claim refused for capacity calls finish, which must not block or call the
+// budget, and the carrier's owner then releases it. Release ends the mark.
+func (self *platformTransportBudgetReservation) setClosing(finish context.CancelFunc) {
+	if self == nil {
+		return
+	}
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	if self.closed {
+		return
+	}
+	// the transport's next carrier has the room this one leaves
+	self.leaveCarrierRoomLocked()
+	budget.root.closingClaims[self] = finish
+	// a claim that is already waiting asks again, and ends this one
+	budget.notifyChangedLocked()
+}
+
+// Ends every closing claim. Called on the root with its mutex held, by a claim
+// refused for capacity.
+func (self *PlatformTransportBudget) endClosingClaimsLocked() {
+	for _, finish := range self.closingClaims {
+		finish()
+	}
+}
+
+// tryAcquireAfterClosing is TryAcquire, except that it waits for the closing
+// claims its refusal ends (setClosing). Those wait for nothing but this host,
+// so unlike any other capacity they cannot be waiting on the caller.
+func (self *platformTransportBudgetReservation) tryAcquireAfterClosing(ctx context.Context) bool {
+	if self == nil {
+		return true
+	}
+	root := self.budget.root
+	for {
+		// before the attempt, so that a release after it wakes this
+		notify := self.budget.CapacityNotify()
+		if self.TryAcquire() {
+			return true
+		}
+		closing := func() bool {
+			root.mutex.Lock()
+			defer root.mutex.Unlock()
+			return 0 < len(root.closingClaims) || notify != root.notify
+		}()
+		if !closing {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-notify:
+		}
+	}
 }
 
 // TryAcquireOrPreempt is one pass of Acquire that never waits: it admits the
@@ -975,6 +1316,8 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 	if self.acquired {
 		return true, false, budget.root.notify
 	}
+	waitsNow := self.setWaitingLocked(true)
+	self.chooseRoomLocked()
 	if self.canAcquireHierarchyLocked() {
 		for claim := self; claim != nil; claim = claim.parent {
 			_, usesHandoff := claim.admissionLocked()
@@ -984,6 +1327,7 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 		return true, false, budget.root.notify
 	}
 	preempting = self.requestPreemptionLocked(fallback)
+	budget.root.endClosingClaimsLocked()
 	if deferred := fallback && !preempting; self.deferred != deferred {
 		for claim := self; claim != nil; claim = claim.parent {
 			claim.deferred = deferred
@@ -993,6 +1337,9 @@ func (self *platformTransportBudgetReservation) TryAcquireOrPreempt(fallback boo
 		if deferred {
 			budget.notifyChangedLocked()
 		}
+	}
+	if waitsNow {
+		self.wakeMovesLocked()
 	}
 	return false, preempting, budget.root.notify
 }
@@ -1036,18 +1383,33 @@ func (self *platformTransportBudgetReservation) acquireLocked(usesHandoff bool) 
 			budget.pendingH1SlotCount -= 1
 		}
 	}
+	if self.class == platformTransportBudgetH1 && self == budget.nextInQueueLocked() {
+		self.takeTurnLocked()
+	}
 	self.pending = false
+	self.waiting = false
 	self.acquired = true
+	self.acceptsDirect = false
 	if usesHandoff {
 		budget.activeHandoff = self
 		budget.handoffAcquisitionCount += 1
 	} else {
 		self.clearHandoffLocked()
 	}
+	if self.carrierOf != nil {
+		self.carrierOf.carrierUsedByteCount += self.byteCount
+	}
+	if self.class == platformTransportBudgetH3Auto {
+		self.startLeaseTurnLocked()
+	}
 	budget.usedByteCount = budget.usedByteCount.addByteCount(self.byteCount)
 	budget.reservedByteCount += min(self.byteCount, math.MaxInt64-budget.reservedByteCount)
 	if self.usesSlot {
 		budget.usedTransportCount += 1
+	}
+	if self.class == platformTransportBudgetH1 && self == self.owner {
+		// the runner starts with the first claim, and dials unless it is held (park)
+		self.setDialingLocked(true)
 	}
 }
 
@@ -1129,6 +1491,7 @@ func (self *platformTransportBudgetReservation) releaseHierarchyLocked() {
 	if self.closed {
 		return
 	}
+	self.leaveCarrierRoomLocked()
 	for claim := self; claim != nil; claim = claim.parent {
 		claim.releaseLocked()
 	}
@@ -1159,6 +1522,15 @@ func (self *platformTransportBudgetReservation) releaseLocked() {
 		}
 	}
 	self.pending = false
+	self.waiting = false
 	self.acquired = false
+	if self.countsCarrierRoom {
+		budget.carrierClaimCount -= 1
+	}
 	delete(budget.reservations, self)
+	delete(budget.root.closingClaims, self)
+	if len(budget.reservations) == 0 {
+		// no timer outlives the transports
+		budget.clearMoveStopLocked()
+	}
 }

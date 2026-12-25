@@ -193,6 +193,8 @@ func testProviderSynAckImmediate(t *testing.T, batch, legacy bool) {
 						settings.SendBufferSettings.SequenceBufferSize = 1
 					}
 					settings.SendBufferSettings.ResendQueueBudget = tx
+					// the budgets count queue bytes alone, without sequence envelopes
+					settings.SendBufferSettings.SequenceMemoryByteCount = 0
 					settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 					settings.SendBufferSettings.ResendQueueMinByteCount = 0
 					settings.SendBufferSettings.SendPackLifecycleObserver = lifecycle.observe

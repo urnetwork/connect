@@ -158,6 +158,29 @@ func ShedMemory() {
 	}
 }
 
+// quietMemoryShedders are callbacks that drop the state no memory budget counts and
+// live traffic rebuilds (the address association table). ShedMemory's own list drops
+// them too.
+var quietMemoryShedders = NewCallbackList[func()]()
+
+// AddQuietMemoryShedder registers a callback invoked by ShedQuietMemory. It returns an
+// unregister closure; an owner must unregister its shedder when it closes.
+func AddQuietMemoryShedder(shed func()) func() {
+	callbackId := quietMemoryShedders.Add(shed)
+	return func() {
+		quietMemoryShedders.Remove(callbackId)
+	}
+}
+
+// ShedQuietMemory invokes the quiet shedders. The host calls this at a pause in the
+// traffic, without memory pressure: the resolver's answers and the pooled connections,
+// which the next page needs and a budget counts, stay (ShedMemory drops those too).
+func ShedQuietMemory() {
+	for _, shed := range quietMemoryShedders.Get() {
+		HandleError(shed)
+	}
+}
+
 // networkChangeListeners are callbacks fired when the host reports a network path change
 // (wifi<->cell, interface change). Components that hold long-lived connections over the
 // OLD path subscribe to fail over immediately — a platform transport closes its live
@@ -535,6 +558,23 @@ func (weightedGlobalRandomSource) Shuffle(n int, swap func(i int, j int)) {
 	mathrand.Shuffle(n, swap)
 }
 
+// Shuffles values with random: the global source through math/rand/v2's
+// Shuffle directly, the call the source makes, where the swap closure stays on
+// the stack, and any other source through its own Shuffle. A closure passed
+// through a type parameter's method escapes, so a weighted shuffle allocated
+// one each call.
+func weightedRandomShuffle[T any, R weightedRandomSource](values []T, random R) {
+	if _, ok := any(random).(weightedGlobalRandomSource); ok {
+		mathrand.Shuffle(len(values), func(i int, j int) {
+			values[i], values[j] = values[j], values[i]
+		})
+		return
+	}
+	random.Shuffle(len(values), func(i int, j int) {
+		values[i], values[j] = values[j], values[i]
+	})
+}
+
 func WeightedShuffle[T comparable](values []T, weights map[T]float32) {
 	WeightedShuffleWithEntropy[T](values, weights, float32(0))
 }
@@ -548,9 +588,7 @@ func WeightedShuffleWithEntropy[T comparable](values []T, weights map[T]float32,
 func weightedShuffleWithEntropy[T comparable, R weightedRandomSource](values []T, weights map[T]float32, entropy float32, random R) {
 	n := len(values)
 
-	random.Shuffle(n, func(i int, j int) {
-		values[i], values[j] = values[j], values[i]
-	})
+	weightedRandomShuffle(values, random)
 
 	netRemaining := float32(0)
 	for j := 0; j < n; j += 1 {
@@ -590,9 +628,7 @@ func WeightedShuffleFuncWithEntropy[T any](values []T, weight func(T) float32, e
 func weightedShuffleFuncWithEntropy[T any, R weightedRandomSource](values []T, weight func(T) float32, entropy float32, random R) {
 	n := len(values)
 
-	random.Shuffle(n, func(i int, j int) {
-		values[i], values[j] = values[j], values[i]
-	})
+	weightedRandomShuffle(values, random)
 
 	netRemaining := float32(0)
 	for j := 0; j < n; j += 1 {
@@ -630,12 +666,22 @@ func WeightedSelectFuncWithEntropy[T any](values []T, n int, weight func(T) floa
 
 // weightedSelectFuncWithEntropy contains the implementation behind
 // WeightedSelectFuncWithEntropy with an injectable random source.
+//
+// Each value's weight is read once, up front, into a slice that is swapped
+// along with the values. The scan of each pick then reads that slice instead
+// of calling weight again: callers' weight functions are map lookups, and the
+// scan visits about half the remaining pool per pick, so the repeated calls
+// were most of the selection's cost. The random calls and the sums are the
+// same as reading weight at every step, so the picks are identical.
 func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n int, weight func(T) float32, entropy float32, random R) {
 	n = min(n, len(values))
 
+	weights := make([]float32, len(values))
 	netRemaining := float32(0)
 	for j := 0; j < len(values); j += 1 {
-		netRemaining += weight(values[j])
+		w := weight(values[j])
+		weights[j] = w
+		netRemaining += w
 	}
 
 	for i := 0; i < n; i += 1 {
@@ -645,7 +691,7 @@ func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n 
 			net := entropy * netRemaining
 			j := i + (random.IntN(len(values)-i) % (len(values) - i))
 			for c := 0; c < len(values)-i; c += 1 {
-				w := weight(values[j])
+				w := weights[j]
 				net += w
 				if rnet < net {
 					netRemaining -= w
@@ -658,6 +704,7 @@ func weightedSelectFuncWithEntropy[T any, R weightedRandomSource](values []T, n 
 			return j
 		}()
 		values[i], values[j] = values[j], values[i]
+		weights[i], weights[j] = weights[j], weights[i]
 	}
 }
 

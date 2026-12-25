@@ -214,10 +214,17 @@ func TestExtenderNetworkClientMarksTheFirstAttemptDone(t *testing.T) {
 		}
 		state, update = directory.InitialSampleMonitor().Get()
 	}
-	if !networkClient.Status().InitialAttemptDone {
-		t.Fatal("the status does not report the completed first attempt")
-	}
-	if networkClient.Status().LastError == "" {
+	// the directory releases the gate first and the status follows it
+	// (markInitialAttemptDone), so the status is waited for, not read at once
+	status := waitForExtenderNetworkStatus(
+		t,
+		networkClient,
+		"the completed first attempt",
+		func(status ExtenderNetworkClientStatus) bool {
+			return status.InitialAttemptDone
+		},
+	)
+	if status.LastError == "" {
 		t.Fatal("the status carries no error for a failed first attempt")
 	}
 }

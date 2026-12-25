@@ -132,8 +132,10 @@ type DmcaSecurityPolicySettings struct {
 	// sample size, 0..1) for a payload to be considered encrypted.
 	EncryptedMinNormalizedEntropy float64
 
-	// MaxFlows bounds the total tracked flows for memory; the oldest are evicted
-	// first. 0 disables the bound.
+	// MaxFlows bounds the total tracked flows for memory; the least recently
+	// active are evicted first. 0 disables the bound. The default is a
+	// low-tier count (MemoryLowTierCount): 65536 unscaled, 4096 at or below
+	// the low-memory tier's 32 MiB.
 	MaxFlows int
 
 	// FlowTtl evicts a tracked flow after this much time (on Now) with no packet
@@ -178,10 +180,14 @@ func DefaultDmcaSecurityPolicySettings() *DmcaSecurityPolicySettings {
 		EncryptedPopcountBand:         0.10,
 		EncryptedMaxPrintableFraction: 0.50,
 		EncryptedMinNormalizedEntropy: 0.85,
-		// scaled by the memory budget: each tracked flow holds ~100-200
-		// bytes (state + map overhead), so the cap bounds the policy's
-		// worst case footprint per instance
-		MaxFlows:         MemoryScaledCount(65536, 4096),
+		// No ledger charges a flow: it holds 320 bytes of state and key, 431
+		// with its map slots by heap, so the cap bounds the policy's worst
+		// case footprint per instance. The low-memory tier (the iOS packet
+		// tunnel's 32 MiB) keeps 4096, its tunnel nat's flow cap, 1.7 MiB by
+		// heap; its runtime reserve could not hold the 32768 a linear scale
+		// gives (14 MiB). The LRU evicts the least recently active flow, so a
+		// live flow is re-inspected only past 4096 flows active within FlowTtl.
+		MaxFlows:         MemoryLowTierCount(65536, 4096),
 		FlowTtl:          300 * time.Second,
 		FlowScanInterval: 75 * time.Second,
 	}

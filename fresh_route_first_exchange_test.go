@@ -137,6 +137,24 @@ type freshRoutePlatform struct {
 	workers   sync.WaitGroup
 	stateLock sync.Mutex
 	residents map[Id]*Client
+	// each resident's forward queue, which join drains
+	forwardQueues []chan freshRouteForward
+}
+
+// Joins the links and the forward workers, then returns what is left in the
+// forward queues: a forward callback admitted before its resident closed can
+// queue a frame after the worker has ended. Every resident must be closed and
+// joined first, so nothing is queued after the drain, as the server's resident
+// drains its queues (Resident.CloseAndWait).
+func (self *freshRoutePlatform) join() {
+	self.workers.Wait()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, queue := range self.forwardQueues {
+		for 0 < len(queue) {
+			MessagePoolReturn((<-queue).message)
+		}
+	}
 }
 
 // Attaches the client's resident with the given one-way link delay. The
@@ -188,14 +206,8 @@ func (self *freshRoutePlatform) attachOverLink(client *Client, link func(ctx con
 		for {
 			select {
 			case <-self.ctx.Done():
-				for {
-					select {
-					case forward := <-queue:
-						MessagePoolReturn(forward.message)
-					default:
-						return
-					}
-				}
+				// join returns what is queued
+				return
 			case forward := <-queue:
 				if 0 < self.settings.residentHop {
 					select {
@@ -217,6 +229,7 @@ func (self *freshRoutePlatform) attachOverLink(client *Client, link func(ctx con
 
 	self.stateLock.Lock()
 	self.residents[client.ClientId()] = resident
+	self.forwardQueues = append(self.forwardQueues, queue)
 	self.stateLock.Unlock()
 	return resident
 }
@@ -378,7 +391,7 @@ func runFreshRouteFirstExchange(t *testing.T, settings freshRouteSettings) fresh
 				t.Error(err)
 			}
 		}
-		platform.workers.Wait()
+		platform.join()
 	}()
 
 	budget := settings.budget

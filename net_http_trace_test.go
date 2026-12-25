@@ -24,7 +24,8 @@ import (
 // do. Returns the route it captured.
 func traceTestDohLookup(ctx context.Context, captureRoute bool) (*DohRoute, error) {
 	client := &dohClient{
-		captureRoute: captureRoute,
+		captureRoute:         captureRoute,
+		responseMaxByteCount: DefaultDohSettings().ResponseMaxByteCount,
 		httpClient: &http.Client{Transport: dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 			if trace := httptrace.ContextClientTrace(request.Context()); trace != nil {
 				if trace.GotConn != nil {

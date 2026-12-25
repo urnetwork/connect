@@ -297,7 +297,10 @@ func (self *PeerManager) updatePeers(update *protocol.NetworkPeersUpdate) (bool,
 }
 
 // NetworkPeers enumerates the connected peers and the count of
-// peers disconnected within the disconnected peer window
+// peers disconnected within the disconnected peer window.
+// The peers are a set, listed in client id order, so the same peers always
+// list the same: a reader that compares two readings, or that draws a row for
+// each peer, sees no change in the order of a map.
 func (self *PeerManager) NetworkPeers() (connected []*NetworkPeer, disconnectedCount int) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -314,6 +317,9 @@ func (self *PeerManager) NetworkPeers() (connected []*NetworkPeer, disconnectedC
 	for _, networkPeer := range self.connectedPeers {
 		connected = append(connected, networkPeer)
 	}
+	slices.SortFunc(connected, func(a *NetworkPeer, b *NetworkPeer) int {
+		return a.ClientId.Cmp(b.ClientId)
+	})
 	disconnectedCount = len(self.disconnectTimes)
 	return
 }

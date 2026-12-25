@@ -197,6 +197,17 @@ func (self *multiClientWindow) noteStrictPassCandidateOffered() {
 	}
 }
 
+// Gives back the offer a candidate the pass refused used up, so the enumerator
+// may list the one that takes its place in the same pass. The offer may be
+// charged before or after this.
+func (self *multiClientWindow) returnStrictPassCandidate(owner *multiClientEvaluationOwner) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if pass := self.strictPass; pass != nil && pass.owner == owner {
+		pass.remainingCandidates += 1
+	}
+}
+
 // Which warned clients may hand over their slot: every cause whose intent is backfill, under the same collapse test,
 // as non-strict collapse sheds every warned client (owner answer to D2
 // question 2). Owner override (a), only lifetime drains: return cause ==

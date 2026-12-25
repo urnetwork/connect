@@ -1,21 +1,27 @@
 package connect
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/urnetwork/connect/protocol"
@@ -43,10 +49,36 @@ import (
 // Methods are safe for concurrent use. The state lock is never held across a
 // call to the store or to a monitor consumer; the save runs on the internal
 // `run` goroutine started by the constructor, coalesced one save timeout after
-// a change, so a burst of applied records costs one write. `Reset` writes the
-// store itself before it returns, and a save never writes a state older than
-// one already written, so the state a save read before a reset never lands
-// after it.
+// a change, so a burst of applied records costs one write, and one counter
+// save timeout after a change to the counters of known addresses alone, so the
+// dial outcomes of a connect storm cost one write per window. `Reset` writes
+// the store itself before it returns, and a save never writes a state older
+// than one already written, so the state a save read before a reset never
+// lands after it.
+//
+// A save costs what changed, not the whole store: each identity keeps the
+// store's encoding of its record and revocation, made once and kept until the
+// record or revocation is replaced, and the record and revocation are
+// replaced by equal ones whose byte fields are slices of that encoding, so the
+// directory holds those bytes once. A store that takes a stream
+// (ExtenderDirectoryStreamStore) is written piece by piece from them, so no
+// save holds a copy of the whole envelope.
+//
+// The operator's post-quantum proof of a record or revocation (G8,
+// PLATFORM-AUTH.md §12, 4,662 bytes) is read once, by the check of a PQ-on
+// client as the message arrives, and by nothing after it. So a directory holds
+// and stores each message without its proof, whatever the check found and
+// whether or not there was one, with the outcome of the check in its place
+// (owner decision 2026-12-17, "drop proofs after check"); a load drops the
+// proofs an earlier build stored, as it decodes them, and its first save
+// writes the envelope without them. The one reader of a held proof is a feed that serves
+// the directory to others (gossip.FeedServer, the extender role), which sends
+// it to the clients that ask: a directory a feed serves keeps the proofs of
+// what it applies while it is served (ServePostQuantumProofs), and one built
+// to be served keeps them from its load on (KeepPostQuantumProofs). What
+// keeps them is the role, never the platform: a process that serves no feed
+// holds none on any platform. The gossip mesh relays the messages it hears as
+// it heard them, from its own cache, and never from the directory.
 
 // Where an address was learned (F2). The source is descriptive: it never
 // changes once an address is known, so an upgrade to verified keeps the origin
@@ -73,6 +105,20 @@ const (
 	// last resort of a new cold start (MaxExpiredRecordCount).
 	ExtenderSourceSeed = "seed"
 )
+
+// A stored source as its constant, so the addresses a load decodes hold no
+// string of their own for it; one this build does not know is kept as it is.
+func extenderSourceConstant(source string) string {
+	for _, constant := range [...]string{
+		ExtenderSourceDns, ExtenderSourceFeed, ExtenderSourceGossip, ExtenderSourceBootstrap,
+		ExtenderSourceManual, ExtenderSourceImport, ExtenderSourceRelease, ExtenderSourceSeed,
+	} {
+		if source == constant {
+			return constant
+		}
+	}
+	return source
+}
 
 // The address states reported by the status (F2), in precedence order: trust
 // first, because a revoked or expired record is not dialable whatever the
@@ -103,6 +149,9 @@ const extenderDirectoryStorePlatformHintVersion = 1
 // reset and ended after it (Reset): it is not applied.
 var errExtenderDirectoryReset = errors.New("the extender directory was reset while the message was verified")
 
+// The answer to a record or revocation that reaches a closed directory (Close).
+var errExtenderDirectoryClosed = errors.New("the extender directory is closed")
+
 // The progress of the network client's first feed sample, which is what the
 // startup gate waits on (E4). `None` means no network client is running, so
 // nothing will ever complete and the gate must not wait at all.
@@ -121,12 +170,46 @@ type ExtenderDirectoryStore interface {
 	Save([]byte) error
 }
 
+// A store that takes the envelope as a stream. A directory whose store
+// implements it writes each save through `write`, piece by piece from what it
+// holds -- each identity's cached encoding, then the addresses -- so a save
+// holds no copy of the whole envelope; through Save it holds one, the size of
+// the envelope, for the length of the call. The bytes written are the same
+// envelope Save would get, and Load reads them back the same way.
+type ExtenderDirectoryStreamStore interface {
+	ExtenderDirectoryStore
+	// Calls `write` once with the writer the envelope goes to, and returns its
+	// error or the store's own. What `write` wrote is a whole envelope only
+	// when it returns nil, so a store replaces what it held only then -- a
+	// file store writes a temporary file and renames it over the old one --
+	// and a failed save leaves the previous envelope in place. The directory
+	// writes in pieces of up to bufio's default size, so the writer need not
+	// buffer.
+	SaveStream(write func(io.Writer) error) error
+}
+
 type ExtenderDirectorySettings struct {
 	Log Logger
 
 	// Store, when set, loads at construction and receives a coalesced save
 	// after every change. Nil keeps the directory in memory.
 	Store ExtenderDirectoryStore
+
+	// Whether the directory keeps the post-quantum proofs (G8) of the records
+	// and revocations it holds from its construction on: those it loads and
+	// those it applies. Set by a process that serves the directory to others
+	// for its whole life, which is connectctl's extender, so a restart serves
+	// the proofs it stored. Off, a directory keeps them only while a feed
+	// serves it (ServePostQuantumProofs) and never loads them.
+	KeepPostQuantumProofs bool
+
+	// What the status shows of an identity key and of an address beside the
+	// address itself, for ExtenderDirectoryEntry.PublicKeyText and .ColorHex.
+	// Each is called once for a key or an address, by the first snapshot that
+	// carries it, and the directory keeps the answer with the entry. Pure
+	// functions, called under the state lock as Now is. Nil leaves it empty.
+	PublicKeyText func(publicKey []byte) string
+	IpColorHex    func(ip string) string
 
 	// NetworkHosts are the hosts whose records this directory accepts (B2):
 	// the space host and its migration host. A record for any other host is
@@ -155,8 +238,17 @@ type ExtenderDirectorySettings struct {
 	// family, the held, the retained expired and the bootstrap ones. Over the
 	// cap the eviction order is revoked, then expired beyond the retained ones
 	// oldest expiry first, then never succeeded oldest first, then oldest last
-	// success. Manual addresses and the addresses of the retained expired
-	// identities are never evicted. <= 0 keeps every address.
+	// success. Manual addresses, the addresses of the retained expired
+	// identities and those of this extender's own record (KeepPublicKey) are
+	// never evicted. <= 0 keeps every address.
+	//
+	// It is also what bounds the records held for failure, which the active
+	// cap does not count: each keeps its record as an active one does. So the
+	// default is a low-tier count (MemoryLowTierCount) four times
+	// MaxActiveRecordCount's, 2048 unscaled and 256 at the low-memory tier,
+	// where 2048 records held for failure would keep about 3.5 MiB and 256
+	// keep about 0.43 MiB
+	// (TestExtenderDirectoryLowTierBoundsTheHeldRecords).
 	MaxAddressCount int
 	// The expired verified identities kept past their expiry, newest expiry
 	// first, with their addresses and local evidence. A record lives a day,
@@ -165,8 +257,41 @@ type ExtenderDirectorySettings struct {
 	// the candidate order and nothing more: never sampled into a feed or
 	// gossip, never counted as active or usable, dialed only after every
 	// current address. Beyond this many, `Expire` evicts the oldest expiry
-	// first. <= 0 keeps none.
+	// first. <= 0 keeps none. The default, 64 on every platform, is the
+	// low-memory tier's MaxActiveRecordCount, so a phone cut off for a day
+	// keeps every record its active tier held; it keeps about 0.11 MiB, 0.15
+	// with two addresses a record.
 	MaxExpiredRecordCount int
+	// The revoked identities kept, the newest revocation by issue time first,
+	// each with its record and its addresses. A revocation is kept so that a
+	// relayed copy of a record it dominates cannot bring the key back (B5),
+	// and nothing else bounds these: a revoked address is never dialed, so the
+	// removal policy never removes it, and an identity with a revocation
+	// outlives its addresses (pruneKeyRecordsWithLock), so every revocation a
+	// client was ever sent stayed in its store. Beyond this many the oldest
+	// revocation goes with its record and its addresses, but a manual address,
+	// which stays as an unverified one, and this extender's own identity
+	// (KeepPublicKey), which is never evicted. A revocation matters only while
+	// a record it dominates can still be current -- a day for a record of the
+	// feed, the mesh or an activation, a seed bundle's lifetime for a seed
+	// record, which is also the window a bundle carries revocations for -- so
+	// the default, 256, holds every revocation as long as the operator
+	// revokes fewer than that within a record's lifetime; past that, a relayed
+	// copy of a record whose revocation was dropped can come back until it
+	// expires. It bounds the tier at about 2.5 MB in a directory that keeps
+	// post-quantum proofs (KeepPostQuantumProofs), since a revoked identity
+	// holds a record and a revocation of about 5 KB each with them, and at a
+	// tenth of that without. <= 0 keeps every one.
+	//
+	// The default is the same at every memory budget (owner 2026-12-18). Past
+	// the cap the oldest revocation is forgotten, and a directory holds that
+	// many only when the operator has revoked that many, which is when a
+	// replayed record matters most. At the low-memory tier, where a
+	// revocation alone keeps about 0.8 KiB and one with its record and address
+	// 2.2 KiB, 256 keep 0.2 to 0.55 MiB. They take no room from the dialable
+	// addresses: the address cap evicts the revoked addresses first, and a
+	// revocation outlives its address.
+	MaxRevokedRecordCount int
 	// The active verified identities kept (GEOMAP §2.1, D26): the records of
 	// an active key with an address that is not held for failure, which is
 	// what a phone can hold and what a feed sample, the gossip mesh and a
@@ -181,9 +306,58 @@ type ExtenderDirectorySettings struct {
 	// own record (KeepPublicKey) and a record with a manual address.
 	// SetMaxActiveRecordCount replaces it at run time. <= 0 keeps every
 	// record.
+	//
+	// What a record keeps, about 1.8 KiB with its address, is counted and
+	// never refused (HeldByteCount), so the cap is its bound, and the default
+	// is a low-tier count (MemoryLowTierCount): 512 unscaled, and 64 at or
+	// below the low-memory tier, the iOS packet tunnel's 32 MiB,
+	// where 512 kept 0.86 MiB of its runtime reserve and 64 keep 0.12 MiB
+	// (TestExtenderDirectoryLowTierKeepsItsShareOfTxtRecords). 64 is the
+	// smallest power of two a phone's directory works from: a probe pass of
+	// each family measured (ProbeMaxCandidateCount, 16 a family) with as many
+	// again unmeasured for new records to replace before the cap evicts a
+	// measured one; eight of the connection path's draws
+	// (ExpandExtenderProfileCount, 8) before a directory whose every record
+	// fails runs out of fresh ones (a failed record is held, and leaves the
+	// tier to a new one); a feed sample (8), a seed bundle
+	// (ExtenderSeedMaxRecordCount, 8) and a release (8) at once; and a feed
+	// partition, at most the square root of the fleet
+	// (ExtenderPartitionCount), whole up to a fleet of 4096. The retained
+	// expired identities, the last resort, are outside it
+	// (MaxExpiredRecordCount).
 	MaxActiveRecordCount int
+	// The keys kept vouched for once their records left the directory for
+	// room alone (net_extender_directory_vouch.go), while a probe gate is
+	// served (ServeProbePeers): what lets an extender's gate admit a peer
+	// whose record the active cap evicted (GEOMAP §2.4). Past it the key
+	// whose record expires soonest goes first. A key keeps about 170 bytes
+	// (TestExtenderDirectoryHeldByteCountCoversItsVouchedKeys), so
+	// the default, a low-tier count (MemoryLowTierCount) of 16384 unscaled
+	// and 1024 at or below the low-memory tier, keeps under 3 MiB on an
+	// extender at most: three times the extenders online on 2026-12-21
+	// (about 5.2k), whose records each stay valid for a day.
+	// A directory that serves no probe gate keeps none whatever this is.
+	// <= 0 keeps none.
+	MaxVouchedKeyCount int
 	// A change is saved this long after it lands, so a burst costs one write.
 	SaveTimeout time.Duration
+	// A counter change is saved this long after it lands rather than
+	// SaveTimeout: a change to the local evidence of an address the directory
+	// already knows -- its success and failure counts and times, hold, last
+	// use, limit or latency sample -- or to the continent hint, which the
+	// store does not hold. Every dial outcome is one, so with SaveTimeout
+	// alone a connect storm rewrote the whole store about once a second. Any
+	// other change -- a record, a revocation, an address learned or removed,
+	// the operator's country or platform hint, a reset -- is still saved
+	// SaveTimeout after it lands, and its write carries the counter changes
+	// pending with it; so does Close. The default is 30 seconds (owner
+	// decision, 2026-12-16): far shorter than the shortest span the counters
+	// decide anything over -- the 10 minute first hold, the day an address
+	// that never succeeded is kept -- so a process that ends without Close,
+	// such as the iOS packet tunnel extension killed by jetsam, loses at most
+	// 30 seconds of dial outcomes, which its next dials learn again. <= 0
+	// saves a counter change after SaveTimeout, like any other.
+	CounterSaveTimeout time.Duration
 	// The trailing window the applied-record and applied-revocation rate is
 	// kept and reported over (K4). The app panel shows the count over the
 	// last minute, which is the default.
@@ -270,6 +444,10 @@ func (self *ExtenderDirectorySettings) extenderLimitedSettings() *ExtenderLimite
 	return DefaultExtenderLimitedSettings()
 }
 
+// The caps that bound what the directory keeps follow the process memory
+// budget (MemoryLowTierCount), read here, so a host sets the budget before it
+// builds its directory (SetMemoryBudget, which the sdk's SetMemoryLimit
+// calls); the same rule holds on every platform.
 func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 	return &ExtenderDirectorySettings{
 		HoldTimeout:                    10 * time.Minute,
@@ -279,10 +457,13 @@ func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 		StaleSuccessRemoveTimeout:      7 * 24 * time.Hour,
 		RemoveConsecutiveFailureCount:  3,
 		RecordExpireSkew:               5 * time.Minute,
-		MaxAddressCount:                2048,
+		MaxAddressCount:                MemoryLowTierCount(2048, 256),
 		MaxExpiredRecordCount:          64,
-		MaxActiveRecordCount:           512,
+		MaxRevokedRecordCount:          256,
+		MaxActiveRecordCount:           MemoryLowTierCount(512, 64),
+		MaxVouchedKeyCount:             MemoryLowTierCount(16384, 1024),
 		SaveTimeout:                    1 * time.Second,
+		CounterSaveTimeout:             30 * time.Second,
 		EventWindowTimeout:             60 * time.Second,
 		EventRingCount:                 1024,
 		SubscribeBufferCount:           64,
@@ -300,12 +481,26 @@ func DefaultExtenderDirectorySettings() *ExtenderDirectorySettings {
 // record cannot reactivate a revoked key.
 type extenderDirectoryRecord struct {
 	publicKey []byte
+	// the hex of publicKey, the key it is held under. Its addresses and the
+	// tier index hold this string, so the directory holds each hex once
+	keyHex string
+	// what the status shows of publicKey (ExtenderDirectorySettings.PublicKeyText),
+	// empty until a snapshot carries the key
+	publicKeyText string
 
 	record     *protocol.ExtenderRecord
 	recordBody *protocol.ExtenderRecordBody
 
 	revocation     *protocol.ExtenderRevocation
 	revocationBody *protocol.ExtenderRevocationBody
+
+	// the outcome of the post-quantum check of `record` and of `revocation`
+	// as they arrived (G8): one of platformSignatureOutcomeSuffixes, "" when
+	// nothing checked it -- post quantum off, no policy yet, or a directory
+	// that predates the check. Set with each newer message and stored, since
+	// the message is held and stored without its proof
+	recordPostQuantumOutcome     string
+	revocationPostQuantumOutcome string
 
 	// every address a record of this key has listed, parsed, in the order
 	// first listed; one another key has claimed since, or that the directory
@@ -329,6 +524,147 @@ type extenderDirectoryRecord struct {
 	// on, which is a record the client uses (net_extender_directory_gated_block.go).
 	// Per process, never stored
 	connectDrawn bool
+	// whether the record is in one of the feed's partitions, and the hash that
+	// says which, zero until it is needed
+	// (net_extender_directory_feed_partition.go)
+	feedOpen         bool
+	feedPartitionSum uint64
+
+	// the store's encoding of `record` and of `revocation`, and the message
+	// each encodes: current while that message is still the one held, so a
+	// record or revocation replaced or dropped is encoded again by the next
+	// save, and only then (storeBytesWithLock). The record and the revocation
+	// alias their encodings once made, so they cost no second copy. An
+	// encoding is never written to once made, so a save reads it with no lock
+	storeRecord          *protocol.ExtenderRecord
+	storeRecordBytes     []byte
+	storeRevocation      *protocol.ExtenderRevocation
+	storeRevocationBytes []byte
+
+	// what the directory counts for the identity (countKeyRecordWithLock)
+	heldByteCount ByteCount
+}
+
+// Brings the store's encoding of the record and the revocation up to date and
+// returns them: an encoding still current is kept, and one that is not is made
+// again, the message it encodes replaced by an equal one whose byte fields are
+// slices of the encoding (extenderSignedMessageFields), so the directory holds
+// those bytes once. A message the replacement cannot express -- one with a
+// field this build does not know -- is kept as it is, beside its encoding.
+// Called with the directory's state lock.
+func (self *extenderDirectoryRecord) storeBytesWithLock() ([]byte, []byte, error) {
+	if self.record == nil {
+		self.storeRecord = nil
+		self.storeRecordBytes = nil
+	} else if self.storeRecord != self.record {
+		recordBytes, err := proto.Marshal(self.record)
+		if err != nil {
+			return nil, nil, err
+		}
+		if record, ok := extenderRecordAliasing(recordBytes); ok {
+			self.record = record
+		}
+		self.storeRecord = self.record
+		self.storeRecordBytes = recordBytes
+	}
+	if self.revocation == nil {
+		self.storeRevocation = nil
+		self.storeRevocationBytes = nil
+	} else if self.storeRevocation != self.revocation {
+		revocationBytes, err := proto.Marshal(self.revocation)
+		if err != nil {
+			return nil, nil, err
+		}
+		if revocation, ok := extenderRevocationAliasing(revocationBytes); ok {
+			self.revocation = revocation
+		}
+		self.storeRevocation = self.revocation
+		self.storeRevocationBytes = revocationBytes
+	}
+	return self.storeRecordBytes, self.storeRevocationBytes, nil
+}
+
+// The four byte fields an ExtenderRecord and an ExtenderRevocation both carry,
+// by number (protocol/extender.proto): Body, RootSignature, RootKeyId and
+// PostQuantumProof, each a slice of `messageBytes` itself, capped at its own
+// length so an append cannot write past it. A field given twice takes its last
+// value and an empty one is nil, as proto.Unmarshal decodes them. ok is false
+// for an encoding that is malformed or carries anything else -- a field a
+// newer build added -- which the caller decodes with proto.Unmarshal instead.
+func extenderSignedMessageFields(messageBytes []byte) (fields [4][]byte, ok bool) {
+	for 0 < len(messageBytes) {
+		number, wireType, n := protowire.ConsumeTag(messageBytes)
+		if n < 0 || wireType != protowire.BytesType || number < 1 || 4 < number {
+			return [4][]byte{}, false
+		}
+		messageBytes = messageBytes[n:]
+		value, n := protowire.ConsumeBytes(messageBytes)
+		if n < 0 {
+			return [4][]byte{}, false
+		}
+		messageBytes = messageBytes[n:]
+		if len(value) == 0 {
+			fields[number-1] = nil
+		} else {
+			fields[number-1] = value[:len(value):len(value)]
+		}
+	}
+	return fields, true
+}
+
+// The record `recordBytes` encodes, its byte fields slices of `recordBytes`
+// (extenderSignedMessageFields); ok is false when the encoding cannot be
+// aliased.
+func extenderRecordAliasing(recordBytes []byte) (*protocol.ExtenderRecord, bool) {
+	fields, ok := extenderSignedMessageFields(recordBytes)
+	if !ok {
+		return nil, false
+	}
+	return &protocol.ExtenderRecord{
+		Body:             fields[0],
+		RootSignature:    fields[1],
+		RootKeyId:        fields[2],
+		PostQuantumProof: fields[3],
+	}, true
+}
+
+// The revocation `revocationBytes` encodes, as extenderRecordAliasing.
+func extenderRevocationAliasing(revocationBytes []byte) (*protocol.ExtenderRevocation, bool) {
+	fields, ok := extenderSignedMessageFields(revocationBytes)
+	if !ok {
+		return nil, false
+	}
+	return &protocol.ExtenderRevocation{
+		Body:             fields[0],
+		RootSignature:    fields[1],
+		RootKeyId:        fields[2],
+		PostQuantumProof: fields[3],
+	}, true
+}
+
+// A stored record: aliasing `recordBytes` when it can (extenderRecordAliasing),
+// else decoded by proto.Unmarshal; nil when it does not decode.
+func extenderRecordFromStoreBytes(recordBytes []byte) *protocol.ExtenderRecord {
+	if record, ok := extenderRecordAliasing(recordBytes); ok {
+		return record
+	}
+	record := &protocol.ExtenderRecord{}
+	if proto.Unmarshal(recordBytes, record) != nil {
+		return nil
+	}
+	return record
+}
+
+// A stored revocation, as extenderRecordFromStoreBytes.
+func extenderRevocationFromStoreBytes(revocationBytes []byte) *protocol.ExtenderRevocation {
+	if revocation, ok := extenderRevocationAliasing(revocationBytes); ok {
+		return revocation
+	}
+	revocation := &protocol.ExtenderRevocation{}
+	if proto.Unmarshal(revocationBytes, revocation) != nil {
+		return nil
+	}
+	return revocation
 }
 
 // The local evidence about one address. `publicKeyHex` is empty while the
@@ -362,6 +698,19 @@ type extenderDirectoryAddress struct {
 	latencyAttested   bool
 	latencyRefreshDue bool
 	probeCount        int
+
+	// nil until a snapshot carries the address
+	text *extenderAddressText
+}
+
+// What the status shows of one address, which never changes: the text of the
+// address, which orders the snapshot, and its color
+// (ExtenderDirectorySettings.IpColorHex). The first snapshot that carries the
+// address makes it and the directory keeps it with the address, so the later
+// ones make no text.
+type extenderAddressText struct {
+	ip       string
+	colorHex string
 }
 
 // One dialable endpoint handed to the strategy and to the network client. The
@@ -448,11 +797,19 @@ func (self *ExtenderCandidate) dnsCarrierPorts() []int {
 	return dnsPorts
 }
 
-// One address as the status reports it (F2).
+// One address as the status reports it (F2). The texts are the directory's
+// own, the same ones in every snapshot.
 type ExtenderDirectoryEntry struct {
-	Ip            netip.Addr
-	IpVersion     int
-	PublicKey     []byte
+	Ip netip.Addr
+	// The text of Ip.
+	IpText string
+	// ExtenderDirectorySettings.IpColorHex of IpText, empty without one.
+	ColorHex  string
+	IpVersion int
+	PublicKey []byte
+	// ExtenderDirectorySettings.PublicKeyText of PublicKey, empty without one
+	// and while the address is unverified.
+	PublicKeyText string
 	Carriers      []string
 	CountryCode   string
 	ContinentCode string
@@ -494,6 +851,9 @@ type ExtenderDirectory struct {
 
 	settings *ExtenderDirectorySettings
 
+	// what the directory holds, counted (net_extender_directory_memory.go)
+	held extenderDirectoryHeld
+
 	// increments on every change; the save loop watches it, and a consumer
 	// that renders the directory watches it too
 	changeMonitor *MonitorValue[uint64]
@@ -512,8 +872,13 @@ type ExtenderDirectory struct {
 	// the post-quantum check of what the directory applies (G8,
 	// SetPostQuantumPolicy); nil checks nothing
 	postQuantumPolicy atomic.Pointer[PlatformAuthPolicy]
+	// the feeds that serve the directory with the post-quantum proofs of what
+	// it holds (ServePostQuantumProofs); under the state lock
+	postQuantumProofServeCount int
 
-	stateLock  sync.Mutex
+	stateLock sync.Mutex
+	// after Close: the directory holds nothing and takes nothing
+	closed     bool
 	rootKeySet *ExtenderRootKeySet
 	// whether candidates carry the webrtc carrier their records list
 	// (ExtenderDirectorySettings.WebRtcCarrierEnabled, SetWebRtcCarrierEnabled)
@@ -528,6 +893,9 @@ type ExtenderDirectory struct {
 	// test seam only, nil otherwise: runs before each stored record is judged
 	// under new root keys, on the goroutine that judges it (judgeWithLock)
 	judgeHook func()
+	// test seam only, nil otherwise: runs each time the whole open tier is
+	// read, under the state lock
+	openTierReadHook func()
 	// the live connections through each address (SetInUse), by ip whether or
 	// not the address is known: a connection outlives a reset that dropped
 	// its address, and its release must still balance its hold once the
@@ -564,12 +932,17 @@ type ExtenderDirectory struct {
 	// verified identities by hex public key
 	keyHexRecords map[string]*extenderDirectoryRecord
 	// every known address
-	ipAddresses  map[netip.Addr]*extenderDirectoryAddress
-	version      uint64
-	savedVersion uint64
+	ipAddresses map[netip.Addr]*extenderDirectoryAddress
+	// the version of the newest change, of the newest one the save loop
+	// writes SaveTimeout after it lands rather than CounterSaveTimeout
+	// (changedWithLock, counterChangedWithLock), and of the newest one written
+	version       uint64
+	promptVersion uint64
+	savedVersion  uint64
 	// the live subscriptions of Subscribe, which the feed server of phase 5a
-	// streams from
-	subscriptions map[*extenderDirectorySubscription]bool
+	// streams from, and what they have queued; nil with none. Replaced under
+	// the state lock and read with none (net_extender_directory_queued.go)
+	subscribers atomic.Pointer[extenderDirectorySubscribers]
 
 	// the active tier index (net_extender_directory_tier.go): the keys of
 	// each pool, the earliest time a pooled record changes pool with the
@@ -577,16 +950,25 @@ type ExtenderDirectory struct {
 	tierPoolKeyHexes [extenderTierPoolCount][]string
 	tierSweepTime    time.Time
 	tierNearVersion  uint64
-	// the keys whose records the active cap never evicts (KeepPublicKey)
+	// the keys whose records the directory never lets go for room
+	// (KeepPublicKey)
 	keptKeyHexes map[string]bool
 	// the active cap in force: MaxActiveRecordCount, until
 	// SetMaxActiveRecordCount replaces it
 	maxActiveRecordCount int
 	// the serial the next applied record takes
 	nextApplySerial uint64
+	// the probe gates that judge peers by this directory (ServeProbePeers),
+	// and the keys of the records that left it for room alone while one did
+	// (net_extender_directory_vouch.go)
+	probePeerServeCount int
+	vouched             extenderVouchedKeys
 	// the secret the feed sample is partitioned by (Q2): the setting, or one
 	// drawn at construction
 	partitionSecret []byte
+	// the open tier in those partitions, for the feed's streams
+	// (net_extender_directory_feed_partition.go)
+	feedPartitions extenderFeedPartitions
 	// the gated-preferred connection policy (net_extender_directory_gated.go,
 	// EXTENDER-UPDATE2 §1.1); its zero value is the policy off
 	gated extenderGatedState
@@ -634,7 +1016,6 @@ func NewExtenderDirectory(
 		ipInUseCounts:        map[netip.Addr]int{},
 		keyHexRecords:        map[string]*extenderDirectoryRecord{},
 		ipAddresses:          map[netip.Addr]*extenderDirectoryAddress{},
-		subscriptions:        map[*extenderDirectorySubscription]bool{},
 		keptKeyHexes:         map[string]bool{},
 		maxActiveRecordCount: settings.MaxActiveRecordCount,
 		partitionSecret:      slices.Clone(settings.PartitionSecret),
@@ -649,6 +1030,11 @@ func NewExtenderDirectory(
 		}
 	}
 	self.load()
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.settleHeldWithLock()
+	}()
 	// arm the save loop's subscription here, not inside the goroutine: a
 	// change that lands between the constructor returning and the goroutine
 	// being scheduled would otherwise close a channel nobody held, and the
@@ -708,6 +1094,9 @@ func (self *ExtenderDirectory) SetRootKeys(keySet *ExtenderRootKeySet) {
 		if keySet.Len() == 0 {
 			return
 		}
+		// the vouched keys may go though no record does
+		defer self.settleHeldWithLock()
+		self.judgeVouchedKeysWithLock(keySet)
 		for keyHex, judgement := range self.judgeWithLock(keySet) {
 			keyRecord := self.keyHexRecords[keyHex]
 			if keyRecord.record != nil && !judgement.recordVerified {
@@ -730,6 +1119,8 @@ func (self *ExtenderDirectory) SetRootKeys(keySet *ExtenderRootKeySet) {
 						address.publicKeyHex = ""
 					}
 				}
+			} else {
+				self.countKeyRecordWithLock(keyRecord)
 			}
 		}
 		if changed {
@@ -852,11 +1243,15 @@ func (self *ExtenderDirectory) ApplyRecord(
 	record *protocol.ExtenderRecord,
 	source string,
 ) (changed bool, err error) {
+	applying := self.countApplying(record)
+	defer applying.finish()
+
 	keySet, resetVersion := self.rootKeysAndResetVersion()
 	body, err := keySet.VerifyRecord(record)
 	if err != nil {
 		return false, err
 	}
+	applying.add(extenderRecordBodyByteCount(body))
 	if !ExtenderNetworkHostAllowed(body.NetworkHost, self.settings.NetworkHosts...) {
 		return false, fmt.Errorf("extender record is for network host %q", body.NetworkHost)
 	}
@@ -864,10 +1259,11 @@ func (self *ExtenderDirectory) ApplyRecord(
 		return false, fmt.Errorf("extender record carries no public key")
 	}
 	self.verified()
-	if err := self.checkPostQuantumRecord(record, body); err != nil {
+	postQuantumOutcome, err := self.checkPostQuantumRecord(record, body)
+	if err != nil {
 		return false, err
 	}
-	return self.applyVerifiedRecord(record, body, keySet, resetVersion, source)
+	return self.applyVerifiedRecord(record, body, keySet, resetVersion, source, postQuantumOutcome)
 }
 
 // Sets the post-quantum check of the records and revocations the directory
@@ -884,11 +1280,13 @@ func (self *ExtenderDirectory) SetPostQuantumPolicy(policy *PlatformAuthPolicy) 
 // held for its key is the same record again, or an older one, which the apply
 // drops, so it is not checked or counted again. An error only when the policy
 // refuses (PlatformExtenderDirectoryRefuseFromRelease); in log mode a failure
-// is counted and the record applies as before.
-func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) error {
+// is counted and the record applies as before. The outcome is what the record
+// is held with in place of its proof (extenderDirectoryRecord), "" when
+// nothing was checked.
+func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderRecord, body *protocol.ExtenderRecordBody) (string, error) {
 	policy := self.postQuantumPolicy.Load()
 	if policy == nil || !policy.PostQuantum() {
-		return nil
+		return "", nil
 	}
 	held := func() bool {
 		self.stateLock.Lock()
@@ -897,16 +1295,17 @@ func (self *ExtenderDirectory) checkPostQuantumRecord(record *protocol.ExtenderR
 		return keyRecord != nil && keyRecord.recordBody != nil && body.IssueTimeMs <= keyRecord.recordBody.IssueTimeMs
 	}()
 	if held {
-		return nil
+		return "", nil
 	}
-	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRecord, record.Body, record.PostQuantumProof)
+	outcome, err := policy.checkExtenderDirectoryProof(protocol.ExtenderDirectoryKindRecord, record.Body, record.PostQuantumProof)
+	return extenderDirectoryPostQuantumOutcome(outcome), err
 }
 
 // As checkPostQuantumRecord, for a revocation.
-func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) error {
+func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.ExtenderRevocation, body *protocol.ExtenderRevocationBody) (string, error) {
 	policy := self.postQuantumPolicy.Load()
 	if policy == nil || !policy.PostQuantum() {
-		return nil
+		return "", nil
 	}
 	held := func() bool {
 		self.stateLock.Lock()
@@ -915,16 +1314,63 @@ func (self *ExtenderDirectory) checkPostQuantumRevocation(revocation *protocol.E
 		return keyRecord != nil && keyRecord.revocationBody != nil && body.IssueTimeMs <= keyRecord.revocationBody.IssueTimeMs
 	}()
 	if held {
-		return nil
+		return "", nil
 	}
-	return policy.CheckExtenderDirectoryProof(protocol.ExtenderDirectoryKindRevocation, revocation.Body, revocation.PostQuantumProof)
+	outcome, err := policy.checkExtenderDirectoryProof(protocol.ExtenderDirectoryKindRevocation, revocation.Body, revocation.PostQuantumProof)
+	return extenderDirectoryPostQuantumOutcome(outcome), err
+}
+
+// The outcome of a post-quantum check as the directory holds and stores it:
+// the outcome itself when it is one of platformSignatureOutcomeSuffixes, as
+// every outcome the policy counts is, and "" for anything else -- a stored
+// value this build does not know. Each is the constant, so a held outcome
+// costs no allocation, and each is lower case ascii and underscores, so the
+// envelope writes it with no escaping (extenderDirectoryStoreDocument.emit).
+func extenderDirectoryPostQuantumOutcome(outcome string) string {
+	if i := slices.Index(platformSignatureOutcomeSuffixes, outcome); 0 <= i {
+		return platformSignatureOutcomeSuffixes[i]
+	}
+	return ""
+}
+
+// ServePostQuantumProofs marks the directory as served to others by a feed
+// that sends the operator's post-quantum proofs (G8) to the clients that ask
+// for them (gossip.FeedServer, the extender role), and returns the release,
+// which may be called more than once. While any feed serves it, the directory
+// keeps the proof of each record and revocation it applies, and its saves
+// store them; a message it held before keeps none, and its feed sends it
+// without one until the operator issues a newer one. A released directory
+// keeps the proofs it holds until newer messages replace them or the next
+// start's load drops them.
+func (self *ExtenderDirectory) ServePostQuantumProofs() (release func()) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.postQuantumProofServeCount += 1
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			self.postQuantumProofServeCount -= 1
+		})
+	}
+}
+
+// Whether the directory holds the post-quantum proofs of what it applies
+// (ServePostQuantumProofs, KeepPostQuantumProofs).
+func (self *ExtenderDirectory) keepsPostQuantumProofsWithLock() bool {
+	return self.settings.KeepPostQuantumProofs || 0 < self.postQuantumProofServeCount
 }
 
 // Applies one record whose body has been verified under keySet and whose
 // network host is allowed: what ApplyRecord does once the signature holds.
 // Past MaxActiveRecordCount a record new to the directory evicts one the
 // directory prefers less, which may be this one; the record is published to
-// the subscribers either way, whose own caps judge it.
+// the subscribers either way, whose own caps judge it. The record is held
+// without its post-quantum proof, with the outcome of its check
+// (postQuantumOutcome), unless a feed serves the directory's proofs
+// (keepsPostQuantumProofsWithLock); the subscribers, which are such a feed,
+// are given it as it arrived.
 //
 // The verification runs outside the lock, so SetRootKeys can replace the keys
 // between it and the store, after judging every record it held. A record
@@ -940,6 +1386,7 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 	keySet *ExtenderRootKeySet,
 	resetVersion uint64,
 	source string,
+	postQuantumOutcome string,
 ) (changed bool, err error) {
 	if source == "" {
 		source = ExtenderSourceFeed
@@ -961,6 +1408,9 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	if self.closed {
+		return false, errExtenderDirectoryClosed
+	}
 	if resetVersion != self.resetVersion {
 		return false, errExtenderDirectoryReset
 	}
@@ -976,12 +1426,20 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 		keyRecord = &extenderDirectoryRecord{
 			publicKey: body.PublicKey,
 		}
-		self.keyHexRecords[keyHex] = keyRecord
+		self.putKeyRecordWithLock(keyHex, keyRecord)
 	} else if keyRecord.recordBody != nil && body.IssueTimeMs <= keyRecord.recordBody.IssueTimeMs {
 		// an older or identical record; the newest one already held wins
 		return false, nil
 	}
-	keyRecord.record = record
+	keyHex = keyRecord.keyHex
+	if self.keepsPostQuantumProofsWithLock() {
+		keyRecord.record = record
+	} else {
+		// a copy that shares the other fields, so the proof is the caller's
+		// alone and goes with the message it arrived in
+		keyRecord.record = ExtenderRecordWithoutPostQuantumProof(record)
+	}
+	keyRecord.recordPostQuantumOutcome = postQuantumOutcome
 	keyRecord.recordBody = body
 	keyRecord.seed = source == ExtenderSourceSeed
 	keyRecord.applySerial = self.nextApplySerial
@@ -1000,7 +1458,7 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 				source:  source,
 				addTime: now,
 			}
-			self.ipAddresses[ip] = address
+			self.putAddressWithLock(address)
 		}
 		// an unverified bootstrap address upgrades here, keeping the local
 		// evidence it collected before any record named it; an address
@@ -1014,6 +1472,7 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 			keyRecord.ips = append(keyRecord.ips, ip)
 		}
 	}
+	self.countKeyRecordWithLock(keyRecord)
 	self.tierUpdateWithLock(keyHex, now)
 	self.enforceActiveRecordCapWithLock(now)
 	self.enforceAddressCapWithLock(now)
@@ -1023,8 +1482,8 @@ func (self *ExtenderDirectory) applyVerifiedRecord(
 	// record goes to no subscriber whatever source it came from (Q1): the
 	// subscribers are the feed stream and the mesh, the open channels, and a
 	// durable record that reached them once would be enumerable from then on
-	if 0 < len(self.subscriptions) && ExtenderRecordOpen(body) {
-		self.publishWithLock(&protocol.ExtenderGossipMessage{
+	if self.subscribed() && ExtenderRecordOpen(body) {
+		self.publishWithLock(body.PublicKey, &protocol.ExtenderGossipMessage{
 			Message: &protocol.ExtenderGossipMessage_Record{Record: record},
 		})
 	}
@@ -1047,11 +1506,15 @@ func (self *ExtenderDirectory) ApplyRevocationSource(
 	revocation *protocol.ExtenderRevocation,
 	source string,
 ) (changed bool, err error) {
+	applying := self.countApplying(revocation)
+	defer applying.finish()
+
 	keySet, resetVersion := self.rootKeysAndResetVersion()
 	body, err := keySet.VerifyRevocation(revocation)
 	if err != nil {
 		return false, err
 	}
+	applying.add(extenderRevocationBodyByteCount(body))
 	if !ExtenderNetworkHostAllowed(body.NetworkHost, self.settings.NetworkHosts...) {
 		return false, fmt.Errorf("extender revocation is for network host %q", body.NetworkHost)
 	}
@@ -1059,23 +1522,26 @@ func (self *ExtenderDirectory) ApplyRevocationSource(
 		return false, fmt.Errorf("extender revocation carries no public key")
 	}
 	self.verified()
-	if err := self.checkPostQuantumRevocation(revocation, body); err != nil {
+	postQuantumOutcome, err := self.checkPostQuantumRevocation(revocation, body)
+	if err != nil {
 		return false, err
 	}
-	return self.applyVerifiedRevocation(revocation, body, keySet, resetVersion, source)
+	return self.applyVerifiedRevocation(revocation, body, keySet, resetVersion, source, postQuantumOutcome)
 }
 
 // Applies one revocation whose body has been verified under keySet and whose
 // network host is allowed: what ApplyRevocationSource does once the signature
 // holds. A revocation verified under keys that SetRootKeys has replaced since
 // is judged again under the lock, and one verified before a reset is dropped,
-// as a record is (applyVerifiedRecord).
+// as a record is (applyVerifiedRecord), and it is held without its
+// post-quantum proof as a record is.
 func (self *ExtenderDirectory) applyVerifiedRevocation(
 	revocation *protocol.ExtenderRevocation,
 	body *protocol.ExtenderRevocationBody,
 	keySet *ExtenderRootKeySet,
 	resetVersion uint64,
 	source string,
+	postQuantumOutcome string,
 ) (changed bool, err error) {
 	keyHex := hex.EncodeToString(body.PublicKey)
 	now := self.settings.Now()
@@ -1083,6 +1549,9 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	if self.closed {
+		return false, errExtenderDirectoryClosed
+	}
 	if resetVersion != self.resetVersion {
 		return false, errExtenderDirectoryReset
 	}
@@ -1098,19 +1567,28 @@ func (self *ExtenderDirectory) applyVerifiedRevocation(
 		keyRecord = &extenderDirectoryRecord{
 			publicKey: slices.Clone(body.PublicKey),
 		}
-		self.keyHexRecords[keyHex] = keyRecord
+		self.putKeyRecordWithLock(keyHex, keyRecord)
 	} else if keyRecord.revocationBody != nil && body.IssueTimeMs <= keyRecord.revocationBody.IssueTimeMs {
 		return false, nil
 	}
-	keyRecord.revocation = revocation
+	if self.keepsPostQuantumProofsWithLock() {
+		keyRecord.revocation = revocation
+	} else {
+		keyRecord.revocation = ExtenderRevocationWithoutPostQuantumProof(revocation)
+	}
+	keyRecord.revocationPostQuantumOutcome = postQuantumOutcome
 	keyRecord.revocationBody = body
+	self.countKeyRecordWithLock(keyRecord)
+	// a key let go for room is revoked here as a held one is
+	self.unvouchRevokedWithLock(body)
 	self.tierUpdateWithLock(keyHex, now)
 	self.noteEventWithLock(source, now)
-	if 0 < len(self.subscriptions) {
-		self.publishWithLock(&protocol.ExtenderGossipMessage{
+	if self.subscribed() {
+		self.publishWithLock(body.PublicKey, &protocol.ExtenderGossipMessage{
 			Message: &protocol.ExtenderGossipMessage_Revocation{Revocation: revocation},
 		})
 	}
+	self.enforceRevokedRecordCapWithLock()
 	self.changedWithLock()
 	return true, nil
 }
@@ -1130,16 +1608,14 @@ func (self *ExtenderDirectory) Subscribe() (<-chan *protocol.ExtenderGossipMessa
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		self.subscriptions[subscription] = true
+		self.addSubscriptionWithLock(subscription)
+		self.settleHeldWithLock()
 	}()
 	unsubscribe := func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		delete(self.subscriptions, subscription)
-		if !subscription.closed {
-			subscription.closed = true
-			close(subscription.messages)
-		}
+		self.removeSubscriptionWithLock(subscription)
+		self.settleHeldWithLock()
 	}
 	return subscription.messages, unsubscribe
 }
@@ -1149,8 +1625,10 @@ func (self *ExtenderDirectory) Subscribe() (<-chan *protocol.ExtenderGossipMessa
 // deadlock and cannot re-enter the directory, and doing it here keeps the
 // delivery in the same critical section as the apply, so no subscriber can see
 // two applies out of order.
-func (self *ExtenderDirectory) publishWithLock(message *protocol.ExtenderGossipMessage) {
-	for subscription := range self.subscriptions {
+func (self *ExtenderDirectory) publishWithLock(publicKey []byte, message *protocol.ExtenderGossipMessage) {
+	subscribers := self.subscribers.Load()
+	subscribers.published.add(newExtenderPublishedMessage(publicKey, message))
+	for _, subscription := range subscribers.subscriptions {
 		select {
 		case subscription.messages <- message:
 		default:
@@ -1167,9 +1645,7 @@ func (self *ExtenderDirectory) publishWithLock(message *protocol.ExtenderGossipM
 					draining = false
 				}
 			}
-			subscription.closed = true
-			close(subscription.messages)
-			delete(self.subscriptions, subscription)
+			self.removeSubscriptionWithLock(subscription)
 		}
 	}
 }
@@ -1242,43 +1718,25 @@ func (self *ExtenderDirectory) SampleRecords(
 // what makes the partitions reproducible whatever order the map hands the
 // keys in.
 func (self *ExtenderDirectory) openKeyHexesWithLock(now time.Time) []string {
+	if self.openTierReadHook != nil {
+		self.openTierReadHook()
+	}
 	keyHexes := []string{}
 	for keyHex, keyRecord := range self.keyHexRecords {
-		if keyRecord.record == nil || keyRecord.recordBody == nil {
-			continue
+		if self.keyRecordOpenWithLock(keyRecord) && !self.keyRecordExpiredWithLock(keyRecord, now) {
+			keyHexes = append(keyHexes, keyHex)
 		}
-		if self.keyRecordRevokedWithLock(keyRecord) || self.keyRecordExpiredWithLock(keyRecord, now) {
-			continue
-		}
-		if !ExtenderRecordOpen(keyRecord.recordBody) {
-			continue
-		}
-		keyHexes = append(keyHexes, keyHex)
 	}
 	slices.Sort(keyHexes)
 	return keyHexes
 }
 
-// Whether the feed may stream the record of `publicKey` to a subscriber at
-// `vantage` (Q2): it is in the open tier and in the vantage's feed partition,
-// as SampleRecords would place it now. A record outside the partition is as
-// unseen on the stream as it is in the sample, so a subscriber that stays
-// connected through a whole drip rotation still learns its partition and no
-// more. A key the directory does not hold, or holds revoked, expired or
-// gated, is not streamed.
-func (self *ExtenderDirectory) OpenPartitionContains(vantage []byte, publicKey []byte) bool {
-	keyHex := hex.EncodeToString(publicKey)
-	now := self.settings.Now()
-
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-
-	keyHexes := self.openKeyHexesWithLock(now)
-	if !slices.Contains(keyHexes, keyHex) {
-		return false
-	}
-	members, _, _ := ExtenderPartitionMembers(self.partitionSecret, ExtenderChannelFeed, vantage, keyHexes)
-	return slices.Contains(members, keyHex)
+// Whether a key holds a record of the open tier that is not revoked, expired
+// or not.
+func (self *ExtenderDirectory) keyRecordOpenWithLock(keyRecord *extenderDirectoryRecord) bool {
+	return keyRecord.record != nil && keyRecord.recordBody != nil &&
+		!self.keyRecordRevokedWithLock(keyRecord) &&
+		ExtenderRecordOpen(keyRecord.recordBody)
 }
 
 // balanceRecordsByIpFamily orders records so that taking a prefix of any length
@@ -1388,14 +1846,14 @@ func (self *ExtenderDirectory) AddBootstrap(ip netip.Addr, source string) (chang
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
-	if _, ok := self.ipAddresses[ip]; ok {
+	if _, ok := self.ipAddresses[ip]; ok || self.closed {
 		return false
 	}
-	self.ipAddresses[ip] = &extenderDirectoryAddress{
+	self.putAddressWithLock(&extenderDirectoryAddress{
 		ip:      ip,
 		source:  source,
 		addTime: now,
-	}
+	})
 	self.enforceAddressCapWithLock(now)
 	self.changedWithLock()
 	return true
@@ -1415,6 +1873,9 @@ func (self *ExtenderDirectory) AddManual(ip netip.Addr) (changed bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	if self.closed {
+		return false
+	}
 	if address, ok := self.ipAddresses[ip]; ok {
 		if address.source == ExtenderSourceManual {
 			return false
@@ -1425,11 +1886,11 @@ func (self *ExtenderDirectory) AddManual(ip netip.Addr) (changed bool) {
 		self.changedWithLock()
 		return true
 	}
-	self.ipAddresses[ip] = &extenderDirectoryAddress{
+	self.putAddressWithLock(&extenderDirectoryAddress{
 		ip:      ip,
 		source:  ExtenderSourceManual,
 		addTime: now,
-	}
+	})
 	self.enforceAddressCapWithLock(now)
 	self.changedWithLock()
 	return true
@@ -1463,7 +1924,7 @@ func (self *ExtenderDirectory) RecordSuccess(ip netip.Addr, connectMode Extender
 	self.tierUpdateAddressWithLock(address, now)
 	self.gatedConnectedWithLock(address, now)
 	self.blockEvidenceAnsweredWithLock(address.publicKeyHex, now)
-	self.changedWithLock()
+	self.counterChangedWithLock()
 }
 
 // Records a failed dial over `connectMode`: the address is held for the
@@ -1507,12 +1968,18 @@ func (self *ExtenderDirectory) RecordFailure(ip netip.Addr, connectMode Extender
 		self.log.Infof("[extender]failure %s %s consecutive=%d\n", ip, connectMode, address.consecutiveFailureCount)
 	}
 	self.blockEvidenceFailedWithLock(address, now)
-	if self.shouldRemoveWithLock(address, now) {
-		delete(self.ipAddresses, ip)
+	removed := self.shouldRemoveWithLock(address, now)
+	if removed {
+		self.deleteAddressWithLock(address)
 		self.pruneKeyRecordsWithLock()
 	}
 	self.tierUpdateAddressWithLock(address, now)
-	self.changedWithLock()
+	if removed {
+		// the store loses an address, and maybe its identity
+		self.changedWithLock()
+	} else {
+		self.counterChangedWithLock()
+	}
 }
 
 // addressServesSocketCarrierWithLock for one address by ip. An address the
@@ -1587,7 +2054,7 @@ func (self *ExtenderDirectory) RecordLimited(ip netip.Addr, retryAfter time.Dura
 	}
 	// only a reachable extender can answer 429
 	self.blockEvidenceAnsweredWithLock(address.publicKeyHex, now)
-	self.changedWithLock()
+	self.counterChangedWithLock()
 	return address.limitedUntilTime
 }
 
@@ -1626,7 +2093,8 @@ func (self *ExtenderDirectory) SetInUse(ip netip.Addr, delta int) {
 	defer self.stateLock.Unlock()
 
 	if inUseCount := max(0, self.ipInUseCounts[ip]+delta); 0 < inUseCount {
-		self.ipInUseCounts[ip] = inUseCount
+		putHeldEntry(&self.ipInUseCounts, &self.held.ipInUsePutCount, ip, inUseCount)
+		self.settleHeldWithLock()
 	} else {
 		delete(self.ipInUseCounts, ip)
 	}
@@ -1638,7 +2106,7 @@ func (self *ExtenderDirectory) SetInUse(ip netip.Addr, delta int) {
 	if 0 < delta {
 		address.lastUseTime = now
 	}
-	self.changedWithLock()
+	self.counterChangedWithLock()
 }
 
 // SetContinentHint sets the continent the candidate order prefers
@@ -1656,7 +2124,8 @@ func (self *ExtenderDirectory) SetContinentHint(continentCode string) (changed b
 	self.continentHint = continentCode
 	// every record's preference follows the hint
 	self.tierRebuildWithLock(self.settings.Now())
-	self.changedWithLock()
+	// the store does not hold the hint
+	self.counterChangedWithLock()
 	return true
 }
 
@@ -1782,10 +2251,11 @@ func (self *ExtenderDirectory) countryHintWithinMaxAge(countryHintTime time.Time
 	return 0 <= age && age < self.settings.CountryHintMaxAge
 }
 
-// The spoof list the dials through one directory draw from, and the country
-// whose list it is (spoofDomainsForCountry). A nil directory places nothing
-// and draws from the global list.
-func directorySpoofDomains(directory *ExtenderDirectory) ([]string, string) {
+// The spoof list the dials through one directory draw from, shared rather
+// than copied, so a dial draws its name with spoofDomainList.random, and the
+// country whose list it is (spoofDomainsForCountry). A nil directory places
+// nothing and draws from the global list.
+func directorySpoofDomains(directory *ExtenderDirectory) (*spoofDomainList, string) {
 	countryCode := ""
 	if directory != nil {
 		countryCode = directory.SpoofCountryCode()
@@ -1825,7 +2295,23 @@ func (self *ExtenderDirectory) RecordLatency(ip netip.Addr, rtt time.Duration, a
 	}
 	// a measured record is preferred by the active cap
 	self.tierUpdateAddressWithLock(address, now)
-	self.changedWithLock()
+	// the store does not hold the sample
+	self.counterChangedWithLock()
+}
+
+// Clears the co-signed mark of every latency sample: the provider a pass
+// attests as changed, and a mark speaks for the identity whose claim the
+// target co-signed (GEOMAP §2.3), not for the next. The samples stay -- the
+// candidate order keeps ranking by them -- and the next pass that attests
+// measures and attests them again (ProbeCandidates, probeWindowLatencies).
+// Nothing the order, the status or the store reads moves, so no change is
+// published.
+func (self *ExtenderDirectory) ClearLatencyAttestations() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, address := range self.ipAddresses {
+		address.latencyAttested = false
+	}
 }
 
 // Makes every latency sample due a refresh: the path changed, and each one
@@ -1901,13 +2387,16 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
-	for ip, address := range self.ipAddresses {
+	for _, address := range self.ipAddresses {
 		if self.shouldRemoveWithLock(address, now) {
-			delete(self.ipAddresses, ip)
+			self.deleteAddressWithLock(address)
 			changed = true
 		}
 	}
 	if self.evictExpiredWithLock(now) {
+		changed = true
+	}
+	if self.enforceRevokedRecordCapWithLock() {
 		changed = true
 	}
 	if self.enforceAddressCapWithLock(now) {
@@ -1916,6 +2405,7 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 	if self.pruneKeyRecordsWithLock() {
 		changed = true
 	}
+	self.sweepVouchedKeysWithLock(now)
 	// the tick is also where the index is rebuilt from scratch, whatever it
 	// has missed, and the active cap met again
 	self.tierRebuildWithLock(now)
@@ -1924,6 +2414,9 @@ func (self *ExtenderDirectory) Expire(now time.Time) (changed bool) {
 	}
 	if changed {
 		self.changedWithLock()
+	} else {
+		// the vouched keys and the index may have changed alone
+		self.settleHeldWithLock()
 	}
 	return changed
 }
@@ -2135,7 +2628,7 @@ func (self *ExtenderDirectory) compareCandidateWithLock(
 		}
 		return 1
 	}
-	return strings.Compare(a.ip.String(), b.ip.String())
+	return compareIpText(a.ip, b.ip)
 }
 
 // The unheld addresses of one family whose identity is one of the retained
@@ -2195,6 +2688,16 @@ func (self *ExtenderDirectory) usableAddressesWithLock(
 		addresses = append(addresses, address)
 	}
 	return addresses
+}
+
+// The order of the texts of two valid addresses, strings.Compare of their
+// String, without making them: a sort compares each address many times.
+func compareIpText(a netip.Addr, b netip.Addr) int {
+	// the longest text of an address without a zone; a longer one is made
+	// on the heap
+	const maxIpTextByteCount = len("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+	var aText, bText [maxIpTextByteCount]byte
+	return bytes.Compare(a.AppendTo(aText[:0]), b.AppendTo(bText[:0]))
 }
 
 // The verified-first rule every candidate order starts with.
@@ -2331,7 +2834,7 @@ func (self *ExtenderDirectory) ProbeCandidates(
 		if a.consecutiveFailureCount != b.consecutiveFailureCount {
 			return a.consecutiveFailureCount - b.consecutiveFailureCount
 		}
-		return strings.Compare(a.ip.String(), b.ip.String())
+		return compareIpText(a.ip, b.ip)
 	})
 
 	candidates := []*ExtenderCandidate{}
@@ -2387,7 +2890,7 @@ func (self *ExtenderDirectory) candidateWithLock(
 	candidate := &ExtenderCandidate{
 		Ip:        address.ip,
 		IpVersion: addressIpVersion(address.ip),
-		Carriers:  []string{ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns},
+		Carriers:  defaultExtenderCarriers(),
 		TcpPort:   ExtenderTcpPort,
 		UdpPort:   ExtenderQuicPort,
 		DnsPort:   ExtenderDnsPort,
@@ -2417,7 +2920,7 @@ func (self *ExtenderDirectory) candidateWithLock(
 		candidate.RealityPublicKey = slices.Clone(body.RealityPublicKey)
 	}
 	candidate.CountryCode = body.CountryCode
-	candidate.ContinentCode = strings.ToUpper(strings.TrimSpace(body.ContinentCode))
+	candidate.ContinentCode = recordContinentCode(body)
 	candidate.DirectoryTier = int(body.DirectoryTier)
 	if 0 < body.TcpPort {
 		candidate.TcpPort = int(body.TcpPort)
@@ -2434,9 +2937,7 @@ func (self *ExtenderDirectory) candidateWithLock(
 	if body.DnsTld != "" {
 		candidate.DnsTld = body.DnsTld
 	}
-	if carriers := recordAddressCarriers(body, address.ip); carriers != nil {
-		candidate.Carriers = carriers
-	}
+	candidate.Carriers = self.recordCarriersWithLock(body, address.ip)
 	// an address whose ports are not the record's own -- one family a router
 	// maps to other ports (S10) -- is dialed on its own
 	if recordAddress := recordAddressEntry(body, address.ip); recordAddress != nil {
@@ -2455,37 +2956,54 @@ func (self *ExtenderDirectory) candidateWithLock(
 			candidate.DnsPorts = dnsPorts
 		}
 	}
-	// the webrtc carrier needs the record's rendezvous id and a signaling
-	// path on this host, which the enable says the owner has (S)
 	if webRtcClientId, err := IdFromBytes(body.WebRtcClientId); err == nil {
 		candidate.WebRtcClientId = webRtcClientId
 	}
-	if !self.webRtcCarrierEnabled || candidate.WebRtcClientId == (Id{}) {
-		candidate.Carriers = slices.DeleteFunc(
-			slices.Clone(candidate.Carriers),
-			func(carrier string) bool { return carrier == ExtenderCarrierWebRtc },
-		)
-	}
 	return candidate
+}
+
+// The carriers of an address no record names.
+func defaultExtenderCarriers() []string {
+	return []string{ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns}
+}
+
+// The carriers a record gives one of its addresses, a new slice: the ones it
+// lists, or the defaults when it does not name the address. The webrtc carrier
+// needs the record's rendezvous id and a signaling path on this host, which the
+// enable says the owner has (S).
+func (self *ExtenderDirectory) recordCarriersWithLock(body *protocol.ExtenderRecordBody, ip netip.Addr) []string {
+	carriers := recordAddressCarriers(body, ip)
+	if carriers == nil {
+		carriers = defaultExtenderCarriers()
+	}
+	if webRtcClientId, err := IdFromBytes(body.WebRtcClientId); !self.webRtcCarrierEnabled || err != nil || webRtcClientId == (Id{}) {
+		carriers = slices.DeleteFunc(carriers, func(carrier string) bool { return carrier == ExtenderCarrierWebRtc })
+	}
+	return carriers
+}
+
+// The continent a record names, upper case, empty for one that names none.
+func recordContinentCode(body *protocol.ExtenderRecordBody) string {
+	return strings.ToUpper(strings.TrimSpace(body.ContinentCode))
 }
 
 // SetWebRtcCarrierEnabled turns the webrtc carrier of every candidate on or
 // off at run time (EXTENDER.md S): on when the owner has installed a carrier
 // with a signaling path on its connect settings, off again when it loses it.
+// The candidates change, so the change is published like any other, through
+// the version the change monitor carries: one published past that version
+// would make the next change's version one the monitor already holds, which
+// it does not publish.
 func (self *ExtenderDirectory) SetWebRtcCarrierEnabled(enabled bool) {
-	changed := false
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		if self.webRtcCarrierEnabled == enabled {
-			return
-		}
-		self.webRtcCarrierEnabled = enabled
-		changed = true
-	}()
-	if changed {
-		self.changeMonitor.Update(func(version uint64) uint64 { return version + 1 })
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+
+	if self.webRtcCarrierEnabled == enabled {
+		return
 	}
+	self.webRtcCarrierEnabled = enabled
+	// the store does not hold it
+	self.counterChangedWithLock()
 }
 
 // WebRtcCarrierEnabled reports whether candidates carry the webrtc carrier.
@@ -2550,7 +3068,7 @@ func recordAddressCarriers(body *protocol.ExtenderRecordBody, ip netip.Addr) []s
 	if recordAddress == nil {
 		return nil
 	}
-	carriers := []string{}
+	carriers := make([]string, 0, len(recordAddress.Carriers))
 	for _, carrier := range recordAddress.Carriers {
 		switch carrier {
 		case ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns, ExtenderCarrierWebRtc:
@@ -2626,11 +3144,24 @@ func (self *ExtenderDirectory) keyRecordExpiredWithLock(
 	if keyRecord.recordBody == nil {
 		return true
 	}
-	if keyRecord.recordBody.ExpireTimeMs == 0 {
-		return false
+	return self.recordExpireTimeExpiredWithLock(keyRecord.recordBody.ExpireTimeMs, now)
+}
+
+// Whether a record with this expiry has expired, with the configured skew: a
+// record with none never does. A vouched key expires by the same rule
+// (net_extender_directory_vouch.go).
+func (self *ExtenderDirectory) recordExpireTimeExpiredWithLock(expireTimeMs uint64, now time.Time) bool {
+	expireTime, expires := self.recordExpireTime(expireTimeMs)
+	return expires && expireTime.Before(now)
+}
+
+// The last time a record with this expiry has not expired, with the configured
+// skew, if it has one.
+func (self *ExtenderDirectory) recordExpireTime(expireTimeMs uint64) (expireTime time.Time, expires bool) {
+	if expireTimeMs == 0 {
+		return time.Time{}, false
 	}
-	expireTime := time.UnixMilli(int64(keyRecord.recordBody.ExpireTimeMs)).Add(self.settings.RecordExpireSkew)
-	return expireTime.Before(now)
+	return time.UnixMilli(int64(expireTimeMs)).Add(self.settings.RecordExpireSkew), true
 }
 
 // Whether an identity is merely expired: a verified record, not revoked, past
@@ -2732,6 +3263,62 @@ func (self *ExtenderDirectory) keyRetainedExpiredWithLock(keyHex string, now tim
 	return newerCount < self.settings.MaxExpiredRecordCount
 }
 
+// Evicts the revoked identities beyond MaxRevokedRecordCount, the oldest
+// revocation by issue time first and the key breaking a tie, each with its
+// record and its addresses; a manual address stays as an unverified one, as it
+// does an expired identity's eviction. A revoked identity is one whose
+// revocation is at or after its record, or that has no record (B5); a key
+// whose record is newer than its revocation is active, bounded by the active
+// cap, and not counted. This extender's own identity (KeepPublicKey) is never
+// evicted or counted. A revoked record is in no pool of the tier index, so the
+// index is left as it is.
+func (self *ExtenderDirectory) enforceRevokedRecordCapWithLock() (changed bool) {
+	maxRevokedRecordCount := self.settings.MaxRevokedRecordCount
+	if maxRevokedRecordCount <= 0 || len(self.keyHexRecords) <= maxRevokedRecordCount {
+		return false
+	}
+	revokedKeyHexes := []string{}
+	for keyHex, keyRecord := range self.keyHexRecords {
+		if keyRecord.revocationBody != nil && self.keyRecordRevokedWithLock(keyRecord) && !self.keptKeyHexes[keyHex] {
+			revokedKeyHexes = append(revokedKeyHexes, keyHex)
+		}
+	}
+	if len(revokedKeyHexes) <= maxRevokedRecordCount {
+		return false
+	}
+	// the newest revocation first
+	slices.SortFunc(revokedKeyHexes, func(a string, b string) int {
+		aIssueTimeMs := self.keyHexRecords[a].revocationBody.IssueTimeMs
+		bIssueTimeMs := self.keyHexRecords[b].revocationBody.IssueTimeMs
+		if aIssueTimeMs != bIssueTimeMs {
+			if bIssueTimeMs < aIssueTimeMs {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	evictedKeyHexes := map[string]bool{}
+	for _, keyHex := range revokedKeyHexes[maxRevokedRecordCount:] {
+		evictedKeyHexes[keyHex] = true
+		self.deleteKeyRecordWithLock(keyHex)
+	}
+	for _, address := range self.ipAddresses {
+		if !evictedKeyHexes[address.publicKeyHex] {
+			continue
+		}
+		if address.source == ExtenderSourceManual {
+			address.publicKeyHex = ""
+			continue
+		}
+		self.deleteAddressWithLock(address)
+	}
+	if self.log.V(1).Enabled() {
+		self.log.Infof("[extender]evicted %d revoked identities for the revoked cap\n", len(evictedKeyHexes))
+	}
+	return true
+}
+
 // Evicts the expired identities beyond the retained count, oldest expiry
 // first, with their addresses. A manual address outlives its identity as an
 // unverified manual entry, as it does a root key rotation, and a revocation
@@ -2745,8 +3332,10 @@ func (self *ExtenderDirectory) evictExpiredWithLock(now time.Time) (changed bool
 		self.tierRemoveWithLock(keyHex, keyRecord)
 		if keyRecord.revocation == nil {
 			self.deleteKeyRecordWithLock(keyHex)
+		} else {
+			self.countKeyRecordWithLock(keyRecord)
 		}
-		for ip, address := range self.ipAddresses {
+		for _, address := range self.ipAddresses {
 			if address.publicKeyHex != keyHex {
 				continue
 			}
@@ -2754,7 +3343,7 @@ func (self *ExtenderDirectory) evictExpiredWithLock(now time.Time) (changed bool
 				address.publicKeyHex = ""
 				continue
 			}
-			delete(self.ipAddresses, ip)
+			self.deleteAddressWithLock(address)
 		}
 		changed = true
 	}
@@ -2762,12 +3351,17 @@ func (self *ExtenderDirectory) evictExpiredWithLock(now time.Time) (changed bool
 }
 
 // The removal policy of E1. A manual address is never removed by policy: it
-// was configured by hand and only a reconfiguration takes it away.
+// was configured by hand and only a reconfiguration takes it away. Nor is an
+// address of a kept key (KeepPublicKey): this extender's own record names it,
+// and a host that cannot dial itself says nothing of whether it serves.
 func (self *ExtenderDirectory) shouldRemoveWithLock(
 	address *extenderDirectoryAddress,
 	now time.Time,
 ) bool {
 	if address.source == ExtenderSourceManual {
+		return false
+	}
+	if self.keptKeyHexes[address.publicKeyHex] {
 		return false
 	}
 	if address.successCount == 0 {
@@ -2782,9 +3376,9 @@ func (self *ExtenderDirectory) shouldRemoveWithLock(
 
 // Evicts down to the address cap: revoked first, then expired beyond the
 // retained identities oldest expiry first, then never succeeded oldest first,
-// then oldest last success. Manual addresses and the addresses of the
-// retained expired identities are never evicted, so a cap smaller than those
-// simply holds more than the cap.
+// then oldest last success. Manual addresses, the addresses of the retained
+// expired identities and those of a kept key (KeepPublicKey) are never
+// evicted, so a cap smaller than those simply holds more than the cap.
 func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed bool) {
 	if self.settings.MaxAddressCount <= 0 || len(self.ipAddresses) <= self.settings.MaxAddressCount {
 		return false
@@ -2797,6 +3391,11 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 		}
 		if retained[address.publicKeyHex] {
 			// the last resort of a client that lost every current path
+			continue
+		}
+		if self.keptKeyHexes[address.publicKeyHex] {
+			// this extender's own record, which its peers judge its pings by
+			// and its activation reads (KeepPublicKey)
 			continue
 		}
 		evictable = append(evictable, address)
@@ -2849,13 +3448,13 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 				return 1
 			}
 		}
-		return strings.Compare(a.ip.String(), b.ip.String())
+		return compareIpText(a.ip, b.ip)
 	})
 	for _, address := range evictable {
 		if len(self.ipAddresses) <= self.settings.MaxAddressCount {
 			break
 		}
-		delete(self.ipAddresses, address.ip)
+		self.deleteAddressWithLock(address)
 		changed = true
 	}
 	if changed {
@@ -2868,9 +3467,14 @@ func (self *ExtenderDirectory) enforceAddressCapWithLock(now time.Time) (changed
 
 // Drops identities that no longer describe anything: no address and no
 // revocation to enforce. A retained expired identity is kept either way; it is
-// evicted only once it falls beyond the retained count, by `Expire`.
+// evicted only once it falls beyond the retained count, by `Expire`, and a
+// kept key's (KeepPublicKey) leaves only when it is revoked or expires. An
+// active record dropped here left for room alone -- its addresses went to the
+// address cap, the removal policy or another key -- so its key stays vouched
+// (vouchKeyRecordWithLock).
 func (self *ExtenderDirectory) pruneKeyRecordsWithLock() (changed bool) {
-	retained, _ := self.retainedExpiredKeyHexesWithLock(self.settings.Now())
+	now := self.settings.Now()
+	retained, _ := self.retainedExpiredKeyHexesWithLock(now)
 	referencedKeyHexes := map[string]bool{}
 	for _, address := range self.ipAddresses {
 		if address.publicKeyHex != "" {
@@ -2878,9 +3482,10 @@ func (self *ExtenderDirectory) pruneKeyRecordsWithLock() (changed bool) {
 		}
 	}
 	for keyHex, keyRecord := range self.keyHexRecords {
-		if referencedKeyHexes[keyHex] || keyRecord.revocation != nil || retained[keyHex] {
+		if referencedKeyHexes[keyHex] || keyRecord.revocation != nil || retained[keyHex] || self.keptKeyHexes[keyHex] {
 			continue
 		}
+		self.vouchKeyRecordWithLock(keyRecord, now)
 		self.deleteKeyRecordWithLock(keyHex)
 		changed = true
 	}
@@ -2897,23 +3502,23 @@ func (self *ExtenderDirectory) Snapshot() *ExtenderDirectorySnapshot {
 	return self.snapshotWithLock(now)
 }
 
-// The snapshot of `Snapshot`, under the state lock.
+// The snapshot of `Snapshot`, under the state lock. Its entries are one object
+// and are ordered by the text of their address.
 func (self *ExtenderDirectory) snapshotWithLock(now time.Time) *ExtenderDirectorySnapshot {
+	heldTextsByteCount := self.held.addressTextsByteCount
+	heldKeyRecordsByteCount := self.held.keyRecordsByteCount
+	entries := make([]ExtenderDirectoryEntry, 0, len(self.ipAddresses))
 	snapshot := &ExtenderDirectorySnapshot{
-		Entries: []*ExtenderDirectoryEntry{},
+		Entries: make([]*ExtenderDirectoryEntry, 0, len(self.ipAddresses)),
 	}
 	for _, address := range self.ipAddresses {
-		candidate := self.candidateWithLock(address, now)
+		text := self.addressTextWithLock(address)
 		state := self.addressStateWithLock(address, now)
-		entry := &ExtenderDirectoryEntry{
+		entries = append(entries, ExtenderDirectoryEntry{
 			Ip:              address.ip,
+			IpText:          text.ip,
+			ColorHex:        text.colorHex,
 			IpVersion:       addressIpVersion(address.ip),
-			PublicKey:       candidate.PublicKey,
-			Carriers:        candidate.Carriers,
-			CountryCode:     candidate.CountryCode,
-			ContinentCode:   candidate.ContinentCode,
-			DirectoryTier:   candidate.DirectoryTier,
-			Latency:         candidate.Latency,
 			State:           state,
 			Source:          address.source,
 			LastSuccessTime: address.lastSuccessTime,
@@ -2921,12 +3526,25 @@ func (self *ExtenderDirectory) snapshotWithLock(now time.Time) *ExtenderDirector
 			SuccessCount:    address.successCount,
 			FailureCount:    address.failureCount,
 			InUse:           self.ipInUseCounts[address.ip],
-			LimitedUntil:    candidate.LimitedUntil,
+		})
+		entry := &entries[len(entries)-1]
+		entry.Latency, _ = self.latencyWithLock(address, now, false)
+		if extenderBefore(now, address.limitedUntilTime) {
+			entry.LimitedUntil = address.limitedUntilTime
 		}
 		if keyRecord := self.keyHexRecords[address.publicKeyHex]; keyRecord != nil && keyRecord.recordBody != nil {
-			if 0 < keyRecord.recordBody.ExpireTimeMs {
-				entry.ExpireTime = time.UnixMilli(int64(keyRecord.recordBody.ExpireTimeMs))
+			body := keyRecord.recordBody
+			entry.PublicKey = slices.Clone(keyRecord.publicKey)
+			entry.PublicKeyText = self.publicKeyTextWithLock(keyRecord)
+			entry.Carriers = self.recordCarriersWithLock(body, address.ip)
+			entry.CountryCode = body.CountryCode
+			entry.ContinentCode = recordContinentCode(body)
+			entry.DirectoryTier = int(body.DirectoryTier)
+			if 0 < body.ExpireTimeMs {
+				entry.ExpireTime = time.UnixMilli(int64(body.ExpireTimeMs))
 			}
+		} else {
+			entry.Carriers = defaultExtenderCarriers()
 		}
 		snapshot.Entries = append(snapshot.Entries, entry)
 		snapshot.KnownCount += 1
@@ -2943,9 +3561,37 @@ func (self *ExtenderDirectory) snapshotWithLock(now time.Time) *ExtenderDirector
 		}
 	}
 	slices.SortFunc(snapshot.Entries, func(a *ExtenderDirectoryEntry, b *ExtenderDirectoryEntry) int {
-		return strings.Compare(a.Ip.String(), b.Ip.String())
+		return strings.Compare(a.IpText, b.IpText)
 	})
+	if heldTextsByteCount != self.held.addressTextsByteCount || heldKeyRecordsByteCount != self.held.keyRecordsByteCount {
+		// texts made above
+		self.settleHeldWithLock()
+	}
 	return snapshot
+}
+
+// What the status shows of an address, made by the first snapshot that carries
+// it.
+func (self *ExtenderDirectory) addressTextWithLock(address *extenderDirectoryAddress) *extenderAddressText {
+	if address.text == nil {
+		text := &extenderAddressText{ip: address.ip.String()}
+		if self.settings.IpColorHex != nil {
+			text.colorHex = self.settings.IpColorHex(text.ip)
+		}
+		address.text = text
+		self.held.addressTextsByteCount += text.byteCount()
+	}
+	return address.text
+}
+
+// What the status shows of an identity key, made by the first snapshot that
+// carries it.
+func (self *ExtenderDirectory) publicKeyTextWithLock(keyRecord *extenderDirectoryRecord) string {
+	if keyRecord.publicKeyText == "" && self.settings.PublicKeyText != nil {
+		keyRecord.publicKeyText = self.settings.PublicKeyText(keyRecord.publicKey)
+		self.countKeyRecordWithLock(keyRecord)
+	}
+	return keyRecord.publicKeyText
 }
 
 // Whether the newest record held for `publicKey` is valid -- neither revoked
@@ -3042,8 +3688,10 @@ func (self *ExtenderDirectory) UsableCount(ipVersion int) int {
 
 // Whether the directory holds an active record for this identity key: verified under the root keys, not revoked and not expired
 // (B5). Local dial evidence plays no part -- a held address is still an
-// extender the operator vouched for. It is what an extender asks of a pinger
-// that names itself by its key (GEOMAP §2.4).
+// extender the operator vouched for. A record the directory let go for room
+// alone is not held, so this is no answer to whether the operator vouched for
+// a key: an extender asks that of a pinger that names itself by its key
+// (GEOMAP §2.4), through IsVouchedKey.
 func (self *ExtenderDirectory) IsActiveKey(publicKey []byte) bool {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return false
@@ -3054,6 +3702,11 @@ func (self *ExtenderDirectory) IsActiveKey(publicKey []byte) bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	return self.keyActiveWithLock(keyHex, now)
+}
+
+// IsActiveKey under the state lock, by the key's hex.
+func (self *ExtenderDirectory) keyActiveWithLock(keyHex string, now time.Time) bool {
 	keyRecord := self.keyHexRecords[keyHex]
 	if keyRecord == nil || keyRecord.recordBody == nil {
 		return false
@@ -3217,9 +3870,41 @@ func (self *ExtenderDirectory) EventCountLastMinute() int {
 	return self.EventCountSince(self.settings.Now().Add(-self.eventWindowTimeout()))
 }
 
+// Publishes a change the save loop writes SaveTimeout after it lands: one to
+// what the store holds beyond the counters of known addresses -- a record, a
+// revocation, an address learned or removed, a stored hint.
 func (self *ExtenderDirectory) changedWithLock() {
+	self.settleHeldWithLock()
+	self.version += 1
+	self.promptVersion = self.version
+	self.changeMonitor.Set(self.version)
+}
+
+// Publishes a counter change, which the save loop writes CounterSaveTimeout
+// after it lands, or with the next other change or the close if one comes
+// first: one to the local evidence of an address the directory already knows,
+// or to state the store does not hold.
+func (self *ExtenderDirectory) counterChangedWithLock() {
+	self.settleHeldWithLock()
 	self.version += 1
 	self.changeMonitor.Set(self.version)
+}
+
+// Whether a change the save loop writes SaveTimeout after it lands has not been
+// written yet.
+func (self *ExtenderDirectory) promptSavePending() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.savedVersion < self.promptVersion
+}
+
+// How long after it lands a counter change is written: CounterSaveTimeout, or
+// SaveTimeout when that is not positive.
+func (self *ExtenderDirectory) counterSaveTimeout() time.Duration {
+	if 0 < self.settings.CounterSaveTimeout {
+		return self.settings.CounterSaveTimeout
+	}
+	return self.settings.SaveTimeout
 }
 
 // Returns the directory to what a fresh install starts with (the reset of the
@@ -3260,10 +3945,10 @@ func (self *ExtenderDirectory) Reset(rootKeySet *ExtenderRootKeySet) {
 
 		self.resetVersion += 1
 		self.rootKeySet = rootKeySet
-		keyHexRecords := map[string]*extenderDirectoryRecord{}
-		ipAddresses := map[netip.Addr]*extenderDirectoryAddress{}
+		previousKeyHexRecords, previousIpAddresses := self.keyHexRecords, self.ipAddresses
+		self.clearEntriesWithLock()
 		for keyHex := range self.keptKeyHexes {
-			keyRecord := self.keyHexRecords[keyHex]
+			keyRecord := previousKeyHexRecords[keyHex]
 			if keyRecord == nil {
 				continue
 			}
@@ -3287,22 +3972,25 @@ func (self *ExtenderDirectory) Reset(rootKeySet *ExtenderRootKeySet) {
 			}
 			keptIps := []netip.Addr{}
 			for _, ip := range keyRecord.ips {
-				if address := self.ipAddresses[ip]; address == nil || address.publicKeyHex != keyHex {
+				if address := previousIpAddresses[ip]; address == nil || address.publicKeyHex != keyHex {
 					continue
 				}
-				ipAddresses[ip] = &extenderDirectoryAddress{
+				self.putAddressWithLock(&extenderDirectoryAddress{
 					ip:           ip,
 					source:       ExtenderSourceBootstrap,
-					publicKeyHex: keyHex,
+					publicKeyHex: keyRecord.keyHex,
 					addTime:      now,
-				}
+				})
 				keptIps = append(keptIps, ip)
 			}
 			keyRecord.ips = keptIps
-			keyHexRecords[keyHex] = keyRecord
+			self.putKeyRecordWithLock(keyRecord.keyHex, keyRecord)
+			// counted from nothing, as the directory was cleared
+			keyRecord.heldByteCount = 0
+			self.countKeyRecordWithLock(keyRecord)
 		}
-		self.keyHexRecords = keyHexRecords
-		self.ipAddresses = ipAddresses
+		// a reset relearns from scratch, the vouched keys too
+		self.vouched.clear()
 		self.continentHint = ""
 		self.countryHint = ""
 		self.countryHintTime = time.Time{}
@@ -3321,20 +4009,59 @@ func (self *ExtenderDirectory) Reset(rootKeySet *ExtenderRootKeySet) {
 	self.save()
 }
 
-// Ends the save loop after one last save of anything the loop has not written
-// yet, so a directory closed inside the coalescing window is still durable.
+// Ends the save loop and gives back what the directory held: an app can
+// reference a closed space, and the strategy that dials from its directory,
+// long after it has replaced it. A closed directory answers as an empty one
+// and takes nothing more.
 func (self *ExtenderDirectory) Close() {
 	self.closeOnce.Do(func() {
-		self.cancel()
-		<-self.done
-		self.save()
+		self.endSaveLoop()
+
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.closed = true
+		self.clearEntriesWithLock()
+		self.ipInUseCounts = map[netip.Addr]int{}
+		self.held.ipInUsePutCount = 0
+		self.vouched.clear()
+		self.eventTimes = nil
+		self.eventHead = 0
+		self.blockEvidenceForgetWithLock()
+		self.settleHeldWithLock()
 	})
 }
 
-// The coalescing save loop (E1). It waits for a change, sleeps the save
-// timeout so a burst collapses, and only then re-subscribes and writes the
-// state it reads -- subscribing before the sleep would leave the next round
-// armed by changes the write already carried.
+// Ends the save loop after one last save of anything the loop has not written
+// yet, so a directory closed inside the coalescing window is still durable.
+func (self *ExtenderDirectory) endSaveLoop() {
+	self.cancel()
+	<-self.done
+	self.save()
+}
+
+// Lets go of every identity and address, with the maps and the tier index they
+// were held in.
+func (self *ExtenderDirectory) clearEntriesWithLock() {
+	self.keyHexRecords = map[string]*extenderDirectoryRecord{}
+	self.ipAddresses = map[netip.Addr]*extenderDirectoryAddress{}
+	self.held.keyRecordsByteCount = 0
+	self.held.keyHexRecordPutCount = 0
+	self.held.ipAddressPutCount = 0
+	self.held.addressTextsByteCount = 0
+	self.tierPoolKeyHexes = [extenderTierPoolCount][]string{}
+	self.tierSweepTime = time.Time{}
+	self.tierNearVersion += 1
+	self.feedPartitions = extenderFeedPartitions{}
+}
+
+// The coalescing save loop (E1). It waits for a change, then waits out the
+// counter save timeout so a burst of counter changes collapses into one write,
+// cut short to the save timeout from when it sees a change of any other kind
+// pending (changedWithLock), and only then re-subscribes and writes the state
+// it reads -- subscribing before the wait would leave the next round armed by
+// changes the write already carried. Within the wait it subscribes only to
+// learn of such a change, and stops once it has seen one, since nothing can
+// bring the write closer after that.
 func (self *ExtenderDirectory) run(notify chan struct{}) {
 	if self.settings.Store == nil {
 		<-self.ctx.Done()
@@ -3346,21 +4073,49 @@ func (self *ExtenderDirectory) run(notify chan struct{}) {
 			return
 		case <-notify:
 		}
-		select {
-		case <-self.ctx.Done():
-			return
-		case <-time.After(self.settings.SaveTimeout):
+		counterSaveTimeout := self.counterSaveTimeout()
+		counterDeadline := time.Now().Add(counterSaveTimeout)
+		timeout := time.After(counterSaveTimeout)
+		prompt := false
+		for waiting := true; waiting; {
+			var change chan struct{}
+			if !prompt {
+				// subscribed immediately before the read, as every consumer is
+				_, change = self.changeMonitor.Get()
+				if self.promptSavePending() {
+					prompt = true
+					change = nil
+					if time.Now().Add(self.settings.SaveTimeout).Before(counterDeadline) {
+						timeout = time.After(self.settings.SaveTimeout)
+					}
+				}
+			}
+			select {
+			case <-self.ctx.Done():
+				return
+			case <-timeout:
+				waiting = false
+			case <-change:
+			}
 		}
 		_, notify = self.changeMonitor.Get()
 		self.save()
 	}
 }
 
-// The persisted envelope (E1).
-type extenderDirectoryStoreState struct {
-	Version   int                              `json:"version"`
-	Records   []*extenderDirectoryStoreRecord  `json:"records"`
-	Addresses []*extenderDirectoryStoreAddress `json:"addresses"`
+// The persisted envelope (E1). Load decodes it with encoding/json, as every
+// build before this one did; a save writes it piece by piece
+// (extenderDirectoryStoreDocument.emit) as json.Marshal would, so a field
+// added here, or to a record or an address, is added there too.
+type extenderDirectoryStoreState = extenderDirectoryStoreStateOf[[]byte]
+
+// The envelope, its signed messages read as M: verbatim as []byte, which is
+// what a save writes, or each without its post-quantum proof, as a load that
+// keeps none reads them (extenderDirectoryStoreMessageWithoutProof).
+type extenderDirectoryStoreStateOf[M any] struct {
+	Version   int                                  `json:"version"`
+	Records   []*extenderDirectoryStoreRecordOf[M] `json:"records"`
+	Addresses []*extenderDirectoryStoreAddress     `json:"addresses"`
 	// The operator's last country, absent until the operator has placed this
 	// client. Kept raw and decoded on its own, so a section this build cannot
 	// read is dropped alone (extenderDirectoryStoreCountryHint).
@@ -3392,16 +4147,24 @@ type extenderDirectoryStoreCountryHint struct {
 	TimeMs      int64  `json:"time_ms"`
 }
 
-// A stored identity carries the signed messages verbatim, so a later root key
-// rotation can re-judge exactly what was received.
-type extenderDirectoryStoreRecord struct {
+// A stored identity carries the signed messages as they were received, but for
+// the post-quantum proof a directory that serves no feed drops (G8), so a later
+// root key rotation can re-judge exactly what was received.
+type extenderDirectoryStoreRecord = extenderDirectoryStoreRecordOf[[]byte]
+
+type extenderDirectoryStoreRecordOf[M any] struct {
 	PublicKey  string `json:"public_key"`
-	Record     []byte `json:"record,omitempty"`
-	Revocation []byte `json:"revocation,omitempty"`
+	Record     M      `json:"record,omitempty"`
+	Revocation M      `json:"revocation,omitempty"`
 	// ExtenderSourceSeed when the record was applied from a seed bundle
 	// (extenderDirectoryRecord.seed), empty otherwise. A build that predates
 	// it skips it, as it does any field it does not know.
 	RecordSource string `json:"record_source,omitempty"`
+	// The outcome of the post-quantum check of the record and of the
+	// revocation as they arrived (extenderDirectoryRecord), empty when
+	// nothing checked it. Skipped by a build that predates them.
+	RecordPostQuantum     string `json:"record_post_quantum,omitempty"`
+	RevocationPostQuantum string `json:"revocation_post_quantum,omitempty"`
 }
 
 type extenderDirectoryStoreAddress struct {
@@ -3422,6 +4185,15 @@ type extenderDirectoryStoreAddress struct {
 // Writes the current state through the store. A store failure is logged and
 // dropped: the directory is a cache, and losing a write costs a rediscovery.
 //
+// What a save reads under the state lock is what changed and a copy of the
+// addresses: each identity's encoding is cached (storeBytesWithLock), so only
+// a record or revocation that changed since the last save is encoded again,
+// and the envelope is assembled from those encodings outside the lock -- into
+// one buffer of its exact size for Save, or straight into the writer of a
+// store that takes a stream (ExtenderDirectoryStreamStore), so that a save of
+// a counter change allocates in proportion to the addresses, not to the
+// records.
+//
 // Two saves can be out at once -- the loop's and a reset's (Reset) -- and the
 // state is read before the store is called, so a save that read an older state
 // than one already written is skipped rather than written over it. The check
@@ -3432,7 +4204,8 @@ func (self *ExtenderDirectory) save() {
 		return
 	}
 	now := self.settings.Now()
-	var stateBytes []byte
+	var document *extenderDirectoryStoreDocument
+	var storeAddresses []extenderDirectoryStoreAddress
 	var version uint64
 	err := func() error {
 		self.stateLock.Lock()
@@ -3442,39 +4215,39 @@ func (self *ExtenderDirectory) save() {
 			return nil
 		}
 		version = self.version
-		state := &extenderDirectoryStoreState{
-			Version:   ExtenderDirectoryStoreVersion,
-			Records:   []*extenderDirectoryStoreRecord{},
-			Addresses: []*extenderDirectoryStoreAddress{},
+		// an encoding made below replaces its message's fields
+		defer self.settleHeldWithLock()
+		document = &extenderDirectoryStoreDocument{
+			records: make([]extenderDirectoryStoreRecord, 0, len(self.keyHexRecords)),
 		}
 		for keyHex, keyRecord := range self.keyHexRecords {
-			storeRecord := &extenderDirectoryStoreRecord{
-				PublicKey: keyHex,
+			encodedRecord, encodedRevocation := keyRecord.storeRecord, keyRecord.storeRevocation
+			recordBytes, revocationBytes, err := keyRecord.storeBytesWithLock()
+			if err != nil {
+				return err
+			}
+			if encodedRecord != keyRecord.storeRecord || encodedRevocation != keyRecord.storeRevocation {
+				self.countKeyRecordWithLock(keyRecord)
+			}
+			storeRecord := extenderDirectoryStoreRecord{
+				PublicKey:  keyHex,
+				Record:     recordBytes,
+				Revocation: revocationBytes,
 			}
 			if keyRecord.record != nil {
-				recordBytes, err := proto.Marshal(keyRecord.record)
-				if err != nil {
-					return err
-				}
-				storeRecord.Record = recordBytes
 				if keyRecord.seed {
 					storeRecord.RecordSource = ExtenderSourceSeed
 				}
+				storeRecord.RecordPostQuantum = keyRecord.recordPostQuantumOutcome
 			}
 			if keyRecord.revocation != nil {
-				revocationBytes, err := proto.Marshal(keyRecord.revocation)
-				if err != nil {
-					return err
-				}
-				storeRecord.Revocation = revocationBytes
+				storeRecord.RevocationPostQuantum = keyRecord.revocationPostQuantumOutcome
 			}
-			state.Records = append(state.Records, storeRecord)
+			document.records = append(document.records, storeRecord)
 		}
-		slices.SortFunc(state.Records, func(a *extenderDirectoryStoreRecord, b *extenderDirectoryStoreRecord) int {
-			return strings.Compare(a.PublicKey, b.PublicKey)
-		})
+		storeAddresses = make([]extenderDirectoryStoreAddress, 0, len(self.ipAddresses))
 		for _, address := range self.ipAddresses {
-			state.Addresses = append(state.Addresses, &extenderDirectoryStoreAddress{
+			storeAddresses = append(storeAddresses, extenderDirectoryStoreAddress{
 				Ip:                      address.ip.String(),
 				Source:                  address.source,
 				PublicKey:               address.publicKeyHex,
@@ -3489,9 +4262,6 @@ func (self *ExtenderDirectory) save() {
 				LastUseTimeMs:           extenderTimeMs(address.lastUseTime),
 			})
 		}
-		slices.SortFunc(state.Addresses, func(a *extenderDirectoryStoreAddress, b *extenderDirectoryStoreAddress) int {
-			return strings.Compare(a.Ip, b.Ip)
-		})
 		// a country past its max age is not written: no start would use it
 		if self.countryHint != "" && self.countryHintWithinMaxAge(self.countryHintTime, now) {
 			countryHintBytes, err := json.Marshal(&extenderDirectoryStoreCountryHint{
@@ -3502,7 +4272,7 @@ func (self *ExtenderDirectory) save() {
 			if err != nil {
 				return err
 			}
-			state.CountryHint = countryHintBytes
+			document.countryHintBytes = countryHintBytes
 		}
 		if self.platformCoordinates != nil {
 			platformHintBytes, err := json.Marshal(&extenderDirectoryStorePlatformHint{
@@ -3512,17 +4282,27 @@ func (self *ExtenderDirectory) save() {
 			if err != nil {
 				return err
 			}
-			state.PlatformHint = platformHintBytes
+			document.platformHintBytes = platformHintBytes
 		}
-		var err error
-		stateBytes, err = json.Marshal(state)
-		return err
+		return nil
 	}()
 	if err != nil {
 		self.log.Infof("[extender]directory save err = %s\n", err)
 		return
 	}
-	if stateBytes == nil {
+	if document == nil {
+		return
+	}
+	// the copies are ordered and encoded with no lock
+	slices.SortFunc(document.records, func(a extenderDirectoryStoreRecord, b extenderDirectoryStoreRecord) int {
+		return strings.Compare(a.PublicKey, b.PublicKey)
+	})
+	slices.SortFunc(storeAddresses, func(a extenderDirectoryStoreAddress, b extenderDirectoryStoreAddress) int {
+		return strings.Compare(a.Ip, b.Ip)
+	})
+	document.addressesBytes, err = json.Marshal(storeAddresses)
+	if err != nil {
+		self.log.Infof("[extender]directory save err = %s\n", err)
 		return
 	}
 	if self.saveReadHook != nil {
@@ -3542,7 +4322,12 @@ func (self *ExtenderDirectory) save() {
 		return
 	}
 	// the store is an external object, so it is called with no state lock
-	if err := self.settings.Store.Save(stateBytes); err != nil {
+	if streamStore, ok := self.settings.Store.(ExtenderDirectoryStreamStore); ok {
+		err = streamStore.SaveStream(document.writeTo)
+	} else {
+		err = self.settings.Store.Save(document.bytes())
+	}
+	if err != nil {
 		self.log.Infof("[extender]directory save err = %s\n", err)
 		return
 	}
@@ -3551,11 +4336,188 @@ func (self *ExtenderDirectory) save() {
 	self.savedVersion = version
 }
 
+// What one save writes, read under the state lock and written with none: the
+// identities in key order, each with the cached encodings of its record and
+// revocation, which are never written to once made, and the addresses, the
+// country hint and the platform hint already encoded.
+type extenderDirectoryStoreDocument struct {
+	records           []extenderDirectoryStoreRecord
+	addressesBytes    []byte
+	countryHintBytes  []byte
+	platformHintBytes []byte
+}
+
+// Emits the envelope's json, piece by piece. It is the json.Marshal of the
+// extenderDirectoryStoreState that holds the same records, addresses and hints,
+// byte for byte, which is what keeps the store readable by every build in both
+// directions (TestExtenderDirectoryStoreMatchesTheJsonEnvelope): the fields in
+// their declared order, an empty one left out as `omitempty` leaves it out,
+// and a []byte as base64 in the standard encoding, as json writes one. Nothing
+// here needs json's escaping: a key is lower case hex -- applyVerifiedRecord
+// and applyVerifiedRevocation encode it, and load lowers one that decoded as
+// hex -- a source and an outcome are constants (extenderDirectoryPostQuantumOutcome),
+// and base64 is plain ascii.
+func (self *extenderDirectoryStoreDocument) emit(sink extenderDirectoryStoreSink) {
+	sink.writeString(`{"version":`)
+	sink.writeString(strconv.Itoa(ExtenderDirectoryStoreVersion))
+	sink.writeString(`,"records":[`)
+	for i, storeRecord := range self.records {
+		if 0 < i {
+			sink.writeString(`,`)
+		}
+		sink.writeString(`{"public_key":"`)
+		sink.writeString(storeRecord.PublicKey)
+		sink.writeString(`"`)
+		if 0 < len(storeRecord.Record) {
+			sink.writeString(`,"record":"`)
+			sink.writeBase64(storeRecord.Record)
+			sink.writeString(`"`)
+		}
+		if 0 < len(storeRecord.Revocation) {
+			sink.writeString(`,"revocation":"`)
+			sink.writeBase64(storeRecord.Revocation)
+			sink.writeString(`"`)
+		}
+		if storeRecord.RecordSource != "" {
+			sink.writeString(`,"record_source":"`)
+			sink.writeString(storeRecord.RecordSource)
+			sink.writeString(`"`)
+		}
+		if storeRecord.RecordPostQuantum != "" {
+			sink.writeString(`,"record_post_quantum":"`)
+			sink.writeString(storeRecord.RecordPostQuantum)
+			sink.writeString(`"`)
+		}
+		if storeRecord.RevocationPostQuantum != "" {
+			sink.writeString(`,"revocation_post_quantum":"`)
+			sink.writeString(storeRecord.RevocationPostQuantum)
+			sink.writeString(`"`)
+		}
+		sink.writeString(`}`)
+	}
+	sink.writeString(`],"addresses":`)
+	sink.writeBytes(self.addressesBytes)
+	if 0 < len(self.countryHintBytes) {
+		sink.writeString(`,"country_hint":`)
+		sink.writeBytes(self.countryHintBytes)
+	}
+	if 0 < len(self.platformHintBytes) {
+		sink.writeString(`,"platform_hint":`)
+		sink.writeBytes(self.platformHintBytes)
+	}
+	sink.writeString(`}`)
+}
+
+// The envelope in one buffer of its exact size, for a store that takes bytes:
+// counted in one pass and written in a second, so it is allocated once and
+// never grown.
+func (self *extenderDirectoryStoreDocument) bytes() []byte {
+	counter := &extenderDirectoryStoreCountSink{}
+	self.emit(counter)
+	appender := &extenderDirectoryStoreAppendSink{
+		stateBytes: make([]byte, 0, counter.byteCount),
+	}
+	self.emit(appender)
+	return appender.stateBytes
+}
+
+// Writes the envelope to `writer` through one buffer of bufio's default size,
+// which is all a save of a store that takes a stream holds of it.
+func (self *extenderDirectoryStoreDocument) writeTo(writer io.Writer) error {
+	sink := &extenderDirectoryStoreWriteSink{
+		writer: bufio.NewWriter(writer),
+	}
+	self.emit(sink)
+	if sink.err != nil {
+		return sink.err
+	}
+	return sink.writer.Flush()
+}
+
+// Where the envelope's pieces go (extenderDirectoryStoreDocument.emit).
+type extenderDirectoryStoreSink interface {
+	writeString(s string)
+	writeBytes(b []byte)
+	// writes `b` as base64 in the standard encoding
+	writeBase64(b []byte)
+}
+
+// Counts the envelope's bytes.
+type extenderDirectoryStoreCountSink struct {
+	byteCount int
+}
+
+func (self *extenderDirectoryStoreCountSink) writeString(s string) {
+	self.byteCount += len(s)
+}
+
+func (self *extenderDirectoryStoreCountSink) writeBytes(b []byte) {
+	self.byteCount += len(b)
+}
+
+func (self *extenderDirectoryStoreCountSink) writeBase64(b []byte) {
+	self.byteCount += base64.StdEncoding.EncodedLen(len(b))
+}
+
+// Appends the envelope to a buffer.
+type extenderDirectoryStoreAppendSink struct {
+	stateBytes []byte
+}
+
+func (self *extenderDirectoryStoreAppendSink) writeString(s string) {
+	self.stateBytes = append(self.stateBytes, s...)
+}
+
+func (self *extenderDirectoryStoreAppendSink) writeBytes(b []byte) {
+	self.stateBytes = append(self.stateBytes, b...)
+}
+
+func (self *extenderDirectoryStoreAppendSink) writeBase64(b []byte) {
+	self.stateBytes = base64.StdEncoding.AppendEncode(self.stateBytes, b)
+}
+
+// Writes the envelope through a buffered writer, keeping its first error.
+type extenderDirectoryStoreWriteSink struct {
+	writer *bufio.Writer
+	err    error
+}
+
+func (self *extenderDirectoryStoreWriteSink) writeString(s string) {
+	if self.err == nil {
+		_, self.err = self.writer.WriteString(s)
+	}
+}
+
+func (self *extenderDirectoryStoreWriteSink) writeBytes(b []byte) {
+	if self.err == nil {
+		_, self.err = self.writer.Write(b)
+	}
+}
+
+// Encodes in place in the writer's free space, in runs of whole three byte
+// groups but the last, so the runs encode exactly as the whole would.
+func (self *extenderDirectoryStoreWriteSink) writeBase64(b []byte) {
+	for self.err == nil && 0 < len(b) {
+		if self.writer.Available() < 4 {
+			self.err = self.writer.Flush()
+			continue
+		}
+		n := min(len(b), self.writer.Available()/4*3)
+		_, self.err = self.writer.Write(base64.StdEncoding.AppendEncode(self.writer.AvailableBuffer(), b[:n]))
+		b = b[n:]
+	}
+}
+
 // Reads the store at construction. An unreadable, truncated or foreign-version
 // document is treated as an empty directory: the cost is a rediscovery, and a
 // corrupt file must never keep a client from starting. The stored records are
 // decoded without re-verification -- the local store is as trusted as the
 // process -- and re-judged as soon as `SetRootKeys` installs an anchor.
+//
+// A directory that does not keep post-quantum proofs (KeepPostQuantumProofs)
+// drops each stored proof as it decodes its message, so neither the decode
+// nor the directory holds it, and a load that dropped any is a change: its
+// save, SaveTimeout later, writes the envelope without them.
 func (self *ExtenderDirectory) load() {
 	if self.settings.Store == nil {
 		return
@@ -3564,7 +4526,26 @@ func (self *ExtenderDirectory) load() {
 	if err != nil || len(stateBytes) == 0 {
 		return
 	}
-	state := &extenderDirectoryStoreState{}
+	if self.settings.KeepPostQuantumProofs {
+		loadExtenderDirectoryState(self, stateBytes, func(message *[]byte) ([]byte, bool) {
+			return *message, false
+		})
+	} else {
+		loadExtenderDirectoryState(self, stateBytes, func(message *extenderDirectoryStoreMessageWithoutProof) ([]byte, bool) {
+			return message.encoding, message.proofDropped
+		})
+	}
+}
+
+// What `load` does with the envelope, its signed messages decoded as M:
+// `messageBytes` gives the encoding of one, which the directory holds, and
+// whether a post-quantum proof was dropped from it.
+func loadExtenderDirectoryState[M any](
+	self *ExtenderDirectory,
+	stateBytes []byte,
+	messageBytes func(message *M) (encoding []byte, proofDropped bool),
+) {
+	state := &extenderDirectoryStoreStateOf[M]{}
 	if err := json.Unmarshal(stateBytes, state); err != nil {
 		self.log.Infof("[extender]directory load err = %s\n", err)
 		return
@@ -3576,6 +4557,7 @@ func (self *ExtenderDirectory) load() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	proofDropped := false
 	for _, storeRecord := range state.Records {
 		publicKey, err := hex.DecodeString(storeRecord.PublicKey)
 		if err != nil || len(publicKey) == 0 {
@@ -3584,13 +4566,19 @@ func (self *ExtenderDirectory) load() {
 		keyRecord := &extenderDirectoryRecord{
 			publicKey: publicKey,
 		}
-		if 0 < len(storeRecord.Record) {
-			record := &protocol.ExtenderRecord{}
+		// the decoded bytes are the store's encoding, which the record and the
+		// revocation alias and the next save writes again as they are
+		// (storeBytesWithLock)
+		if recordBytes, recordProofDropped := messageBytes(&storeRecord.Record); 0 < len(recordBytes) {
+			record := extenderRecordFromStoreBytes(recordBytes)
 			body := &protocol.ExtenderRecordBody{}
-			if proto.Unmarshal(storeRecord.Record, record) == nil &&
-				proto.Unmarshal(record.Body, body) == nil {
+			if record != nil && proto.Unmarshal(record.Body, body) == nil {
 				keyRecord.record = record
 				keyRecord.recordBody = body
+				keyRecord.storeRecord = record
+				keyRecord.storeRecordBytes = recordBytes
+				keyRecord.recordPostQuantumOutcome = extenderDirectoryPostQuantumOutcome(storeRecord.RecordPostQuantum)
+				proofDropped = proofDropped || recordProofDropped
 				keyRecord.seed = storeRecord.RecordSource == ExtenderSourceSeed
 				keyRecord.applySerial = self.nextApplySerial
 				self.nextApplySerial += 1
@@ -3601,19 +4589,22 @@ func (self *ExtenderDirectory) load() {
 				}
 			}
 		}
-		if 0 < len(storeRecord.Revocation) {
-			revocation := &protocol.ExtenderRevocation{}
+		if revocationBytes, revocationProofDropped := messageBytes(&storeRecord.Revocation); 0 < len(revocationBytes) {
+			revocation := extenderRevocationFromStoreBytes(revocationBytes)
 			body := &protocol.ExtenderRevocationBody{}
-			if proto.Unmarshal(storeRecord.Revocation, revocation) == nil &&
-				proto.Unmarshal(revocation.Body, body) == nil {
+			if revocation != nil && proto.Unmarshal(revocation.Body, body) == nil {
 				keyRecord.revocation = revocation
 				keyRecord.revocationBody = body
+				keyRecord.storeRevocation = revocation
+				keyRecord.storeRevocationBytes = revocationBytes
+				keyRecord.revocationPostQuantumOutcome = extenderDirectoryPostQuantumOutcome(storeRecord.RevocationPostQuantum)
+				proofDropped = proofDropped || revocationProofDropped
 			}
 		}
 		if keyRecord.record == nil && keyRecord.revocation == nil {
 			continue
 		}
-		self.keyHexRecords[strings.ToLower(storeRecord.PublicKey)] = keyRecord
+		self.putKeyRecordWithLock(strings.ToLower(storeRecord.PublicKey), keyRecord)
 	}
 	for _, storeAddress := range state.Addresses {
 		ip, err := netip.ParseAddr(storeAddress.Ip)
@@ -3621,17 +4612,18 @@ func (self *ExtenderDirectory) load() {
 			continue
 		}
 		ip = ip.Unmap()
-		source := storeAddress.Source
+		source := extenderSourceConstant(storeAddress.Source)
 		if source == "" {
 			source = ExtenderSourceBootstrap
 		}
-		publicKeyHex := strings.ToLower(storeAddress.PublicKey)
-		if publicKeyHex != "" && self.keyHexRecords[publicKeyHex] == nil {
-			// the identity did not survive the load; keep the local evidence
-			// and let a later record claim the address again
-			publicKeyHex = ""
+		// none when the identity did not survive the load; keep the local
+		// evidence and let a later record claim the address again
+		publicKeyHex := ""
+		keyRecord := self.keyHexRecords[strings.ToLower(storeAddress.PublicKey)]
+		if keyRecord != nil {
+			publicKeyHex = keyRecord.keyHex
 		}
-		self.ipAddresses[ip] = &extenderDirectoryAddress{
+		self.putAddressWithLock(&extenderDirectoryAddress{
 			ip:                      ip,
 			source:                  source,
 			publicKeyHex:            publicKeyHex,
@@ -3644,11 +4636,14 @@ func (self *ExtenderDirectory) load() {
 			consecutiveFailureCount: storeAddress.ConsecutiveFailureCount,
 			holdUntilTime:           extenderTimeFromMs(storeAddress.HoldUntilTimeMs),
 			lastUseTime:             extenderTimeFromMs(storeAddress.LastUseTimeMs),
-		}
-		if keyRecord := self.keyHexRecords[publicKeyHex]; keyRecord != nil && !slices.Contains(keyRecord.ips, ip) {
+		})
+		if keyRecord != nil && !slices.Contains(keyRecord.ips, ip) {
 			// an address the key held beyond what its newest record lists
 			keyRecord.ips = append(keyRecord.ips, ip)
 		}
+	}
+	for _, keyRecord := range self.keyHexRecords {
+		self.countKeyRecordWithLock(keyRecord)
 	}
 	now := self.settings.Now()
 	// The operator's last country, a section of its own. No section, one of
@@ -3705,12 +4700,97 @@ func (self *ExtenderDirectory) load() {
 	// a load is the state the store already holds, so it is not a change to
 	// save back
 	self.savedVersion = self.version
-	// but a store written under a larger cap is brought within this one, and
-	// that is saved with the next change or the close
+	// but a store written under larger caps is brought within these, and
+	// one that held proofs this directory dropped is written without them
 	self.tierRebuildWithLock(now)
-	if self.enforceActiveRecordCapWithLock(now) {
+	capped := self.enforceActiveRecordCapWithLock(now)
+	if self.enforceRevokedRecordCapWithLock() {
+		capped = true
+	}
+	if capped || proofDropped {
 		self.changedWithLock()
 	}
+}
+
+// A stored record or revocation as a load that keeps no post-quantum proof
+// reads it (G8): the encoding without its PostQuantumProof, and whether one was
+// dropped. The envelope's base64 is decoded into a scratch buffer that the
+// loads share, and only the encoding without the proof is allocated, so a
+// load of an envelope an earlier build wrote with proofs (4,662 bytes a
+// message) allocates nothing for them past the store's read of the file. A
+// value the envelope never writes --
+// a string with an escape -- is decoded as encoding/json decodes a []byte,
+// and then its proof is dropped.
+type extenderDirectoryStoreMessageWithoutProof struct {
+	encoding     []byte
+	proofDropped bool
+}
+
+// The decode buffers of extenderDirectoryStoreMessageWithoutProof.
+var extenderDirectoryStoreDecodePool = sync.Pool{
+	New: func() any {
+		return new([]byte)
+	},
+}
+
+func (self *extenderDirectoryStoreMessageWithoutProof) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		// as encoding/json leaves a []byte
+		return nil
+	}
+	if len(data) < 2 || data[0] != '"' || data[len(data)-1] != '"' || slices.Contains(data, '\\') {
+		var encoding []byte
+		if err := json.Unmarshal(data, &encoding); err != nil {
+			return err
+		}
+		self.encoding, self.proofDropped = extenderSignedMessageWithoutProof(encoding)
+		return nil
+	}
+	base64Bytes := data[1 : len(data)-1]
+	scratch := extenderDirectoryStoreDecodePool.Get().(*[]byte)
+	defer extenderDirectoryStoreDecodePool.Put(scratch)
+	if decodedLen := base64.StdEncoding.DecodedLen(len(base64Bytes)); cap(*scratch) < decodedLen {
+		*scratch = make([]byte, decodedLen)
+	}
+	n, err := base64.StdEncoding.Decode((*scratch)[:cap(*scratch)], base64Bytes)
+	if err != nil {
+		return err
+	}
+	self.encoding, self.proofDropped = extenderSignedMessageWithoutProof((*scratch)[:n])
+	return nil
+}
+
+// The protobuf encoding of an ExtenderRecord or an ExtenderRevocation without
+// its PostQuantumProof (field 4 of both, protocol/extender.proto), in a new
+// buffer of its exact size, and whether a proof was dropped from it. Every
+// other field is copied as it is encoded, in its order, a field this build
+// does not know included, so the encoding of a message proto.Marshal wrote
+// is proto.Marshal's of the message without its proof. An encoding that does
+// not parse is copied whole, and the load's decode of it fails as it would.
+func extenderSignedMessageWithoutProof(messageBytes []byte) ([]byte, bool) {
+	keptByteCount := 0
+	for b := messageBytes; 0 < len(b); {
+		number, wireType, n := protowire.ConsumeField(b)
+		if n < 0 {
+			return slices.Clone(messageBytes), false
+		}
+		if number != 4 || wireType != protowire.BytesType {
+			keptByteCount += n
+		}
+		b = b[n:]
+	}
+	if keptByteCount == len(messageBytes) {
+		return slices.Clone(messageBytes), false
+	}
+	encoding := make([]byte, 0, keptByteCount)
+	for b := messageBytes; 0 < len(b); {
+		number, wireType, n := protowire.ConsumeField(b)
+		if number != 4 || wireType != protowire.BytesType {
+			encoding = append(encoding, b[:n]...)
+		}
+		b = b[n:]
+	}
+	return encoding, true
 }
 
 // 4 or 6 for an address, 0 for an invalid one.

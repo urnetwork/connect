@@ -74,6 +74,8 @@ func TestReliableRawContractGrowthRetainsOriginalAndRollsBackOnlyDataDebit(t *te
 			settings.SendBufferSettings.WindowSizing = WindowSizingConstant
 			settings.SendBufferSettings.ApplyWindowSizing()
 			settings.SendBufferSettings.ResendQueueBudget = NewTransferMemoryBudgetWithParent(2*1024*1024, root)
+			// the budgets count queue bytes alone, without sequence envelopes
+			settings.SendBufferSettings.SequenceMemoryByteCount = 0
 			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 			settings.SendBufferSettings.ResendQueueMaxByteCount = 2 * 1024 * 1024
 			settings.SendBufferSettings.ResendQueueMinByteCount = 0
@@ -138,7 +140,7 @@ func TestReliableRawContractGrowthRetainsOriginalAndRollsBackOnlyDataDebit(t *te
 		wire, cost := reliableCustodyHold(t, sibling, root, DefaultMtu)
 		held = append(held, wire)
 		for n := 0; root.Available()+source.resendMemoryGrant-cost >= beforeContract; n++ {
-			if n == 512 {
+			if n == int(root.TotalByteCount()/cost) {
 				t.Fatal("bounded actual sibling census did not isolate contract headroom")
 			}
 			wire, nextCost := reliableCustodyHold(t, sibling, root, DefaultMtu)

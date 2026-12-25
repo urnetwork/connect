@@ -10,9 +10,11 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,8 +38,12 @@ func httpPoolClock() (time.Duration, int64) {
 // new pool while responses and detached dials still belong to the old one.
 type clientHttpPool struct {
 	httpClient *http.Client
-	ctx        context.Context
-	cancel     context.CancelFunc
+	// the copy of httpClient's transport that carries its plain http
+	// requests without the connection cap (newHttpClientWithLock); its idle
+	// connections close with the client's. Nil when there is none.
+	plainTransport *http.Transport
+	ctx            context.Context
+	cancel         context.CancelFunc
 
 	stateLock   sync.Mutex
 	activeCount int
@@ -112,6 +118,9 @@ func (self *clientHttpPool) closeRetired(conns map[*clientHttpPoolConn]bool, dra
 		self.cancel()
 	}
 	self.httpClient.CloseIdleConnections()
+	if self.plainTransport != nil {
+		self.plainTransport.CloseIdleConnections()
+	}
 	for conn := range conns {
 		conn.Close()
 	}
@@ -245,13 +254,23 @@ type clientHttpPoolConn struct {
 	// look silent.
 	receiveMonotonic atomic.Int64
 	receiveWall      atomic.Int64
+	// the socket is closed, or a read met its end or an error that is not a
+	// deadline's: it carries no answer any more
+	ended atomic.Bool
+	// the first dial that failed for the GETs that this connection failed as
+	// it died (redialDeadConn)
+	redialErr atomic.Pointer[error]
 }
 
-// Stamps the time data arrived.
+// Stamps the time data arrived, and notes the socket's end before the
+// transport above learns of it.
 func (self *clientHttpPoolConn) Read(b []byte) (int, error) {
 	n, err := self.Conn.Read(b)
 	if 0 < n {
 		self.stampReceive()
+	}
+	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		self.ended.Store(true)
 	}
 	return n, err
 }
@@ -306,6 +325,7 @@ func (self clientHttpPoolConnStamp) receivedSince() bool {
 // Deregistration and the underlying close never hold the same lock scope.
 func (self *clientHttpPoolConn) Close() error {
 	self.once.Do(func() {
+		self.ended.Store(true)
 		func() {
 			self.pool.stateLock.Lock()
 			defer self.pool.stateLock.Unlock()

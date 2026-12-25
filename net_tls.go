@@ -271,11 +271,25 @@ func (self *tlsHeader) valid() bool {
 
 // https://github.com/AGWA/tlshacks/blob/main/client_hello.go
 
+// Whether a cipher suite or extension code is a GREASE value (RFC 8701):
+// 0x0a0a, 0x1a1a, ..., 0xfafa. The same values tlshacks' IANA tables mark
+// Grease, without linking the tables.
+func tlsGreaseValue(code uint16) bool {
+	return code&0x0f0f == 0x0a0a && code>>8 == code&0x00ff
+}
+
 type clientHelloMeta struct {
 	ServerNameValueStart int
 	ServerNameValueEnd   int
 }
 
+// Parses a ClientHello handshake message as tlshacks.UnmarshalClientHello
+// does, and finds its server name's span for the fragmenting dialers. The
+// fragmenting dialer reads only the server name; the result leaves out what
+// nothing reads, so the binary does not link tlshacks' IANA name tables
+// (Extensions, CipherSuites: about 45 KiB built at init): cipher suite and
+// extension names, the private-use flag, and the JA3 string and fingerprint.
+// GREASE flags are kept (tlsGreaseValue).
 func UnmarshalClientHello(handshakeBytes []byte) (*tlshacks.ClientHelloInfo, *clientHelloMeta) {
 	info := &tlshacks.ClientHelloInfo{
 		Raw: handshakeBytes,
@@ -329,7 +343,11 @@ func UnmarshalClientHello(handshakeBytes []byte) (*tlshacks.ClientHelloInfo, *cl
 			// fmt.Printf("hello 7\n")
 			return nil, nil
 		}
-		info.CipherSuites = append(info.CipherSuites, tlshacks.MakeCipherSuite(suite))
+		// tlshacks.MakeCipherSuite reads the name table
+		info.CipherSuites = append(info.CipherSuites, tlshacks.CipherSuite{
+			Code:   [2]uint8{uint8(suite >> 8), uint8(suite)},
+			Grease: tlsGreaseValue(suite),
+		})
 	}
 
 	var compressionMethods cryptobyte.String
@@ -394,11 +412,9 @@ func UnmarshalClientHello(handshakeBytes []byte) (*tlshacks.ClientHelloInfo, *cl
 		data := parseData(extData)
 
 		info.Extensions = append(info.Extensions, tlshacks.Extension{
-			Type:    extType,
-			Name:    tlshacks.Extensions[extType].Name,
-			Grease:  tlshacks.Extensions[extType].Grease,
-			Private: tlshacks.Extensions[extType].Private,
-			Data:    data,
+			Type:   extType,
+			Grease: tlsGreaseValue(extType),
+			Data:   data,
 		})
 
 		switch extType {
@@ -419,9 +435,6 @@ func UnmarshalClientHello(handshakeBytes []byte) (*tlshacks.ClientHelloInfo, *cl
 	}
 
 	// fmt.Printf("[tls]P4\n")
-
-	info.Info.JA3String = tlshacks.JA3String(info)
-	info.Info.JA3Fingerprint = tlshacks.JA3Fingerprint(info.Info.JA3String)
 
 	// fmt.Printf("hello 14\n")
 	return info, meta

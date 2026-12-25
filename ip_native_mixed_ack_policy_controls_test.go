@@ -129,13 +129,20 @@ func checkNativeMixedAckPartitionCapacity(t *testing.T, pureProtocol bool, pureF
 		if originalIndex != len(templates) || cost.total != independentlyCharged {
 			t.Fatalf("projection undercounted independent DATA owners: total=%d want=%d members=%d", cost.total, independentlyCharged, originalIndex)
 		}
-		budget.SetTotalByteCount(cost.total)
+		// each DATA owner keeps what its chunk holds once built, and the
+		// sequence one rewrite's scratch and growth
+		limit := cost.settledTotal()
+		settledChunks, settledBytes := cost.settledAdmission(limit)
+		if settledChunks != wantChunks {
+			t.Fatalf("the settled projection admits %d of %d chunks at its own total", settledChunks, wantChunks)
+		}
+		budget.SetTotalByteCount(limit)
 		fixture.unpark()
 		synctest.Wait()
-		if budget.UsedByteCount() != independentlyCharged || budget.Available() != 0 || len(fixture.route) != wantChunks ||
+		if budget.UsedByteCount() != settledBytes || budget.Available() != limit-settledBytes || len(fixture.route) != wantChunks ||
 			retainCalls.Load() != int64(wantChunks) || fixture.terminal.Load() != 0 || source.resendMemoryGrant != 0 {
 			t.Fatalf("exact partition flight was refused or mischarged: pure=%t used=%d want=%d route=%d retain=%d terminal=%d",
-				pureProtocol, budget.UsedByteCount(), independentlyCharged, len(fixture.route), retainCalls.Load(), fixture.terminal.Load())
+				pureProtocol, budget.UsedByteCount(), settledBytes, len(fixture.route), retainCalls.Load(), fixture.terminal.Load())
 		}
 		for index, group := range admittedGroups {
 			owner := group.collapseOwner

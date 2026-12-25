@@ -196,7 +196,7 @@ func (self *multiClientWindow) offerClientArgs(args *multiClientChannelArgs, exp
 		if snapshot.owner != serviceOwners[0] {
 			return false
 		}
-		serviceDone = snapshot.update.ctx.Done()
+		serviceDone = snapshot.update.context().Done()
 	}
 	// one timer for the offer, stopped as soon as the candidate is taken
 	var expirationTimer *time.Timer

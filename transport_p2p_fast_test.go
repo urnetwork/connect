@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/rtp"
@@ -572,7 +573,12 @@ func TestWebRtcFastPathCloseReturnsQueuedMessage(t *testing.T) {
 func TestP2pFastPathReassemblyHandlesReorderingAndDuplicates(t *testing.T) {
 	message := bytes.Repeat([]byte{0x5a}, 3*1024)
 	fragments := encodeP2pFastPathTestFragments(t, 7, message)
-	reassembler := newP2pFastPathReassembler(64 * 1024)
+	settings := DefaultWebRtcSettings()
+	reassembler := newP2pFastPathReassembler(
+		64*1024,
+		int(settings.DatagramFastPathReassemblyByteCount),
+		settings.DatagramFastPathReassemblyTimeout,
+	)
 	defer reassembler.close()
 	now := time.Now()
 
@@ -641,7 +647,12 @@ func TestP2pFastPathReassemblyBoundsMalformedMessages(t *testing.T) {
 		}
 	}
 
-	reassembler := newP2pFastPathReassembler(1024)
+	settings := DefaultWebRtcSettings()
+	reassembler := newP2pFastPathReassembler(
+		1024,
+		int(settings.DatagramFastPathReassemblyByteCount),
+		settings.DatagramFastPathReassemblyTimeout,
+	)
 	defer reassembler.close()
 	if complete, err := reassembler.accept(fragment, time.Now()); err == nil || complete != nil {
 		MessagePoolReturn(complete)
@@ -652,7 +663,12 @@ func TestP2pFastPathReassemblyBoundsMalformedMessages(t *testing.T) {
 // TestP2pFastPathReassemblyExpiresAndReusesCollidingSlot verifies that a
 // stale incomplete owner is released before another message reuses its slot.
 func TestP2pFastPathReassemblyExpiresAndReusesCollidingSlot(t *testing.T) {
-	reassembler := newP2pFastPathReassembler(64 * 1024)
+	settings := DefaultWebRtcSettings()
+	reassembler := newP2pFastPathReassembler(
+		64*1024,
+		int(settings.DatagramFastPathReassemblyByteCount),
+		settings.DatagramFastPathReassemblyTimeout,
+	)
 	defer reassembler.close()
 	first := encodeP2pFastPathTestFragments(
 		t,
@@ -675,7 +691,7 @@ func TestP2pFastPathReassemblyExpiresAndReusesCollidingSlot(t *testing.T) {
 		var err error
 		complete, err = reassembler.accept(
 			fragment,
-			now.Add(p2pFastPathReassemblyTimeout+time.Millisecond),
+			now.Add(settings.DatagramFastPathReassemblyTimeout+time.Millisecond),
 		)
 		if err != nil {
 			t.Fatalf("colliding fragment: %s", err)
@@ -758,6 +774,8 @@ func TestWebRtcFastPathCountsReceiveQueueDrop(t *testing.T) {
 	if passiveFastPath == nil {
 		t.Fatal("passive peer did not publish its fast path")
 	}
+	// the route takes the queue, so it holds up to its full count
+	passiveMessages := passiveFast.FastPathMessages()
 	// The fast path is a datagram carrier. The kernel drops what the passive's
 	// socket cannot hold before it reaches the queue, and caps that socket's
 	// buffer at net.core.rmem_max, 208 KiB by default, whatever
@@ -792,12 +810,152 @@ func TestWebRtcFastPathCountsReceiveQueueDrop(t *testing.T) {
 	}
 	for range cap(passiveFastPath.messages) {
 		select {
-		case received := <-passiveFast.FastPathMessages():
+		case received := <-passiveMessages:
 			MessagePoolReturn(received.message)
 		case <-time.After(time.Second):
 			t.Fatal("queued fast message was not available")
 		}
 	}
+}
+
+// p2pFastPathQueueBoundTrack is a peer's SRTP track whose messages the test
+// sends while the native receive worker reads them, then a read that blocks
+// until the worker's read deadline is set.
+type p2pFastPathQueueBoundTrack struct {
+	t              *testing.T
+	packets        chan []byte
+	messageId      uint32
+	sequenceNumber uint16
+	readDeadline   chan struct{}
+	deadlineOnce   sync.Once
+}
+
+// Queues every fragment of one message of messageByteCount bytes.
+func (self *p2pFastPathQueueBoundTrack) send(messageByteCount int) {
+	self.messageId += 1
+	for fragmentIndex := range p2pFastPathFragmentCount(messageByteCount) {
+		self.sequenceNumber += 1
+		header := rtp.Header{
+			Version:        2,
+			PayloadType:    p2pFastPathRtpPayloadType,
+			SequenceNumber: self.sequenceNumber,
+			Timestamp:      self.messageId,
+		}
+		packet := make([]byte, 2048)
+		headerByteCount, err := header.MarshalTo(packet)
+		if err != nil {
+			self.t.Fatal(err)
+		}
+		fragmentByteCount := memoryBoundIosP2pWriteFragment(self.t, packet[headerByteCount:], self.messageId, messageByteCount, fragmentIndex)
+		self.packets <- packet[:headerByteCount+fragmentByteCount]
+	}
+}
+
+func (self *p2pFastPathQueueBoundTrack) Read(packet []byte) (int, error) {
+	select {
+	case preparedPacket := <-self.packets:
+		return copy(packet, preparedPacket), nil
+	case <-self.readDeadline:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+func (self *p2pFastPathQueueBoundTrack) SetReadDeadline(time.Time) error {
+	self.deadlineOnce.Do(func() {
+		close(self.readDeadline)
+	})
+	return nil
+}
+
+// The native lane's receive queue with the low-memory tier's settings (the
+// iOS packet tunnel's 32-MiB budget): before the route takes the queue it
+// holds an honest peer's first small messages up to
+// DatagramFastPathReceiveBeforeRouteMessageCount; once the route takes it
+// (FastPathMessages), ordinary messages fill it to
+// DatagramFastPathReceiveQueueByteCount of pooled capacity; what the route
+// takes releases its bytes with no call of its own, and two full-size
+// messages never fit at once. Each refused message is a counted drop.
+func TestWebRtcFastPathReceiveQueueBoundsBeforeAndAfterTheRoute(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		settings := defaultWebRtcSettingsWithMemoryTarget(mib(32))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stats := &P2pDataPlaneStats{}
+		fastPath := &webRtcFastPath{
+			ctx:                     ctx,
+			log:                     NewNoopLogger(),
+			maximumMessageByteCount: int(settings.MaxMessageSize),
+			dataPlaneStats:          stats,
+			messages: make(
+				chan p2pFastPathReceivedMessage,
+				max(1, settings.DatagramFastPathReceiveBufferSize),
+			),
+			receiveQueueByteLimit:   int64(settings.DatagramFastPathReceiveQueueByteCount),
+			beforeRouteMessageLimit: settings.DatagramFastPathReceiveBeforeRouteMessageCount,
+			receiveDone:             make(chan struct{}),
+			ready:                   make(chan struct{}),
+		}
+		track := &p2pFastPathQueueBoundTrack{
+			t:            t,
+			packets:      make(chan []byte, 1024),
+			readDeadline: make(chan struct{}),
+		}
+		fastPath.startReceive(track)
+		peer := &peerConn{}
+		peer.fastPath.Store(fastPath)
+		const ordinaryMessageByteCount = 3 * 1024
+		message := MessagePoolGet(ordinaryMessageByteCount)
+		ordinaryChargeByteCount := cap(message)
+		MessagePoolReturn(message)
+		check := func(phase string, wantQueued int, wantDropped uint64) {
+			t.Helper()
+			if queued := len(fastPath.messages); queued != wantQueued {
+				t.Errorf("%s: %d messages queued, want %d", phase, queued, wantQueued)
+			}
+			if dropped := stats.Snapshot().FastDropCount; dropped != wantDropped {
+				t.Errorf("%s: %d messages dropped, want %d", phase, dropped, wantDropped)
+			}
+		}
+
+		// an honest peer's first messages before its ready header
+		beforeRouteCount := settings.DatagramFastPathReceiveBeforeRouteMessageCount
+		for range beforeRouteCount + 2 {
+			track.send(ordinaryMessageByteCount)
+		}
+		synctest.Wait()
+		check("before the route", beforeRouteCount, 2)
+
+		// the route takes the queue: ordinary messages fill it to its bytes
+		messages := peer.FastPathMessages()
+		byteLimitCount := int(settings.DatagramFastPathReceiveQueueByteCount) / ordinaryChargeByteCount
+		for range byteLimitCount + 8 {
+			track.send(ordinaryMessageByteCount)
+		}
+		synctest.Wait()
+		check("after the route", byteLimitCount, uint64(2+beforeRouteCount+8))
+
+		// what the route takes releases its bytes: half of it makes room for
+		// as many again
+		for range byteLimitCount / 2 {
+			MessagePoolReturn((<-messages).message)
+		}
+		for range byteLimitCount / 2 {
+			track.send(ordinaryMessageByteCount)
+		}
+		synctest.Wait()
+		check("after the route takes half", byteLimitCount, uint64(2+beforeRouteCount+8))
+		for range byteLimitCount {
+			MessagePoolReturn((<-messages).message)
+		}
+		track.send(int(settings.MaxMessageSize))
+		track.send(int(settings.MaxMessageSize))
+		synctest.Wait()
+		check("full-size messages", 1, uint64(2+beforeRouteCount+8+1))
+
+		cancel()
+		fastPath.closeAndWait()
+	})
 }
 
 // TestP2pTransportFastOnlyUsesNoLegacyPayload verifies the production route

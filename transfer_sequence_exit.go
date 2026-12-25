@@ -26,6 +26,9 @@ var sendSequenceExitReasons = [...]string{
 	"contract_canceled",
 	"contract_creation",
 	"head_rewrite",
+	// an idle sequence retired early for a sender waiting for admission
+	// (SendBuffer.openSendSequence)
+	"idle_reclaim",
 }
 
 const sendSequenceExitReasonOther = "other"

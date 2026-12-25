@@ -27,11 +27,14 @@ func adaptiveReturnControl(t *testing.T, rootLimit ByteCount) (context.Context, 
 	return ctx, cancel, bounded, root, memory, queue
 }
 
-// Only a successful queue offer takes the newly allocated root.
+// Only a successful queue offer takes the newly allocated root. The packet
+// carries no charge of its own: these controls pin the queue's counts and its
+// workspace's funding, and TestTcpReturnReadQueueChargesEachPacketWhileItIsHeld
+// pins the charges the reader's packets carry.
 func adaptiveReturnOffer(t *testing.T, queue *tcpReturnReadQueue) {
 	t.Helper()
 	packet := MessagePoolCopy(make([]byte, DefaultMtu))
-	if !queue.offer(packet) {
+	if !queue.offer(packet, natMemoryReservation{}) {
 		MessagePoolReturn(packet)
 		t.Fatal("ready control packet refused")
 	}
@@ -55,17 +58,21 @@ func TestTcpAdaptiveColdConstructorKeepsCap2Claim(t *testing.T) {
 	if boundedSettings.UdpBufferSettings.WriteBatchSize != 2 || bounded.ReadBufferByteCount != 4096 {
 		t.Fatal("adaptive TCP batching changed UDP or the socket read working set")
 	}
+	// the lifetime claim prepays no packet: each is charged as it is built
 	cold := *bounded
 	cold.WriteBatchSize = bounded.MemoryColdWriteBatchSize
-	if natTcpFlowMemoryByteCount(bounded) != natTcpFundedFlowMemoryByteCount(&cold) || bounded.WriteBatchSize != 8 {
+	if natTcpFlowMemoryByteCount(bounded)+natTcpReturnPacketsByteCount(&cold) != natTcpFundedFlowMemoryByteCount(&cold) || bounded.WriteBatchSize != 8 {
 		t.Fatal("cold constructor prepays optional cap8 owners")
 	}
-	budget := NewTransferMemoryBudget(natTcpFlowMemoryByteCount(bounded))
+	// the claim and the room it leaves for flows' working sets
+	// (reserveNatFlowMemory)
+	claim := natTcpFlowMemoryByteCount(bounded)
+	budget := NewTransferMemoryBudget(claim + natFlowProgressByteCount(bounded.Mtu))
 	copySettings := *bounded
 	copySettings.MemoryBudget, copySettings.ReturnQueueBudget = budget, budget
 	sequence := newTcpSequenceWithTransferKey(context.Background(), nil, TransferPath{}, TransferKey{}, protocol.ProvideMode_Public,
 		4, net.ParseIP("192.0.2.1"), 10001, net.ParseIP("198.51.100.1"), 443, 100, &copySettings)
-	if sequence == nil || budget.UsedByteCount() != budget.TotalByteCount() || sequence.ipPath.tcpReturnBatchWorkspace.funded.Load() || sequence.ipPath.tcpReturnBatchWorkspace.acquire() {
+	if sequence == nil || budget.UsedByteCount() != claim || sequence.ipPath.tcpReturnBatchWorkspace.funded.Load() || sequence.ipPath.tcpReturnBatchWorkspace.acquire() {
 		t.Fatal("cold constructor lacks identity or acquired unfunded scratch")
 	}
 	sequence.Close()
@@ -88,8 +95,9 @@ func TestTcpAdaptiveHotReadyBoundaryFundsExclusiveOwners(t *testing.T) {
 		t.Fatal("speculative hot reservation")
 	}
 	adaptiveReturnOffer(t, queue)
-	want := natTcpFundedFlowMemoryByteCount(settings)
-	if root.UsedByteCount() != want || !queue.workspace.funded.Load() {
+	want := base + natTcpReturnBatchWorkspaceByteCount(settings)
+	if queue.workspace.incrementBytes != natTcpReturnBatchWorkspaceByteCount(settings) ||
+		root.UsedByteCount() != want || !queue.workspace.funded.Load() {
 		t.Fatal("third ready packet lacks full incremental claim")
 	}
 	batch, ok := queue.takeBatch(ctx, 0)
@@ -135,7 +143,7 @@ func TestTcpAdaptiveFullRootFallsBackWithoutBudgetWait(t *testing.T) {
 			packet := MessagePoolCopy(make([]byte, DefaultMtu))
 			done := make(chan bool, 1)
 			go func() {
-				accepted := queue.offer(packet)
+				accepted := queue.offer(packet, natMemoryReservation{})
 				if !accepted {
 					MessagePoolReturn(packet)
 				}
@@ -234,7 +242,7 @@ func TestTcpAdaptiveCanceledPromotionNeverPublishesPermission(t *testing.T) {
 		packet := MessagePoolCopy(make([]byte, DefaultMtu))
 		done := make(chan bool, 1)
 		go func() {
-			accepted := queue.offer(packet)
+			accepted := queue.offer(packet, natMemoryReservation{})
 			if !accepted {
 				MessagePoolReturn(packet)
 			}
@@ -267,7 +275,7 @@ func TestTcpAdaptiveCanceledPromotionNeverPublishesPermission(t *testing.T) {
 // Parent cancellation cannot erase an oversized callback's original roots.
 func TestTcpAdaptiveCancellationKeepsLiveCallbackFunding(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	ctx, cancel, settings, root, memory, queue := adaptiveReturnControl(t, mib(2))
+	ctx, cancel, _, root, memory, queue := adaptiveReturnControl(t, mib(2))
 	defer cancel()
 	defer memory.release()
 	base := root.UsedByteCount()
@@ -280,7 +288,7 @@ func TestTcpAdaptiveCancellationKeepsLiveCallbackFunding(t *testing.T) {
 	}
 	cancel()
 	queue.close()
-	if root.UsedByteCount() != natTcpFundedFlowMemoryByteCount(settings) || !queue.workspace.inUse.Load() || !queue.workspace.funded.Load() {
+	if root.UsedByteCount() != base+queue.workspace.incrementBytes || !queue.workspace.inUse.Load() || !queue.workspace.funded.Load() {
 		t.Fatal("cancellation revoked owned callback credit")
 	}
 	queue.workspace.release()
@@ -385,7 +393,7 @@ func TestTcpAdaptiveDisappearedDemandReturnsUnpublishedGrant(t *testing.T) {
 		packet := MessagePoolCopy(make([]byte, DefaultMtu))
 		done := make(chan bool, 1)
 		go func() {
-			accepted := queue.offer(packet)
+			accepted := queue.offer(packet, natMemoryReservation{})
 			if !accepted {
 				MessagePoolReturn(packet)
 			}

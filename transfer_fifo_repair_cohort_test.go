@@ -70,7 +70,7 @@ func newFifoCohortFixture(t *testing.T) *fifoCohortFixture {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.detachResendItem(item.messageId) != item || !item.reserveFrameRewrite(ByteCount(len(wire)), len(original.Pack.Frames), s.sendBufferSettings.ProtocolVersion < 2) {
+		if s.detachResendItem(item.messageId) != item || !item.reserveFrameRewrite(s.rewriteReserve.Load(), ByteCount(len(wire))) {
 			MessagePoolReturn(wire)
 			t.Fatal("could not retain the truthful original fixture frame")
 		}
@@ -571,8 +571,11 @@ func TestFifoRepairCohortProofPreemptsRawResidenceOnlyWhenProved(t *testing.T) {
 					encoded += retained.MessageByteCount()
 					charged += retained.QueueByteCount()
 				}
-				if s.resendQueue.byteCount != encoded || s.resendQueue.queueByteCount != charged || f.budget.UsedByteCount() != charged ||
-					item.QueueByteCount() < item.retainedMemoryByteCount(ByteCount(len(item.transferFrameBytes)), len(after.Pack.Frames), s.sendBufferSettings.ProtocolVersion < 2) {
+				if reserve := s.rewriteReserve.Load(); reserve != nil {
+					charged += reserve.ReservedByteCount()
+				}
+				if s.resendQueue.byteCount != encoded || f.budget.UsedByteCount() != charged ||
+					item.QueueByteCount() < item.heldMemoryByteCount() {
 					t.Fatal("actual promoted frame escaped its exact retained charge")
 				}
 			}

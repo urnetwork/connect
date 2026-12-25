@@ -52,7 +52,7 @@ func (self *RemoteUserNatMultiClient) sendNativeProtocolRuns(
 			byteCount += ByteCount(len(original.packet))
 		}
 		child := &parsedPacketGroup{
-			packets: packets, ipPath: packets[0].ipPath, pin: group.pin, byteCount: byteCount,
+			packets: packets, ipPath: packets[0].ipPath, pinAppId: group.pinAppId, pinSite: group.pinSite, byteCount: byteCount,
 			transportAttribution: newTransportPacketAttribution(self.packetStatsCounters, len(packets), byteCount),
 		}
 		admission := ipPacketGroupAdmission{nativeIngress: true, expectedUpdate: update, expectedEpoch: epoch}

@@ -301,7 +301,11 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 			t.Fatalf("constructor profile differs from sealed arm: mtu=%d queue=%d read=%d maximum_batch=%d want_maximum_batch=%d", settings.Mtu, settings.SequenceBufferSize, settings.ReadBufferByteCount, settings.WriteBatchSize, privateTcpProfilePressureExpectedMaxBatchCount)
 		}
 		packetRoot := ByteCount(2048 + MessagePoolMetaByteCount)
-		baseClaim := kib(24) + ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + 4096 + 9*packetRoot + 16*128
+		// the flow's lifetime claim: its own state and its six goroutines'
+		// stacks (TcpBufferSettings.FlowMemoryByteCount, FlowStackByteCount),
+		// then its recovery flight, read buffer, three prepaid controls and
+		// queue slots; the packets it returns are charged as it builds them
+		baseClaim := kib(12) + kib(42) + ByteCount(unsafe.Sizeof(tcpReturnRecoveryFlight{})) + 4096 + 3*packetRoot + 16*128
 		flowClaim := baseClaim + privateTcpProfilePressureExpectedColdWorkspaceBytes + ByteCount(2*(privateTcpProfilePressureExpectedColdBatchCount-2))*packetRoot
 		if natTcpFlowMemoryByteCount(settings) != flowClaim {
 			t.Fatal("actual constructor charge differs from independently pinned queue/held-root/workspace ledger")
@@ -313,8 +317,11 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 		if fixture.budget.UsedByteCount() != fixed || fixture.root.UsedByteCount() != fixed+fixture.rootSiblingBytes {
 			t.Fatal("actual fallback/provider generation topology differs from pinned fixed claims")
 		}
-		fanout := int((fixture.budget.TotalByteCount() - fixed) / flowClaim)
-		baselineFanout := int((fixture.budget.TotalByteCount() - fixed) / baseClaim)
+		// the flows' claims leave the room flows move data in free
+		// (natFlowProgressByteCount)
+		room := natFlowProgressByteCount(settings.Mtu)
+		fanout := int((fixture.budget.TotalByteCount() - fixed - room) / flowClaim)
+		baselineFanout := int((fixture.budget.TotalByteCount() - fixed - room) / baseClaim)
 		if fanout < 2 || settings.UserLimit < fanout || settings.GlobalLimit < fanout {
 			t.Fatal("FD cap or fixture prevented a memory-bound multi-flow census")
 		}
@@ -387,13 +394,16 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 		probe.mutex.Lock()
 		remaining, acknowledged := probe.returnByteCount, probe.receiveSeqAck
 		probe.mutex.Unlock()
-		if remaining != 0 || acknowledged != data.sequenceNumber+uint32(len(data.payload)) || fixture.budget.Available() != returnBytes || fixture.root.Available() != returnBytes {
+		// It acknowledges all the flow retained, so the flow's chunk rows go
+		// back with the chunk.
+		if remaining != 0 || acknowledged != data.sequenceNumber+uint32(len(data.payload)) ||
+			fixture.budget.Available() != returnBytes+metadataBytes || fixture.root.Available() != returnBytes+metadataBytes {
 			t.Fatal("full-budget ACK failed to release exactly its observed origin owner")
 		}
-		if !fixture.budget.TryReserve(returnBytes) {
+		if !fixture.budget.TryReserve(returnBytes + metadataBytes) {
 			t.Fatal("could not restore full pressure before terminal control")
 		}
-		fixture.fillBytes += returnBytes
+		fixture.fillBytes += returnBytes + metadataBytes
 		fixture.control(tcpFlagRst|tcpFlagAck, acknowledged)
 		synctest.Wait()
 		select {
@@ -401,8 +411,8 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 		default:
 			t.Fatal("full-budget reset did not join the exact probe flow")
 		}
-		if fixture.budget.Available() != flowClaim+metadataBytes || fixture.root.Available() != flowClaim+metadataBytes {
-			t.Fatal("terminal flow close failed to return its full constructor and metadata claims")
+		if fixture.budget.Available() != flowClaim || fixture.root.Available() != flowClaim {
+			t.Fatal("terminal flow close failed to return its full constructor claim")
 		}
 		for _, sibling := range fixture.sequences[1:] {
 			if sibling.ctx.Err() != nil {
@@ -418,7 +428,7 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 		if fixture.budget.UsedByteCount() != fixed+ByteCount(fanout)*flowClaim || fixture.dials.Load() != int64(fanout+1) {
 			t.Fatal("reclaimed capacity did not fund a replacement under unchanged ceilings")
 		}
-		t.Logf("TCP_PROFILE_PRESSURE target=%d overlap=%t maximum_batch=%d cold_batch=%d fixed=%d flow_claim=%d cold_fanout=%d cap2_fanout=%d lost=%d constructor_refused=true full_ack_released=%d full_reset_released=%d", target, overlap, settings.WriteBatchSize, privateTcpProfilePressureExpectedColdBatchCount, fixed, flowClaim, fanout, baselineFanout, baselineFanout-fanout, returnBytes, flowClaim+metadataBytes)
+		t.Logf("TCP_PROFILE_PRESSURE target=%d overlap=%t maximum_batch=%d cold_batch=%d fixed=%d flow_claim=%d cold_fanout=%d cap2_fanout=%d lost=%d constructor_refused=true full_ack_released=%d full_reset_released=%d", target, overlap, settings.WriteBatchSize, privateTcpProfilePressureExpectedColdBatchCount, fixed, flowClaim, fanout, baselineFanout, baselineFanout-fanout, returnBytes+metadataBytes, flowClaim)
 		fixture.close()
 	})
 }

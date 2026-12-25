@@ -65,6 +65,23 @@ type registrationBusyRetryState struct {
 	spellCount int
 	// when the retries of the last period were taken, oldest first
 	retryTimes []time.Time
+	// the capacity its backing array was given when it last grew, and what it
+	// holds, counted in the window's ledger
+	// (ip_remote_multi_client_window_records.go)
+	allocatedCount int
+	memory         windowRecordMemory
+}
+
+// Drops the list of retries once it holds none, which gives its backing array
+// back, and counts what it holds in the window's ledger.
+//
+// called with the window's stateLock
+func (self *registrationBusyRetryState) settleMemoryWithLock() {
+	if len(self.retryTimes) == 0 {
+		self.retryTimes = nil
+		self.allocatedCount = 0
+	}
+	self.memory.settleWithLock(windowRecordSliceByteCount(self.allocatedCount, timeByteCount))
 }
 
 // Waits before a failed mint is asked again: the short retry for a busy
@@ -123,9 +140,11 @@ func (self *multiClientWindow) takeRegistrationBusyRetry(now time.Time) (time.Du
 			}
 			state.retryTimes = state.retryTimes[expired:]
 			if maxCount <= len(state.retryTimes) {
+				state.settleMemoryWithLock()
 				return false
 			}
-			state.retryTimes = append(state.retryTimes, now)
+			state.retryTimes, state.allocatedCount = appendWindowRecordTime(state.retryTimes, state.allocatedCount, now)
+			state.settleMemoryWithLock()
 		}
 		state.spellCount += 1
 		return true

@@ -615,7 +615,7 @@ func (self *multiClientWindow) serviceRefreshAnswerObserved(update *multiClientC
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	owner := self.serviceRefreshOwner
-	return owner != nil && owner.update != nil && (update == nil || owner.update == update) && owner.update.ctx != nil && owner.update.ctx.Err() == nil &&
+	return owner != nil && owner.update != nil && (update == nil || owner.update == update) && owner.update.parentCtx != nil && !owner.update.IsDone() &&
 		owner.retryLineage != 0 && owner.update.serviceRefreshLineage.Load() == owner.retryLineage &&
 		!owner.update.sourceReset.Load() && owner.update.receivedInbound.Load()
 }
@@ -632,7 +632,7 @@ func (self *multiClientWindow) serviceRefreshPassAnswered(expected *tcpSynRetry)
 func (self *multiClientWindow) serviceRefreshPassAnsweredWithLock(expected *tcpSynRetry) bool {
 	owner := self.serviceRefreshOwner
 	return expected != nil && owner == expected && self.serviceRefreshAttempted &&
-		owner.update != nil && owner.update.ctx != nil && owner.update.ctx.Err() == nil &&
+		owner.update != nil && owner.update.parentCtx != nil && !owner.update.IsDone() &&
 		owner.retryLineage != 0 && owner.update.serviceRefreshLineage.Load() == owner.retryLineage &&
 		!owner.update.sourceReset.Load() && owner.update.receivedInbound.Load()
 }

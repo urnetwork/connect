@@ -197,13 +197,13 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 				t.Fatal("the candidate's client has a carrier")
 			}
 		}
-		if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
+		if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 0 {
 			t.Fatalf("provider failure before expiry=%d", got)
 		}
 		if 0 < test.observePendingAt {
 			time.Sleep(test.observePendingAt)
 			synctest.Wait()
-			if got := fixture.window.failures.counts(time.Now()); got != [windowFailureClassCount]int{} {
+			if got := fixture.window.failureCounts(time.Now()); got != [windowFailureClassCount]int{} {
 				t.Fatal("pending sample occurred after a failure was recorded")
 			}
 			if fixture.window.providerEvaluation.localContractFailure.Load() {
@@ -250,7 +250,7 @@ func checkEvaluationContractBoundary(t *testing.T, test evaluationContractCase) 
 		} else if test.grant {
 			wantProvider, wantPlatform = 1, 0
 		}
-		counts := fixture.window.failures.counts(time.Now())
+		counts := fixture.window.failureCounts(time.Now())
 		if got := counts[windowFailureProvider]; got != wantProvider {
 			t.Errorf("provider failures=%d want=%d; grant=%t provider frames=%d", got, wantProvider, test.grant, wireFrames.Load())
 		}
@@ -386,7 +386,7 @@ func TestEvaluationPingSentAfterOwnerCancellationIsNotFailure(t *testing.T) {
 		close(releaseCancelBranch)
 		synctest.Wait()
 
-		if got := fixture.window.failures.counts(time.Now()); got != [windowFailureClassCount]int{} {
+		if got := fixture.window.failureCounts(time.Now()); got != [windowFailureClassCount]int{} {
 			t.Errorf("failures after the canceled epoch's ping=%v, want none", got)
 		}
 		if lines := fixture.log.linesWith("[multi]evaluation ping error"); len(lines) != 0 {

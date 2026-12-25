@@ -25,6 +25,11 @@ package connect
 // can fill the queue for another half minute before the acknowledgements
 // behind them arrive.
 //
+// One frame does not count: the peer's report that it cannot open what this
+// client sealed (EncryptedControlUnknownWrapNack). It shows no delivery: the
+// sends it answers arrived, and no acknowledgement of them is on its way. An
+// exchange that recovers the session arrives as frames that count.
+//
 // A peer that is gone sends nothing more. Once the queue toward the device has
 // drained, nothing arrives, and the lifetime ends the full or short bound after
 // the last arrival (Client.exitTimerDeadline). A peer that keeps resending
@@ -35,8 +40,11 @@ package connect
 // lifetime on its own acknowledgements, as before, and stamps nothing.
 
 import (
+	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Whether this client's send-ack lifetimes follow its peers' progress: a
@@ -45,10 +53,27 @@ func (self *Client) followsPeerProgress() bool {
 	return self != nil && self.settings != nil && self.settings.linkEvidence != nil
 }
 
+// Whether a Pack carries nothing but the peer's report that it cannot open
+// what this client sealed.
+func unknownWrapReport(pack *protocol.Pack) bool {
+	return 0 < len(pack.GetFrames()) && !slices.ContainsFunc(pack.Frames, func(frame *protocol.Frame) bool {
+		if frame.GetMessageType() != protocol.MessageType_TransferEncryptedControl {
+			return true
+		}
+		ec := &protocol.EncryptedControl{}
+		return ProtoUnmarshal(frame.MessageBytes, ec) != nil ||
+			ec.ControlType != protocol.EncryptedControlType_EncryptedControlUnknownWrapNack
+	})
+}
+
 // Records that a frame from peer arrived. Runs on the receive pump; a stamp is
 // rewritten at most once per uplinkStampCoarseness. A client that does not
 // follow peer progress stamps nothing.
 func (self *Client) notePeerArrival(peer Id) {
+	self.notePeerArrivalAt(peer, time.Now())
+}
+
+func (self *Client) notePeerArrivalAt(peer Id, now time.Time) {
 	if !self.followsPeerProgress() {
 		return
 	}
@@ -56,17 +81,18 @@ func (self *Client) notePeerArrival(peer Id) {
 	if !ok {
 		value, _ = self.peerArrivals.LoadOrStore(peer, &atomic.Int64{})
 	}
-	arrivalNanos := value.(*atomic.Int64)
-	nowNanos := time.Now().UnixNano()
-	if nowNanos-arrivalNanos.Load() < int64(uplinkStampCoarseness) {
+	arrivalTime := value.(*atomic.Int64)
+	arrivedAt := monotonicTime(arrivalTime.Load())
+	if !arrivedAt.IsZero() && now.Sub(arrivedAt.time()) < uplinkStampCoarseness {
 		return
 	}
-	arrivalNanos.Store(nowNanos)
+	arrivalTime.Store(int64(monotonicTimeOf(now)))
 }
 
 // When a frame from peer last arrived, at most uplinkStampCoarseness older
-// than the truth. Zero for a client that does not follow peer progress or has
-// heard nothing from peer.
+// than the truth, for a lifetime to count from: neither a step of the wall clock
+// nor the host's sleep counts. Zero for a client that does not follow peer
+// progress or has heard nothing from peer.
 func (self *Client) peerArrivedAt(peer Id) time.Time {
 	if !self.followsPeerProgress() {
 		return time.Time{}
@@ -75,9 +101,5 @@ func (self *Client) peerArrivedAt(peer Id) time.Time {
 	if !ok {
 		return time.Time{}
 	}
-	arrivalNanos := value.(*atomic.Int64).Load()
-	if arrivalNanos == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, arrivalNanos)
+	return monotonicTime(value.(*atomic.Int64).Load()).time()
 }

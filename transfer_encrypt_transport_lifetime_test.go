@@ -89,7 +89,7 @@ func TestRouteRecoveryBudgetSurvivesSnapshotRefresh(t *testing.T) {
 	if budget == nil {
 		t.Fatal("receive route has no recovery budget")
 	}
-	for range routeRecoveryPerSecond {
+	for range DefaultRouteRecoverySettings().MaxAttempts {
 		if !budget.allow(now) {
 			t.Fatal("lost part of the route allowance")
 		}

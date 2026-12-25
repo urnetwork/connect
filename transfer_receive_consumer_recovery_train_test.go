@@ -55,7 +55,9 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 				t.Fatal(cause)
 			}
 		})
-		const foreignCost, smallCost = ByteCount(5120), ByteCount(1536)
+		const foreignCost, smallCost = ByteCount(5120), ByteCount(1280)
+		// in the 4096-byte pool class
+		const foreignPayload = 2100
 		const rxLimit = foreignCost + smallCost
 		root := NewTransferMemoryBudget(2 * rxLimit)
 		clientBudget := NewTransferMemoryBudgetWithParent(2*rxLimit, root)
@@ -126,12 +128,12 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 			t.Fatal("real recovery train source exhausted its bounded wire capture")
 			return nil
 		}
-		foreignFirst := write(1, 1280)
+		foreignFirst := write(1, foreignPayload)
 		var originals, backups []*windowRoundFrame
 		for index := range 4 {
 			payload := 32
 			if mode == "child-cap" && index == 0 {
-				payload = 1280
+				payload = foreignPayload
 			}
 			original := write(0, payload)
 			originals = append(originals, original)
@@ -142,7 +144,7 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 			fixture.heldFrames = append(fixture.heldFrames, backup)
 			backups = append(backups, backup)
 		}
-		foreignTail := write(1, 1280)
+		foreignTail := write(1, foreignPayload)
 		targetTail := write(0, 32)
 		MessagePoolShareReadOnly(targetTail.bytes)
 		tailBackup := &windowRoundFrame{bytes: targetTail.bytes, pack: targetTail.pack}

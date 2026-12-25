@@ -102,7 +102,7 @@ func TestExtenderQuicCarrierAcceptsTheVersionsOfItsPolicy(t *testing.T) {
 			settings.QuicVersionPolicy = c.policy
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		conn, err := quic.DialAddr(
+		conn, err := dialLoopbackQuic(
 			ctx,
 			fixture.authority(fixture.quicPort),
 			&tls.Config{

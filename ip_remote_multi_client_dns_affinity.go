@@ -143,6 +143,29 @@ func (self *RemoteUserNatMultiClient) bindDnsResultToExit(
 	return true
 }
 
+// forgetDnsExitHintsWithLock deletes every name and address hint that names
+// client, and returns how many it deleted. A hint keeps its channel reachable,
+// with the channel's closed client and stats, until a later flow looks up the
+// same name or address or the ttl passes with the table full, so the channel's
+// departure (removeClient, whatever the cause) and a quarantine (bench) both
+// forget it. The parent stateLock must be held.
+func (self *RemoteUserNatMultiClient) forgetDnsExitHintsWithLock(client *multiClientChannel) int {
+	forgottenCount := 0
+	for name, hint := range self.dnsExitHints {
+		if hint.client == client {
+			delete(self.dnsExitHints, name)
+			forgottenCount += 1
+		}
+	}
+	for addr, hint := range self.dnsAddressExitHints {
+		if hint.client == client {
+			delete(self.dnsAddressExitHints, addr)
+			forgottenCount += 1
+		}
+	}
+	return forgottenCount
+}
+
 // inheritDnsExitHintWithLock applies a fresh DNS placement only when the
 // flow's ordinary affinity groups have no live donor. A failure remembered for
 // this exact destination+port vetoes the hint, allowing SMTP rerace memory to
@@ -151,7 +174,7 @@ func (self *RemoteUserNatMultiClient) bindDnsResultToExit(
 func (self *RemoteUserNatMultiClient) inheritDnsExitHintWithLock(
 	update *multiClientChannelUpdate,
 	ipPath *IpPath,
-	affinityPaths []*IpPath,
+	affinityPaths []IpPath,
 ) bool {
 	if update == nil || update.client.Load() != nil || ipPath == nil {
 		return false
@@ -204,8 +227,8 @@ func (self *RemoteUserNatMultiClient) inheritDnsExitHintWithLock(
 			// name is among this flow's reverse-DNS affinity groups (or no
 			// name is available); otherwise fall through to the domain map.
 			nameMatches := len(affinityPaths) == 0
-			for _, affinityPath := range affinityPaths {
-				if affinityPath != nil && affinityPath.ServerName == hint.affinityName {
+			for i := range affinityPaths {
+				if affinityPaths[i].ServerName == hint.affinityName {
 					nameMatches = true
 					break
 				}
@@ -218,8 +241,9 @@ func (self *RemoteUserNatMultiClient) inheritDnsExitHintWithLock(
 			}
 		}
 	}
-	for _, affinityPath := range affinityPaths {
-		if affinityPath == nil || affinityPath.ServerName == "" {
+	for i := range affinityPaths {
+		affinityPath := &affinityPaths[i]
+		if affinityPath.ServerName == "" {
 			continue
 		}
 		hint, found := self.dnsExitHints[affinityPath.ServerName]

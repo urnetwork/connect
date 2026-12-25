@@ -999,7 +999,9 @@ func TestCanonicalH1FullProofRotationCompletesExpandedGroup(t *testing.T) {
 			firstItem := firstSequence.resendQueue.GetBySequenceNumber(first.pack.SequenceNumber)
 			nextBound := firstSequence.retainedSendFrameByteCount(MessageByteCount(frames[8:]), len(frames[8:]))
 			nextCharge := (&sendItem{}).retainedMemoryByteCount(nextBound, len(frames[8:]), false)
-			if firstItem == nil || firstItem.QueueByteCount()+nextCharge <= fixture.budget.TotalByteCount() {
+			// what the first chunk keeps, its Pack and its sequence's rewrite
+			// reserve, leaves no room for the next chunk's admission
+			if firstItem == nil || fixture.budget.UsedByteCount()+nextCharge <= fixture.budget.TotalByteCount() {
 				t.Fatal("current canonical claims do not establish the first-ACK funding barrier")
 			}
 			firstContract := firstSequence.sendContract.contractId

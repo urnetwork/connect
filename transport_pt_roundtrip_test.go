@@ -153,7 +153,7 @@ func TestPacketTranslationRoundTripPairsResponsesWithOneQuestionRequests(t *test
 	}
 
 	// the request datagrams, as written
-	var decodeBuf [1024]byte
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	requestIds := map[uint16]bool{}
 	requestHeaders := map[[18]byte]bool{}
 	for i := range c {
@@ -239,7 +239,7 @@ func TestPacketTranslationAnswersLegacyRequestsWithoutEdns(t *testing.T) {
 	legacyConn := network.listen(dnsCarrierTestAddr("192.0.2.20", 40001))
 	defer legacyConn.Close()
 
-	var encodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	request := dnsCarrierTestPacket(500, 0x6f)
 	c := encodeDnsRequestCount(request, tld)
 	requestIds := map[uint16]bool{}
@@ -281,7 +281,7 @@ func TestPacketTranslationAnswersLegacyRequestsWithoutEdns(t *testing.T) {
 	if n, err := server.translation.WriteTo(response, legacyConn.addr); err != nil || n != len(response) {
 		t.Fatalf("server write = %d, %v", n, err)
 	}
-	var decodeBuf [1024]byte
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	for i := range encodeDnsResponseCount(response, tld) {
 		delivered := legacyConn.nextInbox(t, "response")
 		facts := parseDnsResponseFacts(t, "response", delivered.data)

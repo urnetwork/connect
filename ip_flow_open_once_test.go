@@ -16,10 +16,10 @@ import (
 // A datagram whose new flow fails to open dials its destination once, and its
 // source gets one dial-failure signal. The hook hands the datagram over only
 // once the flow has closed, the order in which the send opened a second flow
-// for the same datagram. The per-flow lifecycle dials on the flow's worker, so
-// a send met that order when it lost the race to the failed dial; the shared
-// lifecycle dials inline, so every failed open met it. Without a readiness
-// poller the shared settings run the per-flow lifecycle.
+// for the same datagram. The per-flow lifecycle dials on the flow's worker,
+// and the shared lifecycle on the flow's opener, so a send meets that order
+// when it loses the race to the failed dial. Without a readiness poller the
+// shared settings run the per-flow lifecycle.
 func TestUdpDatagramWhoseFlowFailsToOpenDialsOnce(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	for _, shared := range []bool{false, true} {

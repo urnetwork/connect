@@ -48,8 +48,8 @@ func scoredDonorClient(ctx context.Context, scored bool) *RemoteUserNatMultiClie
 		},
 		ip4PathUpdates:   map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:   map[Ip6Path]*multiClientChannelUpdate{},
-		affinityIp4Paths: map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths: map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths: affinityIndex[Ip4Path]{},
+		affinityIp6Paths: affinityIndex[Ip6Path]{},
 		clientUpdates:    map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 	}
 	mc.config.Store(&multiClientConfig{})
@@ -99,13 +99,8 @@ func registerScoredDonorFlow(mc *RemoteUserNatMultiClient, ipPath *IpPath, exit 
 	mc.ip4PathUpdates[ip4Path] = update
 	for _, affinityIpPath := range mc.affinityIpPathsWithLock(ipPath) {
 		affinityIp4Path := affinityIpPath.ToIp4Path()
-		update.affinityIp4Paths[affinityIp4Path] = true
-		paths, ok := mc.affinityIp4Paths[affinityIp4Path]
-		if !ok {
-			paths = map[Ip4Path]time.Time{}
-			mc.affinityIp4Paths[affinityIp4Path] = paths
-		}
-		paths[ip4Path] = time.Now()
+		update.affinityIp4Paths.add(affinityIp4Path)
+		mc.affinityIp4Paths.join(affinityIp4Path, ip4Path, time.Now(), time.Minute)
 	}
 	if updates, ok := mc.clientUpdates[exit]; ok {
 		updates[update] = true

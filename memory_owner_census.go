@@ -73,6 +73,9 @@ func (self *Client) addMemoryOwners(out *TransferOwnerCensus) {
 			out.ReceivePackSlots += int64(cap(sequence.packs))
 			out.QueuedPacks += int64(len(sequence.packs))
 		}
+		for _, successor := range buffer.receiveSuccessors {
+			out.QueuedPacks += int64(len(successor.packs))
+		}
 		buffer.mutex.Unlock()
 	}
 	if manager := self.encryptionSessionManager; manager != nil {
@@ -189,7 +192,10 @@ type MultiClientOwnerCensus struct {
 	TcpFlows              int64               `json:"tcp_flows"`
 	UdpFlows              int64               `json:"udp_flows"`
 	CanceledFlows         int64               `json:"canceled_flows"`
-	UnreceivedFlows       int64               `json:"unreceived_flows"`
+	UnreceivedFlows       int64               `json:"unreceived_flows"`     // no packet came back yet, icmp errors aside; any protocol
+	UnreceivedTcpFlows    int64               `json:"unreceived_tcp_flows"` // the tcp ones of them
+	UnreceivedUdpFlows    int64               `json:"unreceived_udp_flows"` // the udp ones of them
+	ClosedTcpFlows        int64               `json:"closed_tcp_flows"`     // the app sent its FIN and the flow is still held
 	FlowClientReferences  int64               `json:"flow_client_references"`
 	PathEntries           int64               `json:"path_entries"`
 	AffinityGroups        int64               `json:"affinity_groups"`
@@ -199,6 +205,14 @@ type MultiClientOwnerCensus struct {
 	QualificationEntries  int64               `json:"qualification_entries"`
 	ServiceFailureEntries int64               `json:"service_failure_entries"`
 	IpAssoc               IpAssocOwnerCensus  `json:"ip_assoc"`
+}
+
+// Whether the flow's app sent its FIN. Takes only the per-flow leaf lock, so it
+// may be called with the parent's stateLock held.
+func (self *multiClientChannelUpdate) appClosed() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.egressFinSeen
 }
 
 // Snapshot a bounded mobile topology without a new global owner registry or
@@ -249,18 +263,28 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	self.stateLock.Lock()
 	out.Flows = int64(len(self.flowUpdates))
 	for flow := range self.flowUpdates {
-		if flow.ctx != nil && flow.ctx.Err() != nil {
+		if flow.parentCtx != nil && flow.IsDone() {
 			out.CanceledFlows++
 		}
-		if !flow.receivedInbound.Load() {
+		unreceived := !flow.receivedInbound.Load()
+		if unreceived {
 			out.UnreceivedFlows++
 		}
 		if flow.ipPath != nil {
 			switch flow.ipPath.Protocol {
 			case IpProtocolTcp:
 				out.TcpFlows++
+				if unreceived {
+					out.UnreceivedTcpFlows++
+				}
+				if flow.appClosed() {
+					out.ClosedTcpFlows++
+				}
 			case IpProtocolUdp:
 				out.UdpFlows++
+				if unreceived {
+					out.UnreceivedUdpFlows++
+				}
 			}
 		}
 	}
@@ -269,17 +293,13 @@ func (self *RemoteUserNatMultiClient) MemoryOwnerCensus() MultiClientOwnerCensus
 	}
 	out.PathEntries = int64(len(self.ip4PathUpdates) + len(self.ip6PathUpdates))
 	out.AffinityGroups = int64(len(self.affinityIp4Paths) + len(self.affinityIp6Paths))
-	for _, paths := range self.affinityIp4Paths {
-		out.AffinityPaths += int64(len(paths))
+	for _, group := range self.affinityIp4Paths {
+		out.AffinityPaths += int64(group.size())
+		out.AffinityJoins += int64(group.recordCount())
 	}
-	for _, paths := range self.affinityIp6Paths {
-		out.AffinityPaths += int64(len(paths))
-	}
-	for _, joinLog := range self.affinityIp4JoinLogs {
-		out.AffinityJoins += int64(joinLog.recordCount())
-	}
-	for _, joinLog := range self.affinityIp6JoinLogs {
-		out.AffinityJoins += int64(joinLog.recordCount())
+	for _, group := range self.affinityIp6Paths {
+		out.AffinityPaths += int64(group.size())
+		out.AffinityJoins += int64(group.recordCount())
 	}
 	out.DnsHints = int64(len(self.dnsExitHints) + len(self.dnsAddressExitHints))
 	out.QualificationEntries = int64(len(self.qualification))

@@ -260,8 +260,8 @@ func TestDetectBlackholeUsesTheReasonAndOverride(t *testing.T) {
 		t.Fatal("could not find detectBlackhole")
 	}
 
-	if !strings.Contains(body, "blackholeReasonFromStats(") {
-		t.Error("detectBlackhole does not call blackholeReasonFromStats: the decision is not reached")
+	if !strings.Contains(body, "self.blackholeReason(") {
+		t.Error("detectBlackhole does not call blackholeReason: the decision is not reached")
 	}
 	if !strings.Contains(body, "self.reliabilitySettings().BlackholeReceiveTimeout") {
 		t.Error("detectBlackhole does not read the receive bound from the runtime override, so the developer control has no effect")
@@ -564,7 +564,7 @@ func TestBlackholeUplinkGateStaleEpochAndCap(t *testing.T) {
 	now := time.Now()
 
 	// ingress within the gate: fresh, nothing to rebase
-	mc.uplinkLastIngressNanos.Store(now.Add(-1 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-1 * time.Second))
 	stale, freshSince := mc.uplinkGate(now)
 	if stale {
 		t.Fatal("a fresh uplink read as stale")
@@ -574,7 +574,7 @@ func TestBlackholeUplinkGateStaleEpochAndCap(t *testing.T) {
 	}
 
 	// silence past the gate opens a stale epoch
-	mc.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 	stale, freshSince = mc.uplinkGate(now)
 	if !stale {
 		t.Fatal("tunnel-wide silence past the gate did not read as stale")
@@ -598,7 +598,7 @@ func TestBlackholeUplinkGateStaleEpochAndCap(t *testing.T) {
 
 	// receiving resumes: the epoch closes and the rebase point records when
 	resumed := capped.Add(2 * time.Second)
-	mc.uplinkLastIngressNanos.Store(resumed.Add(-100 * time.Millisecond).UnixNano())
+	mc.uplinkLastIngressTime.Store(resumed.Add(-100 * time.Millisecond))
 	stale, freshSince = mc.uplinkGate(resumed)
 	if stale {
 		t.Error("a resumed uplink read as stale")
@@ -619,7 +619,7 @@ func TestNetworkChangeStampsUplinkEpoch(t *testing.T) {
 	now := time.Now()
 
 	// open a stale epoch
-	mc.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 	if stale, _ := mc.uplinkGate(now); !stale {
 		t.Fatal("tunnel-wide silence past the gate did not read as stale")
 	}
@@ -679,7 +679,7 @@ func TestNetworkChangeStampsUplinkEpoch(t *testing.T) {
 func TestBlackholeUplinkGateRequiresTwoSendingChannels(t *testing.T) {
 	mc := uplinkGateTestParent(1)
 	now := time.Now()
-	mc.uplinkLastIngressNanos.Store(now.Add(-10 * time.Second).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-10 * time.Second))
 
 	if stale, _ := mc.uplinkGate(now); stale {
 		t.Error("the gate engaged with a single talking channel")
@@ -712,7 +712,7 @@ func TestBlackholeUplinkGateOffAndNoBaseline(t *testing.T) {
 	mc := uplinkGateTestParent(2)
 	mc.settings.UplinkStalenessGate = 0
 	now := time.Now()
-	mc.uplinkLastIngressNanos.Store(now.Add(-10 * time.Minute).UnixNano())
+	mc.uplinkLastIngressTime.Store(now.Add(-10 * time.Minute))
 
 	stale, freshSince := mc.uplinkGate(now)
 	if stale {
@@ -735,23 +735,23 @@ func TestBlackholeUplinkStampCoarsens(t *testing.T) {
 	mc := &RemoteUserNatMultiClient{}
 
 	mc.stampUplinkIngress()
-	first := mc.uplinkLastIngressNanos.Load()
-	if first == 0 {
+	first := mc.uplinkLastIngressTime.Load().time()
+	if first.IsZero() {
 		t.Fatal("the first stamp did not store")
 	}
 
 	// immediately again: within the coarseness window, skipped
 	mc.stampUplinkIngress()
-	if got := mc.uplinkLastIngressNanos.Load(); got != first {
-		t.Errorf("a fresh stamp was rewritten: %d -> %d", first, got)
+	if got := mc.uplinkLastIngressTime.Load().time(); !got.Equal(first) {
+		t.Errorf("a fresh stamp was rewritten: %s -> %s", first, got)
 	}
 
 	// an aged stamp is refreshed
-	aged := time.Now().Add(-1 * time.Second).UnixNano()
-	mc.uplinkLastIngressNanos.Store(aged)
+	aged := time.Now().Add(-1 * time.Second)
+	mc.uplinkLastIngressTime.Store(aged)
 	mc.stampUplinkIngress()
-	if got := mc.uplinkLastIngressNanos.Load(); got <= aged {
-		t.Errorf("a stale stamp was not refreshed: %d", got)
+	if got := mc.uplinkLastIngressTime.Load().time(); !aged.Before(got) {
+		t.Errorf("a stale stamp was not refreshed: %s", got)
 	}
 }
 
@@ -1030,6 +1030,44 @@ func TestComparativeConnectFiresAtTheShortBarWithSiblings(t *testing.T) {
 	AssertEqual(t, fire(31*time.Second, 0), blackholeNoReceiveSyn)
 }
 
+// The cut does not count the time in which the system had no room for the
+// exit's packets: a syn that never left the device says nothing about the exit,
+// however well its siblings receive. It matures 10 s after the last refusal, and
+// the full bar stands. The connection used to end at a refusal, and the clock
+// restarted with the next one.
+func TestComparativeConnectCountsFromTheLastRefusal(t *testing.T) {
+	now := time.Now()
+	full := 30 * time.Second
+	comparative := 10 * time.Second
+	for _, c := range []struct {
+		synAge time.Duration
+		// how long ago the system refused a packet, zero for never
+		refused time.Duration
+		want    blackholeReason
+	}{
+		{synAge: 15 * time.Second, want: blackholeNoReceiveSyn},
+		{synAge: 15 * time.Second, refused: 4 * time.Second, want: blackholeNone},
+		{synAge: 15 * time.Second, refused: 11 * time.Second, want: blackholeNoReceiveSyn},
+		{synAge: 31 * time.Second, refused: time.Second, want: blackholeNoReceiveSyn},
+	} {
+		channel := stallTestChannel()
+		channel.client = &Client{routeManager: NewRouteManager(t.Context(), "refusal-test")}
+		if 0 < c.refused {
+			channel.client.routeManager.carriersRefusedTime.Store(int64(monotonicTimeOf(now.Add(-c.refused))))
+		}
+		stats := comparativeSynStats(c.synAge)
+		connectTimeout := comparativeConnectTimeout(
+			now, stats, full, channel.connectComparativeTimeout(now, comparative), time.Time{},
+			func() int { return 2 },
+			nil,
+		)
+		reason, _ := blackholeReasonFromStats(now, stats, 5*time.Second, 0, connectTimeout, blackholeGates{})
+		if reason != c.want {
+			t.Errorf("a syn %s old, refused %s ago: %v, want %v", c.synAge, c.refused, reason, c.want)
+		}
+	}
+}
+
 // Every existing gate still applies: the cut moves WHEN the branch matures,
 // never whether the evidence is admissible.
 func TestComparativeConnectStillPassesTheGates(t *testing.T) {
@@ -1113,6 +1151,9 @@ func TestComparativeConnectDetectSourceAnchors(t *testing.T) {
 	}
 	if !strings.Contains(body, "self.reliabilitySettings().BlackholeConnectComparativeTimeout") {
 		t.Error("detectBlackhole does not read the comparative bound from the runtime override")
+	}
+	if !strings.Contains(body, "self.connectComparativeTimeout(now, ") {
+		t.Error("detectBlackhole does not hold the comparative bound for packets the system had no room for")
 	}
 	if !strings.Contains(body, "self.receivingSiblings") {
 		t.Error("detectBlackhole does not pass the receive-side sibling count into the cut")

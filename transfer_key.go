@@ -82,13 +82,21 @@ type ClientKeyManager struct {
 
 	privateKey ed25519.PrivateKey
 	publicKey  ed25519.PublicKey
-	// The post-quantum identity key that belongs to the current Ed25519 key
-	// (PQ-IDENTITY.md; protocol/client_post_quantum_key.go): the private key
-	// signs identity proofs, and the binding is published beside the Ed25519
-	// key. Derived on first use, since most window clients never need it, and
-	// cleared by a rotation. Guarded by stateLock.
-	postQuantumPrivateKey *mldsa.PrivateKey
-	postQuantumKey        *protocol.ClientPostQuantumKey
+	// The published binding of the post-quantum identity key that belongs to
+	// the current Ed25519 key (PQ-IDENTITY.md;
+	// protocol/client_post_quantum_key.go). Made on first use, since most
+	// window clients never need it, and cleared by a rotation. Guarded by
+	// stateLock.
+	postQuantumKey *protocol.ClientPostQuantumKey
+	// The expanded post-quantum private key is not kept. It is 96 KiB, and it
+	// signs only identity proofs, one per peer session epoch, while its 32-byte
+	// seed derives from the Ed25519 seed the manager keeps anyway. A proof
+	// derives it (about 2 ms, as long as the signature itself), and proofs
+	// that overlap, as at connect when many sessions establish at once, share
+	// one derivation; the last to finish drops it (postQuantumSigner).
+	// Guarded by postQuantumSignerLock, which is never held with stateLock.
+	postQuantumSignerLock sync.Mutex
+	postQuantumSigner     *clientPostQuantumSigner
 	// The constructor owns this value alongside the original close-report domain.
 	historyDomainHash [32]byte
 	// The settings' skip, unless the constructor found a reader of the key.
@@ -102,6 +110,11 @@ type ClientKeyManager struct {
 	registrationSync    *ControlSyncOob
 	registrationUpdates *MonitorValue[clientKeyRegistrationGeneration]
 	registrationReady   *MonitorValue[bool]
+	// The processed registration's one publisher is running: from its start
+	// until it finds the generation it completed still current, when it ends
+	// (publishRegisteredClientKey). A rotation that finds it ended starts the
+	// next one. Guarded by stateLock.
+	registrationPublisherRunning bool
 	// The native publication's processed path: set when the client requires
 	// no processed registration and its out-of-band control is the platform
 	// api. Nil sends the native publication in band (controlSync).
@@ -216,7 +229,10 @@ func NewClientKeyManager(ctx context.Context, client *Client) (*ClientKeyManager
 	// `publishClientKey` waits on `client.ReadyNotify()` internally;
 	// the goroutine launch here mirrors the pattern in
 	// `NewContractManager` (`providePing`) and
-	// `NewEncryptionSessionManager` (`publishEncryptedKey`).
+	// `NewEncryptionSessionManager` (`publishEncryptedKey`). The processed
+	// registration's publisher is marked running before it starts, so its
+	// end cannot be overwritten.
+	m.registrationPublisherRunning = m.registrationSync != nil
 	if !m.startPublisherWithLock() {
 		cancel()
 		return nil, fmt.Errorf("client key manager closed during construction")
@@ -264,12 +280,26 @@ func (self *ClientKeyManager) PublicKey() ed25519.PublicKey {
 // Sign produces an Ed25519 signature of `data` under the local client
 // key. Used for cert-chain binding and post-handshake identity
 // proofs; both verifications go through `VerifyClientKeySignature`
-// (or `VerifyCertChainSignature` for the cert-chain shape).
+// (or `VerifyCertChainSignature` for the cert-chain shape). The signature is
+// a new slice, the caller's output: each caller hands it on in what it sends
+// or publishes. SignTo signs into an array the caller owns.
 func (self *ClientKeyManager) Sign(data []byte) []byte {
+	signature := make([]byte, ed25519.SignatureSize)
+	self.SignTo((*[ed25519.SignatureSize]byte)(signature), data)
+	return signature
+}
+
+// Writes the Ed25519 signature of `data` under the local client key into
+// signature, the same signature Sign returns. It allocates nothing:
+// crypto/ed25519 keeps the expanded key of the manager's private key, and its
+// signature is built on this stack and copied out. Safe for concurrent use,
+// each signer with an array of its own: two goroutines must not sign into the
+// same array.
+func (self *ClientKeyManager) SignTo(signature *[ed25519.SignatureSize]byte, data []byte) {
 	self.stateLock.RLock()
 	defer self.stateLock.RUnlock()
 
-	return ed25519.Sign(self.privateKey, data)
+	copy(signature[:], ed25519.Sign(self.privateKey, data))
 }
 
 // SetSeed replaces the local client's long-lived Ed25519 identity keypair
@@ -303,9 +333,16 @@ func (self *ClientKeyManager) SetSeed(seed []byte) error {
 			self.privateKey = privateKey
 			self.publicKey = publicKey
 			// the post-quantum key belongs to the seed it was derived from
-			self.postQuantumPrivateKey = nil
 			self.postQuantumKey = nil
 			self.registrationUpdates.Set(clientKeyRegistrationGeneration{publicKey: [ed25519.PublicKeySize]byte(publicKey), generation: current.generation + 1})
+			// A running publisher takes the new generation from the monitor.
+			// One that ended after its registration completed is started
+			// again, under the same lock it ended under, so there is never
+			// more than one. A manager whose context ended has no publisher,
+			// as a running one would have returned on that end.
+			if !self.registrationPublisherRunning && self.ctx.Err() == nil && self.startPublisherWithLock() {
+				self.registrationPublisherRunning = true
+			}
 		}
 		self.stateLock.Unlock()
 		return nil
@@ -317,7 +354,6 @@ func (self *ClientKeyManager) SetSeed(seed []byte) error {
 	self.privateKey = privateKey
 	self.publicKey = publicKey
 	// the post-quantum key belongs to the seed it was derived from
-	self.postQuantumPrivateKey = nil
 	self.postQuantumKey = nil
 	// the platform holds the old key until the new one is acknowledged
 	self.publicationGeneration += 1
@@ -419,7 +455,7 @@ func VerifyClientKeySignature(peerPub ed25519.PublicKey, data, sig []byte) bool 
 	if len(sig) != ed25519.SignatureSize {
 		return false
 	}
-	return ed25519.Verify(peerPub, data, sig)
+	return protocol.VerifyEd25519(peerPub, data, sig)
 }
 
 // VerifyCertChainSignature returns true iff `sig` is a valid Ed25519
@@ -559,7 +595,7 @@ func (self *ClientKeyManager) clientKeyMessage(publicKey []byte) *protocol.Clien
 		message.HistoryDomainHash = bytes.Clone(self.historyDomainHash[:])
 	}
 	if self.publishPostQuantumKey {
-		_, postQuantumKey, currentPublicKey, err := self.postQuantumKeys()
+		postQuantumKey, currentPublicKey, err := self.postQuantumKeys()
 		switch {
 		case err != nil:
 			self.client.log.Errorf("[key]%s could not derive the post-quantum identity key: %s\n", self.client.ClientTag(), err)
@@ -570,59 +606,124 @@ func (self *ClientKeyManager) clientKeyMessage(publicKey []byte) *protocol.Clien
 	return message
 }
 
-// The post-quantum identity key of the current Ed25519 key, its published
-// binding, and that Ed25519 public key. Derived on first use and kept until a
-// rotation; the derivation and the binding's signing run outside stateLock.
-func (self *ClientKeyManager) postQuantumKeys() (*mldsa.PrivateKey, *protocol.ClientPostQuantumKey, ed25519.PublicKey, error) {
-	privateKey, publicKey, postQuantumPrivateKey, postQuantumKey := func() (ed25519.PrivateKey, ed25519.PublicKey, *mldsa.PrivateKey, *protocol.ClientPostQuantumKey) {
+// The published binding of the post-quantum identity key of the current
+// Ed25519 key, and that Ed25519 public key. Made on first use and kept until a
+// rotation; the derivation and the binding's signing run outside stateLock,
+// and the private key they derive is dropped when they return.
+func (self *ClientKeyManager) postQuantumKeys() (*protocol.ClientPostQuantumKey, ed25519.PublicKey, error) {
+	privateKey, publicKey, postQuantumKey := func() (ed25519.PrivateKey, ed25519.PublicKey, *protocol.ClientPostQuantumKey) {
 		self.stateLock.RLock()
 		defer self.stateLock.RUnlock()
-		return self.privateKey, self.publicKey, self.postQuantumPrivateKey, self.postQuantumKey
+		return self.privateKey, self.publicKey, self.postQuantumKey
 	}()
-	if postQuantumPrivateKey != nil && postQuantumKey != nil {
-		return postQuantumPrivateKey, postQuantumKey, publicKey, nil
+	if postQuantumKey != nil {
+		return postQuantumKey, publicKey, nil
 	}
 	if len(privateKey) != ed25519.PrivateKeySize || self.client == nil {
-		return nil, nil, nil, errors.New("no client key")
+		return nil, nil, errors.New("no client key")
+	}
+	// the derivation's memory in the API share of the client's api control,
+	// as part of the registration it is made for (net_http_api_memory.go)
+	if control, ok := self.client.ClientOob().(*ApiOutOfBandControl); ok {
+		release, err := control.reserveApiMemory(self.ctx, self.client.settings.PostQuantumKeyMemoryByteCount)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer release()
 	}
 	kind := protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87
-	postQuantumPrivateKey, err := protocol.NewClientPostQuantumPrivateKey(kind, privateKey.Seed())
+	postQuantumKey, err := protocol.NewClientPostQuantumKey(kind, [16]byte(self.client.ClientId()), privateKey)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-	postQuantumKey, err = protocol.NewClientPostQuantumKey(kind, [16]byte(self.client.ClientId()), privateKey)
-	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if !bytes.Equal(self.publicKey, publicKey) {
 		// a rotation won; its own derivation is the current one
-		return postQuantumPrivateKey, postQuantumKey, publicKey, nil
+		return postQuantumKey, publicKey, nil
 	}
-	if self.postQuantumPrivateKey == nil || self.postQuantumKey == nil {
-		self.postQuantumPrivateKey = postQuantumPrivateKey
+	if self.postQuantumKey == nil {
 		self.postQuantumKey = postQuantumKey
 	}
-	return self.postQuantumPrivateKey, self.postQuantumKey, publicKey, nil
+	return self.postQuantumKey, publicKey, nil
+}
+
+// An expanded post-quantum private key and the proofs signing with it.
+type clientPostQuantumSigner struct {
+	// the Ed25519 public key whose seed derived it
+	publicKey  ed25519.PublicKey
+	privateKey *mldsa.PrivateKey
+	// the proofs that hold it; guarded by the manager's postQuantumSignerLock
+	holds int
+}
+
+// The expanded post-quantum private key of the current Ed25519 key, held
+// until releasePostQuantumSigner. A proof already holding the current key
+// shares it; otherwise this derives it under postQuantumSignerLock, so the
+// proofs that overlap a derivation wait for it instead of each deriving 96 KiB.
+func (self *ClientKeyManager) acquirePostQuantumSigner() (*clientPostQuantumSigner, error) {
+	privateKey, publicKey := func() (ed25519.PrivateKey, ed25519.PublicKey) {
+		self.stateLock.RLock()
+		defer self.stateLock.RUnlock()
+		return self.privateKey, self.publicKey
+	}()
+	if len(privateKey) != ed25519.PrivateKeySize {
+		return nil, errors.New("no client key")
+	}
+
+	self.postQuantumSignerLock.Lock()
+	defer self.postQuantumSignerLock.Unlock()
+	if signer := self.postQuantumSigner; signer != nil && bytes.Equal(signer.publicKey, publicKey) {
+		signer.holds += 1
+		return signer, nil
+	}
+	kind := protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87
+	postQuantumPrivateKey, err := protocol.NewClientPostQuantumPrivateKey(kind, privateKey.Seed())
+	if err != nil {
+		return nil, err
+	}
+	// a signer of a rotated key stays with the proofs that hold it
+	signer := &clientPostQuantumSigner{
+		publicKey:  publicKey,
+		privateKey: postQuantumPrivateKey,
+		holds:      1,
+	}
+	self.postQuantumSigner = signer
+	return signer, nil
+}
+
+// Ends one hold of signer. The last hold drops the expanded key.
+func (self *ClientKeyManager) releasePostQuantumSigner(signer *clientPostQuantumSigner) {
+	self.postQuantumSignerLock.Lock()
+	defer self.postQuantumSignerLock.Unlock()
+	signer.holds -= 1
+	if signer.holds == 0 && self.postQuantumSigner == signer {
+		self.postQuantumSigner = nil
+	}
 }
 
 // Signs one epoch's post-quantum identity proof (PQ-IDENTITY.md §3.3) with the
 // post-quantum key of the current Ed25519 key, for the peer verifierClientId
-// that asked for it. signerRole is this client's session role.
+// that asked for it. signerRole is this client's session role. The key is
+// derived for the proof, or shared with a proof signing at the same time, and
+// not kept (postQuantumSigner).
 func (self *ClientKeyManager) newPostQuantumIdentityProof(
 	signerRole protocol.SequenceRole,
 	verifierClientId Id,
 	epochId Id,
 	exporter []byte,
 ) (*protocol.PostQuantumIdentityProof, error) {
-	postQuantumPrivateKey, postQuantumKey, _, err := self.postQuantumKeys()
+	if self.client == nil {
+		return nil, errors.New("no client key")
+	}
+	signer, err := self.acquirePostQuantumSigner()
 	if err != nil {
 		return nil, err
 	}
+	defer self.releasePostQuantumSigner(signer)
 	return protocol.NewPostQuantumIdentityProof(
-		postQuantumKey.Kind,
-		postQuantumPrivateKey,
+		protocol.ClientPostQuantumKeyKind_ClientPostQuantumKeyMlDsa87,
+		signer.privateKey,
 		signerRole,
 		[16]byte(self.client.ClientId()),
 		[16]byte(verifierClientId),

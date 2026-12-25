@@ -40,8 +40,9 @@ func startReceiveGapHandoffTest(t *testing.T, sequence *ReceiveSequence) {
 	})
 }
 
-// One or several already-admitted predecessors close the old hole. A newly
-// advanced delivery point may reconcile the remaining prefix for its own hole.
+// One or several already-admitted predecessors close the old hole.
+// The delivery point then stands behind a new hole whose age starts over, so
+// the rest of the prefix arrives through the ordinary receive.
 func TestReceiveSequenceGapHandoffClosesAdmittedHole(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	for _, missing := range []uint64{1, 2} {
@@ -49,8 +50,11 @@ func TestReceiveSequenceGapHandoffClosesAdmittedHole(t *testing.T) {
 		t.Cleanup(sequence.Close)
 		var delivered atomic.Int32
 		sequence.client.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
-			delivered.Add(int32(len(frames)))
-			sequence.Cancel()
+			// a cancel before the last item would end Run with the rest of the
+			// prefix still in its mailbox
+			if delivered.Add(int32(len(frames))) == int32(missing+1) {
+				sequence.Cancel()
+			}
 		})
 		addReceiveGapTestItem(t, sequence, missing, time.Now().Add(-time.Hour), true)
 		for number := uint64(0); number < missing; number++ {

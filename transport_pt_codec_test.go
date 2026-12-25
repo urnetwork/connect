@@ -11,8 +11,8 @@ import (
 )
 
 func TestDnsRequestEncodeDecode(t *testing.T) {
-	var encodeBuf [1024]byte
-	var decodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 
 	tld := []byte("a.dev.")
 	tlds := [][]byte{
@@ -73,8 +73,8 @@ func TestDnsRequestEncodeDecode(t *testing.T) {
 }
 
 func TestDnsResponseEncodeDecode(t *testing.T) {
-	var encodeBuf [1024]byte
-	var decodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 
 	tld := []byte("a.dev.")
 	tlds := [][]byte{
@@ -135,8 +135,8 @@ func TestDnsResponseEncodeDecode(t *testing.T) {
 // and is detected as a request without edns. A decoder that enforced
 // qdcount 1 would strand every deployed client.
 func TestDnsRequestLegacyTwoQuestionShapeDecodes(t *testing.T) {
-	var encodeBuf [1024]byte
-	var decodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 
 	tld := []byte("pt.example.")
 	tlds := [][]byte{[]byte("other.example."), tld}
@@ -192,7 +192,7 @@ func TestDnsRequestLegacyTwoQuestionShapeDecodes(t *testing.T) {
 // additional record of another type does not mark a request, and an opt
 // record after one does.
 func TestDnsRequestEdnsDetectionReadsOnlyOptRecords(t *testing.T) {
-	var decodeBuf [1024]byte
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	tld := []byte("pt.example.")
 	header := dnsCarrierTestHeader(0x31, 0, 0)
 	name := base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(header[:]) + "." + string(tld)
@@ -262,8 +262,8 @@ func TestDnsRequestEdnsDetectionReadsOnlyOptRecords(t *testing.T) {
 // byte for byte the response of before, so a client from before the shape
 // change sees nothing new. Either response decodes on the client.
 func TestDnsResponseCarriesEdnsOnlyForEdnsRequests(t *testing.T) {
-	var encodeBuf [1024]byte
-	var decodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	tld := []byte("pt.example.")
 	pumpHeader := dnsCarrierTestHeader(0x41, 0, 0)
 	header := dnsCarrierTestHeader(0x42, 1, 0)

@@ -286,7 +286,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 	for _, cancelBatch := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			const cost = receivePressureTestCost
-			const smallCost = cost - 2*ByteCount(packetPoolSize) + 2*ByteCount(smallPacketPoolSize)
+			const smallCost = cost - ByteCount(packetPoolSize) + ByteCount(smallPacketPoolSize)
 			const prefixRemainder = 3*cost - smallCost
 			root, _, buffer, sequence := receivePrefixPressureTestState(t, 7)
 			sequence.ctx, sequence.cancel = context.WithCancel(sequence.ctx)
@@ -314,9 +314,8 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 			smallOwner.pack.Frames = append(smallOwner.pack.Frames, &smallOwner.frames[0])
 			smallOwner.receiveItem.decodedOwner, smallOwner.receiveItem.ack = smallOwner, true
 			smallOwner.receiveItem.frames, smallOwner.receiveItem.messageByteCount = smallOwner.pack.Frames, 128
-			smallOwner.receiveItem.transferFrameBytes = MessagePoolGet(128)
 			if smallOwner.receivePack.ingressLoanByteCount != smallCost ||
-				MessagePoolRootByteCount(smallOwner.receiveItem.transferFrameBytes)+MessagePoolRootByteCount(smallOwner.frames[0].MessageBytes)+smallOwner.metadataQueueByteCount() != smallCost {
+				MessagePoolRootByteCount(smallOwner.frames[0].MessageBytes)+smallOwner.metadataQueueByteCount() != smallCost {
 				t.Fatal("smaller promised ingress is not an actual small-class paid owner")
 			}
 			id := NewId()
@@ -348,7 +347,7 @@ func TestReceiveMemoryPrefixCreditSurvivesReclaimAndResettle(t *testing.T) {
 			go func() { sequence.applyReceiveMemoryPressure(); close(done) }()
 			<-entered
 			afterRoots, afterBytes := messagePoolOutstandingSnapshot()
-			if afterRoots != beforeRoots-2 || afterBytes != beforeBytes-4096 || root.UsedByteCount() != 7*cost || sequence.memoryPressure.ready {
+			if afterRoots != beforeRoots-1 || afterBytes != beforeBytes-2048 || root.UsedByteCount() != 7*cost || sequence.memoryPressure.ready {
 				t.Fatal("prefix reclaim barrier did not follow exactly one paid physical return")
 			}
 			for _, arrival := range []struct {
@@ -498,7 +497,7 @@ func TestReceiveMemoryPressureGrowthReturnsOnlyBorrowedCredit(t *testing.T) {
 	owner.receiveItem.messagePoolReturn()
 	owner = nil
 	afterRoots, afterBytes := messagePoolOutstandingSnapshot()
-	if afterRoots != beforeRoots-2 || afterBytes != beforeBytes-4096 ||
+	if afterRoots != beforeRoots-1 || afterBytes != beforeBytes-2048 ||
 		sequence.memoryPressure.owner != nil || sequence.memoryPressure.borrowedByteCount != 0 ||
 		sequence.memoryPressure.reservedByteCount != cost/2 || sequence.holdPromise.reservedByteCount != cost/2 ||
 		sequence.holdPromise.ingressLoanByteCount != 0 || !sequence.memoryPressure.ready ||

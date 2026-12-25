@@ -13,8 +13,13 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/pion/transport/v5/stdnet"
 )
 
 // p2pUdpBatchTestWriter copies each observed batch before releasing the
@@ -250,4 +255,161 @@ func TestP2pUdpBatchConnPublishesWriterFailure(t *testing.T) {
 			t.Fatalf("future write error=%v", err)
 		}
 	})
+}
+
+// p2pUdpBatchNoRoomWriter has no room for every datagram whose second byte is
+// odd, as macOS and iOS refuse one while the interface's queue is full, and
+// reports the rest.
+type p2pUdpBatchNoRoomWriter struct {
+	written chan byte
+	refused atomic.Int64
+}
+
+func (self *p2pUdpBatchNoRoomWriter) writeBatch(writes []p2pUdpQueuedWrite) (int, error) {
+	for writeIndex, write := range writes {
+		if write.packet[1]%2 == 1 {
+			self.refused.Add(1)
+			return writeIndex, natWriteRoomTestNoRoom()
+		}
+		self.written <- write.packet[1]
+	}
+	return len(writes), nil
+}
+
+// A datagram the system has no room for is lost, tried once, and the ones
+// queued around it go out in order on the same socket. Before, the refusal
+// closed the socket under the whole peer connection.
+func TestP2pUdpBatchConnGoesOnWithoutRoom(t *testing.T) {
+	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
+		writer := &p2pUdpBatchNoRoomWriter{written: make(chan byte, 8)}
+		connection := newP2pUdpBatchTestConn(t, ipVersion, 8, 4, writer, false)
+		destination := netip.MustParseAddrPort(testLoopbackHostPort(ipVersion, 32126))
+		for _, packetId := range []byte{1, 2, 3, 5, 4, 6, 7, 8} {
+			if _, err := connection.WriteToAddrPort([]byte{0x80, packetId}, destination); err != nil {
+				t.Fatal(err)
+			}
+		}
+		startP2pUdpBatchTestConn(connection)
+		for _, want := range []byte{2, 4, 6, 8} {
+			select {
+			case packetId := <-writer.written:
+				if packetId != want {
+					t.Fatalf("wrote packet %d, want %d", packetId, want)
+				}
+			case <-connection.ctx.Done():
+				t.Fatal("a full queue closed the socket")
+			case <-time.After(10 * time.Second):
+				t.Fatalf("packet %d was not written", want)
+			}
+		}
+		if refused := writer.refused.Load(); refused != 4 {
+			t.Fatalf("%d writes were refused, want each of the 4 once", refused)
+		}
+		if _, err := connection.WriteToAddrPort([]byte{0x80, 10}, destination); err != nil {
+			t.Fatalf("the next write: %v", err)
+		}
+	})
+}
+
+// A socket that finds no room for any datagram for the limit closes, and gives
+// later writes the refusal's error.
+func TestP2pUdpBatchConnEndsOnAQueueThatStaysFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		writer := &p2pUdpBatchNoRoomWriter{written: make(chan byte, 8)}
+		connection := newP2pUdpBatchTestConn(t, 4, 8, 4, writer, true)
+		destination := netip.MustParseAddrPort("127.0.0.1:32127")
+		started := time.Now()
+		write := func(packetId byte) error {
+			_, err := connection.WriteToAddrPort([]byte{0x80, packetId}, destination)
+			return err
+		}
+		if err := write(1); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Second)
+		if err := write(3); err != nil {
+			t.Fatal(err)
+		}
+		<-connection.ctx.Done()
+		if elapsed := time.Since(started); elapsed != datagramRoomLimit {
+			t.Fatalf("the socket closed after %s, want %s", elapsed, datagramRoomLimit)
+		}
+		if refused := writer.refused.Load(); refused != 3 {
+			t.Fatalf("%d writes were refused, want the two and the last try", refused)
+		}
+		if err := write(5); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("a later write = %v, want ENOBUFS", err)
+		}
+	})
+}
+
+// A peer socket counts the refused datagram it keeps in the ledger its network
+// was made with, until one gets through or the socket closes: the reservation of
+// its peer connection is the SCTP receive window alone.
+func TestP2pUdpBatchConnCountsTheRefusedDatagramItKeeps(t *testing.T) {
+	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
+		publicBudget, networkBudget := NewTransferMemoryBudget(1), NewTransferMemoryBudget(1)
+		if (&WebRtcSettings{MemoryBudget: publicBudget, NetworkPeerMemoryBudget: networkBudget}).socketMemoryBudget() != publicBudget ||
+			(&WebRtcSettings{NetworkPeerMemoryBudget: networkBudget}).socketMemoryBudget() != networkBudget {
+			t.Fatal("a peer socket counts in neither of its manager's ledgers")
+		}
+		standardNet, err := stdnet.NewNet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		udpConnection, err := newP2pUdpBatchNet(standardNet, 8, 4, 0, publicBudget).ListenUDP(testUdpNetwork(ipVersion), testLoopbackUdpAddr(ipVersion))
+		if err != nil {
+			t.Fatal(err)
+		}
+		listened := udpConnection.(*p2pUdpBatchConn)
+		defer listened.Close()
+
+		writer := &p2pUdpBatchNoRoomWriter{written: make(chan byte, 8)}
+		connection := newP2pUdpBatchTestConn(t, ipVersion, 8, 4, writer, false)
+		connection.memoryBudget = listened.memoryBudget
+		startP2pUdpBatchTestConn(connection)
+		destination := netip.MustParseAddrPort(testLoopbackHostPort(ipVersion, 32127))
+		send := func(packetId byte, want bool) {
+			t.Helper()
+			if _, err := connection.WriteToAddrPort([]byte{0x80, packetId}, destination); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); (datagramRefusalByteCount <= publicBudget.CountedByteCount()) != want; time.Sleep(time.Millisecond) {
+				if deadline.Before(time.Now()) {
+					t.Fatalf("REFUSED_DATAGRAM_NOT_COUNTED: after packet %d the ledger counts %d bytes, want a kept datagram's: %t", packetId, publicBudget.CountedByteCount(), want)
+				}
+			}
+		}
+		send(1, true)
+		send(2, false)
+		send(3, true)
+		connection.Close()
+		if counted := publicBudget.CountedByteCount(); counted != 0 {
+			t.Fatalf("the closed socket left %d bytes counted", counted)
+		}
+	})
+}
+
+// A batch that a refusal cuts short counts every datagram that went out before
+// it, also when they went out in earlier calls: the first datagram of a call
+// refused counts -1 for that call. Before, that took one off the calls before it,
+// and a batch of one written and one refused passed for one that wrote nothing.
+func TestWriteP2pUdpBatchCountsWhatWentOutBeforeARefusal(t *testing.T) {
+	noRoomErr := natWriteRoomTestNoRoom()
+	for _, writtenCount := range []int{0, 1, 3} {
+		calls := []int{}
+		count, err := writeP2pUdpBatch(5, func(callCount int) (int, error) {
+			calls = append(calls, callCount)
+			if callCount < writtenCount {
+				return writtenCount - callCount, nil
+			}
+			return -1, noRoomErr
+		})
+		if count != writtenCount || err != noRoomErr {
+			t.Fatalf("%d written before the refusal: writeP2pUdpBatch = %d, %v", writtenCount, count, err)
+		}
+		if last := calls[len(calls)-1]; last != writtenCount {
+			t.Fatalf("the last call began at %d, want %d", last, writtenCount)
+		}
+	}
 }

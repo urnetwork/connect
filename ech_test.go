@@ -395,7 +395,7 @@ func TestEchQuicHandshakeAccepted(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, listener.Addr().String(), config, nil)
+	conn, err := dialLoopbackQuic(ctx, listener.Addr().String(), config, nil)
 	observe(err)
 	if err != nil {
 		t.Fatalf("quic dial: %s", err)
@@ -419,7 +419,7 @@ func TestEchQuicHandshakeAccepted(t *testing.T) {
 		RootCAs:    rootCertPool,
 		NextProtos: []string{"ech-test"},
 	})
-	_, err = quic.DialAddr(ctx, listener.Addr().String(), config, nil)
+	_, err = dialLoopbackQuic(ctx, listener.Addr().String(), config, nil)
 	observe(err)
 	var rejection *tls.ECHRejectionError
 	if !errors.As(err, &rejection) {

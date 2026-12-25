@@ -433,6 +433,10 @@ func TestAltH3CrashCostsOneRequest(t *testing.T) {
 		if status, _, _, err := altFailureGet(client, 10*time.Second); err != nil || status != http.StatusOK {
 			t.Fatalf("first request: %d, err %v", status, err)
 		}
+		// The client has had the acknowledgment of that request. While it waits
+		// for it, for a second, a crash costs the connection and no request.
+		time.Sleep(time.Second)
+		synctest.Wait()
 		api.peer.crash()
 		newAltFailureApi(t, network, authority, nil)
 		if _, _, took, err := altFailureGet(client, 3*time.Second); err == nil || 3*time.Second+100*time.Millisecond < took {

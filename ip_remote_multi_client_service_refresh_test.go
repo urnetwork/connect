@@ -728,7 +728,7 @@ func (self *earlyIdleRefusalFixture) start(t *testing.T) {
 		valid = valid && !self.update.synRetryRemoteTailRefusedWithLock(old)
 	}
 	self.stamp, self.serial = self.update.discoveryAttemptStamp.Load(), self.owner.serial
-	self.attemptStarted = self.update.discoveryAttemptStarted
+	self.attemptStarted = self.update.discoveryAttemptStarted.time()
 	self.update.stateLock.Unlock()
 	if !valid || self.h.metrics().DialFailuresIntercepted != 1 || self.victim.serviceRefreshRaceReferences.Load() != 0 {
 		t.Fatalf("early idle premise lacks one idle actual refusal plus a live unexhausted race: valid=%t failures=%d victim_refs=%d", valid, refusals, self.victim.serviceRefreshRaceReferences.Load())
@@ -751,7 +751,7 @@ func (self *earlyIdleRefusalFixture) offerAt(t *testing.T, offset time.Duration)
 	inbound := self.update.receivedInbound.Load()
 	original := self.update.synRetry == self.owner && self.owner.packet != nil && self.owner.credit != nil &&
 		!self.owner.credit.released.Load() && self.owner.serial == self.serial &&
-		self.update.discoveryAttemptStamp.Load() == self.stamp && self.update.discoveryAttemptStarted.Equal(self.attemptStarted) &&
+		self.update.discoveryAttemptStamp.Load() == self.stamp && self.update.discoveryAttemptStarted.time().Equal(self.attemptStarted) &&
 		self.update.dialFailedSyn == self.path.SequenceNumber
 	self.update.stateLock.Unlock()
 	if !accepted && collapseDelta != 1 {

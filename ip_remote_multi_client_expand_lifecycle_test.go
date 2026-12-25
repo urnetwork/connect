@@ -421,7 +421,7 @@ func TestMultiClientExpandRetainsPingAfterAcquisitionDeadline(t *testing.T) {
 	if got := fixture.clientCount(); got != 1 {
 		t.Fatalf("installed clients=%d, want 1", got)
 	}
-	if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
+	if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 0 {
 		t.Fatalf("provider failures after healthy ping=%d, want 0", got)
 	}
 	if lines := fixture.log.linesWith("event=evaluation_budget_exhausted"); len(lines) != 0 {
@@ -444,7 +444,7 @@ func TestMultiClientExpandPingTimeoutOwnsFailure(t *testing.T) {
 	if got := fixture.result(t, expandDone); got != 0 {
 		t.Fatalf("timed-out ping admissions=%d, want 0", got)
 	}
-	if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 1 {
+	if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 1 {
 		t.Fatalf("provider failures at ping timeout=%d, want 1", got)
 	}
 	if lines := fixture.log.linesWith("evaluation ping timeout"); len(lines) != 1 {
@@ -478,7 +478,7 @@ func TestMultiClientExpandAccountsForPingAtPassDeadline(t *testing.T) {
 	if got := fixture.result(t, expandDone); got != 0 {
 		t.Fatalf("ended expand pass reported %d admissions", got)
 	}
-	if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 1 {
+	if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 1 {
 		t.Fatalf("provider failures at terminal pass deadline=%d, want 1", got)
 	}
 	budgetLines := fixture.log.linesWith("event=evaluation_budget_exhausted")
@@ -500,7 +500,7 @@ func TestMultiClientExpandAccountsForPingAtPassDeadline(t *testing.T) {
 	fixture.releasePing()
 	fixture.wait(t, "delayed initial-ping callback", fixture.pingResultDone)
 	fixture.wait(t, "ended expand-pass client cleanup", fixture.clientRemoved)
-	if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 1 {
+	if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 1 {
 		t.Fatalf("provider failures after delayed callback=%d, want exactly 1", got)
 	}
 	if got := fixture.clientCount(); got != 0 {
@@ -537,7 +537,7 @@ func TestMultiClientExpandLifecycleCancellationIsNotProviderFailure(t *testing.T
 			if got := fixture.result(t, expandDone); got != 0 {
 				t.Fatalf("canceled expand pass reported %d admissions", got)
 			}
-			if got := fixture.window.failures.counts(time.Now())[windowFailureProvider]; got != 0 {
+			if got := fixture.window.failureCounts(time.Now())[windowFailureProvider]; got != 0 {
 				t.Fatalf("provider failures after lifecycle cancellation=%d, want 0", got)
 			}
 			if lines := fixture.log.linesWith("event=evaluation_budget_exhausted"); len(lines) != 0 {

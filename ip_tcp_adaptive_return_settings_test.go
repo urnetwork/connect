@@ -130,7 +130,7 @@ func TestTcpAdaptiveBatchPolicyLowerFundingAndFallback(t *testing.T) {
 		packet := MessagePoolCopy([]byte("second"))
 		done := make(chan bool, 1)
 		go func() {
-			accepted := queue.offer(packet)
+			accepted := queue.offer(packet, natMemoryReservation{})
 			if !accepted {
 				MessagePoolReturn(packet)
 			}
@@ -164,7 +164,7 @@ func TestTcpAdaptiveBatchPolicyLowerFundingAndFallback(t *testing.T) {
 		for range 3 {
 			adaptiveReturnOffer(t, queue)
 		}
-		if root.UsedByteCount() != natTcpFundedFlowMemoryByteCount(tcp) || queue.workspace.maximumBatch != 4 {
+		if root.UsedByteCount() != base+natTcpReturnBatchWorkspaceByteCount(tcp) || queue.workspace.maximumBatch != 4 {
 			t.Fatal("configured hot roots lack their exact complete claim")
 		}
 		packets, ok = queue.takeBatch(ctx, 0)
@@ -292,7 +292,14 @@ func TestTcpAdaptiveBatchPolicyLargeRequestsStayWithinChargedStorage(t *testing.
 			if len(packets) != cold {
 				t.Fatal("MSS1 producer exceeded or ignored its charged packet count")
 			}
-			root := NewTransferMemoryBudget(natTcpFundedFlowMemoryByteCount(tcp))
+			// the lifetime claim, the workspace and the hot batch's packets,
+			// each charged as the reader charges it
+			packetCharge := natTcpReturnPacketChargeByteCount(tcp)
+			root := NewTransferMemoryBudget(natTcpFlowMemoryByteCount(tcp) + natTcpReturnBatchWorkspaceByteCount(tcp) +
+				ByteCount(hot)*packetCharge)
+			if natTcpFundedFlowMemoryByteCount(tcp) < root.TotalByteCount() {
+				t.Fatal("a queued hot batch exceeds the most a flow holds")
+			}
 			defer func() {
 				if root.UsedByteCount() != 0 {
 					t.Error("larger-policy graph retained exact root charge")
@@ -320,9 +327,14 @@ func TestTcpAdaptiveBatchPolicyLargeRequestsStayWithinChargedStorage(t *testing.
 				queue.releaseAfterJoin()
 			}()
 			for range hot {
+				charge, ok := reserveNatMemory(root, packetCharge)
+				if !ok {
+					t.Fatal("a packet's charge was refused")
+				}
 				packet := MessagePoolCopy(make([]byte, tcp.Mtu))
-				if !queue.offer(packet) {
+				if !queue.offer(packet, charge) {
 					MessagePoolReturn(packet)
+					charge.release()
 					t.Fatal("funded configured root refused")
 				}
 			}

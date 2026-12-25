@@ -418,7 +418,10 @@ func (self *packetTranslation) newHeaderWithContentAddress(p []byte) [18]byte {
 func (self *packetTranslation) encodeDns() {
 	defer self.cancel()
 
-	var buf [1024]byte
+	// the codec's scratch for every datagram this loop encodes: each one is
+	// written (writeWire, synchronous) before the next encode reuses it
+	buf := MessagePoolGet(dnsCarrierCodecByteCount)
+	defer MessagePoolReturn(buf)
 	var id uint16
 	var mostRecentAddr net.Addr
 	var dnsPumpTimer *time.Timer
@@ -479,6 +482,7 @@ func (self *packetTranslation) encodeDns() {
 
 					err = self.writeWire(packetData, p.addr)
 					if err != nil {
+						// the rest of the packet is no use without this part
 						return err
 					}
 					endTime := time.Now()
@@ -515,7 +519,7 @@ func (self *packetTranslation) encodeDns() {
 					dnsPumpTimer.Stop()
 					// each write includes one pump header
 					mostRecentAddr = p.addr
-					if err := writeOne(p); err != nil {
+					if err := writeOne(p); err != nil && !self.clientWriteFoundNoRoom(err) {
 						select {
 						case <-self.ctx.Done():
 						default:
@@ -548,7 +552,7 @@ func (self *packetTranslation) encodeDns() {
 						// fmt.Printf("PACKET WRITE TO: %v\n", string(packetData))
 
 						err = self.writeWire(packetData, mostRecentAddr)
-						if err != nil {
+						if err != nil && !self.clientWriteFoundNoRoom(err) {
 							select {
 							case <-self.ctx.Done():
 							default:
@@ -573,7 +577,7 @@ func (self *packetTranslation) encodeDns() {
 				case <-self.ctx.Done():
 					return
 				case p := <-self.out:
-					if err := writeOne(p); err != nil {
+					if err := writeOne(p); err != nil && !self.clientWriteFoundNoRoom(err) {
 						select {
 						case <-self.ctx.Done():
 						default:
@@ -766,6 +770,16 @@ func (self *packetTranslation) dropServerWrite(err error) error {
 		self.log.Errorf("[pt]dropped a datagram, %d more since the last line: %s\n", suppressed, err)
 	}
 	return nil
+}
+
+// Whether a client mode goes on after a datagram it could not write. One the
+// system had no room for at that moment is lost, as in a server mode: iOS and
+// macOS refuse it while the interface's queue is full, which an upload fills. The
+// writer gets the error all the same (WriteTo): quic-go takes it as a lost packet,
+// and ends the connection once no packet gets through for its sendNoRoomLimit.
+// Every other error ends the translation, whose socket serves one dial.
+func (self *packetTranslation) clientWriteFoundNoRoom(err error) bool {
+	return datagramWriteFoundNoRoom(err) && self.dropServerWrite(err) == nil
 }
 
 // Whether a read error of a server mode's socket is one to wait out: what
@@ -980,7 +994,10 @@ func (self *packetTranslation) decodeDns() {
 	})
 
 	packetData := make([]byte, 2048)
-	var buf [1024]byte
+	// the codec's scratch for every datagram this loop decodes: the decoded
+	// data is copied out (MessagePoolCopy) before the next decode reuses it
+	buf := MessagePoolGet(dnsCarrierCodecByteCount)
+	defer MessagePoolReturn(buf)
 	var readRetryBackoff time.Duration
 
 	for {

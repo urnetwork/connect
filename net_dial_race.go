@@ -513,7 +513,8 @@ func dialAddrsRaceWithResolution(
 			case results <- dialRaceResult{conn: conn, err: err}:
 			case <-raceCtx.Done():
 				if conn != nil {
-					conn.Close()
+					// connected after the race was over: no byte went out on it
+					closeConnWithReset(conn)
 				}
 			}
 		})

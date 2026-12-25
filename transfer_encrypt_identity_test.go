@@ -3,7 +3,6 @@ package connect
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,15 +101,21 @@ func runPeerIdentitiesEstablishedAndVerified(t *testing.T, encryptionControlUseC
 	blackholeControlId(ctx, b.RouteManager())
 	b.ContractManager().SetProvideModes(provideModes)
 
-	// the change callback fires when the established + verified set changes
-	var aChanges, bChanges int64
-	unsubA := a.EncryptionSessionManager().AddPeerIdentityChangeCallback(func() {
-		atomic.AddInt64(&aChanges, 1)
-	})
+	// the change callback fires after the established + verified set changed
+	aChanged := make(chan struct{}, 1)
+	bChanged := make(chan struct{}, 1)
+	notifyChanged := func(changed chan struct{}) func() {
+		return func() {
+			select {
+			case changed <- struct{}{}:
+			default:
+				// a change not yet read: the reader sees this one with it
+			}
+		}
+	}
+	unsubA := a.EncryptionSessionManager().AddPeerIdentityChangeCallback(notifyChanged(aChanged))
 	defer unsubA()
-	unsubB := b.EncryptionSessionManager().AddPeerIdentityChangeCallback(func() {
-		atomic.AddInt64(&bChanges, 1)
-	})
+	unsubB := b.EncryptionSessionManager().AddPeerIdentityChangeCallback(notifyChanged(bChanged))
 	defer unsubB()
 
 	// before any traffic, both sets are empty
@@ -147,7 +152,6 @@ func runPeerIdentitiesEstablishedAndVerified(t *testing.T, encryptionControlUseC
 		}
 	}()
 
-	// poll until each side reports the peer's verified identity
 	identityReported := func(client *Client, peerId Id, peerPublicKey []byte) bool {
 		for _, peerIdentity := range client.EncryptionSessionManager().PeerIdentities() {
 			if peerIdentity.PeerId == peerId {
@@ -156,27 +160,27 @@ func runPeerIdentitiesEstablishedAndVerified(t *testing.T, encryptionControlUseC
 		}
 		return false
 	}
-	endTime := time.Now().Add(45 * time.Second)
-	for {
-		aReports := identityReported(a, bClientId, b.ClientKeyManager().PublicKey())
-		bReports := identityReported(b, aClientId, a.ClientKeyManager().PublicKey())
-		if aReports && bReports {
-			break
-		}
-		if endTime.Before(time.Now()) {
-			t.Fatalf(
-				"peer identities not reported before deadline: a=%t b=%t",
-				aReports, bReports,
-			)
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("ctx done before identities reported")
-		case <-time.After(100 * time.Millisecond):
+	// Each side reads its set only at its change callback, as a consumer does.
+	// The set changes first and its callback runs next, so a set seen by
+	// polling does not say the callback has run yet.
+	timeout := time.After(45 * time.Second)
+	waitReported := func(name string, client *Client, changed chan struct{}, peerId Id, peerPublicKey []byte) {
+		for {
+			select {
+			case <-changed:
+				if identityReported(client, peerId, peerPublicKey) {
+					return
+				}
+			case <-ctx.Done():
+				t.Fatalf("ctx done before %s's change callback reported its peer", name)
+			case <-timeout:
+				t.Fatalf(
+					"no change callback of %s reported its peer before the deadline: its set reports it now=%t",
+					name, identityReported(client, peerId, peerPublicKey),
+				)
+			}
 		}
 	}
-
-	// the change callbacks fired on the way to the verified state
-	AssertEqual(t, true, 0 < atomic.LoadInt64(&aChanges))
-	AssertEqual(t, true, 0 < atomic.LoadInt64(&bChanges))
+	waitReported("a", a, aChanged, bClientId, b.ClientKeyManager().PublicKey())
+	waitReported("b", b, bChanged, aClientId, a.ClientKeyManager().PublicKey())
 }

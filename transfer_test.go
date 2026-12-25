@@ -167,8 +167,17 @@ func TestSendItemPoolIsBoundedAndClearsAckLifetimeState(t *testing.T) {
 		t.Fatal("send-item reuse retained wire, contract, sequence, or acknowledgement state")
 	}
 	ClearMessagePools()
-	if len(sendItemPool) != 0 {
-		t.Fatal("host memory-pressure clearing retained reusable send items")
+	// The process shares the pool, so a client that is still ending can put an
+	// item back at any time. Only this test's item shows whether it was cleared.
+	for range len(sendItemPool) {
+		select {
+		case pooled := <-sendItemPool:
+			if pooled == item {
+				t.Fatal("host memory-pressure clearing retained reusable send items")
+			}
+			pooled.messagePoolReturn()
+		default:
+		}
 	}
 }
 
@@ -548,11 +557,11 @@ func createContractResult(
 	destinationId Id,
 ) (*protocol.Frame, error) {
 	contractId := NewId()
-	contractByteCount := 8 * 1024 * 1024 * 1024
+	contractByteCount := uint64(8 * 1024 * 1024 * 1024)
 
 	storedContract := &protocol.StoredContract{
 		ContractId:        contractId.Bytes(),
-		TransferByteCount: uint64(contractByteCount),
+		TransferByteCount: contractByteCount,
 		SourceId:          sourceId.Bytes(),
 		DestinationId:     destinationId.Bytes(),
 	}

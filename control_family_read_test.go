@@ -303,6 +303,64 @@ func TestNetworkChangedDropsTheSharedInterfaceRead(t *testing.T) {
 	}
 }
 
+// A device reads the interface table to choose its tunnel address, and the
+// transports it starts probe the families at once: the probe takes that read,
+// so a device's construction reads the table once. Until 2026-12-18 the read
+// for the address was thrown away and the first probe read the same table
+// again.
+func TestTheTunnelAddressReadAnswersTheFirstProbe(t *testing.T) {
+	source := newTestControlFamilyInterfaceSource(testDualStackControlFamilyInterfaces(), nil)
+	clock := testSwapControlFamilyRead(t, 2*time.Second, source)
+
+	if networks := LocalIpv4Networks(); len(networks) == 0 {
+		t.Fatal("a dual-stack host has no local networks")
+	}
+	if !probeFamilySupport(4) || !probeFamilySupport(6) {
+		t.Fatal("a dual-stack host reported a family missing")
+	}
+	if n := source.readCount.Load(); n != 1 {
+		t.Fatalf("read the table %d times for the address and the probes after it, expected 1", n)
+	}
+
+	// the address never takes a read: each device sees the table as it is
+	if networks := LocalIpv4Networks(); len(networks) == 0 {
+		t.Fatal("a dual-stack host has no local networks")
+	}
+	if n := source.readCount.Load(); n != 2 {
+		t.Fatalf("read the table %d times after a second address, expected 2", n)
+	}
+	// and its read is no older than any other's
+	clock.advance(2 * time.Second)
+	if !probeFamilySupport(4) {
+		t.Fatal("a dual-stack host reported no v4")
+	}
+	if n := source.readCount.Load(); n != 3 {
+		t.Fatalf("read the table %d times after the reuse window, expected 3", n)
+	}
+}
+
+// A network change while the address's read is out keeps that read from
+// answering a probe: it holds the old path's addresses.
+func TestANetworkChangeDuringTheTunnelAddressReadDropsIt(t *testing.T) {
+	source := newTestControlFamilyInterfaceSource(testDualStackControlFamilyInterfaces(), nil)
+	testSwapControlFamilyRead(t, 2*time.Second, source)
+	controlFamilyClear()
+	t.Cleanup(controlFamilyClear)
+	t.Cleanup(swapControlFamilyInterfaces(func() ([]controlFamilyInterface, error) {
+		interfaces, err := source.read()
+		if source.readCount.Load() == 1 {
+			source.set(testIpv4OnlyControlFamilyInterfaces(), nil)
+			NetworkChanged()
+		}
+		return interfaces, err
+	}))
+
+	LocalIpv4Networks()
+	if probeFamilySupport(6) {
+		t.Fatal("a probe after a network change answered from the old path's table")
+	}
+}
+
 // A failed read is no evidence and is not kept: the probes that waited on it
 // fail closed, and the next probe reads again rather than taking the failure
 // for the rest of the window.

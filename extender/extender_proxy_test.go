@@ -321,7 +321,7 @@ func TestExtenderProxyRefusesASourceOverItsConcurrentBound(t *testing.T) {
 	assertProxyConcurrencyBound(t, func(settings *ExtenderSettings) {
 		settings.ProxyMaxConnectionCountPerSource = 1
 		settings.ProxyMaxConnectionCount = 0
-	})
+	}, 1, 0)
 }
 
 // The total proxied bound refuses a request from any source (A5).
@@ -329,12 +329,18 @@ func TestExtenderProxyRefusesOverTheTotalConcurrentBound(t *testing.T) {
 	assertProxyConcurrencyBound(t, func(settings *ExtenderSettings) {
 		settings.ProxyMaxConnectionCountPerSource = 0
 		settings.ProxyMaxConnectionCount = 1
-	})
+	}, 0, 1)
 }
 
-// Holds one proxied exchange open, checks that the next is refused, and checks
-// that releasing the first restores the slot.
-func assertProxyConcurrencyBound(t *testing.T, configure func(settings *ExtenderSettings)) {
+// Holds one proxied exchange open, checks that the next is refused and counted
+// under the bound that refused it, and checks that releasing the first restores
+// the slot.
+func assertProxyConcurrencyBound(
+	t *testing.T,
+	configure func(settings *ExtenderSettings),
+	refusedBySourceCount int64,
+	refusedByTotalCount int64,
+) {
 	t.Helper()
 	fixture := newExtenderFixture(t, "127.0.0.1", configure)
 
@@ -376,6 +382,10 @@ func assertProxyConcurrencyBound(t *testing.T, configure func(settings *Extender
 	}
 	if !strings.Contains(extenderErr.Error(), "proxy limit") {
 		t.Fatalf("attributed error = %v, expected the proxy limit stage", extenderErr)
+	}
+	if stats := fixture.server.ConnectionStats(); stats.ProxyOpenCount != 1 ||
+		stats.ProxyRefusedBySourceCount != refusedBySourceCount || stats.ProxyRefusedByTotalCount != refusedByTotalCount {
+		t.Fatalf("the counts are %+v, expected 1 open, %d refused by source, %d by total", stats, refusedBySourceCount, refusedByTotalCount)
 	}
 
 	close(fixture.destination.held)

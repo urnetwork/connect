@@ -2,19 +2,27 @@ package connect
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
 	quic "github.com/urnetwork/quic-go"
 	"google.golang.org/protobuf/proto"
 
@@ -717,6 +725,215 @@ func TestResidentMoveFailureReasonClassifiesDialErrors(t *testing.T) {
 	attemptErrors.observe(context.DeadlineExceeded)
 	if reason := attemptErrors.failureReason(errors.New("Timeout.")); reason != protocol.ResidentMoveReason_ResidentMoveReasonTlsError {
 		t.Fatalf("attempt reason = %s, want tls", reason)
+	}
+}
+
+// uTLS's own error types read as tls failures, as crypto/tls's do. A dial
+// that runs uTLS itself (a VLESS server's outer tls with a fingerprint)
+// returns them as they are. On macOS and iOS a certificate checked against the
+// system roots goes to the platform verifier, which reports a missing issuer
+// as a plain error (crypto/x509 root_darwin.go: `fmt.Errorf("x509: %s",
+// err)`), so the stack's error type is all that tells the refusal apart.
+func TestResidentMoveFailureReasonReadsUtlsErrorsAsTls(t *testing.T) {
+	certificate := newTestVlessCertificate(t, "vless.example")
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformRefusal := fmt.Errorf("x509: %s", errors.New("“vless.example” certificate is not trusted"))
+	utlsPlatformRefusal := &utls.CertificateVerificationError{
+		UnverifiedCertificates: []*x509.Certificate{leaf},
+		Err:                    platformRefusal,
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+	}{
+		{name: "utls platform verifier refusal", err: utlsPlatformRefusal},
+		{name: "wrapped utls platform verifier refusal", err: fmt.Errorf("vless: %w", utlsPlatformRefusal)},
+		{name: "crypto/tls platform verifier refusal", err: &tls.CertificateVerificationError{UnverifiedCertificates: []*x509.Certificate{leaf}, Err: platformRefusal}},
+		{name: "utls record header", err: utls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}},
+		{name: "utls alert", err: utls.AlertError(40)},
+	} {
+		if reason := residentMoveFailureReason(c.err); reason != protocol.ResidentMoveReason_ResidentMoveReasonTlsError {
+			t.Errorf("%s: reason = %s, want tls", c.name, reason)
+		}
+	}
+	// the refusal outranks a refused connection among the strategy's attempts
+	attemptErrors := &residentMoveAttemptErrors{}
+	attemptErrors.observe(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)})
+	attemptErrors.observe(utlsPlatformRefusal)
+	if reason := attemptErrors.failureReason(errors.New("Timeout.")); reason != protocol.ResidentMoveReason_ResidentMoveReasonTlsError {
+		t.Fatalf("attempt reason = %s, want tls", reason)
+	}
+}
+
+// A VLESS server whose certificate does not verify fails the dial as a tls
+// failure with either hello: Go's (crypto/tls) and a fingerprint's (uTLS). The
+// dial verifies against the system roots, and the server sends a leaf without
+// its issuer: on macOS and iOS the platform verifier refuses that with a plain
+// error, not an x509.UnknownAuthorityError, so there only the tls stack's own
+// type tells the refusal apart. Elsewhere Go's verifier refuses it with x509's
+// type.
+func TestResidentMoveFailureReasonReadsAVlessCertificateRefusalAsTls(t *testing.T) {
+	certificate := newTestUnsentIssuerCertificate(t, "vless.example")
+	address := testTlsResponder(t, func(conn net.Conn) {
+		tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}}).Handshake()
+	})
+	for _, fingerprint := range []string{"", "chrome"} {
+		config := testVlessTlsConfigAt(address, fingerprint)
+		config.AllowInsecure = false
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := DialVless(ctx, DefaultConnectSettings(), config, "tcp", "api.example:443")
+		cancel()
+		if err == nil {
+			t.Fatalf("fingerprint %q: the dial verified a leaf without its issuer", fingerprint)
+		}
+		if reason := residentMoveFailureReason(err); reason != protocol.ResidentMoveReason_ResidentMoveReasonTlsError {
+			t.Errorf("fingerprint %q: reason of %T %v = %s, want tls", fingerprint, err, err, reason)
+		}
+	}
+}
+
+// A VLESS server that answers the hello with something other than tls fails
+// the dial as a tls failure with either hello.
+func TestResidentMoveFailureReasonReadsAVlessNonTlsAnswerAsTls(t *testing.T) {
+	address := testTlsResponder(t, func(conn net.Conn) {
+		// the whole hello is read first, so the answer is not lost to a reset
+		header := make([]byte, 5)
+		if _, err := io.ReadFull(conn, header); err != nil {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, conn, int64(header[3])<<8|int64(header[4])); err != nil {
+			return
+		}
+		conn.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	})
+	for _, fingerprint := range []string{"", "chrome"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := DialVless(ctx, DefaultConnectSettings(), testVlessTlsConfigAt(address, fingerprint), "tcp", "api.example:443")
+		cancel()
+		if reason := residentMoveFailureReason(err); reason != protocol.ResidentMoveReason_ResidentMoveReasonTlsError {
+			t.Errorf("fingerprint %q: reason of %T %v = %s, want tls", fingerprint, err, err, reason)
+		}
+	}
+}
+
+// A VLESS server that refuses the hello with a tls alert fails the dial as a
+// tls failure with either hello: both stacks report the peer's alert as a
+// *net.OpError "remote error".
+func TestResidentMoveFailureReasonReadsAPeerTlsAlertAsTls(t *testing.T) {
+	address := testTlsResponder(t, func(conn net.Conn) {
+		// crypto/tls answers a failed config callback with internal_error
+		tls.Server(conn, &tls.Config{
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				return nil, errors.New("the hello is refused")
+			},
+		}).Handshake()
+	})
+	for _, fingerprint := range []string{"", "chrome"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := DialVless(ctx, DefaultConnectSettings(), testVlessTlsConfigAt(address, fingerprint), "tcp", "api.example:443")
+		cancel()
+		if reason := residentMoveFailureReason(err); reason != protocol.ResidentMoveReason_ResidentMoveReasonTlsError {
+			t.Errorf("fingerprint %q: reason of %T %v = %s, want tls", fingerprint, err, err, reason)
+		}
+	}
+}
+
+// A listener that runs `serve` on each connection, then holds the connection
+// until the client closes it, so the client reads what `serve` wrote before
+// any reset. Returns the listener's address.
+func testTlsResponder(t *testing.T, serve func(conn net.Conn)) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(1)
+	go func() {
+		defer waitGroup.Done()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			waitGroup.Add(1)
+			go func() {
+				defer waitGroup.Done()
+				defer conn.Close()
+				serve(conn)
+				io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		listener.Close()
+		waitGroup.Wait()
+	})
+	return listener.Addr().String()
+}
+
+// A leaf for serverName issued by a throwaway certificate authority that no
+// trust store holds, with the leaf alone in the chain.
+func newTestUnsentIssuerCertificate(t *testing.T, serverName string) tls.Certificate {
+	t.Helper()
+	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "unsent issuer"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	issuerDer, err := x509.CreateCertificate(rand.Reader, issuerTemplate, issuerTemplate, &issuerKey.PublicKey, issuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := x509.ParseCertificate(issuerDer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: serverName},
+		DNSNames:     []string{serverName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDer, err := x509.CreateCertificate(rand.Reader, leafTemplate, issuer, &leafKey.PublicKey, issuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{leafDer}, PrivateKey: leafKey}
+}
+
+// A VLESS configuration with the tls security for the server at address,
+// presenting the hello of fingerprint ("" is Go's), with verification
+// skipped.
+func testVlessTlsConfigAt(address string, fingerprint string) *VlessConfig {
+	addrPort := netip.MustParseAddrPort(address)
+	return &VlessConfig{
+		Address:       addrPort.Addr().String(),
+		Port:          int(addrPort.Port()),
+		Id:            testVlessUserId,
+		Network:       VlessNetworkTcp,
+		Security:      VlessSecurityTls,
+		ServerName:    "vless.example",
+		AllowInsecure: true,
+		Fingerprint:   fingerprint,
 	}
 }
 

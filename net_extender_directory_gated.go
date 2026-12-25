@@ -550,11 +550,15 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 	record *protocol.ExtenderRecord,
 	generation uint64,
 ) (changed bool, err error) {
+	applying := self.countApplying(record)
+	defer applying.finish()
+
 	keySet, _ := self.rootKeysAndResetVersion()
 	body, err := keySet.VerifyRecord(record)
 	if err != nil {
 		return false, err
 	}
+	applying.add(extenderRecordBodyByteCount(body))
 	if !ExtenderNetworkHostAllowed(body.NetworkHost, self.settings.NetworkHosts...) {
 		return false, fmt.Errorf("extender record is for network host %q", body.NetworkHost)
 	}
@@ -571,10 +575,11 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 		}
 	}
 	self.verified()
-	if err := self.checkPostQuantumRecord(record, body); err != nil {
+	postQuantumOutcome, err := self.checkPostQuantumRecord(record, body)
+	if err != nil {
 		return false, err
 	}
-	return self.applyVerifiedRecord(record, body, keySet, generation, ExtenderSourceRelease)
+	return self.applyVerifiedRecord(record, body, keySet, generation, ExtenderSourceRelease, postQuantumOutcome)
 }
 
 // Drops every gated record the directory holds, with the addresses only they
@@ -582,7 +587,8 @@ func (self *ExtenderDirectory) ApplyReleaseRecord(
 // bring a key back; a manual address outlives its record as an unverified
 // manual entry; this extender's own record (KeepPublicKey) stays. An account
 // change does this (§1.1 rule 2): what the operator released to one identity
-// is not the next one's to dial.
+// is not the next one's to dial. A key a gated record vouched for after it
+// left for room is forgotten with them (unvouchGatedWithLock).
 func (self *ExtenderDirectory) ForgetGatedRecords() int {
 	now := self.settings.Now()
 
@@ -603,8 +609,10 @@ func (self *ExtenderDirectory) ForgetGatedRecords() int {
 		self.tierRemoveWithLock(keyHex, keyRecord)
 		if keyRecord.revocation == nil {
 			self.deleteKeyRecordWithLock(keyHex)
+		} else {
+			self.countKeyRecordWithLock(keyRecord)
 		}
-		for ip, address := range self.ipAddresses {
+		for _, address := range self.ipAddresses {
 			if address.publicKeyHex != keyHex {
 				continue
 			}
@@ -612,10 +620,13 @@ func (self *ExtenderDirectory) ForgetGatedRecords() int {
 				address.publicKeyHex = ""
 				continue
 			}
-			delete(self.ipAddresses, ip)
+			self.deleteAddressWithLock(address)
 		}
 		count += 1
 	}
+	// a gated key let go for room went with the release too, whether or not
+	// any gated record was still held
+	self.unvouchGatedWithLock()
 	if 0 < count {
 		self.gated.mode = ""
 		self.gated.lowWater = false
@@ -647,6 +658,7 @@ func (self *ExtenderDirectory) gatedJudgeWithLock(ipVersions []int, now time.Tim
 		state.mode = ExtenderGatedModeOff
 		return
 	}
+	defer self.settleHeldWithLock()
 	if state.resetVersion != self.resetVersion {
 		// a reset (E7) cleared what the policy judged; it starts over
 		state.resetVersion = self.resetVersion

@@ -133,12 +133,36 @@ Two liveness clocks are deliberately **lifetime**, not windowed:
   `MinBlackholeDestinations` (2, load-scaled up by
   `BlackholeLoadCorroboration`: max(min, flows/8)) distinct destinations.
   One silent website through an acking exit is a dead website, not a dead
-  exit. Note the receive bar has the windowed ceiling above — a value at or
+  exit. The window convicts on its oldest unanswered send, so the verdict is
+  **withheld** until that many of the window's destinations have each left a
+  written question (a payload, a datagram or a connect: `receiveAckAsks`)
+  unanswered for the whole bar. Withholding is all it does
+  (`multiClientChannel.blackholeReason`): every pass that convicts, benches or
+  stamps shared fate would have done so on the window alone, and one held there
+  is held here (`TestNoReceiveAckIsOnlyEverWithheld`). While withheld, the exit
+  is still shared-fate evidence and stays benched if it was. The cost: a silent
+  exit goes one bar after the last destination needed was asked, and only if the
+  window still holds the others. One whose destinations were each asked once,
+  far apart, and never again is left to the resize pass or another verdict.
+  Note the receive bar has the windowed ceiling above — a value at or
   beyond ~31s silently never fires (`TestBlackholeReceiveTimeoutIsReachable`).
 - **`no-receive-syn`** (soft): the current connect attempt unanswered past
-  the connect bar with nothing received at all in the window. Reserved for
-  an exit that has established nothing; connect trouble on a live exit is
-  handled per-flow (dial-failure re-race) and by the dial-strike warning.
+  the connect bar with nothing received at all in the window. A delivery ends
+  the silence: only connects offered since the exit last delivered count, and
+  their clock starts over (`endConnectSilenceWithLock`), so an exit that
+  delivered once and then answers nothing is still convicted. Connect trouble
+  on a live exit is handled per-flow (dial-failure re-race) and by the
+  dial-strike warning. The unanswered connects must reach `MinBlackholeDestinations` distinct
+  destinations, each unanswered for the whole bar: the clock starts at the
+  connect to the last of them, not at the first (`connectClockFreshSince`).
+
+A **delivery** is any packet from the exit but the answer to a tcp keepalive
+(`addKeepAliveAnswer`). The provider answers a keepalive itself, whether it
+reaches the destination or not, so the answer proves the exit there and says
+nothing of its internet. It counts for `hasRecentReceive` and the
+`no-send-ack` clock, not for the two receive verdicts. The acknowledgement of
+data does count, though the provider sends that itself too: a long upload gets
+nothing else for minutes.
 
 ### Gates: inadmissible evidence (`blackholeGates`)
 

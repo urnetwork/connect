@@ -203,3 +203,52 @@ func TestTcpReturnRetentionGrantKeepsItsQueuedMetadataPlan(t *testing.T) {
 		}
 	})
 }
+
+// A reader queued with a chunk that fits its flow's chunk array is granted
+// after the acknowledgement of everything the flow retained dropped that
+// array: it queues again with a first array's rows, so the budget holds what
+// the flow charges.
+func TestTcpReturnRetentionQueuesAgainForDroppedChunkRows(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		payload := make([]byte, 1400)
+		charge := 128 + retainedMessageCapacity(ByteCount(len(payload)))
+		rowsByteCount := 4 * ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
+		// one byte short of a second chunk beside the first
+		budget := NewTransferMemoryBudget(2*charge + rowsByteCount - 1)
+		flow := &TcpSequence{ctx: ctx, cancel: cancel, tcpBufferSettings: &TcpBufferSettings{MemoryBudget: budget},
+			returnWake: make(chan struct{}, 1), returnCapacity: make(chan struct{}, 1),
+			ConnectionState: ConnectionState{receiveSeq: 2 * uint32(len(payload))}}
+		if !flow.retainReturnChunk(payload, 0, false) {
+			t.Fatal("the first chunk did not fit the budget")
+		}
+		second := make(chan bool, 1)
+		go func() { second <- flow.retainReturnChunk(payload, uint32(len(payload)), false) }()
+		synctest.Wait()
+		select {
+		case <-second:
+			t.Fatal("the second chunk was retained in a full budget")
+		default:
+		}
+		flow.mutex.Lock()
+		flow.applySendAckWithLock(&parsedTcp{ack: true, ackNumber: uint32(len(payload)), windowSize: math.MaxUint16})
+		flow.mutex.Unlock()
+		synctest.Wait()
+		select {
+		case retained := <-second:
+			if !retained {
+				t.Fatal("the second chunk was refused")
+			}
+		default:
+			t.Fatal("the release did not admit the waiting chunk")
+		}
+		if used := budget.UsedByteCount(); used != charge+rowsByteCount || flow.returnMetadataByteCount != rowsByteCount {
+			t.Fatalf("the budget holds %d bytes, %d of them for rows, want a chunk's %d and %d", used, flow.returnMetadataByteCount, charge, rowsByteCount)
+		}
+		flow.releaseReturnChunks()
+		assertRetainedBudgetBalance(t, budget)
+	})
+}

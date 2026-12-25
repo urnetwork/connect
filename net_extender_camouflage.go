@@ -135,7 +135,7 @@ func extenderCamouflageDecision(connectSettings *ConnectSettings, extenderConfig
 // degrade-to-legacy an extender that verified no borrow name produces by
 // publishing no camouflage key.
 func extenderCamouflageFrontName(extenderConfig *ExtenderConfig) string {
-	borrowList := ExtenderCamouflageBorrowListForCountry(extenderConfig.CamouflageCountryCode)
+	borrowList := extenderCamouflageBorrowListForCountry(extenderConfig.CamouflageCountryCode)
 	if borrowList == nil {
 		return ""
 	}

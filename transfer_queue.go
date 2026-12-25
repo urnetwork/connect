@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"slices"
 	"sync"
+	"unsafe"
 )
 
 type transferQueueItem interface {
@@ -31,9 +32,9 @@ type transferItem struct {
 	sequenceNumber uint64
 
 	// the index of the item in the heap
-	heapIndex int
+	heapIndex int32
 	// the index of the item in the max heap
-	maxHeapIndex int
+	maxHeapIndex int32
 }
 
 // transferQueueItem implementation
@@ -58,19 +59,19 @@ func (self *transferItem) SequenceNumber() uint64 {
 }
 
 func (self *transferItem) HeapIndex() int {
-	return self.heapIndex
+	return int(self.heapIndex)
 }
 
 func (self *transferItem) SetHeapIndex(heapIndex int) {
-	self.heapIndex = heapIndex
+	self.heapIndex = int32(heapIndex)
 }
 
 func (self *transferItem) MaxHeapIndex() int {
-	return self.maxHeapIndex
+	return int(self.maxHeapIndex)
 }
 
 func (self *transferItem) SetMaxHeapIndex(maxHeapIndex int) {
-	self.maxHeapIndex = maxHeapIndex
+	self.maxHeapIndex = int32(maxHeapIndex)
 }
 
 type TransferQueueCmpFunction[T transferQueueItem] func(a T, b T) int
@@ -104,6 +105,10 @@ type transferQueue[T transferQueueItem] struct {
 	borrowedByteCount ByteCount
 	floorRegistered   bool
 	lifetimeBudget    bool
+	// The most items the index has held, and what it counts for them in the
+	// budget (countIndexWithLock).
+	indexItemCount int
+	indexByteCount ByteCount
 
 	// Optional retained controls share this queue's existing local window.
 	// Their detached ledger never holds a queue or source back-reference.
@@ -233,9 +238,9 @@ func (self *transferQueue[T]) CanAdd(byteCount ByteCount, maxByteCount ByteCount
 
 // CanAddWithQueueByteCount keeps the per-sequence protocol window independent
 // from aggregate retained-allocation accounting. This matters for mobile H1:
-// a 1,500-byte frame may retain a 2-KiB packet root, a 4-KiB carrier root, and
-// an owner envelope, but it should still consume only 1,500 bytes of the
-// useful per-flow bandwidth-delay window.
+// a 1,500-byte frame may retain a 2-KiB packet root and an owner envelope, but
+// it should still consume only 1,500 bytes of the useful per-flow
+// bandwidth-delay window.
 func (self *transferQueue[T]) CanAddWithQueueByteCount(
 	byteCount ByteCount,
 	queueByteCount ByteCount,
@@ -254,18 +259,31 @@ func (self *transferQueue[T]) CanAddWithQueueByteCountAndCredit(
 	maxByteCount ByteCount,
 	creditByteCount ByteCount,
 ) bool {
+	admit, _ := self.canAddOutcome(byteCount, queueByteCount, maxByteCount, creditByteCount)
+	return admit
+}
+
+// The CanAddWithQueueByteCountAndCredit test, and whether the queue's own
+// window admits the arrival. A refusal the window admits is the shared
+// budget's alone: the pool has no room for what this queue would hold.
+func (self *transferQueue[T]) canAddOutcome(
+	byteCount ByteCount,
+	queueByteCount ByteCount,
+	maxByteCount ByteCount,
+	creditByteCount ByteCount,
+) (admit bool, windowAdmits bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
 	// always allow at least one item
 	if len(self.orderedItems) == 0 && !self.lifetimeBudget {
-		return true
+		return true, true
 	}
 	if !transferQueueWindowAdmits(self.windowByteCountWithLock(), byteCount, maxByteCount) {
-		return false
+		return false, false
 	}
 	if self.budget == nil {
-		return true
+		return true, true
 	}
 	// probe at least one byte above the current size, so a zero byteCount
 	// still requires headroom to grow above the floor
@@ -276,9 +294,9 @@ func (self *transferQueue[T]) CanAddWithQueueByteCountAndCredit(
 	borrowTargetByteCount := max(0, probeByteCount-self.minByteCount)
 	needByteCount := borrowTargetByteCount - self.borrowedByteCount
 	if needByteCount <= creditByteCount {
-		return true
+		return true, true
 	}
-	return needByteCount-creditByteCount <= self.budget.Available()
+	return needByteCount-creditByteCount <= self.budget.Available(), true
 }
 
 // transferQueueWindowAdmits is the per-sequence window test: a queue holding
@@ -302,6 +320,9 @@ func (self *transferQueue[T]) Clear() []T {
 	clear(self.messageIdItems)
 	clear(self.sequenceNumberItems)
 	self.updateByteCountWithLock(-self.byteCount, -self.queueByteCount)
+	self.budget.Uncount(self.indexByteCount)
+	self.indexItemCount = 0
+	self.indexByteCount = 0
 	// Outstanding control leases release independently after teardown.
 	self.retainedControlClosed = true
 	// Teardown drops the queue wholesale, so its guaranteed floor is no longer
@@ -311,6 +332,14 @@ func (self *transferQueue[T]) Clear() []T {
 		self.floorRegistered = false
 	}
 	return items
+}
+
+// Whether nothing in the queue holds bytes of the budget. What does not count
+// there, as SYNs and bare acknowledgements do not, may still be queued.
+func (self *transferQueue[T]) holdsNothing() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.queueByteCount == 0
 }
 
 func (self *transferQueue[T]) QueueSize() (int, ByteCount) {
@@ -347,6 +376,41 @@ func (self *transferQueue[T]) add(item T) {
 	heap.Push(self, item)
 	heap.Push(self.maxHeap, item)
 	self.updateByteCountWithLock(item.MessageByteCount(), item.QueueByteCount())
+	if self.indexItemCount < len(self.orderedItems) {
+		self.countIndexWithLock()
+	}
+}
+
+// Counts what the queue's two maps and two heaps hold in its budget: an item
+// is charged for what it retains, and its place in the queue is charged by
+// nothing else. It is small work, counted and never refused
+// (TransferMemoryBudget.Count). None of the four gives memory back as items
+// leave, so the count follows the most items the queue held, until Clear.
+func (self *transferQueue[T]) countIndexWithLock() {
+	self.indexItemCount = len(self.orderedItems)
+	if self.budget == nil {
+		return
+	}
+	itemByteCount := ByteCount(unsafe.Sizeof(*new(T)))
+	byteCount := mapByteCount(self.indexItemCount, ByteCount(unsafe.Sizeof(Id{}))+itemByteCount) +
+		mapByteCount(self.indexItemCount, 8+itemByteCount) +
+		ByteCount(cap(self.orderedItems)+cap(self.maxHeap.orderedItems))*itemByteCount
+	self.budget.Count(byteCount - self.indexByteCount)
+	self.indexByteCount = byteCount
+}
+
+// What a map that has held entryCount entries of entryByteCount each, key and
+// value, retains: its slots come in groups of 8 with 8 control bytes, double
+// once more than 7 in 8 are taken, and are kept when entries leave.
+func mapByteCount(entryCount int, entryByteCount ByteCount) ByteCount {
+	if entryCount == 0 {
+		return 0
+	}
+	slotCount := 8
+	for 8 < entryCount && slotCount/8*7 < entryCount {
+		slotCount *= 2
+	}
+	return ByteCount(slotCount/8) * (8 + 8*entryByteCount)
 }
 
 func (self *transferQueue[T]) ContainsMessageId(messageId Id) (sequenceNumber uint64, ok bool) {

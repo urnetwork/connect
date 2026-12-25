@@ -33,10 +33,15 @@ import (
 // the caller address either way, so the answer names the family that was
 // activated and the outcome is recorded under it.
 //
-// Each family keeps its own schedule (G3). It is posted at start, on its own 24
-// hour tick, and when a trigger makes it due: the own key observed revoked in
-// the directory and a network change make every family due, and a caller
-// address from hello that the family no longer matches makes that family due.
+// Each family keeps its own schedule (G3). It is posted at start, on its own
+// daily tick, and when a trigger makes it due. The tick, and the start of a
+// process whose predecessor saved the family as the operator still holds it,
+// wait for the identity's slot within the hour, so a fleet that activated or
+// restarted together does not post together (net_extender_activate_slot.go).
+// The triggers do not wait for it: a network change makes every family due at
+// once, a caller address from hello that the family no longer matches makes that
+// family due at once, and the own key observed revoked in the directory makes
+// every family due within RevokedPostJitter.
 // A refusal or a failure holds only the family that had it, for ten minutes
 // doubling to six hours, and a success resets that family's hold. So a family
 // the operator always refuses -- a v4 behind a NAT -- no longer re-posts the
@@ -48,7 +53,10 @@ import (
 // tick, since no wait changes it, and tells the role, which makes a key of the
 // network's own when it can (OnRefused). So does a refusal of a family that has
 // not activated whose host is private, or that the operator's required test
-// found no answer from: a NAT or a firewall refuses every retry alike. The
+// found no answer from: a NAT or a firewall refuses every retry alike. A 401
+// holds every family until the token changes, whatever trigger comes, since the
+// operator refused who is asking rather than this host
+// (net_extender_token_refusal.go). The
 // ticks, the address check and the holds count the time the host slept, from
 // the first minute it is awake after a sleep of fifteen minutes or more.
 //
@@ -390,6 +398,12 @@ type ExtenderActivatorSettings struct {
 	// The client jwt. A getter rather than a value, since the jwt refreshes
 	// and an activation may be 24 hours after the last one.
 	ByJwt func() string
+	// What the operator said of that token (net_extender_token_refusal.go). A token
+	// it refused is not posted with again: every family waits for another one, which
+	// the loop reads for at each pass, at least every MinBackoff, and at once on
+	// TokenChanged. A host gives its other loops the same one. Nil keeps the
+	// activator's own.
+	TokenRefusal *ExtenderTokenRefusal
 
 	// The direct-only strategy every activation and hello is posted through
 	// (A4, C2). An activation that crossed an extender would tell the operator
@@ -447,6 +461,17 @@ type ExtenderActivatorSettings struct {
 	// accept an activation on (C2a): a post then could only be refused
 	// (TcpCarrierReturned).
 	Carriers func() []string
+	// WebRtcSignaling, when set, reports whether the webrtc carrier can be reached
+	// now, which is whether the client its offers arrive on has a connection to the
+	// platform, with a channel that closes when that changes
+	// (WebRtcManager.ExtenderCarrierSignaling). A post offers webrtc only while it
+	// can be (net_extender_activate_signaling.go). It runs on the loop goroutine and
+	// must not block. Nil is a carrier that can always be reached.
+	WebRtcSignaling func() (connected bool, change <-chan struct{})
+	// The longest a post waits for WebRtcSignaling on a host that serves tcp too,
+	// after which it goes without webrtc. Zero takes the default; a negative value
+	// waits for nothing.
+	WebRtcSignalingTimeout time.Duration
 
 	// The dns ports that are listening right now (L2), which is what the
 	// operator probes and the record lists. Nil offers DnsPort alone.
@@ -502,6 +527,42 @@ type ExtenderActivatorSettings struct {
 
 	// The re-activation period of each family (G3).
 	ActivateTimeout time.Duration
+	// The spread of this identity's re-activation slot (net_extender_activate_slot.go):
+	// a family that stands activated is posted again at the moment within the last
+	// spread before ActivateTimeout whose phase within the spread is the identity's
+	// offset, which the public key decides, and a new process posts a family a
+	// recent process saved at the first such moment from its start. An hour spreads
+	// a fleet that restarts together over an hour (owner, 2026-12-18). Zero takes
+	// the default; a negative value, or one not under ActivateTimeout, posts at
+	// ActivateTimeout and every family at start, as before.
+	ReactivateSpread time.Duration
+	// What a recent process of this identity saved (SaveActivations), which a new
+	// process continues from (continueFromSaved). Nil, or the state of another
+	// identity, starts with every family due. A host passes it only to the first
+	// role of a process; a role the user turned on starts without it, so it posts at
+	// once. PreviousState, when set, wins.
+	SavedActivations *ExtenderSavedActivations
+	// Called on the loop goroutine with what the next process of this identity
+	// should continue from: when the families change, every
+	// SaveActivationsInterval, and as the loop ends. It must not block for long.
+	// Nil saves nothing.
+	SaveActivations func(saved *ExtenderSavedActivations)
+	// How often the loop saves while nothing changes, so the save time says the
+	// process was running. Non-positive takes the default.
+	SaveActivationsInterval time.Duration
+	// The oldest a save may be at start for a new process to continue from it.
+	// Ten minutes, with five between saves, is well within the half hour of failed
+	// uptime probes (six, five minutes apart) after which the operator stops
+	// serving a host that went away; a host down longer posts at once.
+	// Non-positive takes the default.
+	SavedActivationsMaxAge time.Duration
+	// The least a process must have run, by its last save, for the next process
+	// to continue from what it saved. A host whose runs are shorter -- a restart
+	// loop -- posts every run at once, as before, so each run reaches the
+	// operator's activation rows, which its restart counts and lag.dev's
+	// exclusion of restarting extenders read. An hour is the spread: a process
+	// that ran it has posted at its slot. Non-positive takes the default.
+	SavedActivationsMinRunTime time.Duration
 	// The caller address check period (G3).
 	AddressCheckTimeout time.Duration
 	// The spread of the post a returned carrier owes a family (TcpCarrierReturned,
@@ -509,6 +570,12 @@ type ExtenderActivatorSettings struct {
 	// listeners together does not post together. Zero takes the default; a negative
 	// value posts at once.
 	CarrierReturnJitter time.Duration
+	// The spread of the post an observed revocation of the own key owes each family
+	// (G3), each family's uniform in [0, this). The operator revokes many keys
+	// together, when a network removes its clients in bulk, and the mesh tells every
+	// one of their hosts within moments, so at once would be together. Zero takes the
+	// default; a negative value posts at once.
+	RevokedPostJitter time.Duration
 	// What the activator this one replaces handed over (ExtenderActivator.State),
 	// when a role is replaced under a running process (G2). Nil starts as a new
 	// process does, with every family due.
@@ -585,21 +652,27 @@ type ExtenderActivatorSettings struct {
 
 func DefaultExtenderActivatorSettings() *ExtenderActivatorSettings {
 	return &ExtenderActivatorSettings{
-		TcpPort:             ExtenderTcpPort,
-		UdpPort:             ExtenderQuicPort,
-		DnsPort:             ExtenderDnsPort,
-		DnsTld:              DefaultDnsTld, // advertised; also decodes the legacy tld (ExtenderDnsTlds)
-		ActivateTimeout:     24 * time.Hour,
-		AddressCheckTimeout: 1 * time.Hour,
-		MinBackoff:          10 * time.Minute,
-		MaxBackoff:          6 * time.Hour,
-		MinRetryAfter:       1 * time.Minute,
-		CarrierReturnJitter: 5 * time.Minute,
-		ReplacedPostJitter:  1 * time.Hour,
-		RequestTimeout:      60 * time.Second,
-		ResumeCheckTimeout:  defaultResumeCheckTimeout,
-		ResumeMinSleep:      defaultResumeMinSleep,
-		Now:                 time.Now,
+		TcpPort:                    ExtenderTcpPort,
+		UdpPort:                    ExtenderQuicPort,
+		DnsPort:                    ExtenderDnsPort,
+		DnsTld:                     DefaultDnsTld, // advertised; also decodes the legacy tld (ExtenderDnsTlds)
+		ActivateTimeout:            24 * time.Hour,
+		ReactivateSpread:           1 * time.Hour,
+		SaveActivationsInterval:    5 * time.Minute,
+		SavedActivationsMaxAge:     10 * time.Minute,
+		SavedActivationsMinRunTime: 1 * time.Hour,
+		AddressCheckTimeout:        1 * time.Hour,
+		MinBackoff:                 10 * time.Minute,
+		MaxBackoff:                 6 * time.Hour,
+		MinRetryAfter:              1 * time.Minute,
+		WebRtcSignalingTimeout:     30 * time.Second,
+		CarrierReturnJitter:        5 * time.Minute,
+		RevokedPostJitter:          5 * time.Minute,
+		ReplacedPostJitter:         1 * time.Hour,
+		RequestTimeout:             60 * time.Second,
+		ResumeCheckTimeout:         defaultResumeCheckTimeout,
+		ResumeMinSleep:             defaultResumeMinSleep,
+		Now:                        time.Now,
 	}
 }
 
@@ -666,6 +739,9 @@ type ExtenderActivator struct {
 	// it probes anything (EXTENDER.md S8): every later post leaves the carrier
 	// off, so the socket carriers still activate there
 	webRtcUnknown atomic.Bool
+	// whether the webrtc carrier can be offered in this pass
+	// (readWebRtcSignaling). Read and written by the loop goroutine alone.
+	webRtcSignaling bool
 
 	stateLock sync.Mutex
 	version   uint64
@@ -706,6 +782,13 @@ type ExtenderActivator struct {
 	// when the caller address is next checked. The loop's, and handed over
 	// (State).
 	nextAddressCheckTime time.Time
+
+	// this identity's phase within ReactivateSpread (extenderReactivateOffset),
+	// fixed at construction
+	reactivateOffset time.Duration
+	// the families of the last save and its time (saveActivations). The loop's.
+	savedFamilies string
+	saveTime      time.Time
 }
 
 // What an activator hands to the one that replaces it in the same process (G2):
@@ -787,6 +870,8 @@ func (self *ExtenderActivator) continueFrom(previous *ExtenderActivatorState) {
 		// it owes a post anyway
 		schedule.carrierPostTime = time.Time{}
 		schedule.carrierTickTime = time.Time{}
+		// the wait for the old role's client says nothing of the new one's
+		schedule.signalingWaitTime = time.Time{}
 		if schedule.carrierHeld || !schedule.nextActivateTime.After(now) {
 			schedule.nextActivateTime = now.Add(uniformJitter(self.settings.CarrierReturnJitter, self.settings.postJitterForTest))
 		} else if self.scheduleActivated(key) {
@@ -835,6 +920,14 @@ type extenderActivateSchedule struct {
 	// what the carrier's return owes (TcpCarrierReturned). A family whose hold
 	// simply has not run out is owed nothing.
 	carrierHeld bool
+	// whether the family waits for a token the operator has not refused
+	// (scheduleTokenHeldFamilies)
+	tokenHeld bool
+	// whether the family is due as soon as the webrtc carrier's signaling connects,
+	// and since when its post waits for that, zero for not
+	// (net_extender_activate_signaling.go)
+	signalingHeld     bool
+	signalingWaitTime time.Time
 	// what the post that activated the family offered, nil unless its last post
 	// did. A carrier serving that is not in these is off its record
 	// (CarriersChanged).
@@ -862,10 +955,10 @@ func (self *extenderActivateSchedule) missesACarrier(carriers []string, dnsPorts
 		extenderActivateOffersMore(dnsPorts, self.postedDnsPorts)
 }
 
-// After a success: the family's next post is its tick, and its hold is back to
-// the floor.
-func (self *extenderActivateSchedule) tick(now time.Time, settings *ExtenderActivatorSettings) {
-	self.nextActivateTime = now.Add(settings.ActivateTimeout)
+// After a success: the family's next post is its tick (ExtenderActivator.tickTime),
+// and its hold is back to the floor.
+func (self *extenderActivateSchedule) tick(tickTime time.Time, settings *ExtenderActivatorSettings) {
+	self.nextActivateTime = tickTime
 	self.backoff = settings.MinBackoff
 	self.activatedInRun = true
 }
@@ -895,9 +988,38 @@ func (self *extenderActivateSchedule) holdForCarrier(now time.Time, settings *Ex
 	self.carrierHeld = true
 }
 
+// After a pass that had only a refused token to post with: the look for another is
+// local, so it is repeated after the floor, as for an address (recheck).
+func (self *extenderActivateSchedule) holdForToken(now time.Time, settings *ExtenderActivatorSettings) {
+	self.recheck(now, settings)
+	self.tokenHeld = true
+}
+
 // The activator is running when this returns: the loop is up and its first
 // pass has been started.
 func NewExtenderActivator(
+	ctx context.Context,
+	settings *ExtenderActivatorSettings,
+) *ExtenderActivator {
+	self := newExtenderActivator(ctx, settings)
+
+	addNetworkChangeListener := self.settings.AddNetworkChangeListener
+	if addNetworkChangeListener == nil {
+		addNetworkChangeListener = AddNetworkChangeListener
+	}
+	// a path change can move this host's public address, which is the address
+	// the operator published for it
+	self.unsubNetworkChange = addNetworkChangeListener(self.networkChanged)
+
+	go HandleError(func() {
+		defer close(self.done)
+		self.run()
+	}, self.cancel)
+	return self
+}
+
+// The activator as it starts, with every family scheduled, before its loop runs.
+func newExtenderActivator(
 	ctx context.Context,
 	settings *ExtenderActivatorSettings,
 ) *ExtenderActivator {
@@ -926,8 +1048,29 @@ func NewExtenderActivator(
 	if copied.CarrierReturnJitter == 0 {
 		copied.CarrierReturnJitter = DefaultExtenderActivatorSettings().CarrierReturnJitter
 	}
+	if copied.WebRtcSignalingTimeout == 0 {
+		copied.WebRtcSignalingTimeout = DefaultExtenderActivatorSettings().WebRtcSignalingTimeout
+	}
+	if copied.RevokedPostJitter == 0 {
+		copied.RevokedPostJitter = DefaultExtenderActivatorSettings().RevokedPostJitter
+	}
+	if copied.TokenRefusal == nil {
+		copied.TokenRefusal = NewExtenderTokenRefusal()
+	}
 	if copied.ReplacedPostJitter == 0 {
 		copied.ReplacedPostJitter = DefaultExtenderActivatorSettings().ReplacedPostJitter
+	}
+	if copied.ReactivateSpread == 0 {
+		copied.ReactivateSpread = DefaultExtenderActivatorSettings().ReactivateSpread
+	}
+	if copied.SaveActivationsInterval <= 0 {
+		copied.SaveActivationsInterval = DefaultExtenderActivatorSettings().SaveActivationsInterval
+	}
+	if copied.SavedActivationsMaxAge <= 0 {
+		copied.SavedActivationsMaxAge = DefaultExtenderActivatorSettings().SavedActivationsMaxAge
+	}
+	if copied.SavedActivationsMinRunTime <= 0 {
+		copied.SavedActivationsMinRunTime = DefaultExtenderActivatorSettings().SavedActivationsMinRunTime
 	}
 	if copied.RequestTimeout <= 0 {
 		copied.RequestTimeout = DefaultExtenderActivatorSettings().RequestTimeout
@@ -967,26 +1110,17 @@ func NewExtenderActivator(
 	for _, ipVersion := range self.ipVersions() {
 		self.families[ipVersion] = &ExtenderFamilyActivationStatus{IpVersion: ipVersion}
 	}
-	// every family is due at start
+	self.reactivateOffset = extenderReactivateOffset(settings.PublicKey, settings.ReactivateSpread)
+	// every family is due at start, but one a recent process of this identity saved
+	// as the operator still holds it, which waits for the identity's slot
 	for _, key := range self.scheduleKeys() {
 		self.schedules[key] = &extenderActivateSchedule{backoff: settings.MinBackoff}
 	}
 	if settings.PreviousState != nil {
 		self.continueFrom(settings.PreviousState)
+	} else if settings.SavedActivations != nil {
+		self.continueFromSaved(settings.SavedActivations)
 	}
-
-	addNetworkChangeListener := settings.AddNetworkChangeListener
-	if addNetworkChangeListener == nil {
-		addNetworkChangeListener = AddNetworkChangeListener
-	}
-	// a path change can move this host's public address, which is the address
-	// the operator published for it
-	self.unsubNetworkChange = addNetworkChangeListener(self.networkChanged)
-
-	go HandleError(func() {
-		defer close(self.done)
-		self.run()
-	}, cancel)
 	return self
 }
 
@@ -1086,6 +1220,14 @@ func (self *ExtenderActivator) CarriersChanged() {
 	self.wakeMonitor.NotifyAll()
 }
 
+// Says the host's token changed (ByJwt), such as by a refresh or a new sign-in: the
+// families held for a refused token are posted at once, if this one is another. Any
+// other family is left to its schedule. Safe to call from any goroutine.
+func (self *ExtenderActivator) TokenChanged() {
+	// each pass looks for itself (scheduleTokenHeldFamilies)
+	self.wakeMonitor.NotifyAll()
+}
+
 // Wakes the loop, which re-activates every family (G3). A path change can move
 // this host's public address.
 func (self *ExtenderActivator) networkChanged() {
@@ -1135,6 +1277,11 @@ func (self *ExtenderActivator) run() {
 		self.settings.ResumeCheckTimeout,
 		self.settings.Now(),
 	)
+	// the last save says when this process stopped, which tells the next one a
+	// restart from a host that was down (SavedActivationsMaxAge)
+	defer func() {
+		self.saveActivations(self.settings.Now(), true)
+	}()
 
 	for {
 		select {
@@ -1153,12 +1300,13 @@ func (self *ExtenderActivator) run() {
 		if self.settings.Directory != nil {
 			_, directoryChange = self.settings.Directory.ChangeMonitor().Get()
 		}
+		signalingChange := self.readWebRtcSignaling()
 		now := self.settings.Now()
 
 		// a revocation and a network change leave every record of this host in
 		// doubt, so every family is due, whatever its own schedule says
 		if self.observeRevocation(now) {
-			self.scheduleEveryFamily()
+			self.scheduleRevokedFamilies(now)
 		}
 		if self.takeForcedActivate() {
 			self.scheduleEveryFamily()
@@ -1170,6 +1318,14 @@ func (self *ExtenderActivator) run() {
 			self.scheduleFamiliesMissingACarrier(now)
 		}
 
+		self.scheduleTokenHeldFamilies(now)
+		self.scheduleSignalingHeldFamilies()
+
+		if self.settings.HelloUrl != "" && !now.Before(self.nextAddressCheckTime) && self.tokenRefused(now) {
+			// a moved address could not be posted, and the first post with another
+			// token goes out from wherever the host is then
+			self.nextAddressCheckTime = now.Add(self.settings.AddressCheckTimeout)
+		}
 		if self.settings.HelloUrl != "" && !now.Before(self.nextAddressCheckTime) {
 			address, err := self.hello()
 			if err != nil && self.ctx.Err() != nil {
@@ -1189,13 +1345,17 @@ func (self *ExtenderActivator) run() {
 		}
 
 		self.skipCarrierPostsNotOwed(now)
-		if due := self.dueScheduleKeys(now); 0 < len(due) {
+		if due := self.holdForSignaling(now, self.dueScheduleKeys(now)); 0 < len(due) {
 			self.activate(now, due)
 		}
+		self.saveActivations(now, false)
 
 		wait := self.nextActivateWait(now)
 		if self.settings.HelloUrl != "" {
 			wait = min(wait, self.nextAddressCheckTime.Sub(now))
+		}
+		if self.settings.SaveActivations != nil {
+			wait = min(wait, self.saveTime.Add(self.settings.SaveActivationsInterval).Sub(now))
 		}
 		if wait <= 0 {
 			// nothing above left a deadline in the past; a zero here would be
@@ -1217,6 +1377,8 @@ func (self *ExtenderActivator) run() {
 				waiting = false
 			case <-directoryChange:
 				waiting = false
+			case <-signalingChange:
+				waiting = false
 			case <-dueAfter:
 				waiting = false
 			case <-checkAfter:
@@ -1233,6 +1395,7 @@ func (self *ExtenderActivator) run() {
 					schedule.nextActivateTime = pullForward(schedule.nextActivateTime)
 					schedule.carrierPostTime = pullForward(schedule.carrierPostTime)
 					schedule.carrierTickTime = pullForward(schedule.carrierTickTime)
+					schedule.signalingWaitTime = pullForward(schedule.signalingWaitTime)
 				}
 				self.nextAddressCheckTime = pullForward(self.nextAddressCheckTime)
 				self.log.Infof("[extender]activate resumed after %s asleep\n", sleep.Round(time.Second))
@@ -1282,6 +1445,31 @@ func (self *ExtenderActivator) takeForcedActivate() bool {
 	forced := self.forcedActivate
 	self.forcedActivate = false
 	return forced
+}
+
+// Makes every family due after its own draw, for a revocation of this extender's key
+// (G3, RevokedPostJitter). A sooner post stands.
+func (self *ExtenderActivator) scheduleRevokedFamilies(now time.Time) {
+	for _, schedule := range self.schedules {
+		postTime := now.Add(uniformJitter(self.settings.RevokedPostJitter, self.settings.postJitterForTest))
+		if postTime.Before(schedule.nextActivateTime) {
+			schedule.nextActivateTime = postTime
+		}
+	}
+}
+
+// Whether the operator refused the token the host has now.
+func (self *ExtenderActivator) tokenRefused(now time.Time) bool {
+	return self.settings.TokenRefusal.Refused(self.byJwt(), now)
+}
+
+// Makes the families held for a refused token due at once when the host has another.
+func (self *ExtenderActivator) scheduleTokenHeldFamilies(now time.Time) {
+	for _, schedule := range self.schedules {
+		if schedule.tokenHeld && !self.tokenRefused(now) {
+			schedule.nextActivateTime = time.Time{}
+		}
+	}
 }
 
 // Makes every family due at once, as start does (G3).
@@ -1522,14 +1710,14 @@ func (self *ExtenderActivator) byJwt() string {
 	return self.settings.ByJwt()
 }
 
-// The carriers that are listening right now (G2), none when the caller offers
+// The carriers that can be offered right now (G2), none when the caller offers
 // none.
 func (self *ExtenderActivator) carriers() []string {
 	if self.settings.Carriers == nil {
 		return []string{}
 	}
 	carriers := self.settings.Carriers()
-	if self.webRtcUnknown.Load() {
+	if self.webRtcUnknown.Load() || !self.webRtcSignaling {
 		carriers = extenderActivateWithoutWebRtc(carriers)
 	}
 	return carriers
@@ -1618,6 +1806,9 @@ const (
 	// no carrier the operator can accept an activation on is serving, so nothing
 	// was asked of the operator (G2, C2a)
 	extenderActivateCarrierHeld
+	// the operator refused the host's token, now or before, and there is no other to
+	// post with
+	extenderActivateTokenHeld
 	// the activator closed under the post, which says nothing of the operator, so
 	// it is still owed (State)
 	extenderActivateInterrupted
@@ -1642,6 +1833,9 @@ type extenderActivateAnswer struct {
 	// on a refusal, whether the operator's required test found no answer from
 	// this host on the tcp carrier (C2a, RequiredTestUnreachable)
 	unreachable bool
+	// on a refusal, whether the operator could not relay an offer to this
+	// extender's client (net_extender_activate_signaling.go)
+	signalingNotConnected bool
 }
 
 // Posts the families in `due`, in key order, and moves each one's schedule by
@@ -1684,8 +1878,14 @@ type extenderActivateAnswer struct {
 // no post of this key for this network can pass however long it waits, so the
 // backoff would only repeat the refusal. The role makes a key of the network's
 // own on it when it can (OnRefused), and a trigger still posts at once.
+//
+// A 401 is the one answer a trigger does not post past: the operator refused the
+// token, so a post of any family, for any reason, is refused alike until the host has
+// another (net_extender_token_refusal.go). The families posted after it in the same
+// pass are held with it.
 func (self *ExtenderActivator) activate(now time.Time, due []int) {
 	carriers := self.carriers()
+	webRtcHeldBack := self.webRtcHeldBack()
 	// the dns ports each family's post offered, which a router's mapping may
 	// make differ by family (FamilyDnsPorts)
 	keyDnsPorts := map[int][]int{}
@@ -1717,6 +1917,9 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 			continue
 		}
 		schedule.carrierHeld = false
+		schedule.tokenHeld = false
+		schedule.signalingHeld = webRtcHeldBack && extenderActivateOwedForSignaling(answer)
+		schedule.signalingWaitTime = time.Time{}
 		schedule.postedCarriers = nil
 		schedule.postedDnsPorts = nil
 		schedule.carrierPostTime = time.Time{}
@@ -1724,9 +1927,16 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 		switch outcome := answer.outcome; {
 		case outcome == extenderActivateCarrierHeld:
 			schedule.holdForCarrier(now, self.settings)
+		case outcome == extenderActivateTokenHeld:
+			schedule.holdForToken(now, self.settings)
 		case outcome == extenderActivateActivated:
-			schedule.tick(now, self.settings)
+			schedule.tick(self.tickTime(now), self.settings)
 			schedule.postedCarriers = carriers
+			if webRtcHeldBack {
+				// accepted on tcp, beside which webrtc is not tested, so no later
+				// post would add it to the record
+				schedule.postedCarriers = append(slices.Clone(carriers), ExtenderCarrierWebRtc)
+			}
 			schedule.postedDnsPorts = keyDnsPorts[key]
 			activated = append(activated, key)
 		case outcome == extenderActivateSkipped:
@@ -1741,10 +1951,15 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 				max(answer.retryAfter, self.settings.MinRetryAfter),
 				self.settings.MaxBackoff,
 			))
+		case outcome == extenderActivateRefused && answer.signalingNotConnected:
+			// the operator could not reach this extender's client, which was
+			// connected or about to be: the family's test never ran, so it says
+			// nothing of a nat
+			schedule.hold(now, self.settings)
 		case outcome == extenderActivateRefused && answer.keyOtherNetwork:
 			// another network holds the key (C2c), which no wait changes: the
 			// family waits for its tick, and its hold stays as it was
-			schedule.nextActivateTime = now.Add(self.settings.ActivateTimeout)
+			schedule.nextActivateTime = self.tickTime(now)
 		case outcome == extenderActivateRefused &&
 			!self.fallback &&
 			!schedule.activatedInRun &&
@@ -1753,7 +1968,7 @@ func (self *ExtenderActivator) activate(now time.Time, due []int) {
 			// a NAT that never forwarded, or a host the operator's required
 			// test found no answer from, refuses every retry alike, so the
 			// family waits for its tick; its hold stays as it was
-			schedule.nextActivateTime = now.Add(self.settings.ActivateTimeout)
+			schedule.nextActivateTime = self.tickTime(now)
 		default:
 			schedule.hold(now, self.settings)
 		}
@@ -1794,9 +2009,13 @@ func (self *ExtenderActivator) activateFamily(
 		// back, so it is skipped rather than refused (G3)
 		return extenderActivateAnswer{outcome: extenderActivateSkipped}
 	}
-	if message := extenderActivateCarrierFailure(carriers); message != "" {
+	if message := self.carrierFailure(carriers); message != "" {
 		self.recordCarrierHeld(ipVersion, now, message)
 		return extenderActivateAnswer{outcome: extenderActivateCarrierHeld}
+	}
+	if self.tokenRefused(now) {
+		self.recordTokenHeld(ipVersion)
+		return extenderActivateAnswer{outcome: extenderActivateTokenHeld}
 	}
 	// one request a pass, on the first post that can carry it (C4)
 	measurementCsr := ""
@@ -1829,9 +2048,15 @@ const (
 	extenderActivateNoTcpCarrierMessage = "the tcp carrier is not listening"
 )
 
+// What the status says of a family the operator refused the host's token for, and of
+// every family held with it.
+const extenderActivateTokenRefusedMessage = "the operator refused this extender's sign-in (401): it needs a new one"
+
 // Whether a family's last error is the carrier's, rather than an answer of the operator.
 func extenderActivateCarrierFailureMessage(message string) bool {
-	return message == extenderActivateNoCarrierMessage || message == extenderActivateNoTcpCarrierMessage
+	return message == extenderActivateNoCarrierMessage ||
+		message == extenderActivateNoTcpCarrierMessage ||
+		message == extenderActivateNoSignalingMessage
 }
 
 // The measurement request a post carries (lag.dev/PLAN.md C4): what the
@@ -1910,9 +2135,13 @@ func (self *ExtenderActivator) activateFallback(carriers []string, dnsPorts []in
 	if !self.ipVersionSupported(4) && !self.ipVersionSupported(6) {
 		return extenderActivateAnswer{outcome: extenderActivateSkipped}
 	}
-	if message := extenderActivateCarrierFailure(carriers); message != "" {
+	if message := self.carrierFailure(carriers); message != "" {
 		self.recordCarrierHeld(0, now, message)
 		return extenderActivateAnswer{outcome: extenderActivateCarrierHeld}
+	}
+	if self.tokenRefused(now) {
+		self.recordTokenHeld(0)
+		return extenderActivateAnswer{outcome: extenderActivateTokenHeld}
 	}
 	measurementCsr := self.measurementCsr()
 	answer := self.activateUrl(0, self.fallbackApiUrl(), carriers, dnsPorts, measurementCsr, now)
@@ -1961,6 +2190,7 @@ func (self *ExtenderActivator) activateUrl(
 	if 0 < len(realityPublicKey) {
 		args.RealityPublicKeyHex = hex.EncodeToString(realityPublicKey)
 	}
+	byJwt := self.byJwt()
 	ctx, cancel := context.WithTimeout(self.ctx, self.settings.RequestTimeout)
 	defer cancel()
 	// this post is one operation, with a key no other post carries: a post
@@ -1971,7 +2201,7 @@ func (self *ExtenderActivator) activateUrl(
 		NewIdempotentOperation(self.settings.IdempotentOperation),
 		self.settings.ClientStrategy,
 		apiUrl,
-		self.byJwt(),
+		byJwt,
 		args,
 		self.settings.RequestTimeout,
 	)
@@ -1982,6 +2212,11 @@ func (self *ExtenderActivator) activateUrl(
 		// the causes of every attempt, which an exhausted request's own
 		// message hides (connect#229)
 		self.log.Infof("[extender]activate v%d err = %s\n", ipVersion, httpRequestErrorWithCauses(err))
+		if self.settings.TokenRefusal.Observe(byJwt, err, now) {
+			self.log.Infof("[extender]activate v%d: the operator refused this host's token; nothing is posted until it changes\n", ipVersion)
+			self.recordFailure(ipVersion, now, extenderActivateTokenRefusedMessage, false)
+			return extenderActivateAnswer{outcome: extenderActivateTokenHeld}
+		}
 		self.recordFailure(ipVersion, now, err.Error(), false)
 		return extenderActivateAnswer{outcome: extenderActivateFailed}
 	}
@@ -2035,6 +2270,8 @@ func (self *ExtenderActivator) activateUrl(
 			retryAfter:      retryAfter,
 			keyOtherNetwork: result.KeyHeldByAnotherNetwork(),
 			unreachable:     result.RequiredTestUnreachable(),
+
+			signalingNotConnected: result.signalingNotConnected(),
 		}
 	}
 
@@ -2267,11 +2504,36 @@ func (self *ExtenderActivator) recordCarrierHeld(ipVersion int, now time.Time, m
 		return
 	}
 	for _, family := range families {
-		family.LastActivationTime = now
+		if message != extenderActivateNoSignalingMessage {
+			// a host whose client is still connecting has not tried yet, which is
+			// setting up and not a failure
+			family.LastActivationTime = now
+		}
 		family.LastError = message
 		family.LastRefused = false
 	}
 	self.changedWithLock()
+}
+
+// Records a family that was due and had only a refused token to post with. Nothing was
+// asked of the operator, and the look repeats, so only the first of them changes the
+// status.
+func (self *ExtenderActivator) recordTokenHeld(ipVersion int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+
+	changed := false
+	for _, family := range self.failedFamiliesWithLock(ipVersion) {
+		if family.Activated || family.LastError != extenderActivateTokenRefusedMessage {
+			family.Activated = false
+			family.LastError = extenderActivateTokenRefusedMessage
+			family.LastRefused = false
+			changed = true
+		}
+	}
+	if changed {
+		self.changedWithLock()
+	}
 }
 
 // The families a failure of one family's turn is about. An answer that named no

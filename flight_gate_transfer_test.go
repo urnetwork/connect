@@ -773,12 +773,6 @@ func TestMultiClientRaceCommitDeliversAsynchronously(t *testing.T) {
 	}
 }
 
-// P1 contract. Readiness of the direct lane must depend on measured probe
-// quality relative to the platform path. No such gate exists on this tree.
-func TestP2pReadinessRequiresProbeQuality(t *testing.T) {
-	t.Skip("candidate P1 defines a probe-quality readiness gate in transport_p2p_probe")
-}
-
 // The §8 counters ride the send loop and the ack hot path; they must not
 // allocate. reliableRouteHasCapacity is called once per gated iteration and
 // recordReceiveAckRouteWrite once per ack write.

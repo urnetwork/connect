@@ -89,6 +89,10 @@ type reraceExitSpec struct {
 	// client, in place of the hold, for a test that drops or delays some of
 	// them. Nil keeps the direct route.
 	providerRelay reraceProviderRelay
+	// Optional test-owned relay of each source client's frames to this
+	// provider, for a test that drops or delays some of what the device
+	// sends. Nil keeps the direct route.
+	sourceRelay reraceProviderRelay
 	// How long after a source client is built its carrier registers, as a
 	// phone's does while its carrier budget is full or its dial is slow. Zero
 	// registers it with the client.
@@ -542,10 +546,14 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 		}()
 		linkCarrier = self.link.addCarrier(ctx, client, transportSend, routeSend, transportReceive, routeReceive)
 		providerReceive = make(chan []byte)
+		uplinkLoss := self.link.uplinkLoss
+		if uplinkWrite := self.link.uplinkWrite; uplinkWrite != nil {
+			uplinkLoss = func(frame []byte) bool { return uplinkWrite(linkCarrier, frame) }
+		}
 		go self.link.relay(ctx, routeSend, providerReceive, reraceLinkDirection{
 			stream:  stream,
 			up:      true,
-			loss:    self.link.uplinkLoss,
+			loss:    uplinkLoss,
 			carrier: linkCarrier,
 		})
 		towardClient = make(chan []byte)
@@ -576,6 +584,11 @@ func (self *reraceGenerator) NewClient(ctx context.Context, args *MultiClientGen
 	if relay != nil {
 		providerRoute = make(chan []byte)
 		go relay.relay(ctx, providerRoute, towardClient)
+	}
+	if exit.sourceRelay != nil {
+		fromClient := providerReceive
+		providerReceive = make(chan []byte)
+		go exit.sourceRelay.relay(ctx, fromClient, providerReceive)
 	}
 	exit.provider.RouteManager().UpdateTransport(providerTransportReceive, []Route{providerReceive})
 	exit.provider.RouteManager().UpdateTransport(providerTransportSend, []Route{providerRoute})
@@ -668,6 +681,21 @@ func newReraceHarnessWithLink(
 	link *reraceDeviceLink,
 ) *reraceHarness {
 	t.Helper()
+	return newReraceHarnessFormingExits(t, specs, configure, wrap, link, len(specs))
+}
+
+// newReraceHarnessWithLink that waits until the quality window holds
+// formedCount exits, none for zero, before it returns. The harness's start is
+// then.
+func newReraceHarnessFormingExits(
+	t *testing.T,
+	specs []reraceExitSpec,
+	configure func(*MultiClientSettings),
+	wrap func(*reraceGenerator) MultiClientGenerator,
+	link *reraceDeviceLink,
+	formedCount int,
+) *reraceHarness {
+	t.Helper()
 	resetBackendDegraded()
 	// registered first, so it runs last: after the clients below have closed
 	t.Cleanup(resetBackendDegraded)
@@ -728,7 +756,7 @@ func newReraceHarnessWithLink(
 		harness.exitWorkers.Wait()
 	})
 
-	harness.waitForExits(len(specs))
+	harness.waitForExits(formedCount)
 	harness.start = time.Now()
 	return harness
 }
@@ -1837,8 +1865,8 @@ func TestProbeDialFailureThroughChannelFeedsNothing(t *testing.T) {
 			if metrics := parent.ReliabilityMetrics(); metrics.DialFailuresIntercepted != 0 || metrics.FlowsReraced != 0 {
 				t.Errorf("DialFailuresIntercepted=%d FlowsReraced=%d, want 0 and 0", metrics.DialFailuresIntercepted, metrics.FlowsReraced)
 			}
-			if got := parent.uplinkLastIngressNanos.Load(); got != 0 {
-				t.Errorf("the uplink was stamped at %d by a probe's failure", got)
+			if got := parent.uplinkLastIngressTime.Load().time(); !got.IsZero() {
+				t.Errorf("the uplink was stamped at %s by a probe's failure", got)
 			}
 			if got := len(*forwarded); got != 0 {
 				t.Errorf("%d packets reached the app", got)
@@ -3431,7 +3459,7 @@ func TestDialFailureUnhealthySynRenewsBeforeSilenceInference(t *testing.T) {
 		}
 		metrics := harness.metrics()
 		if metrics.FlowsReraced != 0 || metrics.DialFailuresIntercepted != 0 ||
-			harness.multiClient.uplinkLastIngressNanos.Load() != 0 || len(harness.delivered(path)) != 0 {
+			!harness.multiClient.uplinkLastIngressTime.Load().IsZero() || len(harness.delivered(path)) != 0 {
 			t.Fatal("fresh unhealthy SYN ownership fabricated a silence inference or uplink ingress")
 		}
 	})
@@ -3459,8 +3487,8 @@ func TestDialFailureInferenceIsNotUplinkIngress(t *testing.T) {
 		}, nil)
 		// A single SYN-ACK does not prove the positive WindowStats premise.
 		reraceHealthySibling(t, harness, 4)
-		lastIngress := harness.multiClient.uplinkLastIngressNanos.Load()
-		if lastIngress == 0 {
+		lastIngress := harness.multiClient.uplinkLastIngressTime.Load().time()
+		if lastIngress.IsZero() {
 			t.Fatal("setup: no ingress was stamped")
 		}
 
@@ -3480,8 +3508,8 @@ func TestDialFailureInferenceIsNotUplinkIngress(t *testing.T) {
 			t.Fatalf("setup: FlowsReraced = %d, want the inferred re-race", got)
 		}
 
-		if got := harness.multiClient.uplinkLastIngressNanos.Load(); got != lastIngress {
-			t.Errorf("the silence inference stamped uplink ingress %s after the last packet arrived", time.Duration(got-lastIngress))
+		if got := harness.multiClient.uplinkLastIngressTime.Load().time(); !got.Equal(lastIngress) {
+			t.Errorf("the silence inference stamped uplink ingress %s after the last packet arrived", got.Sub(lastIngress))
 		}
 		if got := harness.metrics().DialFailuresIntercepted; got != 0 {
 			t.Errorf("DialFailuresIntercepted = %d, but no signal was intercepted", got)

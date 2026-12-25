@@ -754,8 +754,9 @@ correction is unfolded.
    affected tests but no test run; the server merge has not been made. Two
    tests carry comments predicting red on the tree they were written against,
    and whether either is red on the shipped tree is exactly what that run will
-   say. One test, `TestP2pReadinessRequiresProbeQuality`, is skipped
-   unconditionally, pending a probe-quality readiness gate that does not exist.
+   say. One test, `TestP2pReadinessRequiresProbeQuality`, was skipped
+   unconditionally, pending a probe-quality readiness gate that does not exist;
+   its body was empty and it was removed on 2026-12-22.
 4. **The lane rule's own campaign.** The positional bound built to replace the
    unconditional re-arm is proven in process and unproven in a campaign. The
    bar is set: twenty repetitions per state on the relay queue-inflation cell

@@ -28,7 +28,7 @@ func (self *ClientStrategy) httpPlatformDirect(request *http.Request) (*httpResu
 	ctx := request.Context()
 	if 0 < self.settings.RequestTimeout {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, self.settings.RequestTimeout)
+		ctx, cancel = context.WithTimeout(ctx, apiRequestTimeout(ctx, self.settings.RequestTimeout))
 		defer cancel()
 		request = request.WithContext(ctx)
 	}

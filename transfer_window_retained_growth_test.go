@@ -87,7 +87,19 @@ func TestWindowRetainedSingleReplyCannotAuthorizeServiceGrowth(t *testing.T) {
 
 // Keep the affected actual-worker cells and original fixed warmup/throughput
 // gates. Synthetic sampler evidence alone cannot establish timely convergence.
+//
+// The gates read virtual time, so -race reaches the same readings at about
+// eleven times the cpu: the four cells grow a 48 MiB flight over a 400 ms
+// round trip at 1 Gb/s, and the race detector checks each read of the pacing
+// service's sample ring, which the send loop scans on every turn, a turn per
+// ACK included. test.sh judges the cells in its pass without -race
+// (race_relaxed_tests.txt). Under -race the same workers keep running in
+// TestWindowPathDeterministicPerformanceBoundaries' 400 ms cells and the
+// window mismatch matrix's 48 MiB, 400 ms cell.
 func TestWindowPathRetainedGrowthLongRoundTrip(t *testing.T) {
+	if raceEnabled {
+		t.Skip("judged without -race in test.sh's race-relaxed pass: the virtual-time gates read the same, at about eleven times the cpu under -race")
+	}
 	assertMessagePoolOwnership(t)
 	for _, compression := range []time.Duration{0, 10 * time.Millisecond} {
 		for _, flows := range []int{1, 8} {

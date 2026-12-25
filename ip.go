@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
+	"math/bits"
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
@@ -266,8 +268,11 @@ func ipPacketFlowKeyFromPath(ipPath *IpPath) (ipPacketFlowKey, bool) {
 // addresses do not alias packet storage. The packet buffers remain with the
 // caller until that caller transfers or returns them.
 type ipPacketGroup struct {
-	ipPath    *IpPath
-	packets   [][]byte
+	ipPath  *IpPath
+	packets [][]byte
+	// The packets' paths. A one-packet group's is its canonical path, not a
+	// copy of it (ownsPacketPath); a second packet moves them to an array of
+	// their own, where the later ones' addresses alias their packets.
 	ipPaths   []IpPath
 	payloads  [][]byte
 	byteCount ByteCount
@@ -275,30 +280,29 @@ type ipPacketGroup struct {
 	batchAdmission *ipPacketGroupAdmission
 }
 
-// Returns a comparable flow key and a path with owned canonical addresses.
-func ownIpPacketFlow(ipPath *IpPath) (ipPacketFlowKey, *IpPath, bool) {
-	key, ok := ipPacketFlowKeyFromPath(ipPath)
-	if !ok {
-		return ipPacketFlowKey{}, nil, false
-	}
+// Whether the group's canonical path is its one packet's own path, so the
+// packet needs no path beside it.
+func (self *ipPacketGroup) ownsPacketPath() bool {
+	return len(self.ipPaths) == 1 && self.ipPath == &self.ipPaths[0]
+}
 
-	var ipByteCount int
-	switch ipPath.Version {
-	case 4:
-		ipByteCount = net.IPv4len
-	case 6:
+// Returns the path, which has a flow key (ipPacketFlowKeyFromPath), with owned
+// canonical addresses, as a slice of that one path.
+func ownIpPacketPath(ipPath *IpPath) []IpPath {
+	ipByteCount := net.IPv4len
+	if ipPath.Version == 6 {
 		ipByteCount = net.IPv6len
 	}
 	sourceIp := ipPath.SourceIp[len(ipPath.SourceIp)-ipByteCount:]
 	destinationIp := ipPath.DestinationIp[len(ipPath.DestinationIp)-ipByteCount:]
 
-	ownedIpPath := *ipPath
+	ownedIpPaths := []IpPath{*ipPath}
 	ipBacking := make(net.IP, 2*ipByteCount)
 	copy(ipBacking[:ipByteCount], sourceIp)
 	copy(ipBacking[ipByteCount:], destinationIp)
-	ownedIpPath.SourceIp = ipBacking[:ipByteCount:ipByteCount]
-	ownedIpPath.DestinationIp = ipBacking[ipByteCount:]
-	return key, &ownedIpPath, true
+	ownedIpPaths[0].SourceIp = ipBacking[:ipByteCount:ipByteCount]
+	ownedIpPaths[0].DestinationIp = ipBacking[ipByteCount:]
+	return ownedIpPaths
 }
 
 // Adds a parsed packet while retaining the first-seen group and in-flow
@@ -335,34 +339,69 @@ func appendIpPacketGroupBounded(
 		return false
 	}
 	group := groupsByKey[key]
-	if group != nil &&
-		((0 < maxPacketCount && maxPacketCount <= len(group.packets)) ||
-			(0 < maxByteCount && 0 < group.byteCount &&
-				maxByteCount < group.byteCount+ByteCount(len(packet)))) {
-		group = nil
-	}
-	if group == nil {
-		// An existing group already owns its canonical addresses. Copy them
-		// only at a new group boundary, not once for every appended packet.
-		_, ownedIpPath, ok := ownIpPacketFlow(ipPath)
-		if !ok {
-			return false
-		}
-		group = &ipPacketGroup{
-			ipPath:   ownedIpPath,
-			packets:  [][]byte{packet},
-			ipPaths:  []IpPath{*ipPath},
-			payloads: [][]byte{payload},
-		}
+	if group == nil || !group.hasRoom(packet, maxPacketCount, maxByteCount) {
+		group = newIpPacketGroup(ipPath, payload, packet)
 		groupsByKey[key] = group
 		*groups = append(*groups, group)
-	} else {
-		group.packets = append(group.packets, packet)
-		group.ipPaths = append(group.ipPaths, *ipPath)
-		group.payloads = append(group.payloads, payload)
+		return true
 	}
-	group.byteCount += ByteCount(len(packet))
+	group.add(ipPath, payload, packet)
 	return true
+}
+
+// A group of one packet, whose path has a flow key (ipPacketFlowKeyFromPath).
+func newIpPacketGroup(ipPath *IpPath, payload []byte, packet []byte) *ipPacketGroup {
+	ownedIpPaths := ownIpPacketPath(ipPath)
+	return &ipPacketGroup{
+		ipPath:    &ownedIpPaths[0],
+		packets:   [][]byte{packet},
+		ipPaths:   ownedIpPaths,
+		payloads:  [][]byte{payload},
+		byteCount: ByteCount(len(packet)),
+	}
+}
+
+// Whether packet fits the group's bounds; non-positive bounds do not apply.
+func (self *ipPacketGroup) hasRoom(packet []byte, maxPacketCount int, maxByteCount ByteCount) bool {
+	return !((0 < maxPacketCount && maxPacketCount <= len(self.packets)) ||
+		(0 < maxByteCount && 0 < self.byteCount &&
+			maxByteCount < self.byteCount+ByteCount(len(packet))))
+}
+
+// Adds a later packet of the group's flow. The group already owns its
+// canonical addresses: they are copied only at a new group, not once for
+// every packet.
+func (self *ipPacketGroup) add(ipPath *IpPath, payload []byte, packet []byte) {
+	self.packets = append(self.packets, packet)
+	self.ipPaths = append(self.ipPaths, *ipPath)
+	self.payloads = append(self.payloads, payload)
+	self.byteCount += ByteCount(len(packet))
+}
+
+// The newest group of each flow of one batch, by flow key: open addressed
+// positions in the batch's groups, plus one, 0 where free. The slots are a
+// power of two and at least twice the batch's packets, so a free one ends
+// every probe. A map of the keys and groups took 240 bytes a flow of a burst
+// of new flows, one packet each, for as long as the grouping ran.
+type ipPacketGroupIndex []uint32
+
+// The slots a batch of up to 64 packets needs, which fit its caller's stack.
+const ipPacketGroupIndexStackSlotCount = 128
+
+var ipPacketGroupIndexSeed = maphash.MakeSeed()
+
+// The slot of the flow's newest group, or the free slot for its first.
+func (self ipPacketGroupIndex) slot(groups []*ipPacketGroup, key ipPacketFlowKey) *uint32 {
+	mask := uint64(len(self) - 1)
+	for i := maphash.Comparable(ipPacketGroupIndexSeed, key) & mask; ; i = (i + 1) & mask {
+		slot := &self[i]
+		if *slot == 0 {
+			return slot
+		}
+		if groupKey, _ := ipPacketFlowKeyFromPath(groups[*slot-1].ipPath); groupKey == key {
+			return slot
+		}
+	}
 }
 
 // Groups parseable packets by exact directional five-tuple. Groups retain
@@ -386,24 +425,33 @@ func groupIpPacketsBoundedIndexed(
 	maxByteCount ByteCount,
 	packetIndexes map[*ipPacketGroup][]int,
 ) (groups []*ipPacketGroup, rejected [][]byte) {
-	groupsByKey := map[ipPacketFlowKey]*ipPacketGroup{}
+	var slots [ipPacketGroupIndexStackSlotCount]uint32
+	index := ipPacketGroupIndex(slots[:])
+	if len(index) < 2*len(packets) {
+		index = make(ipPacketGroupIndex, 1<<bits.Len(uint(2*len(packets)-1)))
+	}
 	for packetIndex, packet := range packets {
 		var ipPath IpPath
 		payload, err := parseIpPathWithPayloadBorrowed(packet, &ipPath)
-		if err != nil ||
-			!appendIpPacketGroupBounded(
-				&groups,
-				groupsByKey,
-				&ipPath,
-				payload,
-				packet,
-				maxPacketCount,
-				maxByteCount,
-			) {
+		key, ok := ipPacketFlowKey{}, false
+		if err == nil {
+			key, ok = ipPacketFlowKeyFromPath(&ipPath)
+		}
+		if !ok {
 			rejected = append(rejected, packet)
-		} else if packetIndexes != nil {
-			key, _ := ipPacketFlowKeyFromPath(&ipPath)
-			group := groupsByKey[key]
+			continue
+		}
+		slot := index.slot(groups, key)
+		var group *ipPacketGroup
+		if *slot != 0 && groups[*slot-1].hasRoom(packet, maxPacketCount, maxByteCount) {
+			group = groups[*slot-1]
+			group.add(&ipPath, payload, packet)
+		} else {
+			group = newIpPacketGroup(&ipPath, payload, packet)
+			groups = append(groups, group)
+			*slot = uint32(len(groups))
+		}
+		if packetIndexes != nil {
 			packetIndexes[group] = append(packetIndexes[group], packetIndex)
 		}
 	}
@@ -436,8 +484,10 @@ func defaultUdpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		globalLimit = memoryTargetScaledCount(memoryTargetByteCount, 2048, 256)
 	}
 	return &UdpBufferSettings{
-		ReadTimeout:  300 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		FlowMemoryByteCount: kib(4),
+		FlowStackByteCount:  kib(16),
+		ReadTimeout:         300 * time.Second,
+		WriteTimeout:        15 * time.Second,
 		// short idle reap, standard for udp nats: single round trip flows
 		// (dns, quic probes) dominate udp flow counts, and each idle flow
 		// pins its channels, read buffer, and goroutines until reaped
@@ -491,6 +541,8 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		returnBudget = max(kib(320), transferBudgetShareByteCountForTarget(memoryTargetByteCount))
 	}
 	tcpBufferSettings := &TcpBufferSettings{
+		FlowMemoryByteCount: kib(12),
+		FlowStackByteCount:  kib(42),
 		// ConnectTimeout:     60 * time.Second,
 		ReadTimeout:                  300 * time.Second,
 		ReturnQueueBudget:            NewTransferMemoryBudget(returnBudget),
@@ -508,6 +560,8 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 		// wedged flow, so patience is cheap.
 		WriteTimeout:       60 * time.Second,
 		AckCompressTimeout: 50 * time.Millisecond,
+		// half the second that systems leave between keepalives at least
+		KeepAliveAnswerInterval: 500 * time.Millisecond,
 		// THROUGHPUTFIX §45.2. The candidate, not a measured optimum.
 		SteadyAckEverySegments: 16,
 		IdleTimeout:            300 * time.Second,
@@ -859,6 +913,8 @@ type LocalUserNat struct {
 	udpKernelReceiveDropCount atomic.Uint64
 	// Fixed-size local diagnostics, shared by all dispatch shards and families.
 	egressRealism egressRealismCounters
+	// flows held, peaks, refusals and evictions (FlowStats), shared likewise
+	flowCounters natFlowCounters
 
 	sendPackets      chan *SendPacket
 	reliableCapacity receiveCapacitySignal
@@ -924,7 +980,8 @@ func NewLocalUserNat(ctx context.Context, clientTag string, settings *LocalUserN
 	return nat
 }
 
-// TryNewLocalUserNat admits the fixed graph before creating runtime owners.
+// TryNewLocalUserNat admits the fixed graph before creating runtime owners,
+// leaving the ledger's flows their progress room (reserveNatFixedMemory).
 // On refusal no socket, worker, queue, callback table or context is created.
 // Bounded hosts can wait on settings.MemoryBudget.CapacityNotify and retry.
 func TryNewLocalUserNat(ctx context.Context, clientTag string, settings *LocalUserNatSettings) (*LocalUserNat, error) {
@@ -934,11 +991,11 @@ func TryNewLocalUserNat(ctx context.Context, clientTag string, settings *LocalUs
 	if settings == nil {
 		settings = DefaultLocalUserNatSettings()
 	}
-	if settings.MemoryBudget != nil && !settings.MemoryBudget.TryReserve(natMemoryFixedBytes) {
+	memory, admitted := reserveNatFixedMemory(settings.MemoryBudget, natMemoryFixedBytes)
+	if !admitted {
 		return nil, ErrNatMemoryBudget
 	}
-	return newAdmittedLocalUserNat(ctx, clientTag, settings,
-		natMemoryReservation{budget: settings.MemoryBudget, bytes: natMemoryFixedBytes})
+	return newAdmittedLocalUserNat(ctx, clientTag, settings, memory)
 }
 
 // Split from the admission function so the cleanup closure's captured
@@ -1040,6 +1097,7 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 	if settings.EgressHook != nil {
 		localUserNat.egress.install(localUserNat, settings.EgressHook)
 	}
+	localUserNat.flowCounters.init()
 	go func() {
 		defer close(localUserNat.runDone)
 		defer memory.release()
@@ -1203,7 +1261,11 @@ func (self *LocalUserNat) SendPacketsWithTimeout(source TransferPath, provideMod
 // SendPacketBatch consumes every input packet and borrows the outer slice.
 // A protocol-only burst uses bounded local owners and returns the accepted
 // prefix count; a refused chunk and its unoffered suffix are returned here.
-// DATA and mixed batches retain their single all-or-nothing admission.
+// A DATA or mixed batch is admitted in one reservation: whole, or, when the
+// ledger has no room for all of it, its longest prefix the ledger has room
+// for (natSendPacketBatchAdmittableCount), the suffix returned here for its
+// senders to resend. So a batch of many flows' packets never shuts out the
+// packets the ledger's progress room is kept for (natFlowProgressByteCount).
 func (self *LocalUserNat) SendPacketBatch(
 	source TransferPath,
 	provideMode protocol.ProvideMode,
@@ -1251,8 +1313,21 @@ func (self *LocalUserNat) SendPacketBatch(
 	if protocolOnly {
 		budget = nil
 	}
+	if count := natSendPacketBatchAdmittableCount(budget, packets); count < len(packets) {
+		refusedByteCount := ByteCount(0)
+		for _, packet := range packets[count:] {
+			refusedByteCount = addReceiveQueueByteCount(refusedByteCount, 24+64+natPacketMemoryByteCount(packet))
+			MessagePoolReturn(packet)
+		}
+		self.flowCounters.packetsLedgerRefused(budget, refusedByteCount, len(packets)-count)
+		if count == 0 {
+			return 0
+		}
+		packets = packets[:count]
+	}
 	metadata, admitted := reserveNatMemory(budget, ByteCount(128+24*len(packets)))
 	if !admitted {
+		self.flowCounters.packetsLedgerRefused(budget, ByteCount(128+24*len(packets)), len(packets))
 		for _, packet := range packets {
 			MessagePoolReturn(packet)
 		}
@@ -1307,6 +1382,26 @@ func (self *LocalUserNat) sendEgressTransferPacketsWithTimeout(
 		packets, timeout, memory, completed...)
 }
 
+// How many of a DATA or mixed batch's packets, from its start, the ledger
+// has room for now: SendPacketBatch's list (128 bytes and 24 a packet) and
+// the batch's queue (256 bytes and 64 a packet, and each packet,
+// reserveSendPacketsMemory). All of them without a ledger. A lost race for the
+// room after this read leaves the batch's admission to refuse it, as before.
+func natSendPacketBatchAdmittableCount(budget *TransferMemoryBudget, packets [][]byte) int {
+	if budget == nil {
+		return len(packets)
+	}
+	available := budget.Available()
+	byteCount := ByteCount(128 + 256)
+	for i, packet := range packets {
+		byteCount = addReceiveQueueByteCount(byteCount, 24+64+natPacketMemoryByteCount(packet))
+		if available < byteCount {
+			return i
+		}
+	}
+	return len(packets)
+}
+
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {
 	if natProtocolOnlyPackets(packets) {
 		// A public batch previously drew its packet-list/root bound from byte
@@ -1319,7 +1414,11 @@ func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryR
 			bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
 		}
 		budget := self.settings.MemoryBudget
-		return reserveNatMemory(budget, bytes)
+		memory, admitted := reserveNatMemory(budget, bytes)
+		if !admitted {
+			self.flowCounters.packetsLedgerRefused(budget, bytes, len(packets))
+		}
+		return memory, admitted
 	}
 	return natMemoryReservation{}, true
 }
@@ -1793,8 +1892,27 @@ func sendShard(ipPacket []byte, shardCount int) int {
 	return int(hash % uint32(shardCount))
 }
 
+// One shard serves every flow pinned to it, so it never waits on one flow: it
+// hands each packet to its flow's send queue without waiting
+// (flowHandoffTimeout), and a flow whose queue is full, its upstream having
+// stopped reading, drops the packet, counted (FlowQueueFullDropCount). The
+// source's TCP resends a dropped segment, a SYN or FIN among them, as after
+// any loss, the way reliable ingress retries a refusal. A reset, and a pure
+// ACK on an established flow, never enter the queue (tcpSendWithOwner), and a
+// new flow's SYN is the first item in its empty queue. A dropped UDP datagram
+// or echo is lost, as at any full queue. A provider UDP flow on the shared
+// readers has no send loop: its socket opens on a goroutine of its own, and
+// the shard writes its datagrams without waiting on the socket, dropping, as
+// at a full queue, one its kernel send buffer cannot take now
+// (sendSharedSocket). Waiting the flow's WriteTimeout held every other flow's
+// packets, the ACKs their downloads need among them, for up to 60 s behind
+// one stalled upload, and a UDP flow's dial, inline under its buffer's lock,
+// for as long as the dialer took (owner 2026-12-21: shared pumps never block
+// on one flow).
 func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	defer self.cancel()
+	// never wait on a flow's send queue (above)
+	const flowHandoffTimeout time.Duration = 0
 	ipv4Fragments := newIpv4FragmentReassembler()
 	if self.settings.MemoryBudget != nil {
 		ipv4Fragments.maxRetainedBytes = natMemoryFragmentBytes
@@ -1814,12 +1932,18 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	udp6Buffer.egressRealism = &self.egressRealism
 	tcp4Buffer.egressRealism = &self.egressRealism
 	tcp6Buffer.egressRealism = &self.egressRealism
+	udp4Buffer.flowCounters = &self.flowCounters.udp
+	udp6Buffer.flowCounters = &self.flowCounters.udp
+	tcp4Buffer.flowCounters = &self.flowCounters.tcp
+	tcp6Buffer.flowCounters = &self.flowCounters.tcp
 	tcp4Buffer.admissionCapacity = &self.reliableCapacity
 	tcp6Buffer.admissionCapacity = &self.reliableCapacity
 	tcp4Buffer.flowCloseCallback = self.closeTcpFlow
 	tcp6Buffer.flowCloseCallback = self.closeTcpFlow
 	icmp4Buffer := newIcmp4BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
 	icmp6Buffer := newIcmp6BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
+	icmp4Buffer.flowCounters = &self.flowCounters.icmp
+	icmp6Buffer.flowCounters = &self.flowCounters.icmp
 	sourceRetirementUnsub := self.addSourceRetirementCallback(func(sourceId Id, retired bool) []<-chan struct{} {
 		var doneChannels []<-chan struct{}
 		doneChannels = append(doneChannels, udp4Buffer.setSourceRetired(sourceId, retired)...)
@@ -1924,7 +2048,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&udpPacket,
-						self.settings.UdpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -1956,7 +2080,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&tcpPacket,
-						self.settings.TcpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2003,7 +2127,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&icmpPacket,
-						self.settings.IcmpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2051,7 +2175,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&udpPacket,
-						self.settings.UdpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2083,7 +2207,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&tcpPacket,
-						self.settings.TcpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2135,7 +2259,7 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 						transferKey,
 						provideMode,
 						&icmpPacket,
-						self.settings.IcmpBufferSettings.WriteTimeout,
+						flowHandoffTimeout,
 						ipPacket,
 					)
 					return success && err == nil
@@ -2364,6 +2488,30 @@ type UdpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
+	// With a MemoryBudget, the heap of a flow's own state its claim covers
+	// (natUdpFlowMemoryByteCount): the sequence, its socket and its
+	// registration with the shared readers. A flow on the shared readers
+	// (SocketReadShardCount, SharedSocketLifecycle) holds 3.1 to 3.4 KB, and
+	// its open allocates 5.4 KB with its datagram and the echo's return,
+	// whose packets are charged on their own (sdk
+	// TestMemoryBoundScratchProviderLocalRouteUdpFlowsInFlight,
+	// TestMemoryBoundScratchProviderLocalRouteUdpFlowOpenAllocation). The
+	// shared readers' workers, buffers and tables are the nat's, in its fixed
+	// claim: 25 to 30 KB of heap and 96 KiB of stacks measured, which with the
+	// nat's own 31 to 37 KB and 32 to 64 KiB is within it. 4 KiB. A flow on
+	// the portable reader and send loop adds its read buffer, one datagram's
+	// packetization and its send queue to this, and FlowStackByteCount.
+	// Non-positive charges none.
+	FlowMemoryByteCount ByteCount
+	// With a MemoryBudget, the goroutine stacks of a flow on the portable
+	// per-flow reader and send loop, which its claim adds when the flow runs
+	// them: 11.2 to 12.2 KB measured for its two goroutines, beside 7.5 to
+	// 7.8 KB of heap with its read buffer and send queue (the sdk tests above
+	// with no readiness shards). 16 KiB, 8 KiB a goroutine. A flow on the
+	// shared readers has no goroutine of its own once its socket is open;
+	// while it opens, its claim holds its opener's stack, one goroutine's
+	// (natUdpFlowOpenerMemoryByteCount). Non-positive charges none.
+	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first datagram's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -2393,8 +2541,13 @@ type UdpBufferSettings struct {
 	SocketReadShardCount int
 	// SharedSocketLifecycle writes each provider UDP datagram directly under
 	// its flow lock and uses one buffer-level idle timer instead of retaining a
-	// send goroutine, channel, and timer per flow. It requires the readiness
-	// poller; unsupported platforms fall back to the established Run loop.
+	// send goroutine, channel, and timer per flow. The write never waits on
+	// the socket: a datagram its kernel send buffer cannot take now is dropped
+	// and counted (FlowQueueFullDropCount), so WriteTimeout does not apply. A
+	// flow's socket opens on a goroutine of its own, which ends with the open,
+	// and the flow holds its datagrams meanwhile, up to SequenceBufferSize. It
+	// requires the readiness poller; unsupported platforms fall back to the
+	// established Run loop, as does a flow whose socket the poller cannot take.
 	SharedSocketLifecycle bool
 	// the number of open sockets per user
 	// uses an lru cleanup where new sockets over the limit close old sockets
@@ -3125,6 +3278,8 @@ type UdpBuffer[BufferId comparable] struct {
 	// for its socket close; nil leaves the drops uncounted
 	kernelReceiveDropCount *atomic.Uint64
 	egressRealism          *egressRealismCounters
+	// the owning nat's udp flow counters; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 	// the NAT's egress hook, which each new flow asks before its socket
 	// opens; nil for a buffer built outside a NAT
 	egress *localUserNatEgress
@@ -3190,6 +3345,13 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if self.retiredSourceIds[source.SourceId] {
 			return nil
 		}
+		// An ended buffer opens no flow: its shared flows' lifecycle worker
+		// removes every flow under this lock once the context ends and then
+		// stops, so no one would remove one opened after, nor give back its
+		// claim. The send shard may still hand over a packet after the end.
+		if self.ctx.Err() != nil {
+			return nil
+		}
 
 		sequence, ok := self.sequences[bufferId]
 		if ok {
@@ -3215,6 +3377,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// limit the total connections per source to avoid blowing up the ulimit
 			if sourceSequences := self.sourceSequences[source]; self.udpBufferSettings.UserLimit <= len(sourceSequences) {
 				applyLruMapLimitPreferring(sourceSequences, self.udpBufferSettings.UserLimit-1, udpShedFirst, func(bufferId BufferId, sequence *UdpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]udp limit source %s->%s\n",
@@ -3235,6 +3398,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			// flow state and fd ceiling
 			if self.udpBufferSettings.GlobalLimit <= len(self.sequences) {
 				applyLruMapLimitPreferring(self.sequences, self.udpBufferSettings.GlobalLimit-1, udpShedFirst, func(bufferId BufferId, sequence *UdpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]udp limit global %s->%s\n",
@@ -3269,10 +3433,16 @@ func (self *UdpBuffer[BufferId]) udpSend(
 			self.udpBufferSettings,
 		)
 		if sequence == nil {
+			// the ledger refused the flow's claim
+			self.flowCounters.flowLedgerRefused(
+				self.udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(self.udpBufferSettings),
+				natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+			)
 			return nil
 		}
 		createdSequence = sequence
-		// Shared lifecycle opens the socket here, before any send item exists.
+		// A shared flow's socket opens on its opener, off the shard and this
+		// lock; the datagrams that arrive meanwhile wait in the flow.
 		sequence.egressTarget = newProviderEgressTarget(
 			self.udpBufferSettings.EgressTtlMode, udp.ttl, ipProtocolNumberUdp, self.egressRealism,
 		)
@@ -3294,27 +3464,62 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		}
 		sequence.socketReadPoller = self.socketReadPoller
 		sequence.kernelReceiveDropCount = self.kernelReceiveDropCount
+		sequence.flowCounters = self.flowCounters
 		sequence.egressFlow.nat = self.egress
 		sequence.egressFlow.source = newEgressSource(udp.egressPeer)
-		// A hooked NAT's flows take the per-flow loop: the shared lifecycle opens
-		// its socket here, under this mutex, where the hook must not run
-		// (plan-BRIDGE-small-readings #8). A shared flow opened before a hook was
-		// installed holds no decision, so the install closes it.
+		// A hooked NAT's flows take the per-flow loop, where the hook runs on the
+		// flow's own goroutine (plan-BRIDGE-small-readings #8). A shared flow opened
+		// before a hook was installed holds no decision, so the install closes it.
 		sequence.sharedSocketLifecycle =
 			self.socketReadPoller != nil && self.udpBufferSettings.SharedSocketLifecycle &&
 				!self.egress.hooked()
 		sequence.sharedLifecycleWake = self.sharedLifecycleWake
 		sequence.memoryIndexed.Store(true)
+		if sequence.sharedSocketLifecycle {
+			// its opener's stack, while its socket opens
+			openerBytes := natUdpFlowOpenerMemoryByteCount(self.udpBufferSettings)
+			if !sequence.memory.growLeaving(openerBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+				self.flowCounters.flowLedgerRefused(
+					self.udpBufferSettings.MemoryBudget, openerBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+				)
+				// never indexed and no opener started: it ends here,
+				// giving back its claim, and its datagram is refused
+				sequence.sharedSocketErr = ErrNatMemoryBudget
+				sequence.detachMemoryIndex()
+				sequence.Close()
+				return nil
+			}
+			sequence.sharedSocketOpening = true
+			// the cached path the opener, this shard and the readers share
+			sequence.IpPath()
+			// the opener's, which it ends; a new flow admits it
+			sequence.startRetirementOperation()
+		} else {
+			// the portable reader and send loop cost more than the shared
+			// readers the claim may have covered
+			fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
+			if !sequence.memory.growLeaving(fallbackBytes-sequence.memory.bytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu)) {
+				self.flowCounters.flowLedgerRefused(
+					self.udpBufferSettings.MemoryBudget, fallbackBytes, natFlowProgressByteCount(self.udpBufferSettings.Mtu),
+				)
+				// never indexed and no worker started: it ends here, as a
+				// flow whose socket did not open, giving back its claim,
+				// and its datagram is refused
+				sequence.sharedSocketErr = ErrNatMemoryBudget
+				sequence.sharedSocketLifecycle = true
+				sequence.detachMemoryIndex()
+				sequence.Close()
+				return nil
+			}
+		}
 		self.sequences[bufferId] = sequence
+		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
 			sourceSequences = map[BufferId]*UdpSequence{}
 			self.sourceSequences[source] = sourceSequences
 		}
 		sourceSequences[bufferId] = sequence
-		if sequence.sharedSocketLifecycle {
-			sequence.sharedSocketLifecycle = sequence.startSharedSocket()
-		}
 		if sequence.sharedSocketLifecycle {
 			self.sharedLifecycleOnce.Do(func() {
 				self.sharedLifecycleWaitGroup.Add(1)
@@ -3324,6 +3529,12 @@ func (self *UdpBuffer[BufferId]) udpSend(
 				})
 			})
 			self.wakeSharedSocketLifecycle()
+			// the socket opens off the shard and this lock
+			self.sequenceWaitGroup.Add(1)
+			go HandleError(func() {
+				defer self.sequenceWaitGroup.Done()
+				sequence.openSharedSocket()
+			})
 		} else {
 			sequence.ensureSendItems()
 			self.sequenceWaitGroup.Add(1)
@@ -3341,6 +3552,7 @@ func (self *UdpBuffer[BufferId]) udpSend(
 					// clean up
 					if sequence == self.sequences[bufferId] {
 						delete(self.sequences, bufferId)
+						self.flowCounters.unindexed()
 						sourceSequences := self.sourceSequences[sequence.source]
 						delete(sourceSequences, bufferId)
 						if 0 == len(sourceSequences) {
@@ -3357,14 +3569,10 @@ func (self *UdpBuffer[BufferId]) udpSend(
 
 	memory, admitted := reserveNatMemory(self.udpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 	if !admitted {
+		self.flowCounters.packetLedgerRefused(self.udpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		return false, nil
 	}
 	accepted := false
-	defer func() {
-		if !accepted {
-			memory.release()
-		}
-	}()
 	sendItem := &UdpSendItem{
 		memory:      memory,
 		source:      source,
@@ -3375,14 +3583,42 @@ func (self *UdpBuffer[BufferId]) udpSend(
 	}
 	// a flow reads its peer once, when it opens; a queued datagram keeps none
 	sendItem.udp.egressPeer = nil
+	defer func() {
+		if !accepted {
+			sendItem.flowUploads.release(memory.bytes)
+			memory.release()
+		}
+	}()
+	// held until the flow's socket takes it: a flow's first datagram may take
+	// the ledger's last room, a later one leaves it a return chunk
+	// (natFlowUploads)
+	holdUpload := func(sequence *UdpSequence) bool {
+		sendItem.flowUploads.release(memory.bytes)
+		sendItem.flowUploads = nil
+		if !sequence.uploads.hold(memory, self.udpBufferSettings.Mtu) {
+			self.flowCounters.packetLedgerRefused(memory.budget, memory.bytes)
+			return false
+		}
+		if memory.budget != nil {
+			sendItem.flowUploads = &sequence.uploads
+		}
+		return true
+	}
 	sequence := initSequence(nil)
 	if sequence == nil {
 		return false, admissionErr
 	}
+	if !holdUpload(sequence) {
+		return false, nil
+	}
 	if before := self.udpBufferSettings.beforeSequenceSendForTest; before != nil {
 		before(sequence)
 	}
-	if success, err := sequence.send(sendItem, timeout); err == nil {
+	if success, full, err := sequence.sendReportingFull(sendItem, timeout); err == nil {
+		if full {
+			// dropped: the caller returns the datagram
+			self.flowCounters.flowQueueFullDropped()
+		}
 		accepted = success
 		return success, nil
 	} else if sequence == createdSequence {
@@ -3399,8 +3635,15 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		if sequence == nil {
 			return false, admissionErr
 		}
+		if !holdUpload(sequence) {
+			return false, nil
+		}
 		var err error
-		accepted, err = sequence.send(sendItem, timeout)
+		var full bool
+		accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
+		if full {
+			self.flowCounters.flowQueueFullDropped()
+		}
 		return accepted, err
 	}
 }
@@ -3427,6 +3670,7 @@ func (self *UdpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 		return
 	}
 	delete(self.sequences, bufferId)
+	self.flowCounters.unindexed()
 	sourceSequences := self.sourceSequences[sequence.source]
 	delete(sourceSequences, bufferId)
 	if len(sourceSequences) == 0 {
@@ -3545,7 +3789,9 @@ func (self *UdpBuffer[BufferId]) runSharedSocketLifecycle() {
 }
 
 type UdpSequence struct {
-	memory                         natMemoryReservation
+	memory natMemoryReservation
+	// the datagrams its socket has yet to take
+	uploads                        natFlowUploads
 	memoryClosed                   atomic.Bool
 	memoryIndexed                  atomic.Bool
 	memoryReleaseOnce              sync.Once
@@ -3574,6 +3820,10 @@ type UdpSequence struct {
 	retirementOperations           *lifecycleAdmission
 	retirementDone                 chan struct{}
 	kernelReceiveDropCount         *atomic.Uint64
+	// the nat's udp flow counters, for the datagrams the flow drops for want
+	// of room: in its queue while its shared socket opens, or in the kernel;
+	// nil counts nothing
+	flowCounters *natProtocolFlowCounters
 
 	// This flow's place in line for prepared return credit while its read
 	// waits. Only the flow's one reader takes or parks it, inside a
@@ -3585,9 +3835,26 @@ type UdpSequence struct {
 	// Lazily allocated only when the bounded send queue actually blocks.
 	// sendMutex serializes Reset/Stop.
 	sendTimer *time.Timer
-	// The shared socket's write deadline, allocated by the first shared
-	// write. sendMutex serializes its use.
-	sharedWriteDeadline *ioDeadline
+	// A shared flow's socket, as its writes reach it: taken from the socket by
+	// the first write. Under sendMutex.
+	sharedRawConn syscall.RawConn
+	// A shared flow whose socket its opener (openSharedSocket) has yet to
+	// hand over, and the datagrams that arrived meanwhile, oldest first and
+	// at most its queue's bound (sharedPendingBound). Written under
+	// sendMutex and sharedSocketCloseMutex both.
+	sharedSocketOpening bool
+	sharedPendingHead   *UdpSendItem
+	sharedPendingTail   *UdpSendItem
+	sharedPendingCount  int
+	// A shared flow whose socket the readiness readers could not take, which
+	// runs the portable reader and send loop on it. Under sendMutex.
+	sharedSocketPortable bool
+	// Orders Close with the opener's handover: a socket still opening when
+	// the flow closes is its opener's to close. The opener publishes
+	// sharedSocket under sendMutex and this lock both, so either guards a
+	// read.
+	sharedSocketCloseMutex sync.Mutex
+	sharedSocketClosed     bool
 
 	idleCondition *IdleCondition
 	transferState transferState
@@ -3631,7 +3898,9 @@ func newUdpSequenceWithTransferKey(
 	destinationPort uint16,
 	udpBufferSettings *UdpBufferSettings,
 ) *UdpSequence {
-	memory, admitted := reserveNatMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings))
+	// the flow's lifetime claim, leaving the flows' progress room free
+	// (reserveNatFlowMemory)
+	memory, admitted := reserveNatFlowMemory(udpBufferSettings.MemoryBudget, natUdpFlowMemoryByteCount(udpBufferSettings), natFlowProgressByteCount(udpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}
@@ -3710,118 +3979,241 @@ func (self *UdpSequence) detachMemoryIndex() {
 }
 
 func (self *UdpSequence) send(sendItem *UdpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller. A shared flow's queue
+// is its socket's kernel send buffer, or while the socket opens its held
+// datagrams (sendSharedSocket), and it never waits.
+func (self *UdpSequence) sendReportingFull(sendItem *UdpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	if !self.startRetirementOperation() {
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	}
 	defer self.finishRetirementOperation()
 	if self.sharedSocketLifecycle {
-		return self.sendSharedSocket(sendItem)
+		var portable bool
+		accepted, full, portable, err = self.sendSharedSocket(sendItem)
+		if !portable {
+			return accepted, full, err
+		}
+		// a socket the readiness readers could not take: the portable send
+		// loop's queue, below
 	}
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
 
-func (self *UdpSequence) sendSharedSocket(sendItem *UdpSendItem) (bool, error) {
+// A shared flow's datagram, never waiting on its socket. While the socket
+// opens (openSharedSocket) the datagram is held behind those held before it,
+// up to the flow's queue's bound; once it is open the datagram is written at
+// once. full is a datagram dropped for want of room, past that bound or in a
+// kernel send buffer that cannot take it now, which stays with its caller as
+// at a full queue: before, the shard waited out WriteTimeout inside the
+// write, and every flow's packets behind it. portable is a flow whose socket
+// the readiness readers could not take, whose datagrams go to the portable
+// send loop's queue instead.
+func (self *UdpSequence) sendSharedSocket(sendItem *UdpSendItem) (accepted bool, full bool, portable bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 	select {
 	case <-self.ctx.Done():
 		if self.sharedSocketErr != nil {
-			return false, self.sharedSocketErr
+			return false, false, false, self.sharedSocketErr
 		}
-		return false, errors.New("Done.")
+		return false, false, false, errors.New("Done.")
 	default:
 	}
+	if self.sharedSocketPortable {
+		return false, false, true, nil
+	}
+	if self.sharedSocketOpening {
+		self.transferState.update(sendItem.source, sendItem.transferKey)
+		if self.sharedPendingBound() <= self.sharedPendingCount {
+			return false, true, false, nil
+		}
+		self.holdSharedSendItemLocked(sendItem)
+		return true, false, false, nil
+	}
 	if self.sharedSocket == nil {
-		return false, errors.New("udp shared socket unavailable")
+		return false, false, false, errors.New("udp shared socket unavailable")
 	}
 
 	self.transferState.update(sendItem.source, sendItem.transferKey)
-	payload := sendItem.udp.payload
-	if len(payload) != 0 {
-		if self.sharedWriteDeadline == nil {
-			self.sharedWriteDeadline = newIoDeadline(self.udpBufferSettings.WriteTimeout, self.sharedSocket.SetWriteDeadline)
-		}
-		writeStart, err := self.sharedWriteDeadline.begin()
-		if err != nil {
-			self.sharedSocketErr = err
-			self.Close()
-			return false, err
-		}
-		n, err := self.sharedSocket.Write(payload)
-		for n == 0 && self.sharedWriteDeadline.retry(writeStart, err) {
-			n, err = self.sharedSocket.Write(payload)
-		}
-		if err != nil {
-			self.sharedSocketErr = err
-			self.Close()
-			return false, err
-		}
-		if n != len(payload) {
-			err = io.ErrShortWrite
-			self.sharedSocketErr = err
-			self.Close()
-			return false, err
-		}
-		self.UpdateLastActivityTime()
+	wouldBlock, err := self.writeSharedSocketLocked(sendItem.udp.payload)
+	if err != nil {
+		self.sharedSocketErr = err
+		self.Close()
+		return false, false, false, err
+	}
+	if wouldBlock {
+		return false, true, false, nil
 	}
 	sendItem.release()
-	return true, nil
+	return true, false, false, nil
+}
+
+// One write of a shared flow's datagram that never waits on its socket:
+// wouldBlock when the kernel send buffer cannot take the datagram now. Under
+// sendMutex.
+func (self *UdpSequence) writeSharedSocketLocked(payload []byte) (wouldBlock bool, err error) {
+	if len(payload) == 0 {
+		return false, nil
+	}
+	if self.sharedRawConn == nil {
+		// the opener publishes only a socket the readiness readers took,
+		// which has a descriptor
+		rawConn, ok := socketRawConn(self.sharedSocket)
+		if !ok {
+			return false, errors.New("udp shared socket has no descriptor")
+		}
+		self.sharedRawConn = rawConn
+	}
+	n, err := writeUdpSocketNonblocking(self.sharedRawConn, payload)
+	if err != nil {
+		if datagramWriteFoundNoRoom(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	if n != len(payload) {
+		return false, io.ErrShortWrite
+	}
+	self.UpdateLastActivityTime()
+	return false, nil
+}
+
+// Whether a datagram write failed only for want of room in the kernel now:
+// that datagram is lost, as at a full queue, and its socket is fine, so the
+// flow goes on. EAGAIN (EWOULDBLOCK) is a nonblocking socket's full send
+// buffer. ENOBUFS is a full interface output queue, which Darwin and the BSDs
+// return for a datagram even on a nonblocking socket; the Linux send(2) page
+// gives it as "The output queue for a network interface was full ... may be
+// caused by transient congestion. (Normally, this does not occur in Linux.
+// Packets are just silently dropped when a device queue overflows.)", the
+// drop this makes it on every platform. Go's net writes wait for room only on
+// EAGAIN (internal/poll FD.Write), so a net.Conn.Write returns ENOBUFS to its
+// caller. 10055 is winsock's WSAENOBUFS; no other system returns it.
+func datagramWriteFoundNoRoom(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.Errno(10055))
+}
+
+// How many datagrams a shared flow holds while its socket opens: its queue's
+// bound, the portable send loop's, and at least its first.
+func (self *UdpSequence) sharedPendingBound() int {
+	return max(1, self.udpBufferSettings.SequenceBufferSize)
+}
+
+// Under sendMutex.
+func (self *UdpSequence) holdSharedSendItemLocked(sendItem *UdpSendItem) {
+	if self.sharedPendingTail == nil {
+		self.sharedPendingHead = sendItem
+	} else {
+		self.sharedPendingTail.next = sendItem
+	}
+	self.sharedPendingTail = sendItem
+	self.sharedPendingCount += 1
+}
+
+// Takes a shared flow's held datagrams, oldest first, linked through next.
+// Under sendMutex.
+func (self *UdpSequence) takeSharedPendingLocked() *UdpSendItem {
+	head := self.sharedPendingHead
+	self.sharedPendingHead = nil
+	self.sharedPendingTail = nil
+	self.sharedPendingCount = 0
+	return head
+}
+
+// Gives back each held datagram's charges, once.
+func releaseUdpSendItems(head *UdpSendItem) {
+	for head != nil {
+		sendItem := head
+		head = sendItem.next
+		sendItem.next = nil
+		sendItem.release()
+	}
+}
+
+// Writes a shared flow's held datagrams to its just published socket, oldest
+// first, as sendSharedSocket would have: one the kernel cannot take now is
+// dropped and counted, and a write that fails closes the flow, dropping the
+// rest. Under sendMutex.
+func (self *UdpSequence) flushSharedPendingLocked(head *UdpSendItem) {
+	for head != nil {
+		sendItem := head
+		head = sendItem.next
+		sendItem.next = nil
+		if self.ctx.Err() == nil {
+			wouldBlock, err := self.writeSharedSocketLocked(sendItem.udp.payload)
+			if err != nil {
+				self.sharedSocketErr = err
+				self.Close()
+			} else if wouldBlock {
+				self.flowCounters.flowQueueFullDropped()
+			}
+		}
+		sendItem.release()
+	}
 }
 
 func (self *UdpSequence) receivePacket(packet []byte) {
@@ -3939,23 +4331,133 @@ func (self *UdpSequence) closeSocket(socket net.Conn) {
 	_ = socket.Close()
 }
 
-func (self *UdpSequence) startSharedSocket() bool {
+// Opens a shared flow's socket on a goroutine of its own, so that a dial that
+// waits (a custom dialer's, a proxy's, a socket protector's) holds neither the
+// nat's send shard nor the UDP buffer's lock, then hands the socket the
+// datagrams the flow held meanwhile, oldest first. Its stack is in the flow's
+// claim until then (natUdpFlowOpenerMemoryByteCount). It runs in a retirement
+// operation initSequence took, so the flow's charges outlive it. A socket the
+// readiness readers cannot take, such as a proxy's packet endpoint, has no
+// descriptor: the flow then runs the portable reader and send loop on it, on
+// this goroutine, its claim grown to theirs.
+func (self *UdpSequence) openSharedSocket() {
+	defer self.finishRetirementOperation()
 	socket, err := self.openSocket()
 	if err != nil {
-		self.sharedSocketErr = err
-		self.cancel()
-		return true
+		self.endSharedSocketOpen(nil, err)
+		return
 	}
-	self.sharedSocket = socket
-	if self.socketReadPoller == nil || !self.socketReadPoller.register(self, socket) {
-		_ = socket.Close()
-		self.sharedSocket = nil
+	if self.socketReadPoller.register(self, socket) {
+		if self.publishSharedSocket(socket) {
+			// the opener's stack, done
+			if opener, ok := self.memory.split(natUdpFlowOpenerMemoryByteCount(self.udpBufferSettings)); ok {
+				opener.release()
+			}
+		}
+		return
+	}
+	fallbackBytes := natUdpFallbackFlowMemoryByteCount(self.udpBufferSettings)
+	progressBytes := natFlowProgressByteCount(self.udpBufferSettings.Mtu)
+	if !self.memory.growLeaving(fallbackBytes-self.memory.bytes, progressBytes) {
+		// counted once its socket is closed, so a counted refusal holds no
+		// upstream
+		self.endSharedSocketOpen(socket, ErrNatMemoryBudget)
+		self.flowCounters.flowLedgerRefused(self.udpBufferSettings.MemoryBudget, fallbackBytes, progressBytes)
+		return
+	}
+	if !self.startSharedSocketPortable() {
+		self.closeSocket(socket)
+		self.Close()
+		return
+	}
+	self.runSocket(socket)
+}
+
+// Ends a shared flow's open that handed over no socket: closes the socket it
+// opened, if any, gives back each held datagram's charges, and closes the
+// flow.
+func (self *UdpSequence) endSharedSocketOpen(socket net.Conn, err error) {
+	self.sendMutex.Lock()
+	if self.sharedSocketErr == nil {
+		self.sharedSocketErr = err
+	}
+	self.sharedSocketCloseMutex.Lock()
+	self.sharedSocketOpening = false
+	self.sharedSocketCloseMutex.Unlock()
+	pending := self.takeSharedPendingLocked()
+	self.sendMutex.Unlock()
+	if socket != nil {
+		self.closeSocket(socket)
+	}
+	releaseUdpSendItems(pending)
+	self.Close()
+}
+
+// Hands a shared flow its registered socket and writes the datagrams it held,
+// oldest first, before any later one: false, unregistering and closing the
+// socket and giving back the held datagrams' charges, when the flow closed
+// first, since Close left the socket to its opener.
+func (self *UdpSequence) publishSharedSocket(socket net.Conn) bool {
+	self.sendMutex.Lock()
+	defer self.sendMutex.Unlock()
+	self.sharedSocketCloseMutex.Lock()
+	closed := self.sharedSocketClosed
+	self.sharedSocketOpening = false
+	if !closed {
+		self.sharedSocket = socket
+	}
+	self.sharedSocketCloseMutex.Unlock()
+	pending := self.takeSharedPendingLocked()
+	if closed {
+		self.socketReadPoller.unregister(self)
+		self.closeSocket(socket)
+		releaseUdpSendItems(pending)
 		return false
 	}
+	self.flushSharedPendingLocked(pending)
+	return true
+}
+
+// Moves a shared flow whose socket the readiness readers could not take to
+// the portable send loop, its held datagrams to the loop's queue, oldest
+// first: false, giving back their charges, when the flow closed first.
+func (self *UdpSequence) startSharedSocketPortable() bool {
+	self.sendMutex.Lock()
+	defer self.sendMutex.Unlock()
+	self.sharedSocketCloseMutex.Lock()
+	closed := self.sharedSocketClosed
+	self.sharedSocketOpening = false
+	self.sharedSocketCloseMutex.Unlock()
+	pending := self.takeSharedPendingLocked()
+	if closed || self.ctx.Err() != nil {
+		releaseUdpSendItems(pending)
+		return false
+	}
+	self.ensureSendItems()
+	for pending != nil {
+		sendItem := pending
+		pending = sendItem.next
+		sendItem.next = nil
+		select {
+		case self.sendItems <- sendItem:
+		default:
+			// a queue shorter than the bound held, one of no slots
+			sendItem.release()
+			self.flowCounters.flowQueueFullDropped()
+		}
+	}
+	self.sharedSocketPortable = true
 	return true
 }
 
 func (self *UdpSequence) Run() {
+	self.runSocket(nil)
+}
+
+// The portable reader and send loop, on the socket it opens, or on opened, a
+// shared flow's socket that the readiness readers could not take
+// (openSharedSocket).
+func (self *UdpSequence) runSocket(opened net.Conn) {
 	defer func() {
 		self.Close()
 		self.memoryClosed.Store(true)
@@ -3989,12 +4491,16 @@ func (self *UdpSequence) Run() {
 		}()
 	}()
 
-	socket, err := self.openSocket()
-	if err != nil {
-		if err == errEgressDeliver {
-			self.runEgressDeliver()
+	socket := opened
+	if socket == nil {
+		var err error
+		socket, err = self.openSocket()
+		if err != nil {
+			if err == errEgressDeliver {
+				self.runEgressDeliver()
+			}
+			return
 		}
-		return
 	}
 	defer self.closeSocket(socket)
 	// The dial fence: before the first datagram is written. The shared
@@ -4113,7 +4619,7 @@ func (self *UdpSequence) Run() {
 			}
 		}
 	}
-	if self.socketReadPoller != nil && self.socketReadPoller.register(self, socket) {
+	if opened == nil && self.socketReadPoller != nil && self.socketReadPoller.register(self, socket) {
 		defer self.socketReadPoller.unregister(self)
 	} else {
 		childWorkers.Add(1)
@@ -4162,6 +4668,13 @@ func (self *UdpSequence) Run() {
 					if self.log.V(2).Enabled() {
 						self.log.Infof("[f%d]udp forward %d\n", sendIter, n)
 					}
+				} else if datagramWriteFoundNoRoom(err) {
+					// lost, as at a full queue; the socket goes on
+					self.flowCounters.flowQueueFullDropped()
+					if self.log.V(1).Enabled() {
+						self.log.Infof("[f%d]udp forward %d dropped = %s", sendIter, len(payload), err)
+					}
+					err = nil
 				} else if self.log.V(1).Enabled() {
 					self.log.Infof("[f%d]udp forward %d error = %s", sendIter, n, err)
 				}
@@ -4280,11 +4793,20 @@ func (self *UdpSequence) Close() {
 		self.releaseReturnReadCreditIfRetired()
 		self.cancel()
 		if self.sharedSocketLifecycle {
-			if self.socketReadPoller != nil {
-				self.socketReadPoller.unregister(self)
-			}
-			if self.sharedSocket != nil {
-				self.closeSocket(self.sharedSocket)
+			self.sharedSocketCloseMutex.Lock()
+			self.sharedSocketClosed = true
+			// a socket still opening is its opener's to close
+			// (publishSharedSocket)
+			opening := self.sharedSocketOpening
+			socket := self.sharedSocket
+			self.sharedSocketCloseMutex.Unlock()
+			if !opening {
+				if self.socketReadPoller != nil {
+					self.socketReadPoller.unregister(self)
+				}
+				if socket != nil {
+					self.closeSocket(socket)
+				}
 			}
 			select {
 			case self.sharedLifecycleWake <- struct{}{}:
@@ -4306,12 +4828,17 @@ func (self *UdpSequence) sourceRetirementDone() <-chan struct{} {
 }
 
 type UdpSendItem struct {
-	memory      natMemoryReservation
+	memory natMemoryReservation
+	// the flow whose uploads count memory, nil when none do
+	flowUploads *natFlowUploads
 	source      TransferPath
 	transferKey TransferKey
 	provideMode protocol.ProvideMode
 	udp         parsedUdp
 	ipPacket    []byte
+	// the next datagram a shared flow holds while its socket opens, within
+	// the item's charge (natPacketMemoryByteCount)
+	next *UdpSendItem
 }
 
 type StreamState struct {
@@ -4458,6 +4985,30 @@ type TcpBufferSettings struct {
 	// Snapshot checked again when a provider flow opens its numeric destination.
 	providerDialPolicy *providerNatDialPolicy
 	MemoryBudget       *TransferMemoryBudget
+	// With a MemoryBudget, the heap of a flow's own state its lifetime
+	// claim covers (natTcpFlowMemoryByteCount), apart from its read buffer
+	// and its queues' slots, which the claim adds: the sequence, its maps,
+	// channels and timers, the socket, and its goroutines' descriptors.
+	// Established and idle at the iOS 32/32 profile, a local route flow
+	// holds 15.6 to 16.2 KB of heap and a provider exit flow 16.8 to 17.9 KB
+	// (16 to 48 flows a process, fresh processes), each with its 4 KiB read
+	// buffer and 2 KiB of queue slots: 9.4 to 11.8 KB of state, the
+	// provider's with 0.9 KB of the client's send items for its SYN-ACKs.
+	// Moving data leaves it 0.3 KB larger; the packets it returns are
+	// charged only while it holds them (natTcpReturnPacketChargeByteCount).
+	// 12 KiB. Non-positive charges none.
+	FlowMemoryByteCount ByteCount
+	// With a MemoryBudget, the goroutine stacks a flow's lifetime claim
+	// covers, held from its admission to its end: its six goroutines once
+	// established (its run, the socket reader, the upload writer, the return
+	// delivery, the recovery and the ack compressor). Idle at the iOS 32/32
+	// profile, a local route flow's stacks measure 27.3 to 32.8 KB and a
+	// provider exit flow's 32.8 to 38.9 KB, 36.4 KB on average (16 to 48
+	// flows a process, fresh processes; stacks are counted in 32-KiB spans,
+	// 2 KiB a flow at 16 flows); moving data grows them by at most 2.7 KB
+	// until the collector shrinks them. 42 KiB, 7 KiB a goroutine.
+	// Non-positive charges none.
+	FlowStackByteCount ByteCount
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
@@ -4497,6 +5048,12 @@ type TcpBufferSettings struct {
 	// an ack is sent sooner when the unacked byte count reaches half the window.
 	// zero sends a pure ack on every send seq advance.
 	AckCompressTimeout time.Duration
+	// How long an answered keepalive, and a source's segment of a single
+	// sequence number (one byte or a bare FIN), keep the next keepalive from
+	// an answer. The acknowledgements that such a segment overtook look like
+	// keepalives and arrive within this time; a keepalive follows a longer
+	// quiet. Non-positive answers every one.
+	KeepAliveAnswerInterval time.Duration
 	// The steady-state acknowledgement cadence (THROUGHPUTFIX §45.2): one
 	// acknowledgement every this many in-order segments that carry payload,
 	// whatever the window is doing. Zero disables it.
@@ -4675,6 +5232,14 @@ type TcpBufferSettings struct {
 	// Tests count the arms of a flow's idle timer once it is established.
 	// Runs on the flow's send loop; nil is a production no-op.
 	afterIdleTimerArmForTest func()
+	// Tests hold a flow whose next chunk the ledger cannot fund at once.
+	// Called on the flow's socket reader before it waits for the ledger;
+	// nil is a production no-op.
+	beforeChunkPacketWaitForTest func()
+	// Tests hold a flow's socket reader once its next chunk's charges are
+	// reserved, before it builds the chunk, or fail it there. Called on the
+	// reader; nil is a production no-op.
+	afterChunkReservedForTest func()
 
 	ConnectSettings
 }
@@ -4866,6 +5431,8 @@ type TcpBuffer[BufferId comparable] struct {
 	egressRealism                  *egressRealismCounters
 	flowCloseCallback              tcpFlowCloseFunction
 	admissionCapacity              *receiveCapacitySignal
+	// the owning nat's tcp flow counters; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 	// the NAT's egress hook, which each new flow asks before its dial; nil
 	// for a buffer built outside a NAT
 	egress *localUserNatEgress
@@ -4933,6 +5500,34 @@ func (self *TcpBuffer[BufferId]) allowOrphanRstWithLock() bool {
 	return true
 }
 
+// Whether the flow tcp belongs to holds uploads (natFlowUploads).
+func (self *Tcp4Buffer) holdsUploads(source TransferPath, tcp *parsedTcp) bool {
+	source = source.LocalMask()
+	return self.flowHoldsUploads(NewBufferId4(
+		source,
+		tcp.sourceIp, int(tcp.sourcePort),
+		tcp.destinationIp, int(tcp.destinationPort),
+	))
+}
+
+// Whether the flow tcp belongs to holds uploads (natFlowUploads).
+func (self *Tcp6Buffer) holdsUploads(source TransferPath, tcp *parsedTcp) bool {
+	source = source.LocalMask()
+	return self.flowHoldsUploads(NewBufferId6(
+		source,
+		tcp.sourceIp, int(tcp.sourcePort),
+		tcp.destinationIp, int(tcp.destinationPort),
+	))
+}
+
+// Whether the flow at bufferId holds uploads (natFlowUploads).
+func (self *TcpBuffer[BufferId]) flowHoldsUploads(bufferId BufferId) bool {
+	self.mutex.Lock()
+	sequence := self.sequences[bufferId]
+	self.mutex.Unlock()
+	return sequence != nil && 0 < sequence.uploads.byteCount.Load()
+}
+
 func (self *TcpBuffer[BufferId]) tcpSend(
 	bufferId BufferId, source TransferPath, transferKey TransferKey,
 	provideMode protocol.ProvideMode, ipVersion int, tcp *parsedTcp,
@@ -4976,12 +5571,18 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		var admitted bool
 		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		if !admitted {
+			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 			return false, nil
 		}
 	}
+	// the flow's uploads once they count memory
+	var flowUploads *natFlowUploads
 	defer func() {
-		if !accepted && credit == nil {
-			memory.release()
+		if !accepted {
+			flowUploads.release(memory.bytes)
+			if credit == nil {
+				memory.release()
+			}
 		}
 	}()
 	var orphanRst []byte
@@ -5015,6 +5616,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				// drop the packet
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
+				self.flowCounters.unindexed()
 				sourceSequences := self.sourceSequences[sequence.source]
 				delete(sourceSequences, bufferId)
 				if 0 == len(sourceSequences) {
@@ -5108,6 +5710,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// limit the total connections per source to avoid blowing up the ulimit
 			if sourceSequences := self.sourceSequences[source]; self.tcpBufferSettings.UserLimit <= len(sourceSequences) {
 				applyLruMapLimitPreferring(sourceSequences, self.tcpBufferSettings.UserLimit-1, tcpShedFirst, func(bufferId BufferId, sequence *TcpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]tcp limit source %s->%s\n",
@@ -5128,6 +5731,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// flow state and fd ceiling
 			if self.tcpBufferSettings.GlobalLimit <= len(self.sequences) {
 				applyLruMapLimitPreferring(self.sequences, self.tcpBufferSettings.GlobalLimit-1, tcpShedFirst, func(bufferId BufferId, sequence *TcpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]tcp limit global %s->%s\n",
@@ -5163,6 +5767,11 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			self.tcpBufferSettings,
 		)
 		if sequence == nil {
+			// the ledger refused the flow's claim
+			self.flowCounters.flowLedgerRefused(
+				self.tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(self.tcpBufferSettings),
+				natFlowProgressByteCount(self.tcpBufferSettings.Mtu),
+			)
 			return nil
 		}
 		if tcp.syn && !tcp.rst && !tcp.ack && !tcp.fin && !tcp.psh && len(tcp.payload) == 0 {
@@ -5185,6 +5794,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
 		self.sequences[bufferId] = sequence
+		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
 			sourceSequences = map[BufferId]*TcpSequence{}
@@ -5203,6 +5813,7 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 				// clean up
 				if sequence == self.sequences[bufferId] {
 					delete(self.sequences, bufferId)
+					self.flowCounters.unindexed()
 					sourceSequences := self.sourceSequences[sequence.source]
 					delete(sourceSequences, bufferId)
 					if 0 == len(sourceSequences) {
@@ -5318,15 +5929,31 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return false, ErrNatMemoryBudget
 	}
 
+	// held until the upstream takes it: a flow's first upload may take the
+	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
 	if !tcp.syn && credit == nil && !protocolOnly {
 		var admitted bool
-		memory, admitted = reserveNatMemory(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
+		memory, admitted = sequence.uploads.reserve(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket), self.tcpBufferSettings.Mtu)
 		if !admitted {
+			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 			return false, nil
 		}
+		flowUploads = &sequence.uploads
+	} else if !protocolOnly && memory.budget != nil {
+		// a SYN's charge, taken before its flow was known, or a provider's
+		// packet credit
+		if !sequence.uploads.hold(memory, self.tcpBufferSettings.Mtu) {
+			if credit != nil {
+				return false, errNatUploadReturnChunk
+			}
+			self.flowCounters.packetLedgerRefused(memory.budget, memory.bytes)
+			return false, nil
+		}
+		flowUploads = &sequence.uploads
 	}
 	sendItem := &TcpSendItem{
 		memory:      memory,
+		flowUploads: flowUploads,
 		source:      source,
 		transferKey: transferKey,
 		provideMode: provideMode,
@@ -5336,7 +5963,8 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 	// a flow reads its peer once, when it opens; a queued segment keeps none
 	sendItem.tcp.egressPeer = nil
 	var err error
-	accepted, err = sequence.send(sendItem, timeout)
+	var full bool
+	accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
 	if !accepted && recheckRetirement && sequence.ctx.Err() != nil {
 		// Retirement can race the lookup above. Recheck the map and source
 		// authority before applying the same missing-owner reset decision.
@@ -5353,6 +5981,11 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			// attempt; retrying later could feed these bytes to the successor.
 			return false, errReliableIngressNoFlow
 		}
+	}
+	if !accepted && full && credit == nil {
+		// dropped: the caller returns the packet, and the source's TCP resends
+		// it. A prepaid caller keeps its packet and retries.
+		self.flowCounters.flowQueueFullDropped()
 	}
 	if accepted && credit != nil {
 		*credit = natMemoryReservation{}
@@ -5378,6 +6011,7 @@ func (self *TcpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, seque
 		return
 	}
 	delete(self.sequences, bufferId)
+	self.flowCounters.unindexed()
 	sourceSequences := self.sourceSequences[sequence.source]
 	delete(sourceSequences, bufferId)
 	if len(sourceSequences) == 0 {
@@ -5596,9 +6230,11 @@ const (
 // TcpSequence owns one user-NAT TCP flow and its bounded crossover reorder state.
 type TcpSequence struct {
 	memory natMemoryReservation
-	ctx    context.Context
-	cancel context.CancelFunc
-	log    Logger
+	// the packets its upstream has yet to take
+	uploads natFlowUploads
+	ctx     context.Context
+	cancel  context.CancelFunc
+	log     Logger
 	// Closed by the owning buffer only after Run has joined child workers and
 	// drained every queued packet.
 	retirementDone chan struct{}
@@ -5645,6 +6281,10 @@ type TcpSequence struct {
 	receiveAckCondOnce sync.Once
 	receiveAckCond     *sync.Cond
 	established        bool // guarded by ConnectionState.mutex
+	// When the quiet that a keepalive must follow began (monotonicNanos):
+	// the last answered keepalive, or the source's last segment of a single
+	// sequence number. Zero before either. Guarded by ConnectionState.mutex.
+	keepAliveQuietNanos int64
 
 	idleCondition *IdleCondition
 	transferState transferState
@@ -5744,7 +6384,10 @@ func newTcpSequenceWithTransferKey(
 	tcpBufferSettings *TcpBufferSettings,
 ) *TcpSequence {
 	tcpBufferSettings = boundedNatTcpMemorySettings(tcpBufferSettings, tcpBufferSettings.MemoryBudget)
-	memory, admitted := reserveNatMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings))
+	// the flow's lifetime claim, leaving the flows' progress room free
+	// (reserveNatFlowMemory); the packets it returns are charged as it
+	// builds them
+	memory, admitted := reserveNatFlowMemory(tcpBufferSettings.MemoryBudget, natTcpFlowMemoryByteCount(tcpBufferSettings), natFlowProgressByteCount(tcpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}
@@ -5812,62 +6455,69 @@ func newTcpSequenceWithTransferKey(
 }
 
 func (self *TcpSequence) send(sendItem *TcpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller.
+func (self *TcpSequence) sendReportingFull(sendItem *TcpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 	sendItem.admissionCapacity = self.admissionCapacity
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
@@ -5886,6 +6536,11 @@ func (self *TcpSequence) receiveAckCondition() *sync.Cond {
 // scheduler latency. Packets that arrive before initializeSynWithLock, carry
 // payload, or change connection state retain the ordered sendItems path.
 //
+// A keepalive is answered: RFC 9293 3.10.7.4 acknowledges a segment outside
+// the window, and the source gives up a connection whose keepalives go
+// unanswered. An acknowledgement that the source's last segment overtook is
+// not one (KeepAliveAnswerInterval).
+//
 // A true result transfers and returns ipPacket ownership. False leaves it with
 // the caller, which must use the ordinary sequence queue or reject it.
 func (self *TcpSequence) applyEstablishedPureAck(
@@ -5894,25 +6549,42 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	tcp *parsedTcp,
 	ipPacket []byte,
 ) bool {
+	applied, keepAliveAck := self.applyEstablishedPureAckForAnswer(source, transferKey, tcp, ipPacket)
+	if keepAliveAck != nil {
+		// The caller is the shared local-NAT shard, so the answer must not
+		// block it. One that is lost is asked for again.
+		self.receivePacket(keepAliveAck, receiveRecoveryModeRegenerableControl)
+	}
+	return applied
+}
+
+// applyEstablishedPureAck without the answer to a keepalive, which it returns
+// for the caller to send with no lock held.
+func (self *TcpSequence) applyEstablishedPureAckForAnswer(
+	source TransferPath,
+	transferKey TransferKey,
+	tcp *parsedTcp,
+	ipPacket []byte,
+) (applied bool, keepAliveAck []byte) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false
+		return false, nil
 	default:
 	}
 
 	self.mutex.Lock()
 	if !self.established {
 		self.mutex.Unlock()
-		return false
+		return false, nil
 	}
 	self.mutex.Unlock()
 
 	self.transferState.update(source, transferKey)
 	if !self.idleCondition.UpdateOpen() {
-		return false
+		return false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 
@@ -5921,10 +6593,28 @@ func (self *TcpSequence) applyEstablishedPureAck(
 	if self.applySendAckWithLock(tcp) {
 		self.receiveAckCondition().Broadcast()
 	}
+	if tcp.seq == self.sendSeq-1 {
+		// A keepalive repeats the last sequence number the source had
+		// acknowledged. No other empty segment is answered: a source that
+		// uploads sends acknowledgements a little behind its data all the
+		// time, and duplicates of ours would read to it as loss. Behind a
+		// segment of one sequence number they end here too, but at once and
+		// not after a quiet.
+		nowNanos := monotonicNanos()
+		if self.keepAliveQuietNanos == 0 ||
+			self.tcpBufferSettings.KeepAliveAnswerInterval <= time.Duration(nowNanos-self.keepAliveQuietNanos) {
+			self.keepAliveQuietNanos = nowNanos
+			var err error
+			keepAliveAck, err = self.PureAck()
+			if err != nil {
+				self.log.Infof("[r]keepalive ack err = %s\n", err)
+			}
+		}
+	}
 	self.mutex.Unlock()
 
 	MessagePoolReturn(ipPacket)
-	return true
+	return true, keepAliveAck
 }
 
 // initializeSynWithLock establishes sequence and window state from the first
@@ -6419,6 +7109,8 @@ func (self *TcpSequence) Run() {
 		ipPacket         []byte
 		payloadOffset    uint16
 		payloadByteCount uint16
+		// the flow whose uploads count memory, nil when none do
+		flowUploads *natFlowUploads
 	}
 
 	writePayloads := make(chan writePayload, self.tcpBufferSettings.SequenceBufferSize)
@@ -6473,6 +7165,7 @@ func (self *TcpSequence) Run() {
 			}
 			for writePayload := range writePayloads {
 				MessagePoolReturn(writePayload.ipPacket)
+				writePayload.flowUploads.release(writePayload.memory.bytes)
 				writePayload.memory.release()
 			}
 		}()
@@ -6549,6 +7242,7 @@ func (self *TcpSequence) Run() {
 			}
 			for _, writePayload := range batch {
 				MessagePoolReturn(writePayload.ipPacket)
+				writePayload.flowUploads.release(writePayload.memory.bytes)
 				writePayload.memory.release()
 			}
 			clear(batch)
@@ -6676,76 +7370,90 @@ func (self *TcpSequence) Run() {
 				stop := false
 				packetCount := 0
 				for i := 0; i < n && !stop; {
-					var chunkPackets [][]byte
-					var chunkPayload []byte
-					var chunkStart uint32
 					func() {
-						self.mutex.Lock()
-						defer self.mutex.Unlock()
+						// The reader waits for the source's window, then for the
+						// ledger, holding nothing on it while it waits for
+						// either, and reserves everything the chunk takes, its
+						// packets and its replay copy, before it builds it; until
+						// then the bytes wait in the buffer and the socket backs
+						// up. What the chunk did not take goes back as it ends,
+						// also when a panic ends the flow here.
+						full, least, ok := self.awaitReturnChunk(n-i, forwardIter)
+						if !ok {
+							stop = true
+							return
+						}
+						plan, chunkMemory, charged := readPackets.reserveChunk(full, least)
+						defer chunkMemory.release()
+						if !charged {
+							stop = true
+							return
+						}
+						if self.tcpBufferSettings.afterChunkReservedForTest != nil {
+							self.tcpBufferSettings.afterChunkReservedForTest()
+						}
+						var chunkPackets [][]byte
+						func() {
+							self.mutex.Lock()
+							defer self.mutex.Unlock()
 
-						for {
-							select {
-							case <-self.ctx.Done():
+							if self.ctx.Err() != nil {
 								stop = true
 								return
-							default:
 							}
-
-							windowByteCount := int(int64(self.receiveWindowSize) - int64(self.receiveSeq-self.receiveSeqAck))
-							if 0 < windowByteCount {
-								// Leave room for pool-class rounding and chunk metadata in
-								// small replay pools; a large socket read must split to fit.
-								chunkLimit := ByteCount(self.tcpBufferSettings.ReadBufferByteCount)
-								if self.tcpBufferSettings.MemoryBudget != nil {
-									chunkLimit = min(chunkLimit, ByteCount(self.natPacketizationByteLimit(self.tcpBufferSettings.Mtu, self.tcpBufferSettings.MemoryColdWriteBatchSize)))
-								}
-								if limit := self.tcpBufferSettings.ReturnQueueMaxByteCount; limit > 0 {
-									chunkLimit = min(chunkLimit, max(1, (limit-128)/2))
-								}
-								if budget := self.returnMemoryBudget(); budget != nil {
-									chunkLimit = min(chunkLimit, max(1, (budget.TotalByteCount()-128)/2))
-								}
-								j := min(i+windowByteCount, i+int(chunkLimit), n)
-								chunkPayload, chunkStart = buffer[i:j], self.receiveSeq
-								var err error
-								chunkPackets, err = self.DataPackets(buffer[i:j], j-i, self.tcpBufferSettings.Mtu)
-								if err != nil {
-									self.log.Infof("[f%d]tcp receive packets error = %s\n", forwardIter, err)
-									stop = true
-									return
-								}
-								self.receiveSeq += uint32(j - i)
-								ackedSendSeq = self.sendSeq
-								i = j
+							// The window still has room for the plan; a path mtu
+							// learned meanwhile can leave fewer bytes to each of
+							// the packets reserved.
+							byteCount, _ := self.returnChunkSizeWithLock(plan.byteCount, self.returnWindowByteCountWithLock(), plan.packetCount)
+							if byteCount == 0 {
+								// plans again
 								return
 							}
-
-							if self.log.V(2).Enabled() {
-								self.log.Infof("[f%d]tcp receive window wait\n", forwardIter)
+							retained := self.planReturnChunkWithLock(byteCount)
+							if plan.metadataCharge < retained.metadataCharge {
+								// acknowledgements dropped the chunk rows it
+								// planned to append to: plans again, for new ones
+								return
 							}
-							if self.receiveWindowSize == 0 && self.receiveSeqAck == self.receiveSeq &&
-								self.returnHead == len(self.returnChunks) && !self.returnPersistPending {
-								self.returnPersistPending = true
-								self.signalReturnRecoveryWithLock()
+							chunkPayload := buffer[i : i+byteCount]
+							var err error
+							chunkPackets, err = self.DataPackets(chunkPayload, byteCount, self.tcpBufferSettings.Mtu)
+							if err != nil {
+								self.log.Infof("[f%d]tcp receive packets error = %s\n", forwardIter, err)
+								stop = true
+								return
 							}
-							receiveAckCond.Wait()
+							chunkStart := self.receiveSeq
+							self.receiveSeq += uint32(byteCount)
+							ackedSendSeq = self.sendSeq
+							// no more than the plan reserved
+							chunkMemory.split(retained.retainByteCount())
+							self.retainReturnChunkWithLock(chunkPayload, chunkStart, self.receiveSeq, false, retained)
+							i += byteCount
+						}()
+						// what the chunk did not need, the offers below hold
+						// only its packets' charges
+						if spare, ok := chunkMemory.split(chunkMemory.bytes - ByteCount(len(chunkPackets))*readPackets.packetChargeByteCount); ok {
+							spare.release()
 						}
-					}()
-					if len(chunkPackets) != 0 && !self.retainReturnChunk(chunkPayload, chunkStart, false) {
-						stop = true
-					}
-					for _, packet := range chunkPackets {
-						if stop {
-							MessagePoolReturn(packet)
-						} else {
-							if readPackets.offer(packet) {
+						var packetMemory natMemoryReservation
+						defer packetMemory.release()
+						for _, packet := range chunkPackets {
+							if stop {
+								MessagePoolReturn(packet)
+								continue
+							}
+							packetMemory = readPackets.packetCharge(&chunkMemory)
+							if readPackets.offer(packet, packetMemory) {
+								packetMemory = natMemoryReservation{}
 								packetCount += 1
 							} else {
 								MessagePoolReturn(packet)
+								packetMemory.release()
 								stop = true
 							}
 						}
-					}
+					}()
 				}
 				if stop {
 					return
@@ -6782,7 +7490,8 @@ func (self *TcpSequence) Run() {
 						return
 					}
 					if finErr == nil {
-						if readPackets.offer(finPacket) {
+						// a prepaid control
+						if readPackets.offer(finPacket, natMemoryReservation{}) {
 							fin = true
 						} else {
 							MessagePoolReturn(finPacket)
@@ -7277,7 +7986,7 @@ func (self *TcpSequence) Run() {
 				// payload in sequence space, so it remains when all payload bytes but
 				// not the FIN have already been accepted.
 				payloadTrimByteCount := min(int64(len(sendItem.tcp.payload)), -start)
-				sendItem.payloadTrimByteCount += int(payloadTrimByteCount)
+				sendItem.payloadTrimByteCount += int32(payloadTrimByteCount)
 				sendItem.tcp.payload = sendItem.tcp.payload[payloadTrimByteCount:]
 				sendItem.tcp.seq += uint32(payloadTrimByteCount)
 			}
@@ -7296,9 +8005,10 @@ func (self *TcpSequence) Run() {
 						ipHeaderByteCount +
 							TcpHeaderSizeWithoutExtensions +
 							len(sendItem.tcp.options) +
-							sendItem.payloadTrimByteCount,
+							int(sendItem.payloadTrimByteCount),
 					),
 					payloadByteCount: uint16(len(payload)),
+					flowUploads:      sendItem.flowUploads,
 				}
 				// FIXME count the number of non-blocking versus blocking channel adds
 				// FIXME every window size, check the count:
@@ -7323,6 +8033,7 @@ func (self *TcpSequence) Run() {
 				// The socket writer now owns this packet.
 				sendItem.ipPacket = nil
 				sendItem.memory = natMemoryReservation{}
+				sendItem.flowUploads = nil
 				sendItem.clearPacketViews()
 			} else {
 				returnSendItem(sendItem)
@@ -7366,6 +8077,9 @@ func (self *TcpSequence) Run() {
 
 				outstandingBeforeByteCount := self.sendSeq - ackedSendSeq
 				self.sendSeq += advanceByteCount
+				if advanceByteCount == 1 {
+					self.keepAliveQuietNanos = monotonicNanos()
+				}
 				nextSeq = self.sendSeq
 				ackCond.Broadcast()
 				halfWindowReached := 0 < len(payload) &&
@@ -7696,10 +8410,14 @@ type TcpSendItem struct {
 	provideMode       protocol.ProvideMode
 	tcp               parsedTcp
 	ipPacket          []byte
+	// the flow whose uploads count memory, nil when none do
+	flowUploads *natFlowUploads
 	// Number of already-accepted payload bytes at the front of ipPacket. A
 	// crossover segment can overlap the current receive sequence; retaining the
 	// offset lets the socket writer forward only its new suffix without copying.
-	payloadTrimByteCount int
+	// At most a packet's payload; 32 bits keep the item's size, which every
+	// packet's ledger charge counts (natPacketMemoryByteCount).
+	payloadTrimByteCount int32
 	// An out-of-order item applies its independent return-path ACK when it first
 	// arrives. Draining it after the gap closes must not apply that update twice.
 	ackApplied bool
@@ -8037,6 +8755,7 @@ func DefaultRemoteUserNatProviderSettingsWithMemoryTarget(targetByteCount ByteCo
 		ReturnSendQueueSize:     MemoryScaledCount(256, 64),
 		ProtocolVersion:         DefaultProtocolVersion,
 		SecurityPolicyGenerator: DefaultProviderSecurityPolicyWithStats,
+		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 		EventEpoch:              1 * time.Second,
 		MaxSourceCount:          maxSourceCount,
 		IngressDispatchTimeout:  0,
@@ -8045,6 +8764,12 @@ func DefaultRemoteUserNatProviderSettingsWithMemoryTarget(targetByteCount ByteCo
 		// .AckTimeout`), and above every acknowledgement gap the shipped tree
 		// has been measured to produce (THROUGHPUTFIX §10.3)
 		ReturnSendAbandonTimeout: 120 * time.Second,
+		// a client lost without its final reports (an iOS extension killed
+		// for memory, a phone offline at a restart) otherwise holds the
+		// shared resend budget for ReturnSendAbandonTimeout, and every other
+		// client of the provider gets one message per round trip meanwhile;
+		// a live client acknowledges well within this on any working path
+		ReturnSendContendedAbandonTimeout: 10 * time.Second,
 	}
 }
 
@@ -8076,6 +8801,29 @@ type RemoteUserNatProviderSettings struct {
 	// up to WriteTimeout later. A non-positive value retries until the
 	// source or provider closes.
 	ReturnSendAbandonTimeout time.Duration
+	// ReturnSendContendedAbandonTimeout is the same release with a shorter
+	// bound, for when the source's silence costs other clients: the shared
+	// resend budget of the provider's client alone holds a send sequence to
+	// a destination that is not silent itself, one with room in its window
+	// and none in the pool (ClientSendRecoveryStatsSnapshot
+	// .ResendBudgetRefusalCount counts those waits). Then a source with
+	// socket-owned returns outstanding whose acknowledgements have been
+	// silent this long is released and readmitted as above, parked or not,
+	// since a client that vanished holds its share of the budget until it is
+	// released. The clock is the same per source evidence, so any
+	// acknowledgement restarts it and a slow client that acknowledges is never
+	// released. A source contending only with itself or with other silent
+	// sources, as when the provider's own path stalls, and every source while
+	// nothing contends, keeps ReturnSendAbandonTimeout. Time without a
+	// transport is not counted, and nothing is released while the backend is
+	// degraded. The client's notice wakes the check and, while contention
+	// lasts, so does the time the next silent source reaches this bound, so a
+	// release lands this long after a source's last acknowledgement or when
+	// contention starts, whichever is later. Ten seconds is far beyond a live
+	// client's acknowledgement gaps and far below the two minutes the other
+	// clients would otherwise get one message per round trip for. A
+	// non-positive value disables it.
+	ReturnSendContendedAbandonTimeout time.Duration
 
 	// ReturnSendWorkerCount is the number of datagram sender shards used after
 	// the local NAT's borrowed-packet callback. Zero retains the default.
@@ -8088,6 +8836,12 @@ type RemoteUserNatProviderSettings struct {
 	ProtocolVersion int
 
 	SecurityPolicyGenerator func(context.Context, *SecurityPolicyStatsCollector) SecurityPolicy
+	// The bounds of the provider's own smtp guard, which checks the clients'
+	// TCP/465 and 587 egress, and their alternate submission ports'
+	// (smtpStandardPort), before any other policy, including each client's
+	// mail connection limit (SmtpGuardSettings.MaxOwnerConnectionCount). Nil
+	// is DefaultSmtpGuardSettings at the guard's first inspection.
+	SmtpGuardSettings *SmtpGuardSettings
 
 	// Prefixes the provider's built-in policy judges public unicast, its
 	// `CfaaSecurityPolicySettings.PublicUnicastPrefixes`: the policy a
@@ -8460,7 +9214,8 @@ type sourceAckEvidence struct {
 	// outstanding, which is the only silence there is then; cleared by an
 	// admission
 	parkedSinceNanos atomic.Int64
-	// when the destination last acknowledged one of the source's returns
+	// when the destination last acknowledged one of the source's returns, or
+	// a chunk of one
 	lastAckNanos atomic.Int64
 	// when a parked producer last found the provider without a transport,
 	// since the provider's own silence is no evidence about the client
@@ -8468,6 +9223,9 @@ type sourceAckEvidence struct {
 	// runs in the admitting producer once outstanding includes its item;
 	// nil in production, and fixed when the evidence is created
 	afterAdmittedCountForTest func()
+	// the provider's returnSendNowForTest when the evidence was created, so
+	// every stamp and every check read one clock; nil in production
+	nowForTest func() time.Time
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
@@ -8484,8 +9242,25 @@ func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 		}
 	}
 	if err == nil {
-		self.lastAckNanos.Store(monotonicNanos())
+		self.lastAckNanos.Store(self.nowNanos())
 	}
+}
+
+// `sendAckProgressTarget`: the destination acknowledged a chunk of one of the
+// source's returns, so it is reachable now, though the return is not done.
+func (self *sourceAckEvidence) sendAckProgress() {
+	if self == nil {
+		return
+	}
+	self.lastAckNanos.Store(self.nowNanos())
+}
+
+// The evidence clock: monotonicNanos, or the test clock it was created with.
+func (self *sourceAckEvidence) nowNanos() int64 {
+	if self.nowForTest != nil {
+		return int64(self.nowForTest().Sub(monotonicEpoch))
+	}
+	return monotonicNanos()
 }
 
 // One more socket-owned return admitted to Transfer. A rise from zero stores
@@ -8629,6 +9404,8 @@ type RemoteUserNatProvider struct {
 	// sources with an unreachable release in progress
 	unreachableSourceReleases       map[Id]bool
 	unreachableSourceReleaseWorkers sync.WaitGroup
+	// runContendedSourceRelease, when ReturnSendContendedAbandonTimeout is on
+	contendedSourceReleaseWorker sync.WaitGroup
 	// transient retirement owners of sources that turned terminal during
 	// their release, kept for the generation like the terminal tombstone
 	unreachableTerminalOwnerIds []uint64
@@ -8681,8 +9458,9 @@ type RemoteUserNatProvider struct {
 	afterUnreachableSourceReleaseForTest func(Id)
 	backendDegradedForTest               func() bool
 	hasActiveTransportForTest            func() bool
-	// returnSendNowForTest replaces the clock used to evaluate a source's
-	// acknowledgement silence against ReturnSendAbandonTimeout.
+	// returnSendNowForTest replaces the clock a source's acknowledgement
+	// silence is stamped and measured on, against ReturnSendAbandonTimeout
+	// and ReturnSendContendedAbandonTimeout. Set it before the first source.
 	returnSendNowForTest func() time.Time
 	// Observes each wake of the packet stats epoch worker. Set before the
 	// first stats callback starts it; nil in production.
@@ -8706,7 +9484,8 @@ func NewRemoteUserNatProvider(
 }
 
 // TryNewRemoteUserNatProvider admits the complete bounded topology before any
-// context, policy factory, callback, map, retirement owner or worker exists.
+// context, policy factory, callback, map, retirement owner or worker exists,
+// leaving the nat ledger's flows their progress room (reserveNatFixedMemory).
 // ErrNatMemoryBudget is temporary; *NatMemoryPolicyError is configuration.
 func TryNewRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat, settings *RemoteUserNatProviderSettings) (*RemoteUserNatProvider, error) {
 	provider, _, err := tryNewRemoteUserNatProvider(client, localUserNat, settings, nil)
@@ -8735,7 +9514,8 @@ func tryNewRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat, set
 	if callback != nil {
 		bytes += kib(1)
 	}
-	memory, admitted := reserveNatMemory(budget, bytes)
+	// a fixed claim, leaving the flows their progress room
+	memory, admitted := reserveNatFixedMemory(budget, bytes)
 	if !admitted {
 		return nil, nil, ErrNatMemoryBudget
 	}
@@ -8798,11 +9578,13 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		contractStatusAdmissions: newLifecycleAdmission(),
 	}
 	userNatProvider.fixedMemoryOwners.Store(1)
+	userNatProvider.smtpIngressGuard.settings = settings.SmtpGuardSettings
 	if memory.budget != nil {
 		userNatProvider.tcpReturnMemory = NewTransferMemoryBudget(kib(64))
 		userNatProvider.ingressControlMemory = NewTransferMemoryBudget(natProviderControlBytes)
 		userNatProvider.ingressMemory = NewTransferMemoryBudget(natProviderIngressBytes)
 		userNatProvider.smtpIngressGuard.memoryBudget = memory.budget
+		userNatProvider.smtpIngressGuard.progressByteCount = natFlowProgressByteCount(natTcpMtu(localUserNat.settings))
 		userNatProvider.ingressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 		userNatProvider.egressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 	}
@@ -8847,6 +9629,13 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 			userNatProvider.contractStatus(status)
 		},
 	)
+	if 0 < settings.ReturnSendContendedAbandonTimeout {
+		userNatProvider.contendedSourceReleaseWorker.Add(1)
+		go HandleError(func() {
+			defer userNatProvider.contendedSourceReleaseWorker.Done()
+			userNatProvider.runContendedSourceRelease()
+		})
+	}
 	return userNatProvider
 }
 
@@ -8959,15 +9748,7 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 			self.stateLock.Unlock()
 			return nil
 		}
-		sourceCtx, cancel := context.WithCancel(self.ctx)
-		sourceLifecycle = &providerSourceLifecycle{
-			sourceId:   sourceId,
-			ctx:        sourceCtx,
-			cancel:     cancel,
-			admissions: newLifecycleAdmission(),
-			evidence:   self.sourceAckEvidenceWithLock(sourceId),
-		}
-		self.sourceLifecycles[sourceId] = sourceLifecycle
+		sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
 	}
 	admitted := sourceLifecycle.admissions.start()
 	self.stateLock.Unlock()
@@ -8977,6 +9758,21 @@ func (self *RemoteUserNatProvider) acquireSourceLifecycle(sourceId Id) *provider
 	if self.afterSourceAdmissionForTest != nil {
 		self.afterSourceAdmissionForTest(sourceId)
 	}
+	return sourceLifecycle
+}
+
+// A new healthy generation for the source, indexed. The caller checked the
+// closed, saturated and count bounds.
+func (self *RemoteUserNatProvider) newSourceLifecycleWithLock(sourceId Id) *providerSourceLifecycle {
+	sourceCtx, cancel := context.WithCancel(self.ctx)
+	sourceLifecycle := &providerSourceLifecycle{
+		sourceId:   sourceId,
+		ctx:        sourceCtx,
+		cancel:     cancel,
+		admissions: newLifecycleAdmission(),
+		evidence:   self.sourceAckEvidenceWithLock(sourceId),
+	}
+	self.sourceLifecycles[sourceId] = sourceLifecycle
 	return sourceLifecycle
 }
 
@@ -9125,11 +9921,13 @@ func (self *RemoteUserNatProvider) retireSourceLifecycle(
 }
 
 // releaseUnreachableSource ends a source whose socket-owned TCP return made no
-// Transfer admission progress for ReturnSendAbandonTimeout. Nothing else ends
-// it: Reliability retirement needs the platform's answer to a new contract,
-// which a sequence with a full window never requests, so without this the
-// source's flows retry and retransmit until the provider restarts, and they
-// throttle every other source of the provider while they do.
+// Transfer admission progress for ReturnSendAbandonTimeout, or whose returns
+// went unacknowledged for ReturnSendContendedAbandonTimeout while the shared
+// resend budget refused a live client (releaseContendedSilentSources). Nothing
+// else ends it: Reliability retirement needs the platform's answer to a new
+// contract, which a sequence with a full window never requests, so without
+// this the source's flows retry and retransmit until the provider restarts,
+// and they throttle every other source of the provider while they do.
 //
 // It is the non-terminal counterpart of retireSourceLifecycle. The stalled
 // generation closes its admissions and is cancelled exactly as a terminal one,
@@ -9147,12 +9945,26 @@ func (self *RemoteUserNatProvider) releaseUnreachableSource(
 		return
 	}
 	self.stateLock.Lock()
+	begun := self.beginUnreachableSourceReleaseWithLock(sourceId, sourceLifecycle)
+	self.stateLock.Unlock()
+	if begun {
+		self.joinUnreachableSourceRelease(sourceId, sourceLifecycle)
+	}
+}
+
+// Closes the generation's admissions and cancels it, under the provider lock
+// that admission and terminal status take. False when the provider is
+// closing, the generation is terminal or no longer the source's, or a release
+// of the source is already in progress.
+func (self *RemoteUserNatProvider) beginUnreachableSourceReleaseWithLock(
+	sourceId Id,
+	sourceLifecycle *providerSourceLifecycle,
+) bool {
 	if self.sourceLifecycleClosed ||
 		sourceLifecycle.terminal ||
 		self.sourceLifecycles[sourceId] != sourceLifecycle ||
 		self.unreachableSourceReleases[sourceId] {
-		self.stateLock.Unlock()
-		return
+		return false
 	}
 	if self.unreachableSourceReleases == nil {
 		self.unreachableSourceReleases = map[Id]bool{}
@@ -9161,8 +9973,14 @@ func (self *RemoteUserNatProvider) releaseUnreachableSource(
 	sourceLifecycle.admissions.close()
 	sourceLifecycle.cancel()
 	self.unreachableSourceReleaseWorkers.Add(1)
-	self.stateLock.Unlock()
+	return true
+}
 
+// Retires a begun release's flows and sequences and readmits the source.
+func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
+	sourceId Id,
+	sourceLifecycle *providerSourceLifecycle,
+) {
 	// The caller is a producer of this generation and one of the flows being
 	// retired, so the join runs apart from it. Close joins this worker; a
 	// provider close cancels every wait.
@@ -9195,6 +10013,117 @@ func (self *RemoteUserNatProvider) releaseUnreachableSource(
 	})
 }
 
+// Applies ReturnSendContendedAbandonTimeout. While the client's shared resend
+// budget alone holds some send sequence, it checks when the next silent
+// source would reach the bound, and on the client's notice of a sequence
+// starting such a wait if a silent source is only waiting for a live client
+// to be refused; nothing else wakes it, so a provider whose budget refuses no
+// one does no work here. Each check returns a later time to check again, so
+// the timer cannot spin, and a notice checks at most once per wake. Started
+// by the constructor when the bound is positive; Close joins it.
+func (self *RemoteUserNatProvider) runContendedSourceRelease() {
+	nextCheckNanos := int64(0)
+	checkOnNotice := false
+	noticed := false
+	for {
+		notify, boundDestinationCount := self.client.resendBudgetContention()
+		var due <-chan time.Time
+		if 0 < boundDestinationCount {
+			nowNanos := self.returnSendNowNanos()
+			if nextCheckNanos <= nowNanos || noticed && checkOnNotice {
+				nextCheckNanos, checkOnNotice = self.releaseContendedSilentSources(nowNanos)
+				noticed = false
+				continue
+			}
+			due = time.After(time.Duration(nextCheckNanos - nowNanos))
+		}
+		noticed = false
+		select {
+		case <-self.ctx.Done():
+			return
+		case <-notify:
+			noticed = true
+		case <-due:
+		}
+	}
+}
+
+// Releases every source with socket-owned returns outstanding whose
+// acknowledgements have been silent for ReturnSendContendedAbandonTimeout,
+// while the shared resend budget alone holds a destination that is not silent
+// itself, under abandonSilentSource's guards. A silent source is one with
+// returns outstanding and no acknowledgement for the bound; a held destination
+// with nothing outstanding is starved, not silent. When every held destination
+// is silent, as when the provider's own path stalls, releasing one frees the
+// budget for no one, so ReturnSendAbandonTimeout governs. A source with no
+// live generation, whose returns were all admitted and none is parked, gets
+// one to release, so its flows and sequences retire as a parked source's do.
+// Returns when to check next, when the next outstanding source would reach
+// the bound or one bound from now, and whether a silent source is waiting only
+// for a live contender, which the next notice may bring.
+func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64) (nextCheckNanos int64, checkOnNotice bool) {
+	abandonTimeout := self.settings.ReturnSendContendedAbandonTimeout
+	nextCheckNanos = nowNanos + int64(abandonTimeout)
+	if !self.hasActiveTransport() {
+		// nothing could be acknowledged, so no source's silence counts
+		self.stateLock.Lock()
+		for _, evidence := range self.sourceAckEvidences {
+			evidence.carrierAbsentNanos.Store(nowNanos)
+		}
+		self.stateLock.Unlock()
+		return
+	}
+	if self.backendDegraded() {
+		return
+	}
+	boundDestinationIds := self.client.resendBudgetBoundDestinationIds()
+	var releaseSourceIds []Id
+	var releaseLifecycles []*providerSourceLifecycle
+	self.stateLock.Lock()
+	silent := func(evidence *sourceAckEvidence) bool {
+		return evidence != nil && 0 < evidence.outstanding.Load() &&
+			abandonTimeout <= evidence.silence(nowNanos)
+	}
+	liveContender := false
+	for _, destinationId := range boundDestinationIds {
+		if !silent(self.sourceAckEvidences[destinationId]) {
+			liveContender = true
+			break
+		}
+	}
+	for sourceId, evidence := range self.sourceAckEvidences {
+		if evidence.outstanding.Load() <= 0 || self.unreachableSourceReleases[sourceId] {
+			continue
+		}
+		silence := evidence.silence(nowNanos)
+		if silence < abandonTimeout {
+			nextCheckNanos = min(nextCheckNanos, nowNanos+int64(abandonTimeout-silence))
+			continue
+		}
+		if !liveContender {
+			checkOnNotice = true
+			continue
+		}
+		sourceLifecycle := self.sourceLifecycles[sourceId]
+		if sourceLifecycle == nil {
+			if self.sourceLifecycleClosed || self.sourceLifecycleSaturated ||
+				self.sourceLifecycleMaxCount() <= len(self.sourceLifecycles) {
+				continue
+			}
+			sourceLifecycle = self.newSourceLifecycleWithLock(sourceId)
+		}
+		if self.beginUnreachableSourceReleaseWithLock(sourceId, sourceLifecycle) {
+			releaseSourceIds = append(releaseSourceIds, sourceId)
+			releaseLifecycles = append(releaseLifecycles, sourceLifecycle)
+		}
+	}
+	self.stateLock.Unlock()
+	for index, sourceId := range releaseSourceIds {
+		self.joinUnreachableSourceRelease(sourceId, releaseLifecycles[index])
+	}
+	return
+}
+
 // backendDegraded reports the process-wide backend state that gates releases.
 func (self *RemoteUserNatProvider) backendDegraded() bool {
 	if self.backendDegradedForTest != nil {
@@ -9210,6 +10139,15 @@ func (self *RemoteUserNatProvider) hasActiveTransport() bool {
 		return self.hasActiveTransportForTest()
 	}
 	return self.client.RouteManager().HasActiveTransport()
+}
+
+// The clock a source's acknowledgement silence is measured on:
+// monotonicNanos, or returnSendNowForTest.
+func (self *RemoteUserNatProvider) returnSendNowNanos() int64 {
+	if self.returnSendNowForTest != nil {
+		return int64(self.returnSendNowForTest().Sub(monotonicEpoch))
+	}
+	return monotonicNanos()
 }
 
 // The source's acknowledgement evidence, created on first use. Called with
@@ -9231,6 +10169,7 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 	}
 	evidence := &sourceAckEvidence{
 		afterAdmittedCountForTest: self.afterReturnAdmissionCountForTest,
+		nowForTest:                self.returnSendNowForTest,
 	}
 	self.sourceAckEvidences[sourceId] = evidence
 	return evidence
@@ -9278,10 +10217,7 @@ func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem)
 	if abandonTimeout <= 0 || evidence == nil {
 		return false
 	}
-	nowNanos := monotonicNanos()
-	if self.returnSendNowForTest != nil {
-		nowNanos = int64(self.returnSendNowForTest().Sub(monotonicEpoch))
-	}
+	nowNanos := self.returnSendNowNanos()
 	if !self.hasActiveTransport() {
 		evidence.carrierAbsentNanos.Store(nowNanos)
 		return false
@@ -9697,8 +10633,10 @@ func (self *RemoteUserNatProvider) AddPacketStatsCallback(packetStatsCallback Pa
 	return unsubscribe
 }
 
-// TryAddPacketStatsCallback exposes finite-profile registration refusal.
-// A removed registration stays charged while a captured callback is running.
+// TryAddPacketStatsCallback exposes finite-profile registration refusal: the
+// registration's charge leaves the nat ledger's flows their progress room
+// (reserveNatFixedMemory). A removed registration stays charged while a
+// captured callback is running.
 // Like AddPacketStatsCallback, callback-initiated shutdown uses RequestClose.
 func (self *RemoteUserNatProvider) TryAddPacketStatsCallback(callback PacketStatsFunction) (func(), error) {
 	self.stateLock.Lock()
@@ -9706,7 +10644,8 @@ func (self *RemoteUserNatProvider) TryAddPacketStatsCallback(callback PacketStat
 	if self.sourceLifecycleClosed {
 		return nil, context.Canceled
 	}
-	memory, admitted := reserveNatMemory(self.memoryBudget(), kib(1))
+	// a fixed claim, leaving the flows their progress room
+	memory, admitted := reserveNatFixedMemory(self.memoryBudget(), kib(1))
 	if !admitted {
 		return nil, ErrNatMemoryBudget
 	}
@@ -10090,7 +11029,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 		}
 		if sent {
 			if evidence := self.returnSendAckEvidence(item); evidence != nil {
-				evidence.admitted(monotonicNanos())
+				evidence.admitted(evidence.nowNanos())
 			}
 			return true
 		}
@@ -11119,9 +12058,10 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 			if err == nil {
 				// The provider independently enforces the same SMTP encryption
 				// boundary as the client. This must precede the reversed general
-				// policy: TCP/587 legitimately starts with a small plaintext
-				// EHLO/STARTTLS exchange, while transaction/authentication commands
-				// are forbidden until a TLS ClientHello has been observed.
+				// policy: TCP/587 (and its alternates, smtpStandardPort)
+				// legitimately starts with a small plaintext EHLO/STARTTLS
+				// exchange, while transaction/authentication commands are
+				// forbidden until a TLS ClientHello has been observed.
 				if self.smtpIngressGuard.inspectForOwner(
 					source.SourceId,
 					&ipPath,
@@ -11396,6 +12336,8 @@ func (self *RemoteUserNatProvider) Close() {
 		self.packetStatsWorkers.Wait()
 		waitNatProviderSecurityPolicy(self.securityPolicy)
 		self.sourceRetirementWorkers.Wait()
+		// the contended worker begins releases, so it stops before their join
+		self.contendedSourceReleaseWorker.Wait()
 		self.unreachableSourceReleaseWorkers.Wait()
 		self.stateLock.Lock()
 		unreachableTerminalOwnerIds := self.unreachableTerminalOwnerIds
@@ -11603,8 +12545,9 @@ func (self *RemoteUserNatClient) SendPacket(source TransferPath, provideMode pro
 	}
 	// TCP/25 is a deliberate kill-switch exception: it is routed directly
 	// before CFAA inspection so an SMTP relay attempt can never reach a
-	// provider. Ports 465/587 stay remote, but only after their per-flow SMTP
-	// state has accepted this segment.
+	// provider. Ports 465/587 and their alternates (smtpStandardPort) stay
+	// remote, but only after their per-flow SMTP state has accepted this
+	// segment.
 	if smtpRoutesLocally(&ipPath) {
 		return self.localUserNat.SendPacket(source, provideMode, packet, 0)
 	}
@@ -12045,6 +12988,11 @@ type IpPath struct {
 	// Receive-local stream provenance; never serialized or part of a flow key.
 	// The parent preserves it in TCP control receipts across ordinary dispatch.
 	receiveAheadOfGap bool
+	// The path and its addresses are never written again and alias no packet,
+	// so a flow's generation holds the path itself, not a copy
+	// (newMultiClientChannelUpdate). Set on a packet group's canonical path
+	// once the tunnel nat has mapped it (sendPacketGroup).
+	immutable bool
 	// Private, positive reliable source supplied by the receive worker.
 	// NoAck and mixed dispatches have no such sequence receipt.
 	receiveReliableToken *byte
@@ -12417,12 +13365,14 @@ func (self *IpPath) Reverse() *IpPath {
 	return &reversed
 }
 
-// comparable
+// comparable. The two addresses are side by side, so the struct has no
+// padding: it keys the flow and affinity tables, which hold it several times a
+// flow, in tables of eight slots or more.
 type Ip4Path struct {
 	Protocol        IpProtocol
 	SourceIp        [4]byte
-	SourcePort      int
 	DestinationIp   [4]byte
+	SourcePort      int
 	DestinationPort int
 	ServerName      string
 }

@@ -13,6 +13,12 @@ import (
 // - only the latest message per scope is retried.
 //   Create one `ControlSync` object per scope.
 // - if a send fails due to ack timeout or other local error, the send is retried
+//
+// Each Send is a generation with one worker, which watches for the generation's
+// end and makes its retries, one at a time. A failed attempt hands its frame
+// to that worker rather than starting a worker of its own: a control the
+// platform never acknowledges fails at every AckTimeout, and each failure
+// started one.
 
 type ControlSync struct {
 	ctx    context.Context
@@ -49,7 +55,7 @@ func NewControlSync(ctx context.Context, client *Client, scopeTag string) *Contr
 	}
 }
 
-// startWorker admits and starts one retry or supersession worker.
+// startWorker admits and starts a generation's worker (Send).
 func (self *ControlSync) startWorker(run func()) bool {
 	if !self.workers.start() {
 		return false
@@ -126,12 +132,66 @@ func (self *ControlSync) Send(frame *protocol.Frame, updateFrame func() *protoco
 	if previousCancel != nil {
 		previousCancel()
 	}
+
+	// The generation's retries, in the order the failed attempts handed them
+	// off; its worker makes them. A generation has one attempt outstanding at
+	// a time, so this holds at most one frame. Once the worker has ended, the
+	// generation has too (handleCtx is canceled first), and a late retry
+	// returns its frame, as a worker started for it would have found the
+	// generation ended and returned it.
+	var retryLock sync.Mutex
+	retryWorking := true
+	retryFrames := []*protocol.Frame{}
+	retryNotify := make(chan struct{}, 1)
+	retry := func(retryFrame *protocol.Frame) {
+		retryLock.Lock()
+		if !retryWorking {
+			retryLock.Unlock()
+			MessagePoolReturn(retryFrame.MessageBytes)
+			handleCancel()
+			return
+		}
+		retryFrames = append(retryFrames, retryFrame)
+		retryLock.Unlock()
+		select {
+		case retryNotify <- struct{}{}:
+		default:
+		}
+	}
+	takeRetry := func() *protocol.Frame {
+		retryLock.Lock()
+		defer retryLock.Unlock()
+		if len(retryFrames) == 0 {
+			return nil
+		}
+		retryFrame := retryFrames[0]
+		retryFrames[0] = nil
+		retryFrames = retryFrames[1:]
+		return retryFrame
+	}
+
+	var controlSync func(*protocol.Frame)
 	if !self.startWorker(func() {
-		defer handleCancel()
+		defer func() {
+			handleCancel()
+			retryLock.Lock()
+			retryWorking = false
+			pendingRetryFrames := retryFrames
+			retryFrames = nil
+			retryLock.Unlock()
+			for _, pendingRetryFrame := range pendingRetryFrames {
+				MessagePoolReturn(pendingRetryFrame.MessageBytes)
+			}
+		}()
 
 		for {
 			select {
 			case <-notify:
+			case <-retryNotify:
+				for retryFrame := takeRetry(); retryFrame != nil; retryFrame = takeRetry() {
+					controlSync(retryFrame)
+				}
+				continue
 			case <-handleCtx.Done():
 				return
 			}
@@ -156,7 +216,6 @@ func (self *ControlSync) Send(frame *protocol.Frame, updateFrame func() *protoco
 		return
 	}
 
-	var controlSync func(*protocol.Frame)
 	controlSync = func(updatedFrame *protocol.Frame) {
 		// handleCtx must OUTLIVE a successful enqueue: the queued frame carries
 		// Ctx(handleCtx), and the ack-error path re-enters controlSync guarded
@@ -210,12 +269,7 @@ func (self *ControlSync) Send(frame *protocol.Frame, updateFrame func() *protoco
 							// the sync is complete: release the watcher and ctx
 							handleCancel()
 						} else {
-							if !self.startWorker(func() {
-								controlSync(updatedFrame)
-							}) {
-								MessagePoolReturn(updatedFrame.MessageBytes)
-								handleCancel()
-							}
+							retry(updatedFrame)
 						}
 					},
 					-1,
@@ -289,12 +343,7 @@ func (self *ControlSync) Send(frame *protocol.Frame, updateFrame func() *protoco
 					// the sync is complete: release the watcher and ctx
 					handleCancel()
 				} else {
-					if !self.startWorker(func() {
-						controlSync(frame)
-					}) {
-						MessagePoolReturn(frame.MessageBytes)
-						handleCancel()
-					}
+					retry(frame)
 				}
 			},
 			0,
@@ -310,15 +359,10 @@ func (self *ControlSync) Send(frame *protocol.Frame, updateFrame func() *protoco
 		return
 	}
 
-	if !self.startWorker(func() {
-		controlSync(frame)
-	}) {
-		MessagePoolReturn(frame.MessageBytes)
-		handleCancel()
-	}
+	retry(frame)
 }
 
-// Close prevents later retry workers and cancels every active generation.
+// Close prevents later generation workers and cancels every active generation.
 func (self *ControlSync) Close() {
 	self.cancel()
 	self.workers.close()

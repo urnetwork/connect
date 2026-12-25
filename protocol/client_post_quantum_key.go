@@ -170,7 +170,7 @@ func VerifyClientPostQuantumKey(clientId [16]byte, ed25519PublicKey []byte, key 
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(ed25519.PublicKey(ed25519PublicKey), statement, key.Ed25519BindingSignature) {
+	if !VerifyEd25519(ed25519PublicKey, statement, key.Ed25519BindingSignature) {
 		return fmt.Errorf("%w: Ed25519 binding signature", ErrClientPostQuantumKeyInvalid)
 	}
 	publicKey, err := mldsa.NewPublicKey(parameters, key.PublicKey)

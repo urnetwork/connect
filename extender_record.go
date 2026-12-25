@@ -121,7 +121,8 @@ func ExtenderPublicKeyFromSeed(seed []byte) (ed25519.PublicKey, error) {
 	return privateKey.Public().(ed25519.PublicKey), nil
 }
 
-// Parses a hex public key, rejecting anything that is not an ed25519 key.
+// Parses a hex public key, rejecting anything that is not an ed25519 key, and
+// a small-order or non-canonical key, under which anyone can sign.
 func ParseExtenderPublicKeyHex(publicKeyHex string) (ed25519.PublicKey, error) {
 	publicKey, err := hex.DecodeString(strings.TrimSpace(publicKeyHex))
 	if err != nil {
@@ -129,6 +130,9 @@ func ParseExtenderPublicKeyHex(publicKeyHex string) (ed25519.PublicKey, error) {
 	}
 	if len(publicKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("extender public key must be %d bytes, got %d", ed25519.PublicKeySize, len(publicKey))
+	}
+	if err := protocol.CheckEd25519PublicKey(publicKey); err != nil {
+		return nil, err
 	}
 	return ed25519.PublicKey(publicKey), nil
 }
@@ -167,7 +171,7 @@ func VerifyExtenderChallenge(publicKey ed25519.PublicKey, challenge []byte, sign
 	if len(publicKey) != ed25519.PublicKeySize || len(challenge) == 0 {
 		return false
 	}
-	return ed25519.Verify(publicKey, extenderSigningBytes(ExtenderChallengeSignatureDomain, challenge), signature)
+	return protocol.VerifyEd25519(publicKey, extenderSigningBytes(ExtenderChallengeSignatureDomain, challenge), signature)
 }
 
 // Serializes and signs a record body with a root key.

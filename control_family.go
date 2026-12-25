@@ -10,8 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/wlynxg/anet"
 )
 
 // Address-family policy for this process's CONTROL-PLANE dials: the api
@@ -492,42 +490,6 @@ type controlFamilyInterface struct {
 	addrs []net.Addr
 }
 
-// hostControlFamilyInterfaces enumerates this device's interfaces. An error
-// from either half is returned rather than swallowed -- the probe fails
-// CLOSED, and it can only do that if it is told enumeration failed.
-//
-// anet, not net. Android 11 restricted the netlink socket that Go's
-// net.Interfaces() uses, so it returns an error there, and this repo already
-// depends on wlynxg/anet for exactly that and already primes it
-// (transport_p2p_webrtc_android.go calls anet.SetAndroidVersion). Off android
-// anet.Interfaces is literally net.Interfaces. It matters more now than it
-// would have before: a probe that fails closed on an enumeration error would
-// otherwise refuse every demotion on modern android, disabling the feature on
-// one of the two platforms it exists for.
-func hostControlFamilyInterfaces() ([]controlFamilyInterface, error) {
-	ifaces, err := anet.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	probed := make([]controlFamilyInterface, 0, len(ifaces))
-	for _, iface := range ifaces {
-		// A per-interface Addrs() error is not fatal: an interface can go away
-		// between the enumeration and the read. It contributes no evidence,
-		// which leaves the probe short of a reason to say yes -- the safe
-		// direction.
-		addrs, err := anet.InterfaceAddrsByInterface(&iface)
-		if err != nil {
-			continue
-		}
-		probed = append(probed, controlFamilyInterface{
-			name:  iface.Name,
-			flags: iface.Flags,
-			addrs: addrs,
-		})
-	}
-	return probed, nil
-}
-
 // Tunes the read of the interface table that the family probes share
 // (controlFamilyInterfaces).
 type controlFamilyProbeSettings struct {
@@ -558,8 +520,11 @@ var controlFamilyProbeSource = struct {
 	interfaces func() ([]controlFamilyInterface, error)
 	settings   *controlFamilyProbeSettings
 	// the last read, nil before the first one and after a network change or a
-	// seam swap
+	// seam swap (controlFamilyInterfaceReadDropWithLock)
 	read *controlFamilyInterfaceRead
+	// how many times a read was dropped, so a read that a drop overtook is
+	// not kept
+	readDropCount uint64
 }{
 	interfaces: hostControlFamilyInterfaces,
 	settings:   defaultControlFamilyProbeSettings(),
@@ -570,8 +535,9 @@ var controlFamilyProbeSource = struct {
 var errControlFamilyInterfaceReadIncomplete = errors.New("the interface table read did not complete")
 
 // One read of the interface table. Its result is written once, before done
-// closes, and is read only after done closes. The interfaces are shared by
-// every probe that takes the read, so nothing may write to them.
+// closes, and is read only after done closes. A read kept once it completed
+// (controlFamilyInterfacesNow) has no done. The interfaces are shared by every
+// probe that takes the read, so nothing may write to them.
 type controlFamilyInterfaceRead struct {
 	startTime  time.Time
 	done       chan struct{}
@@ -596,6 +562,9 @@ func controlFamilyInterfaces() ([]controlFamilyInterface, error) {
 			// a clock that went back does not extend a read
 			age := now.Sub(read.startTime)
 			if 0 <= age && age < settings.InterfaceReadReuseTimeout {
+				if read.done == nil {
+					return read, nil
+				}
 				select {
 				case <-read.done:
 					if read.err == nil {
@@ -622,25 +591,40 @@ func controlFamilyInterfaces() ([]controlFamilyInterface, error) {
 			interfaces, err := enumerate()
 			read.interfaces, read.err = interfaces, err
 		}()
-	} else {
+	} else if read.done != nil {
 		<-read.done
 	}
 	return read.interfaces, read.err
 }
 
 // The interface table, enumerated now through the seam the probes share but
-// without their shared read. For a caller that reads the table once, as a
-// device does to choose its tunnel address as it is built
+// without waiting on their shared read. For a caller that reads the table
+// once, as a device does to choose its tunnel address as it is built
 // (LocalIpv4Networks): it needs no reuse, and a shared read's channel belongs
 // to the synctest bubble that made it, which a device built in another bubble
-// may not touch.
+// may not touch. The result is kept as the shared read, with no channel, so
+// the first probe of the transports the device starts does not read the same
+// table again. A drop or a probe's own read meanwhile keeps it out.
 func controlFamilyInterfacesNow() ([]controlFamilyInterface, error) {
-	enumerate := func() func() ([]controlFamilyInterface, error) {
+	read := &controlFamilyInterfaceRead{}
+	enumerate, previousRead, readDropCount := func() (func() ([]controlFamilyInterface, error), *controlFamilyInterfaceRead, uint64) {
 		controlFamilyProbeSource.stateLock.Lock()
 		defer controlFamilyProbeSource.stateLock.Unlock()
-		return controlFamilyProbeSource.interfaces
+		read.startTime = controlFamilyProbeSource.settings.Now()
+		return controlFamilyProbeSource.interfaces, controlFamilyProbeSource.read, controlFamilyProbeSource.readDropCount
 	}()
-	return enumerate()
+	interfaces, err := enumerate()
+	if err != nil {
+		return nil, err
+	}
+	read.interfaces = interfaces
+
+	controlFamilyProbeSource.stateLock.Lock()
+	defer controlFamilyProbeSource.stateLock.Unlock()
+	if controlFamilyProbeSource.readDropCount == readDropCount && controlFamilyProbeSource.read == previousRead {
+		controlFamilyProbeSource.read = read
+	}
+	return interfaces, nil
 }
 
 // Drops the shared read, so the next probe reads the table again. Wired to
@@ -649,7 +633,14 @@ func controlFamilyInterfacesNow() ([]controlFamilyInterface, error) {
 func controlFamilyInterfaceReadClear() {
 	controlFamilyProbeSource.stateLock.Lock()
 	defer controlFamilyProbeSource.stateLock.Unlock()
+	controlFamilyInterfaceReadDropWithLock()
+}
+
+// Drops the shared read, and a read still out that would be kept as one
+// (controlFamilyInterfacesNow).
+func controlFamilyInterfaceReadDropWithLock() {
 	controlFamilyProbeSource.read = nil
+	controlFamilyProbeSource.readDropCount += 1
 }
 
 // controlFamilyTunnelInterfacePrefixes are the interface names a tunnel takes
@@ -1028,12 +1019,12 @@ func swapControlFamilyInterfaces(
 	prev := controlFamilyProbeSource.interfaces
 	controlFamilyProbeSource.interfaces = interfaces
 	// a read of the previous source must not answer for this one
-	controlFamilyProbeSource.read = nil
+	controlFamilyInterfaceReadDropWithLock()
 	return func() {
 		controlFamilyProbeSource.stateLock.Lock()
 		defer controlFamilyProbeSource.stateLock.Unlock()
 		controlFamilyProbeSource.interfaces = prev
-		controlFamilyProbeSource.read = nil
+		controlFamilyInterfaceReadDropWithLock()
 	}
 }
 
@@ -1042,12 +1033,12 @@ func swapControlFamilyProbeSettings(settings *controlFamilyProbeSettings) func()
 	defer controlFamilyProbeSource.stateLock.Unlock()
 	prev := controlFamilyProbeSource.settings
 	controlFamilyProbeSource.settings = settings
-	controlFamilyProbeSource.read = nil
+	controlFamilyInterfaceReadDropWithLock()
 	return func() {
 		controlFamilyProbeSource.stateLock.Lock()
 		defer controlFamilyProbeSource.stateLock.Unlock()
 		controlFamilyProbeSource.settings = prev
-		controlFamilyProbeSource.read = nil
+		controlFamilyInterfaceReadDropWithLock()
 	}
 }
 

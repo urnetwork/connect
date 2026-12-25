@@ -98,7 +98,7 @@ func testReplacementH1WhileListingIsHeld(t *testing.T, refresh, retire, stale bo
 	sourceCtx, cancelSource := context.WithCancel(ctx)
 	defer cancelSource()
 	if refresh {
-		update := &multiClientChannelUpdate{ctx: sourceCtx}
+		update := &multiClientChannelUpdate{parentCtx: sourceCtx}
 		update.discoveryAttemptStamp.Store(1)
 		owner := &tcpSynRetry{update: update, references: 1}
 		if !stale {
@@ -380,7 +380,7 @@ func TestReplacementH1MintInheritsTheListingSocket(t *testing.T) {
 	window.settings.WindowGeneratorTimeout = 2 * time.Second
 	sourceCtx, cancelSource := context.WithCancel(ctx)
 	defer cancelSource()
-	update := &multiClientChannelUpdate{ctx: sourceCtx}
+	update := &multiClientChannelUpdate{parentCtx: sourceCtx}
 	update.discoveryAttemptStamp.Store(1)
 	owner := &tcpSynRetry{update: update, references: 1}
 	update.synRetry = owner

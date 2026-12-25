@@ -198,5 +198,8 @@ func TestIcmpFlowReservationCoversTheEchoesInFlight(t *testing.T) {
 	}
 	defer sequence.memory.release()
 	defer sequence.Cancel()
-	AssertEqual(t, sequence.memory.bytes, natIcmpFlowMemoryByteCount(settings)+ByteCount(2000))
+	AssertEqual(t, sequence.memory.bytes, natIcmpFlowMemoryByteCount(settings))
+	oneEchoSettings := DefaultIcmpBufferSettings()
+	oneEchoSettings.InFlightEchoLimit = 1
+	AssertEqual(t, sequence.memory.bytes, natIcmpFlowMemoryByteCount(oneEchoSettings)+ByteCount(2000-2))
 }

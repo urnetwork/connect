@@ -2,11 +2,14 @@ package connect
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -78,7 +81,19 @@ func TestMemoryOwnerCensusCountsWorkersAfterIndexRemoval(t *testing.T) {
 	}
 }
 
+// The census count is the census's own. The client's goroutines start with
+// it, and allocate inside AllocsPerRun's runs whenever the measuring goroutine
+// yields (see TestSubprotocolSendAllocations), so the count is taken in a
+// process of its own and in a bubble, once every one of them is durably
+// blocked.
 func TestMemoryOwnerCensusCountsReceiveLifetimeAndNoAllocations(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, memoryOwnerCensusCountsReceiveLifetimeAndNoAllocations)
+}
+
+func memoryOwnerCensusCountsReceiveLifetimeAndNoAllocations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	source, id := SourceId(NewId()), NewId()
@@ -107,6 +122,7 @@ func TestMemoryOwnerCensusCountsReceiveLifetimeAndNoAllocations(t *testing.T) {
 		before.KnownSequenceStructBytes != before.SendWorkers*int64(unsafe.Sizeof(SendSequence{}))+int64(unsafe.Sizeof(ReceiveSequence{})) {
 		t.Fatalf("receive census: %+v", before)
 	}
+	synctest.Wait()
 	if n := testing.AllocsPerRun(100, func() { _ = client.MemoryOwnerCensus() }); n != 0 {
 		t.Fatalf("census allocations=%g", n)
 	}
@@ -136,7 +152,7 @@ func TestMemoryOwnerCensusFlowGenerationAndBoundedTopology(t *testing.T) {
 	for i := range 400 {
 		path := flowReaperTestPath(4, IpProtocolTcp, 10000+i)
 		flow := newMultiClientChannelUpdate(t.Context(), path)
-		flow.activityTime = now
+		flow.activityTime = monotonicTimeOf(now)
 		parent.flowUpdates[flow] = true
 		parent.ip4PathUpdates[path.ToIp4Path()] = flow
 		if i != 0 {
@@ -166,6 +182,74 @@ func TestMemoryOwnerCensusFlowGenerationAndBoundedTopology(t *testing.T) {
 	for flow := range parent.flowUpdates {
 		flow.Close()
 	}
+}
+
+// The census tells the flows nothing came back on apart, tcp from udp, and
+// counts the tcp flows whose app has closed: a mix of flows whose counts all
+// differ, opened with packets through the multi client.
+func TestMemoryOwnerCensusSplitsUnreceivedFlowsAndCountsClosedOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// the ports from 52000 are not answered
+		harness := newReraceHarness(t, []reraceExitSpec{{name: "a", answer: func(path *IpPath) reraceAnswer {
+			if 52000 <= path.SourcePort {
+				return reraceSilent
+			}
+			return reraceAccept
+		}}}, nil)
+		if before := harness.multiClient.MemoryOwnerCensus(); before.Flows != 0 {
+			t.Fatalf("%d flows are held before the first packet", before.Flows)
+		}
+		openTcp := func(count int, port int) (paths []*IpPath) {
+			for index := range count {
+				path := reraceFlow(4, 1+index, port+index)
+				if !harness.syn(path) {
+					t.Fatal("a SYN was not sent")
+				}
+				paths = append(paths, path)
+			}
+			return paths
+		}
+		openUdp := func(count int, port int) {
+			for index := range count {
+				if !harness.send(ipOosUdpPacket(reraceUdpFlow(4, 1+index, port+index), []byte("query"))) {
+					t.Fatal("a datagram was not sent")
+				}
+			}
+		}
+		answered := openTcp(6, 51000)
+		openTcp(2, 52000)
+		openUdp(1, 51100)
+		openUdp(3, 52100)
+		harness.settle()
+		// four of the six close; no one finishes their close
+		for _, path := range answered[:4] {
+			if !harness.send(reraceTcpPacket(path, tcpFlagFin|tcpFlagAck, path.SequenceNumber+1, reraceServerIsn+1, nil)) {
+				t.Fatal("a FIN was not sent")
+			}
+		}
+		harness.settle()
+
+		census := harness.multiClient.MemoryOwnerCensus()
+		if census.Flows != 12 || census.TcpFlows != 8 || census.UdpFlows != 4 {
+			t.Fatalf("%d flows, %d tcp and %d udp, expected 12, 8 and 4", census.Flows, census.TcpFlows, census.UdpFlows)
+		}
+		if census.UnreceivedFlows != 5 || census.UnreceivedTcpFlows != 2 || census.UnreceivedUdpFlows != 3 {
+			t.Errorf("nothing came back on %d flows, %d tcp and %d udp, expected 5, 2 and 3", census.UnreceivedFlows, census.UnreceivedTcpFlows, census.UnreceivedUdpFlows)
+		}
+		if census.ClosedTcpFlows != 4 {
+			t.Errorf("%d tcp flows are closed by their app, expected 4", census.ClosedTcpFlows)
+		}
+		// the names a device's census file has them under
+		data, err := json.Marshal(census)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{`"unreceived_flows":5`, `"unreceived_tcp_flows":2`, `"unreceived_udp_flows":3`, `"closed_tcp_flows":4`} {
+			if !strings.Contains(string(data), field) {
+				t.Errorf("the census has no %s: %s", field, data)
+			}
+		}
+	})
 }
 
 func TestMemoryOwnerCensusReportsScratchCapacityAndPressureRelease(t *testing.T) {

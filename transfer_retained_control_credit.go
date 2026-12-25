@@ -25,6 +25,9 @@ type transferRetainedControlCredit struct {
 	byteCount ByteCount
 	released  atomic.Bool
 	noBudget  bool
+	// byteCount is counted in budget (TransferMemoryBudget.Count), not
+	// reserved: a flow's pure control in its flows' ledger
+	counted bool
 }
 
 // Use the existing conservative backing-class envelope for both allocations.
@@ -128,7 +131,9 @@ func (self *transferRetainedControlCredit) Release() {
 	}
 	budget, local, wake := self.budget, self.local, self.wake
 	self.budget, self.local, self.wake = nil, nil, nil
-	if budget != nil {
+	if budget != nil && self.counted {
+		budget.Uncount(self.byteCount)
+	} else if budget != nil {
 		budget.Release(self.byteCount)
 	} else if local != nil {
 		local.stateLock.Lock()

@@ -38,6 +38,8 @@ func newPendingSendPackCancellationHarness(
 	t.Helper()
 	settings := DefaultClientSettings()
 	settings.EncryptionSettings.Mode = EncryptionModeOff
+	// the client's sends are the test's own
+	settings.SkipClientKeyPublication = true
 	settings.SendBufferSettings.NoAckSendObserver = noAckObserver
 	settings.SendBufferSettings.SendPackLifecycleObserver = lifecycleObserver
 	settings.SendBufferSettings.ResendQueueMaxByteCount = 1
@@ -395,8 +397,9 @@ func TestSendSequenceCancellationDisposesPendingRawAckPack(t *testing.T) {
 	if result.value != pendingAckValue || result.err == nil {
 		t.Fatalf("pending raw Ack result=%+v, want value=%d and cancellation error", result, pendingAckValue)
 	}
-	if envelopeCount := len(harness.client.rawSendPacks); envelopeCount != 1 {
-		t.Fatalf("returned raw Pack envelope count=%d, want 1", envelopeCount)
+	// the first Pack's and the pending raw Pack's
+	if envelopeCount := len(harness.client.rawSendPacks); envelopeCount != 2 {
+		t.Fatalf("returned Pack envelope count=%d, want 2", envelopeCount)
 	}
 	phases := pendingSendPackLifecyclePhases(t, ctx, lifecycleEvents, 4)
 	requireSendPackLifecycleObservation(

@@ -25,6 +25,13 @@ import (
 	"golang.org/x/crypto/sha3"
 )
 
+// secp256k1 group order and its half: the low-s (non-malleable) bounds the
+// tests build signatures at and past.
+var (
+	clientKeyCurveOrder     = secp256k1.S256().N
+	clientKeyCurveHalfOrder = new(big.Int).Rsh(secp256k1.S256().N, 1)
+)
+
 // goldenSignerPrivateKeyHex is the key the golden vectors were signed with. Its
 // Ethereum address is a published test vector, which is what makes
 // TestClientKeyAddressDerivationMatchesKnownAddress meaningful.

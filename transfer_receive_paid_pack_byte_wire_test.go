@@ -91,7 +91,11 @@ func newConsumerPaidPackByteFixture(t *testing.T, layout consumerPaidPackByteLay
 	for _, client := range []*Client{fixture.sender, fixture.receiver} {
 		client.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true})
 	}
+	// the sequences of a client deliver concurrently
+	var deliveredLock sync.Mutex
 	fixture.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+		deliveredLock.Lock()
+		defer deliveredLock.Unlock()
 		for _, frame := range frames {
 			if frame.MessageType == protocol.MessageType_IpIpPacketFromProvider {
 				fixture.deliveredCount++

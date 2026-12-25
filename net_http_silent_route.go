@@ -109,7 +109,6 @@ package connect
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptrace"
 	"sync/atomic"
@@ -223,12 +222,7 @@ func (self *silentRouteWatch) trace(ctx context.Context) context.Context {
 	}
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			conn := info.Conn
-			if secure, ok := conn.(interface{ NetConn() net.Conn }); ok {
-				conn = secure.NetConn()
-			}
-			owned, _ := conn.(*clientHttpPoolConn)
-			self.conn.Store(owned)
+			self.conn.Store(clientHttpPoolConnOf(info.Conn))
 		},
 	})
 }

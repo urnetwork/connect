@@ -741,8 +741,10 @@ func TestExtenderDirectoryDefaultSettings(t *testing.T) {
 		{name: "RecordExpireSkew", got: settings.RecordExpireSkew, want: 5 * time.Minute},
 		{name: "MaxAddressCount", got: settings.MaxAddressCount, want: 2048},
 		{name: "MaxExpiredRecordCount", got: settings.MaxExpiredRecordCount, want: 64},
+		{name: "MaxRevokedRecordCount", got: settings.MaxRevokedRecordCount, want: 256},
 		{name: "MaxActiveRecordCount", got: settings.MaxActiveRecordCount, want: 512},
 		{name: "SaveTimeout", got: settings.SaveTimeout, want: time.Second},
+		{name: "CounterSaveTimeout", got: settings.CounterSaveTimeout, want: 30 * time.Second},
 		{name: "EventWindowTimeout", got: settings.EventWindowTimeout, want: time.Minute},
 		{name: "LatencyMaxAge", got: settings.LatencyMaxAge, want: 12 * time.Hour},
 	}

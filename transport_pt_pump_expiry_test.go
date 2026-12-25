@@ -63,7 +63,7 @@ func newPumpExpiryTestServer(t *testing.T, ctx context.Context, stateTimeout tim
 func (self *pumpExpiryTestServer) request(t *testing.T) (arms int) {
 	t.Helper()
 	self.nextId++
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	_, datagram, err := encodeDnsRequest(self.nextId, dnsCarrierTestHeader(byte(self.nextId), 0, 0), nil, buf, self.tld)
 	if err != nil {
 		t.Fatal(err)

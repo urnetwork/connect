@@ -12,8 +12,9 @@ import (
 func packetGroupAllocationFixture() (*[]*ipPacketGroup, map[ipPacketFlowKey]*ipPacketGroup, *IpPath, []byte, *ipPacketGroup) {
 	packet := testingUdp4Packet("10.0.0.1", "203.0.113.7", 443, []byte("payload"))
 	ipPath, _, _ := ParseIpPathWithPayload(packet)
-	key, owned, _ := ownIpPacketFlow(ipPath)
-	group := &ipPacketGroup{ipPath: owned, packets: make([][]byte, 0, 4), ipPaths: make([]IpPath, 0, 4), payloads: make([][]byte, 0, 4)}
+	key, _ := ipPacketFlowKeyFromPath(ipPath)
+	owned := ownIpPacketPath(ipPath)
+	group := &ipPacketGroup{ipPath: &owned[0], packets: make([][]byte, 0, 4), ipPaths: make([]IpPath, 0, 4), payloads: make([][]byte, 0, 4)}
 	groups := []*ipPacketGroup{group}
 	return &groups, map[ipPacketFlowKey]*ipPacketGroup{key: group}, ipPath, packet, group
 }
@@ -167,13 +168,13 @@ func TestCommittedBatchTcpRstRetiresOnlyAfterDelivery(t *testing.T) {
 		packet := ipOosTcpPacket(&inbound, tcpFlagAck|tcpFlagRst, nil)
 		delivered := false
 		parent.SetReceivePacketsCallback(func(_ TransferPath, _ protocol.ProvideMode, _ *IpPath, got [][]byte) {
-			if update.ctx.Err() != nil || len(got) != 1 || !bytes.Equal(got[0], packet) {
+			if update.IsDone() || len(got) != 1 || !bytes.Equal(got[0], packet) {
 				t.Fatal("TCP RST retired before delivery")
 			}
 			delivered = true
 		})
 		parent.clientReceivePackets(client, TransferPath{}, protocol.ProvideMode_Network, TransportTypeUnknown, []*IpPath{&inbound}, [][]byte{packet})
-		if !delivered || update.ctx.Err() == nil {
+		if !delivered || !update.IsDone() {
 			t.Fatalf("IPv%d delivered reset did not signal completed flow", version)
 		}
 		// Production retirement wakes the existing shared reaper; it does not

@@ -86,7 +86,7 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	preparation.budget = transportSettings.PlatformTransportBudget
 	preparation.byteCount = transportSettings.H1MemoryReservationByteCount()
 	if budget := preparation.budget; budget != nil {
-		preparation.reservation = budget.register(platformTransportBudgetH1, preparation.byteCount, true)
+		preparation.reservation = budget.registerWithPriority(platformTransportBudgetH1, preparation.byteCount, true, transportSettings.PlatformTransportBudgetPriority)
 		if !preparation.reservation.tryAcquire(true) {
 			preparation.reservation.Release()
 			cancel()
@@ -95,11 +95,17 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	}
 	// the preparation's tls dial is a dial's handshake: it holds a dial's
 	// memory in the owner's dial ledger while it dials. A preparation the
-	// ledger cannot hold now is not made; the replacement dials in its turn
+	// ledger cannot hold now, or over the owner's memory backstop's line one
+	// beside another dial (transport_dial_memory.go), is not made; the
+	// replacement dials in its turn
 	if dialBudget := transportSettings.DialMemoryBudget; dialBudget != nil {
 		dialByteCount := min(transportSettings.dialMemoryByteCount(TransportModeH1), dialBudget.TotalByteCount())
 		if 0 < dialByteCount {
-			if !dialBudget.TryReserve(dialByteCount) {
+			tryReserve := dialBudget.tryReserveBehindTurn
+			if transportSettings.MemoryBackstop.Over() {
+				tryReserve = dialBudget.tryReserveAlone
+			}
+			if !tryReserve(dialByteCount) {
 				preparation.reservation.Release()
 				cancel()
 				return nil

@@ -106,7 +106,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 	var result consumerForeignHeadResult
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignPhysical = ByteCount(5120)
+		const foreignPhysical = ByteCount(3072)
 		rxBytes := foreignPhysical
 		if foreignPromise {
 			// A real commitment funds both its missing predecessor and the

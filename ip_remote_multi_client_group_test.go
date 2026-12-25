@@ -80,6 +80,10 @@ func groupTestParent(
 		reliabilityMetrics:   newReliabilityMetrics(),
 		windows:              map[WindowType]*multiClientWindow{},
 		clientUpdates:        map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
+		// A race's width must not depend on the dials an earlier test of this
+		// process saw fail (isBackendDegraded). A test of a degraded backend
+		// sets its own.
+		backendDegradedForTest: func() bool { return false },
 	}
 	parent.config.Store(&multiClientConfig{})
 	parent.blockActionState.Store(&blockActionState{})
@@ -145,8 +149,8 @@ func groupTestStalledChannel(protocolVersion int) *multiClientChannel {
 		log:                       NewNoopLogger(),
 		settings:                  settings,
 		eventBuckets:              []*multiClientEventBucket{},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 		packetStats:               &clientWindowStats{log: NewNoopLogger()},
 	}
 	client.stalled.Store(true)
@@ -257,7 +261,7 @@ func TestMultiClientPacketGroupOneCandidateCommitsControlSequenceAfterSend(t *te
 	update.ackSequenceNumber = 91
 	update.sequenceNumber = 92
 	update.sequencePacketCount = 93
-	update.sequenceTime = time.Time{}
+	update.sequenceTime = 0
 
 	tcpPath := udpTestPath(4)
 	tcpPath.Protocol = IpProtocolTcp
@@ -288,7 +292,7 @@ func TestMultiClientPacketGroupOneCandidateCommitsControlSequenceAfterSend(t *te
 				ackSequenceNumber: update.ackSequenceNumber,
 				sequenceNumber:    update.sequenceNumber,
 				packetCount:       update.sequencePacketCount,
-				sequenceTime:      update.sequenceTime,
+				sequenceTime:      update.sequenceTime.time(),
 			}
 			update.stateLock.Unlock()
 			for packetIndex := range group.packets {
@@ -873,7 +877,7 @@ func TestMultiClientOneCandidateTCPHandshakeStartsSilenceClock(t *testing.T) {
 	}
 	update.stateLock.Lock()
 	waitClient := update.synWaitClient
-	waitStart := update.synWaitStart
+	waitStart := update.synWaitStart.time()
 	waitSendCount := update.synWaitSendCount
 	update.stateLock.Unlock()
 	if waitClient != client || waitStart.IsZero() || waitSendCount != 1 {

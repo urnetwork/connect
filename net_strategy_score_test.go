@@ -6,6 +6,8 @@ package connect
 // rng, and fixed verdict sequences. No real network and no sleeps.
 
 import (
+	"fmt"
+	"maps"
 	mathrand "math/rand/v2"
 	"net/netip"
 	"slices"
@@ -115,13 +117,13 @@ func TestStrategyScoreWinnerDecaysAndExpires(t *testing.T) {
 		t.Fatalf("a fresh winner was not credited: weight %f", fresh)
 	}
 
-	now = start.Add(strategyScoreHalfLife)
+	now = start.Add(scores.settings.HalfLife)
 	decayed := scores.weight("netA", "fragment")
 	if !(1.0 < decayed && decayed < fresh) {
 		t.Fatalf("a half-life later the winner did not decay: fresh %f, decayed %f (want neutral < decayed < fresh)", fresh, decayed)
 	}
 
-	now = start.Add(strategyScoreTtl + time.Hour)
+	now = start.Add(scores.settings.Ttl + time.Hour)
 	expired := scores.weight("netA", "fragment")
 	if expired != 1.0 {
 		t.Fatalf("past the ttl the winner was not expired: weight %f, want neutral 1.0", expired)
@@ -166,7 +168,7 @@ func TestStrategyScoreFailedWinnerRetainedAboutHalf(t *testing.T) {
 	now := time.Now()
 	scores := newTestScores(&now)
 	rng := mathrand.New(mathrand.NewPCG(1, 0))
-	scores.retainFailedWinner = func() bool { return rng.Float64() < scores.retainFailedProbability }
+	scores.retainFailedWinner = func() bool { return rng.Float64() < scores.settings.RetainFailedProbability }
 	key := networkScoreKey{networkId: "netA", dialerKey: "fragment"}
 
 	const trials = 1000
@@ -199,7 +201,7 @@ func TestStrategyScoreRetainCoinIsNotSeededFromTheClock(t *testing.T) {
 	coins := func() []bool {
 		scores := newNetworkStrategyScores()
 		scores.now = func() time.Time { return now }
-		scores.retainFailedProbability = 0.5
+		scores.settings.RetainFailedProbability = 0.5
 		coins := []bool{}
 		for range 128 {
 			coins = append(coins, scores.retainFailedWinner())
@@ -359,5 +361,253 @@ func TestStrategyRankingBiasedByDeliveryPerNetwork(t *testing.T) {
 	onOther := strategy.dialerWeights(false)
 	if onOther[fragmentDialer] != onOther[normalDialer] {
 		t.Fatalf("the delivery bias leaked to another network: fragment %f, normal %f", onOther[fragmentDialer], onOther[normalDialer])
+	}
+}
+
+// A strategy built as in production, with a fixed clock so that no record
+// decays or expires during a test, and its dialers, which dialerInfo stamps
+// while they are members.
+func newStrategyScoreTestStrategy(t *testing.T) (*ClientStrategy, []*clientDialer) {
+	t.Helper()
+	strategy := NewClientStrategy(t.Context(), DefaultClientStrategySettings())
+	t.Cleanup(strategy.Close)
+	now := time.Date(2026, time.December, 16, 12, 0, 0, 0, time.UTC)
+	strategy.scores.now = func() time.Time { return now }
+	dialers := func() []*clientDialer {
+		strategy.mutex.Lock()
+		defer strategy.mutex.Unlock()
+		return slices.Collect(maps.Keys(strategy.dialers))
+	}()
+	if len(dialers) == 0 {
+		t.Fatal("the default strategy has no dialers")
+	}
+	return strategy, dialers
+}
+
+// The store's record count on each network id, read under its lock.
+func strategyScoreTestNetworkRecordCounts(scores *networkStrategyScores) map[string]int {
+	scores.stateLock.Lock()
+	defer scores.stateLock.Unlock()
+	networkRecordCounts := map[string]int{}
+	for key := range scores.scores {
+		networkRecordCounts[key.networkId] += 1
+	}
+	return networkRecordCounts
+}
+
+// The store's record count, read under its lock.
+func strategyScoreTestRecordCount(scores *networkStrategyScores) int {
+	scores.stateLock.Lock()
+	defer scores.stateLock.Unlock()
+	return len(scores.scores)
+}
+
+// TestStrategyScoresDropPastNetworkGenerations is root cause (host memory soak,
+// 2026-12-16): every network change moves the strategy onto a new private
+// generation id, and a record was dropped only when weight read its own key
+// past the ttl. Nothing reads a past generation's id again, so its records
+// stayed for the life of the strategy: on iOS, which names no network, 648 B
+// at every network change with the 5 default dialers. Leaving a generation
+// now drops its records. Fail-before: 1000 network changes leave 5005 records
+// for 5 dialers.
+func TestStrategyScoresDropPastNetworkGenerations(t *testing.T) {
+	strategy, dialers := newStrategyScoreTestStrategy(t)
+	record := func() {
+		for _, dialer := range dialers {
+			strategy.RecordDeliveryOutcome(strategy.dialerInfo(dialer), 0, true)
+		}
+	}
+
+	record()
+	networkChangeCount := 1000
+	for range networkChangeCount {
+		strategy.networkChanged()
+		record()
+	}
+	networkRecordCounts := strategyScoreTestNetworkRecordCounts(strategy.scores)
+	recordCount := strategyScoreTestRecordCount(strategy.scores)
+	if len(dialers) < recordCount {
+		t.Fatalf("%d network changes left %d records on %d networks for %d dialers: past generations' records are kept", networkChangeCount, recordCount, len(networkRecordCounts), len(dialers))
+	}
+	// the current generation keeps its own
+	if count := networkRecordCounts[strategy.networkIdSnapshot()]; count != len(dialers) {
+		t.Fatalf("the current generation has %d records, want one for each of %d dialers", count, len(dialers))
+	}
+}
+
+// TestStrategyScoresIgnoreLateVerdictOfPastGeneration is root cause: an attempt
+// keeps the network it was stamped on, and may finish after the network
+// changed. A verdict of a private generation that has ended recreated a record
+// under an id that nothing reads again, so it leaked even once leaving a
+// generation dropped its records. Such a verdict is ignored, as a verdict of a
+// past strategy configuration is, while a verdict stamped on the current
+// generation counts. Both the first network (generation 0) and a later
+// generation are checked. Fail-before: each late verdict leaves a record under
+// its past generation.
+func TestStrategyScoresIgnoreLateVerdictOfPastGeneration(t *testing.T) {
+	strategy, dialers := newStrategyScoreTestStrategy(t)
+	dialer := dialers[0]
+
+	firstInfo := strategy.dialerInfo(dialer)
+	strategy.networkChanged()
+	secondInfo := strategy.dialerInfo(dialer)
+	strategy.networkChanged()
+	for _, info := range []*DialerInfo{firstInfo, secondInfo} {
+		if info == nil || info.delivery == nil {
+			t.Fatal("a member dialer's attempt was not stamped")
+		}
+	}
+	if firstInfo.delivery.networkId == secondInfo.delivery.networkId {
+		t.Fatal("a network change kept the network id")
+	}
+
+	// both finish after their generation ended
+	strategy.RecordDeliveryOutcome(firstInfo, 0, true)
+	strategy.RecordDeliveryOutcome(secondInfo, deliveryVerifiedByteCount, false)
+	networkRecordCounts := strategyScoreTestNetworkRecordCounts(strategy.scores)
+	for _, info := range []*DialerInfo{firstInfo, secondInfo} {
+		if count := networkRecordCounts[info.delivery.networkId]; count != 0 {
+			t.Fatalf("a verdict that finished after its generation ended left %d records under it", count)
+		}
+	}
+
+	currentInfo := strategy.dialerInfo(dialer)
+	strategy.RecordDeliveryOutcome(currentInfo, deliveryVerifiedByteCount, false)
+	if count := strategyScoreTestNetworkRecordCounts(strategy.scores)[currentInfo.delivery.networkId]; count != 1 {
+		t.Fatalf("a verdict on the current generation left %d records, want 1", count)
+	}
+}
+
+// TestStrategyScoresKeepStableNetworksAcrossChanges is the control for the two
+// tests above: a network a host named (SetNetworkId) can be visited again, so
+// leaving it keeps its records, and an attempt stamped on it that finishes
+// after a network change still counts there.
+func TestStrategyScoresKeepStableNetworksAcrossChanges(t *testing.T) {
+	strategy, dialers := newStrategyScoreTestStrategy(t)
+	if len(dialers) < 2 {
+		t.Fatalf("the default strategy has %d dialers, want at least 2", len(dialers))
+	}
+
+	// synthetic, locally administered identifier (never real)
+	const stableIdentifier = "02:00:00:00:00:0a"
+	strategy.SetNetworkId(stableIdentifier)
+	stableNetworkId := strategy.networkIdSnapshot()
+	strategy.RecordDeliveryOutcome(strategy.dialerInfo(dialers[0]), deliveryVerifiedByteCount, false)
+	lateInfo := strategy.dialerInfo(dialers[1])
+
+	strategy.networkChanged()
+	strategy.RecordDeliveryOutcome(lateInfo, deliveryVerifiedByteCount, false)
+	strategy.networkChanged()
+	if count := strategyScoreTestNetworkRecordCounts(strategy.scores)[stableNetworkId]; count != 2 {
+		t.Fatalf("the named network has %d records after the host left it, want 2", count)
+	}
+
+	strategy.SetNetworkId(stableIdentifier)
+	for _, dialer := range dialers[:2] {
+		if !strategy.dialerDelivered(dialer) {
+			t.Fatal("back on the named network, a dialer that delivered there is not preferred")
+		}
+	}
+}
+
+// TestStrategyScoresBoundedForStableNetworks is root cause: ids a host names
+// (SetNetworkId) are stable, so their records are not dropped on a change, and
+// a record was otherwise dropped only when weight read its own key past the
+// ttl. A host that names many networks kept every record. A new record now
+// sweeps the expired ones and evicts the least recently updated at
+// MaxRecordCount. Fail-before: 1.5 times the cap of named networks leave 1.5
+// times the cap of records, and expired records stay until each is read.
+func TestStrategyScoresBoundedForStableNetworks(t *testing.T) {
+	start := time.Date(2026, time.December, 16, 12, 0, 0, 0, time.UTC)
+	now := start
+	scores := newTestScores(&now)
+	// newTestScores uses the default settings
+	settings := DefaultStrategyScoreSettings()
+	maxRecordCount := settings.MaxRecordCount
+	networkId := func(i int) string {
+		return fmt.Sprintf("stable-network-%d", i)
+	}
+
+	// one network a second, so update order is insert order
+	networkCount := maxRecordCount + maxRecordCount/2
+	for i := range networkCount {
+		now = start.Add(time.Duration(i) * time.Second)
+		scores.recordVerdict(networkId(i), "fragment", verdictDelivered)
+	}
+	if recordCount := strategyScoreTestRecordCount(scores); maxRecordCount < recordCount {
+		t.Fatalf("%d named networks left %d records, want at most %d", networkCount, recordCount, maxRecordCount)
+	}
+	// the most recently updated remain
+	networkRecordCounts := strategyScoreTestNetworkRecordCounts(scores)
+	for i := networkCount - maxRecordCount; i < networkCount; i += 1 {
+		if networkRecordCounts[networkId(i)] != 1 {
+			t.Fatalf("network %d of %d was evicted, want the last %d kept", i, networkCount, maxRecordCount)
+		}
+	}
+
+	// eviction follows the last update, not the insert
+	oldest := networkCount - maxRecordCount
+	now = now.Add(time.Second)
+	scores.recordVerdict(networkId(oldest), "fragment", verdictDelivered)
+	now = now.Add(time.Second)
+	scores.recordVerdict(networkId(networkCount), "fragment", verdictDelivered)
+	networkRecordCounts = strategyScoreTestNetworkRecordCounts(scores)
+	if networkRecordCounts[networkId(oldest)] != 1 || networkRecordCounts[networkId(oldest+1)] != 0 {
+		t.Fatal("a new record did not evict the least recently updated one")
+	}
+
+	// past the ttl, one new record sweeps the expired ones without any read
+	now = now.Add(settings.Ttl)
+	scores.recordVerdict(networkId(networkCount+1), "fragment", verdictDelivered)
+	if recordCount := strategyScoreTestRecordCount(scores); recordCount != 1 {
+		t.Fatalf("a new record past the ttl left %d records, want only itself", recordCount)
+	}
+}
+
+// TestMemoryBoundStrategyScoresAcrossNetworkChanges bounds the store under
+// churn: a host that moves between private generations and a few named
+// networks, with attempts stamped before each move finishing after it, keeps
+// at most a record for each dialer on each named network and on the current
+// generation, however many moves it makes. Fail-before: the records grow by
+// one for each dialer at every private generation.
+func TestMemoryBoundStrategyScoresAcrossNetworkChanges(t *testing.T) {
+	strategy, dialers := newStrategyScoreTestStrategy(t)
+
+	// synthetic, locally administered identifiers (never real)
+	stableIdentifiers := []string{"02:00:00:00:00:0b", "02:00:00:00:00:0c", "02:00:00:00:00:0d"}
+	stableNetworkIds := map[string]bool{}
+	for _, stableIdentifier := range stableIdentifiers {
+		stableNetworkIds[deriveNetworkId(stableIdentifier)] = true
+	}
+	maxRecordCount := len(dialers) * (len(stableIdentifiers) + 1)
+
+	moveCount := 1000
+	for i := range moveCount {
+		lateInfos := []*DialerInfo{}
+		for _, dialer := range dialers {
+			lateInfos = append(lateInfos, strategy.dialerInfo(dialer))
+		}
+		if i%4 == 3 {
+			strategy.SetNetworkId(stableIdentifiers[(i/4)%len(stableIdentifiers)])
+		} else {
+			strategy.networkChanged()
+		}
+		for _, info := range lateInfos {
+			strategy.RecordDeliveryOutcome(info, 0, true)
+		}
+		for _, dialer := range dialers {
+			strategy.RecordDeliveryOutcome(strategy.dialerInfo(dialer), deliveryVerifiedByteCount, false)
+		}
+
+		if recordCount := strategyScoreTestRecordCount(strategy.scores); maxRecordCount < recordCount {
+			t.Fatalf("after %d moves the store holds %d records, want at most %d (%d dialers on %d named networks and the current generation)", i+1, recordCount, maxRecordCount, len(dialers), len(stableIdentifiers))
+		}
+	}
+
+	currentNetworkId := strategy.networkIdSnapshot()
+	for networkId := range strategyScoreTestNetworkRecordCounts(strategy.scores) {
+		if !stableNetworkIds[networkId] && networkId != currentNetworkId {
+			t.Fatal("a record remains on a private generation that has ended")
+		}
 	}
 }

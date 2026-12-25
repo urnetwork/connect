@@ -448,7 +448,7 @@ func (self *providerLocalNetworks) containsAddr(addr netip.Addr) bool {
 // Android 11 refuses the netlink request net uses. One address dump serves
 // every interface. When it fails (an interface that disappears between the
 // dump and the interface table it is joined with fails the whole read), the
-// per-interface read control_family uses skips the vanished interface.
+// read control_family uses skips the vanished interface.
 func hostProviderLocalAddresses() ([]net.Addr, error) {
 	netAddresses, err := anet.InterfaceAddrs()
 	if err == nil {

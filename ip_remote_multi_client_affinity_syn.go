@@ -92,7 +92,7 @@ func (self *RemoteUserNatMultiClient) sendAffinityClientPath(
 		self.sendOwnedSynRetryPath(group, timeout, callback)
 		return
 	}
-	self.sendClientPath(group.ipPath, group.pin, func(update *multiClientChannelUpdate, current *multiClientChannel) {
+	self.sendClientPath(group.ipPath, group.pin(), func(update *multiClientChannelUpdate, current *multiClientChannel) {
 		if self.sendClientPathForTest != nil || len(group.packets) == 0 || group.packets[0].ipPath == nil ||
 			self.reuseAffinitySyn(update, current, group.packets[0].ipPath) {
 			group.affinitySynReuse = self.sendClientPathForTest == nil && current != nil &&
@@ -116,7 +116,7 @@ func (self *RemoteUserNatMultiClient) sendAffinityClientPath(
 		if timeout == 0 {
 			deadline = time.Now().Add(20 * time.Second)
 		}
-		transition := self.reserveAffinityTransition(update, group.ipPath, group.pin, deadline)
+		transition := self.reserveAffinityTransition(update, group.ipPath, group.pin(), deadline)
 		if transition == nil {
 			return
 		}

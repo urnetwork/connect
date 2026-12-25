@@ -23,6 +23,11 @@ package connect
 //     says so authenticated by its certificate for the public name: the list
 //     is cleared and this dial and the later ones go without ECH, as before.
 //
+// Either second handshake of a platform transport's dial reserves its extra
+// memory in the dial's ledger before it starts (H1DialRetryMemoryByteCount,
+// net_http_dial_attempt_memory.go). A QUIC dial makes no second handshake:
+// its next dial offers the retry configs.
+//
 // How "ECH works here" is learned: an accepted handshake resets the
 // network's failure count. A failed handshake after its tcp connect
 // succeeded counts against the current network, a connect failure and a
@@ -414,8 +419,10 @@ func (self *EchConfigStore) noteFailure(plan *echDialPlan) {
 type echTlsDialFunction func(ctx context.Context, echConfigList []byte, handshakeStarted *atomic.Bool) (net.Conn, error)
 
 // Runs one tls dial of serverName through dial, with ECH where the store
-// plans it, in the dial order of the file header. A nil store dials as
-// before.
+// plans it, in the dial order of the file header. A second handshake first
+// reserves its extra memory through the dial attempt's hold in ctx, waiting
+// its turn while the dial's ledger is full, and fails with ctx's error when
+// ctx ends first. A nil store dials as before.
 func (self *EchConfigStore) dialTls(ctx context.Context, serverName string, dial echTlsDialFunction) (net.Conn, error) {
 	plan, ok := self.plan(serverName)
 	if !ok {
@@ -434,10 +441,16 @@ func (self *EchConfigStore) dialTls(ctx context.Context, serverName string, dial
 		if errors.As(err, &rejection) {
 			if len(rejection.RetryConfigList) == 0 {
 				self.noteNoEch()
+				if !dialAttemptHoldFrom(ctx).acquireRetry(ctx) {
+					return nil, ctx.Err()
+				}
 				return dial(ctx, nil, nil)
 			}
 			if !retried {
 				if retryConfigList, ok := self.noteRetry(rejection.RetryConfigList); ok {
+					if !dialAttemptHoldFrom(ctx).acquireRetry(ctx) {
+						return nil, ctx.Err()
+					}
 					configList = retryConfigList
 					retried = true
 					continue

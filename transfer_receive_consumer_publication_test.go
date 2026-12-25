@@ -18,9 +18,9 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		root := NewTransferMemoryBudget(2 * 6656)
-		rx := NewTransferMemoryBudgetWithParent(6656, root)
-		child := NewTransferMemoryBudgetWithParent(6656, root)
+		root := NewTransferMemoryBudget(2 * 4352)
+		rx := NewTransferMemoryBudgetWithParent(4352, root)
+		child := NewTransferMemoryBudgetWithParent(4352, root)
 		t.Cleanup(func() {
 			for _, budget := range []*TransferMemoryBudget{rx, child, root} {
 				assertRetainedBudgetBalance(t, budget)
@@ -46,8 +46,8 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 		}
 		fixture.forward(foreignTail, fixture.receiverIn)
 		foreignItem := foreign.receiveQueue.GetByMessageId(RequireIdFromBytes(foreignTail.pack.MessageId))
-		if foreignItem == nil || foreignItem.committed || foreignItem.QueueByteCount() != 5120 || foreignItem.memoryBudget != rx ||
-			foreign.holdPromise.set || rx.UsedByteCount() != 5120 || len(fixture.receiverOut) != 0 {
+		if foreignItem == nil || foreignItem.committed || foreignItem.QueueByteCount() != 3072 || foreignItem.memoryBudget != rx ||
+			foreign.holdPromise.set || rx.UsedByteCount() != 3072 || len(fixture.receiverOut) != 0 {
 			t.Fatal("publication fixture did not retain actual foreign custody")
 		}
 		path := TransferPath{SourceId: fixture.sender.ClientId(), DestinationId: fixture.receiver.ClientId()}
@@ -62,7 +62,7 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 			}
 		})
 		tailScan, status := scanReceiveMemoryPack(pendingCarrier, path)
-		if status != receiveMemoryPackScanReady || !tailScan.loanSafe || tailScan.retainedByteCount != 1536 ||
+		if status != receiveMemoryPackScanReady || !tailScan.loanSafe || tailScan.retainedByteCount != 1280 ||
 			tailScan.frameCount != 1 || tailScan.consumerFrameCount != 1 || tailScan.sequenceNumber != 2 {
 			t.Fatal("publication fixture actual tail has no complete physical envelope")
 		}
@@ -80,12 +80,12 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 		if pending.receivePack.receivePublishedReliable || pending.receivePack.receiveConsumerData || pending.receivePack.heldHeadRepairEligible ||
 			!pending.receivePack.receiveMemoryOwned || pending.receivePack.ingressSequence != sequence ||
 			sequence.holdPromise.ingressHead != &pending.receivePack || sequence.receiveQueue.Len() != 0 || sequence.holdPromise.set ||
-			rx.UsedByteCount() != 6656 || root.UsedByteCount() != 6656 || child.UsedByteCount() != 0 ||
+			rx.UsedByteCount() != 4352 || root.UsedByteCount() != 4352 || child.UsedByteCount() != 0 ||
 			len(pending.pack.Frames) != 1 || pending.pack.Frames[0].MessageType != protocol.MessageType_IpIpPacketFromProvider {
 			t.Fatal("publication fixture crossed Client publication or lost paid pending custody")
 		}
 		currentScan, status := scanReceiveMemoryPack(current.bytes, path)
-		if status != receiveMemoryPackScanReady || currentScan.retainedByteCount <= 1536 || currentScan.retainedByteCount > child.TotalByteCount() {
+		if status != receiveMemoryPackScanReady || currentScan.retainedByteCount <= 1280 || currentScan.retainedByteCount > child.TotalByteCount() {
 			t.Fatal("publication fixture current predecessor lost its funded envelope")
 		}
 		root.admissionLock.Lock()
@@ -103,13 +103,13 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 			decoded.packOwner.receiveItem.QueueByteCount() == currentScan.retainedByteCount &&
 			decoded.packOwner.receivePack.ingressLoanByteCount == 0 &&
 			child.UsedByteCount() == currentScan.retainedByteCount &&
-			rx.UsedByteCount() == 6656 && root.UsedByteCount() == 6656+currentScan.retainedByteCount
+			rx.UsedByteCount() == 4352 && root.UsedByteCount() == 4352+currentScan.retainedByteCount
 		decoded.release()
 		synctest.Wait()
 		afterReserved, afterReleased := root.Counts()
 		if !ok || !admitted || !paid || pressure ||
 			afterReserved-reserved != currentScan.retainedByteCount || afterReleased-released != currentScan.retainedByteCount ||
-			child.UsedByteCount() != 0 || rx.UsedByteCount() != 6656 || root.UsedByteCount() != 6656 {
+			child.UsedByteCount() != 0 || rx.UsedByteCount() != 4352 || root.UsedByteCount() != 4352 {
 			t.Fatalf("ESTABLISHED_CURRENT_DECODE_LOST_INDEPENDENT_CUSTODY ok=%t owner=%t paid=%t pressure=%t rx=%d child=%d root=%d reserved_delta=%d released_delta=%d",
 				ok, admitted, paid, pressure, rx.UsedByteCount(), child.UsedByteCount(), root.UsedByteCount(),
 				afterReserved-reserved, afterReleased-released)
@@ -121,14 +121,14 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 		pendingCarrier = nil
 		pending.release()
 		pending = nil
-		if rx.UsedByteCount() != 5120 || sequence.holdPromise.ingressHead != nil {
+		if rx.UsedByteCount() != 3072 || sequence.holdPromise.ingressHead != nil {
 			t.Fatal("pending decoder return retained its unpublished claim")
 		}
 		fixture.forward(tail, fixture.receiverIn)
 		held := sequence.receiveQueue.GetByMessageId(RequireIdFromBytes(tail.pack.MessageId))
-		if held == nil || held.committed || held.decodedOwner == nil || held.QueueByteCount() != 1536 ||
+		if held == nil || held.committed || held.decodedOwner == nil || held.QueueByteCount() != 1280 ||
 			!held.decodedOwner.receivePack.receivePublishedReliable || !held.decodedOwner.receivePack.receiveConsumerData ||
-			rx.UsedByteCount() != 6656 || root.UsedByteCount() != 6656 || sequence.holdPromise.set || len(fixture.receiverOut) != 0 {
+			rx.UsedByteCount() != 4352 || root.UsedByteCount() != 4352 || sequence.holdPromise.set || len(fixture.receiverOut) != 0 {
 			t.Fatal("actual Client did not publish the reliable tail role")
 		}
 		root.admissionLock.Lock()
@@ -142,8 +142,8 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 			if actual == sequence && owner != nil && stage == "pack_released" && owner.receiveItem.messageId == currentScan.messageId {
 				observed = true
 				paid = owner.receiveItem.memoryBudget == child && owner.receiveItem.QueueByteCount() == currentScan.retainedByteCount &&
-					child.UsedByteCount() == currentScan.retainedByteCount && rx.UsedByteCount() == 6656 &&
-					root.UsedByteCount() == 6656+currentScan.retainedByteCount && owner.receivePack.ingressLoanByteCount == 0
+					child.UsedByteCount() == currentScan.retainedByteCount && rx.UsedByteCount() == 4352 &&
+					root.UsedByteCount() == 4352+currentScan.retainedByteCount && owner.receivePack.ingressLoanByteCount == 0
 			}
 		}
 		fixture.forward(current, fixture.receiverIn)
@@ -151,7 +151,7 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 		if !observed || !paid || fixture.deliveredCount != 2 || fixture.ackedCount != 2 || sequence.nextSequenceNumber != 3 ||
 			sequence.receiveQueue.Len() != 0 || sequence.ctx.Err() != nil || len(log.messages()) != 0 ||
 			foreign.receiveQueue.GetByMessageId(foreignItem.messageId) != foreignItem || foreignItem.committed ||
-			foreign.ctx.Err() != nil || rx.UsedByteCount() != 5120 || root.UsedByteCount() != 5120 || child.UsedByteCount() != 0 {
+			foreign.ctx.Err() != nil || rx.UsedByteCount() != 3072 || root.UsedByteCount() != 3072 || child.UsedByteCount() != 0 {
 			t.Fatal("published reliable tail did not unlock paid current-head progress while preserving foreign custody")
 		}
 	})
@@ -215,7 +215,7 @@ func TestReceiveConsumerFutureProofDuringOriginalRootReturn(t *testing.T) {
 			originalOwner.receivePack.ingressSequence != f.sequence || proof.decodedOwner.receiveItem.memoryBudget != f.child ||
 			cost != decodedPackOwnerQueueByteCount+receiveMemoryScanCopyRoot(len(proof.Pack.ContractFrame.MessageBytes)) ||
 			len(proof.Pack.Frames) != 0 || len(proof.TransferFrameBytes) != 0 || f.sequence.heldHeadRepair.owner != proof.decodedOwner ||
-			f.rx.UsedByteCount() != 22016 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 22016+cost {
+			f.rx.UsedByteCount() != 22784 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 22784+cost {
 			t.Fatal("payload return changed published identity or surrendered a still-linked physical claim")
 		}
 		var ackUpdates atomic.Int32
@@ -227,13 +227,13 @@ func TestReceiveConsumerFutureProofDuringOriginalRootReturn(t *testing.T) {
 		}
 		originalOwner.release()
 		originalOwner = nil
-		if f.rx.UsedByteCount() != 20480 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 20480+cost ||
+		if f.rx.UsedByteCount() != 21504 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 21504+cost ||
 			f.sequence.holdPromise.ingressHead != proof || proof.ingressNext != nil || f.sequence.heldHeadRepair.owner != proof.decodedOwner {
 			t.Fatal("original unlink released the independent live proof owner")
 		}
 		proof.messagePoolReturn()
 		proof = nil
-		if f.rx.UsedByteCount() != 20480 || f.root.UsedByteCount() != 20480 || f.child.UsedByteCount() != 0 ||
+		if f.rx.UsedByteCount() != 21504 || f.root.UsedByteCount() != 21504 || f.child.UsedByteCount() != 0 ||
 			f.sequence.holdPromise.ingressHead != nil || f.sequence.heldHeadRepair.owner != nil ||
 			f.sequence.heldHeadRepair.eligibleCount != 0 || f.sequence.heldHeadRepair.reservedByteCount != 0 {
 			t.Fatal("final proof return retained a claim or refunded foreign custody")

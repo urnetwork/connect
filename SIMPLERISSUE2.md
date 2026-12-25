@@ -155,7 +155,7 @@ A source-only conservative proposal refuses unknown/unfunded future DATA **befor
 - This is not a full correctness green result. The six earlier SDK aggregate failures included the real signed partial-transfer failure plus five cadence/comparator fixture failures. Full race, all packages/repos, and counterfactual coverage remain incomplete.
 - Earlier baseline15 full100 runs passed both profiles: 100 HTML, 400 assets, 99 overlaps; median TTFB approximately 896/1,053 ms and maximum 2.72/4.61 s for 32/64 respectively. They are **not fresh full100 qualification of M3**.
 - The last completed actual Pixel Fast5 remains one valid **3.5 Mbps** result and four completion timeouts. Some timed-out windows were still streaming, so completion timeout does not by itself prove a dead socket. No fresh aggregate device speed result exists.
-- Final eight-cell MEMSTEADY remains outstanding: Pixel `3B161FDJG001KT` and Galaxy `R5CX21FY6ND`, each Wi-Fi/cell, each iOS-surrogate32 MiB and Android64 MiB.
+- Final eight-cell MEMSTEADY remains outstanding: Pixel 8 Pro and Galaxy S24 Ultra, each Wi-Fi/cell, each iOS-surrogate32 MiB and Android64 MiB.
 - A physical iPhone is unavailable; Android/simulator measurements cannot establish the iOS extension's under-50-MiB physical footprint.
 
 Performance scope remains hosted H1. Do not expand this review into H3/DNS-alt/P2P performance work.

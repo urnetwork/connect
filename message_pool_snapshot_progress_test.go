@@ -105,7 +105,7 @@ observe:
 	}
 	returned = true
 	final := pool.snapshot()
-	if final.capacity != 8 || final.retained != 1 || final.takenTags[7] != 1 || final.returnedTags[7] != 1 {
+	if final.capacity != 8 || final.retained != 1 || final.taken != 1 || final.returned != 1 {
 		t.Fatal("pool telemetry changed packet capacity or exact ownership")
 	}
 	t.Log("TELEMETRY_POOL_BEHAVIOR_DRAINED exact_take_return=1 capacity=8")

@@ -180,6 +180,9 @@ func TestOperatorClientSettingsCopiesExactlyTheNestedSettingsItOwns(t *testing.T
 		"ControlSyncOobSettings": true,
 		// read-only: the receive path reads the list and never writes it
 		"ServiceSubprotocolIds": true,
+		// one measure of the platform's clock for every client of a device:
+		// what the window clients measure, the provider judges on
+		"PlatformClock": true,
 	}
 	isReference := func(kind reflect.Kind) bool {
 		switch kind {
@@ -196,6 +199,7 @@ func TestOperatorClientSettingsCopiesExactlyTheNestedSettingsItOwns(t *testing.T
 	settings.Log = NewNoopLogger()
 	settings.ClientKeySeed = bytes.Repeat([]byte{7}, ed25519.SeedSize)
 	settings.ServiceSubprotocolIds = []SubprotocolId{SubprotocolReservedLimit}
+	settings.RouteRecoverySettings = RouteRecoverySettings{MaxAttempts: 3, WindowDuration: 7 * time.Second}
 	settings.DefaultTransferOpts = TransferOptions{
 		Ack:               false,
 		CompanionContract: true,

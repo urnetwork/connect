@@ -729,21 +729,31 @@ func TestParallelEvalCancellationJoinsAttemptWorker(t *testing.T) {
 }
 
 // A successful parallel HTTP response can lose the selection race after its
-// RoundTrip has returned. Canceling the shared request context already owns
-// transport cleanup; synchronously closing that loser's body can wedge the
-// worker join (HTTP/2 Body.Close may wait indefinitely on its write mutex).
-func TestParallelEvalCancellationDoesNotCloseHttpLoser(t *testing.T) {
+// RoundTrip has returned. Canceling the shared request context resets its
+// stream, and its unread body is closed once, which gives its bytes back to
+// the connection's receive window (closeCanceledHttpResponseBody).
+func TestParallelEvalCancellationClosesHttpLoser(t *testing.T) {
+	testCtx, testCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer testCancel()
+
 	strategy, winnerDialer, strategyCancel := newParallelEvalCancellationTestStrategy()
 	defer strategyCancel()
 
-	loserBody := &serialTestCloseRecorder{}
+	releaseClose := make(chan struct{})
+	close(releaseClose)
+	loserBody := &serialTestBlockingCloseBody{
+		closeEntered: make(chan struct{}),
+		releaseClose: releaseClose,
+	}
 	result := parallelEvalWithSuccessfulHttpLoser(strategy, winnerDialer, loserBody)
 
 	if result == nil || result.dialer != winnerDialer {
 		t.Fatalf("selected result = %#v, expected winner", result)
 	}
-	if loserBody.closeCount != 0 {
-		t.Fatalf("canceled HTTP loser body was synchronously closed %d time(s)", loserBody.closeCount)
+	select {
+	case <-loserBody.closeEntered:
+	case <-testCtx.Done():
+		t.Fatal("the canceled HTTP loser's body was not closed")
 	}
 }
 
@@ -821,8 +831,8 @@ func TestRejectedHttpResultClosesNonContextReadError(t *testing.T) {
 
 // The synchronous-close bug is a liveness failure, not just an ownership
 // detail: the worker join cannot return while a loser's Body.Close is wedged.
-// Explicit barriers make the two possible outcomes deterministic without a
-// scheduler delay: either parallelEval returns, or it entered the bad close.
+// The close here stays wedged until the test ends, so parallelEval returns
+// only when it does not wait for it.
 func TestParallelEvalReturnsWhenCanceledHttpLoserCloseWouldBlock(t *testing.T) {
 	testCtx, testCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer testCancel()
@@ -851,12 +861,8 @@ func TestParallelEvalReturnsWhenCanceledHttpLoserCloseWouldBlock(t *testing.T) {
 		if result == nil || result.dialer != winnerDialer {
 			t.Fatalf("selected result = %#v, expected winner", result)
 		}
-	case <-loserBody.closeEntered:
-		releaseBlockedClose()
-		<-resultCh
-		t.Fatal("parallel evaluation synchronously closed the canceled HTTP loser")
 	case <-testCtx.Done():
-		t.Fatalf("parallel evaluation made no completion decision: %v", testCtx.Err())
+		t.Fatalf("parallel evaluation waited for the canceled HTTP loser's close: %v", testCtx.Err())
 	}
 }
 

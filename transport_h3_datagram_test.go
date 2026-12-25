@@ -957,3 +957,76 @@ func TestH3Hybrid1280CompleteEncryptedTransferUsesLivePathLimit(t *testing.T) {
 		t.Fatal("inner MTU changed QUIC startup geometry")
 	}
 }
+
+// A release with no Acquire waiting allocates nothing: it replaced the wake
+// channel on every release (memory_bound_scratch_transport_test.go, the h3
+// stream message). TestH3HybridStreamSendBudgetBoundsRetainedBytesAndWakes
+// shows a waiting Acquire still wakes on a release.
+func TestH3HybridStreamSendBudgetReleaseWithNoWaiterAllocatesNothing(t *testing.T) {
+	budget := NewH3HybridStreamSendBudget(2, 64, &H3DatagramStats{})
+	allocations := testing.AllocsPerRun(1000, func() {
+		if !budget.Acquire(context.Background(), 32) {
+			panic("acquire failed")
+		}
+		budget.Release(32)
+	})
+	if allocations != 0 {
+		t.Fatalf("an acquire and release allocated %f objects, want 0", allocations)
+	}
+}
+
+// Single-fragment and two-fragment messages reassembled one after another, as
+// a carrier's DATAGRAM lane receives them, allocate nothing once the
+// reassembler has kept a pending message and its fragment slots, and the
+// retired ids are held in a table that never grows: a pending message and its
+// slots were made for every message, and a map of retired ids grew and
+// rehashed as ids came and went (memory_bound_scratch_transport_test.go, the
+// h3 DATAGRAM message).
+func TestH3DatagramReassemblerAcceptsMessagesWithoutAllocating(t *testing.T) {
+	settings := DefaultH3DatagramSettings()
+	settings.MaxFragmentCount = 2
+	budget := NewH3DatagramReassemblyBudget(settings.ProcessReassemblyByteCount)
+	reassembler, err := NewH3DatagramReassembler(settings, budget, &H3DatagramStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reassembler.Close()
+	// distinct messages, each one or two fragments, from one sender
+	fragmenter, err := NewH3DatagramFragmenter(settings, &H3DatagramStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var messages [][][]byte
+	for i := range 4096 {
+		message := bytes.Repeat([]byte{byte(i)}, 100+i%2*600)
+		var datagrams [][]byte
+		if _, err := fragmenter.Send(message, H3DatagramHeaderByteCount+500, func(datagram []byte) error {
+			datagrams = append(datagrams, bytes.Clone(datagram))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		messages = append(messages, datagrams)
+	}
+	next := 0
+	accept := func() {
+		datagrams := messages[next%len(messages)]
+		next += 1
+		var received []byte
+		for _, datagram := range datagrams {
+			if message := reassembler.Accept(datagram, time.Unix(100, 0)); message != nil {
+				received = message
+			}
+		}
+		if received == nil {
+			panic("a message was not reassembled")
+		}
+		MessagePoolReturn(received)
+	}
+	for range 2 * defaultH3DatagramReplayIds {
+		accept()
+	}
+	if allocations := testing.AllocsPerRun(1000, accept); allocations != 0 {
+		t.Fatalf("a message allocated %f objects, want 0", allocations)
+	}
+}

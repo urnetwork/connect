@@ -2,6 +2,7 @@ package connect
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"os"
 	"strings"
@@ -17,7 +18,7 @@ import (
 // A datagram of one fragment as the mode's peer sends it.
 func dnsCarrierTestFragment(t *testing.T, mode PacketTranslationMode, header [18]byte, data []byte, tld []byte) []byte {
 	t.Helper()
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	var datagram []byte
 	var err error
 	if mode == PacketTranslationModeDecode53 {
@@ -85,7 +86,7 @@ func TestPacketTranslationDropsFragmentsOverItsLimits(t *testing.T) {
 func TestDnsCarrierDecodersTakeAnyDatagram(t *testing.T) {
 	tld := []byte("pt.example.")
 	check := func(datagram []byte) {
-		var buf [1024]byte
+		buf := make([]byte, dnsCarrierCodecByteCount)
 		if _, _, out, _, err, _, _ := decodeDnsRequest(datagram, buf, [][]byte{tld}); err == nil && len(buf)-18 < len(out) {
 			t.Fatalf("a request decoded to %d bytes", len(out))
 		}
@@ -127,4 +128,32 @@ func TestPacketTranslationClientDropsADatagramTooLongToRead(t *testing.T) {
 	if count := strings.Count(log.all(), "too long"); count != 1 {
 		t.Errorf("%d lines of the long ones, want one a minute", count)
 	}
+}
+
+// A client's datagram the system has no room for is lost, and its dial goes on
+// with the next one. The writer gets the error: quic-go counts on it to tell a
+// queue that was full for a moment from one that stays full. A part of a packet
+// that is lost takes the rest of the packet with it, so each write is tried once.
+func TestPacketTranslationClientOutlivesAFullQueue(t *testing.T) {
+	fixture := newDnsCarrierFailingFixture(t, PacketTranslationModeDns, nil)
+	const count = 8
+	for range count {
+		fixture.conn.failWrites(natWriteRoomTestNoRoom())
+	}
+	for i := range count {
+		if _, err := fixture.translation.WriteTo([]byte{byte(i)}, fixture.peer.addr); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("write %d = %v, expected ENOBUFS", i, err)
+		}
+	}
+	if attempts := fixture.conn.writeAttempts.Load(); attempts != count {
+		t.Fatalf("write attempts = %d, want one for each datagram", attempts)
+	}
+	fixture.expectAlive(t, "after the full queue")
+	if _, err := fixture.translation.WriteTo([]byte("the next one"), fixture.peer.addr); err != nil {
+		t.Fatalf("next write = %v", err)
+	}
+	if attempts := fixture.conn.writeAttempts.Load(); attempts <= count {
+		t.Fatal("the next datagram was not written")
+	}
+	fixture.expectAlive(t, "after the next write")
 }

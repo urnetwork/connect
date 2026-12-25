@@ -50,7 +50,7 @@ func TestStreamAuthorizationExpiryCancelsLifecycleAndRejectsReplay(t *testing.T)
 	now = firstDeadline
 	state.Unlock()
 	removed := tracker.expectRemoval(sid)
-	manager.expireStreamAuthorization(sid, record)
+	manager.expireDueStreamAuthorizations()
 	publication.resume()
 	waitForStreamLifecycleSignal(t, removed, "lease did not cancel complete stream lifecycle")
 	if sequence.ctx.Err() == nil || manager.IsStreamOpen(sid) {
@@ -88,35 +88,35 @@ func TestStreamAuthorizationClockDelayAndRetirementGc(t *testing.T) {
 	opens := 0
 	first := &protocol.StreamOpen{StreamId: NewId().Bytes(), AuthorizationGeneration: NewId().Bytes(), AuthorizationLeaseMillis: 90000, AuthorizationDeadlineUnixMillis: serverClock + 90000}
 	run := func() error { opens++; return nil }
-	for i := 0; i < maxStreamAuthorizationRecords; i++ {
+	for i := 0; i < manager.authorization.recordLimit; i++ {
 		open := proto.Clone(first).(*protocol.StreamOpen)
 		open.StreamId = NewId().Bytes()
 		if err := manager.authorizeStreamOpen(open, run); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if opens != maxStreamAuthorizationRecords {
+	if opens != manager.authorization.recordLimit {
 		t.Fatal("unexpected admission count", opens)
 	}
 	// Full retirement memory refuses only P2P admission, without dropping records
 	// which could authorize a delayed frame. After all server binding lifetimes
 	// end, old grants have no future authority and storage can be reclaimed.
 	_ = manager.authorizeStreamOpen(first, run)
-	if opens != maxStreamAuthorizationRecords {
+	if opens != manager.authorization.recordLimit {
 		t.Fatal("cap discarded a live tombstone")
 	}
 	state.Lock()
 	now = now.Add(8*time.Hour + MaxStreamAuthorizationLease + StreamAuthorizationClockMargin + time.Second)
 	state.Unlock()
 	_ = manager.authorizeStreamOpen(first, run)
-	if opens != maxStreamAuthorizationRecords {
+	if opens != manager.authorization.recordLimit {
 		t.Fatal("expired delayed grant reopened after gc")
 	}
 	fresh := proto.Clone(first).(*protocol.StreamOpen)
 	fresh.StreamId = NewId().Bytes()
 	fresh.AuthorizationDeadlineUnixMillis = serverClock + int64((8*time.Hour+5*time.Minute)/time.Millisecond)
 	_ = manager.authorizeStreamOpen(fresh, run)
-	if opens != maxStreamAuthorizationRecords+1 {
+	if opens != manager.authorization.recordLimit+1 {
 		t.Fatal("bounded gc permanently disabled future P2P")
 	}
 }

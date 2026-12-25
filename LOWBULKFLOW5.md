@@ -26,7 +26,7 @@ Please propose the first deterministic failure test, smallest controlled interve
 
 ## Latest physical results
 
-These are fresh retained-instrumentation runs on Pixel `3B161FDJG001KT`, Wi-Fi, hosted H1 with API-alt disabled. The accepted native APKs use frozen source epoch `807bf4e1` (Connect `b8a746af`, SDK `cf90cf6f`, Android `cf8ffe96`), not the new private receive-budget, pool-redistribution or connection-recovery candidates.
+These are fresh retained-instrumentation runs on Pixel 8 Pro, Wi-Fi, hosted H1 with API-alt disabled. The accepted native APKs use frozen source epoch `807bf4e1` (Connect `b8a746af`, SDK `cf90cf6f`, Android `cf8ffe96`), not the new private receive-budget, pool-redistribution or connection-recovery candidates.
 
 | Observation | iOS32 profile | Android64 profile |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ Android64 Fast2 timed out at display polling after **89.829 s**: one observed pa
 
 The two profiles used different speed-destination sets, with no identity intersection. This is **not a matched-provider 32/64 A/B**. Within Pixel32, one speed destination remained unchanged across all three runs, without adjacent counter resets. The Android64 speed series had two destinations; its quality identities churned, so those quality deltas are excluded from causal comparisons. A destination ID is not proof of a distinct physical host or egress IP.
 
-The four-Wi-Fi actor stopped after the failed Android64 cell. Galaxy `R5CX21FY6ND` cases remain unrun. Separately, a bounded Galaxy Wi-Fi-off diagnostic found no validated cellular default and public HTTPS failed DNS resolution; Wi-Fi was restored. Do not turn unavailable cellular coverage into a pass or an API-regression claim.
+The four-Wi-Fi actor stopped after the failed Android64 cell. Galaxy S24 Ultra cases remain unrun. Separately, a bounded Galaxy Wi-Fi-off diagnostic found no validated cellular default and public HTTPS failed DNS resolution; Wi-Fi was restored. Do not turn unavailable cellular coverage into a pass or an API-regression claim.
 
 The older **590-Mbps direct / 22-Mbps connected** reference in brief 4 remains historical. It was not time-matched or provider-matched to these runs. There is no fresh direct control for this new pair.
 

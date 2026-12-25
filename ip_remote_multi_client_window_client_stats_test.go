@@ -185,6 +185,26 @@ func TestWindowRemovalCauseOf(t *testing.T) {
 	}
 }
 
+// An exit removed for a hole in its return stream counts apart from the other
+// verdicts, and stays a verdict to what decides on one.
+func TestWindowReceiveGapRemovalCountsApart(t *testing.T) {
+	err := fmt.Errorf("%w: the return stream stayed frozen", errReceiveGapTimeout)
+	if got := windowRemovalCauseOf(err); got != windowRemovalVerdict {
+		t.Errorf("windowRemovalCauseOf = %s, want %s", got, windowRemovalVerdict)
+	}
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{err: err, want: "receive_gap"},
+		{err: errors.New("send stalled 3s"), want: "verdict"},
+	} {
+		if got := (&windowErrorRemoval{err: c.err}).cause().String(); got != c.want {
+			t.Errorf("%v counts as %s, want %s", c.err, got, c.want)
+		}
+	}
+}
+
 func TestWindowExpandPassStateOf(t *testing.T) {
 	cases := []struct {
 		kept, installed, min int

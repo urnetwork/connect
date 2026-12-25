@@ -55,14 +55,14 @@ func writeConsumerFutureHeldData(t *testing.T, fixture *windowRoundFixture, lane
 }
 
 // The configured leaf can fund the target's ordinary whole-prefix promise
-// and default repair slot by itself. Four genuine foreign owners create the
+// and default repair slot by itself. Genuine foreign owners create the
 // shortage, while a bounded same-parent child still has physical capacity.
 func TestReceiveConsumerFutureHeldHeadUsesPaidChild(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignOwnerBytes, tailBytes = ByteCount(5120), ByteCount(1536)
-		const foreignCount = 4
+		const foreignOwnerBytes, tailBytes = ByteCount(3072), ByteCount(1280)
+		const foreignCount = 7
 		const foreignBytes = foreignCount * foreignOwnerBytes
 		const rxBytes = foreignBytes + tailBytes
 		root := NewTransferMemoryBudget(2 * rxBytes)

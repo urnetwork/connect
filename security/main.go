@@ -16,7 +16,9 @@
 //   - parses abuse.ch CSV feeds (ThreatFox),
 //   - enforces per-feed minimum counts so a feed that goes dark or changes
 //     format aborts the build instead of silently shrinking protection,
-//   - subtracts non-global / reserved address space, and
+//   - subtracts non-global / reserved address space and the addresses the
+//     table must never hold (connect.CfaaReputationExemptAddrs: Telegram's
+//     published call endpoints and the resolvers), and
 //   - emits ranges (not exact /32 hosts) for true prefix matching.
 //
 // Usage:
@@ -45,6 +47,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/urnetwork/connect"
 )
 
 const userAgent = "urnetwork-connect-blocklist-generator/1.0 (+https://ur.network)"
@@ -249,23 +253,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	merged := mergeRanges(aggregated.ranges)
-	reserved := mergeRanges(parseReserved())
-	final := subtractAll(merged, reserved)
-
-	merged6 := mergeRanges6(aggregated.ranges6)
-	reserved6 := mergeRanges6(parseReserved6())
-	final6 := subtractAll6(merged6, reserved6)
+	final, final6 := blockedRanges(aggregated.ranges, aggregated.ranges6)
 
 	var coverage uint64
 	for _, r := range final {
 		coverage += uint64(r.hi-r.lo) + 1
 	}
 
-	fmt.Fprintf(os.Stderr, "\naggregate: %d source entries -> %d merged ranges (%d after reserved subtraction), %d addresses covered\n",
-		len(aggregated.ranges), len(merged), len(final), coverage)
-	fmt.Fprintf(os.Stderr, "ipv6: %d source entries -> %d merged ranges (%d after reserved subtraction)\n",
-		len(aggregated.ranges6), len(merged6), len(final6))
+	fmt.Fprintf(os.Stderr, "\naggregate: %d source entries -> %d ranges after reserved and exempt subtraction, %d addresses covered\n",
+		len(aggregated.ranges), len(final), coverage)
+	fmt.Fprintf(os.Stderr, "ipv6: %d source entries -> %d ranges after reserved and exempt subtraction\n",
+		len(aggregated.ranges6), len(final6))
 	printLargest(final, 5)
 
 	if err := validateMinimumRanges(len(final), len(final6), *minRanges, *minRanges6); err != nil {
@@ -335,6 +333,30 @@ func main() {
 		}
 		fmt.Fprintf(os.Stderr, "wrote %s (%d prefixes, %d bytes)\n", metaPath, len(meta.prefixes), len(metaFormatted))
 	}
+}
+
+// The ranges the table ships: the feeds' ranges merged, less reserved space
+// (reservedCIDRs, reservedCIDRs6) and less every address of
+// connect.CfaaReputationExemptAddrs. Those are Telegram's published call
+// endpoints and the resolvers connect ships or a user may name. The
+// reputation check runs before the Telegram exception and before any dns
+// rule, so a feed that lists one (honeypot feeds have listed single
+// reflectors and resolvers) would turn calls or resolution through it off on
+// every provider. The blocker generator excludes the resolvers the same way.
+func blockedRanges(ranges []iprange, ranges6 []ip6range) ([]iprange, []ip6range) {
+	excluded := parseReserved()
+	excluded6 := parseReserved6()
+	for _, addr := range connect.CfaaReputationExemptAddrs() {
+		if addr.Is4() {
+			v := addrU32(addr)
+			excluded = append(excluded, iprange{lo: v, hi: v})
+		} else {
+			excluded6 = append(excluded6, ip6range{lo: addr, hi: addr})
+		}
+	}
+	final := subtractAll(mergeRanges(ranges), mergeRanges(excluded))
+	final6 := subtractAll6(mergeRanges6(ranges6), mergeRanges6(excluded6))
+	return final, final6
 }
 
 // Records feed disposition and excludes unusable inputs.
@@ -822,6 +844,10 @@ func emit(ranges []iprange, ranges6 []ip6range, spamhausCredit string, results [
 	c("of blocked IPv4 address ranges aggregated from public threat-intelligence")
 	c("feeds. It is consulted on the egress hot path to refuse traffic destined")
 	c("for known malicious or hijacked address space.")
+	c("")
+	c("Reserved address space and the addresses of CfaaReputationExemptAddrs")
+	c("(Telegram's published call endpoints, the resolvers) are subtracted from")
+	c("every feed: the reputation check runs before the endpoint exceptions.")
 	c("")
 	c("Regenerate with:  go generate ./...   (or: cd security && go run .)")
 	c("")

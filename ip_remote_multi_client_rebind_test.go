@@ -305,9 +305,9 @@ func TestRebindAffinityGroupLandsOnOneReplacement(t *testing.T) {
 
 	affinityKey := rebindUdp443Path(40, 0).ToIp4Path()
 	groupedA := rebindTestFlow(parent, dying, rebindUdp443Path(40, 43001), true)
-	groupedA.affinityIp4Paths = map[Ip4Path]bool{affinityKey: true}
+	groupedA.affinityIp4Paths = affinityGroupSet[Ip4Path]{affinityKey}
 	groupedB := rebindTestFlow(parent, dying, rebindUdp443Path(41, 43002), true)
-	groupedB.affinityIp4Paths = map[Ip4Path]bool{affinityKey: true}
+	groupedB.affinityIp4Paths = affinityGroupSet[Ip4Path]{affinityKey}
 	ungrouped := rebindTestFlow(parent, dying, rebindUdp443Path(42, 43003), true)
 
 	parent.removeClient(dying)
@@ -341,7 +341,7 @@ func TestRebindAffinityGroupSplitsOnlyWhenExceedingHeadroom(t *testing.T) {
 	flows := []*multiClientChannelUpdate{}
 	for i := range 3 {
 		flow := rebindTestFlow(parent, dying, rebindUdp443Path(byte(50+i), 44001+i), true)
-		flow.affinityIp4Paths = map[Ip4Path]bool{affinityKey: true}
+		flow.affinityIp4Paths = affinityGroupSet[Ip4Path]{affinityKey}
 		flows = append(flows, flow)
 	}
 

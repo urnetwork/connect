@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"syscall"
@@ -81,10 +82,20 @@ func dialUpstreamTestTcpConn(t *testing.T) *net.TCPConn {
 	return tcpConn
 }
 
+// A loopback address of its own for each connection. The kernel remembers how
+// much reordering earlier connections to an address saw (tcp_metrics), and
+// sizes the next one's first send buffer for that many segments and one more
+// (tcp_sndbuf_expand). On 127.0.0.1, which carries all the host's local
+// traffic, 15 segments are enough for a stock tcp_wmem maximum, and then a row
+// on the buffer's growth has nothing to see.
+func unusedLoopbackAddress() string {
+	return net.IPv4(127, byte(64+mathrand.IntN(128)), byte(mathrand.IntN(256)), byte(1+mathrand.IntN(254))).String()
+}
+
 // the same socket with its peer, for the rows that have to move bytes over it
 func dialUpstreamTestTcpConnWithPeer(t *testing.T) (*net.TCPConn, net.Conn) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", net.JoinHostPort(unusedLoopbackAddress(), "0"))
 	if err != nil {
 		t.Fatal(err)
 	}

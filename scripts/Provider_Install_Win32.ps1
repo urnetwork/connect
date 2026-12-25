@@ -524,6 +524,82 @@ function Invoke-Tools {
     return ($LASTEXITCODE -eq 0)
 }
 
+# Test-ProviderStaysUp is whether the provider that runs from Folder now still
+# runs, as the same process, Seconds later.
+function Test-ProviderStaysUp {
+    param(
+        [String]$Folder,
+        [Int]$Seconds = 20
+    )
+    $First = @(Get-ProviderProcess $Folder)
+    for ($Second = 0; $Second -lt $Seconds; $Second++) {
+        Start-Sleep -Seconds 1
+        $Now = @(Get-ProviderProcess $Folder)
+        if (@($First | Where-Object { $Now -contains $_ }).Count -eq 0) {
+            return $false
+        }
+    }
+    return $true
+}
+
+# Start-NewProvider starts the provider just installed in Folder. A version
+# that doesn't stay up for 20 seconds makes way for the one it replaced:
+# Previous has that one's Path (where it was moved to, or "" when there is no
+# other version), Version and Date. Then this throws, since the version that
+# was asked for isn't installed, and updates skip it for 7 days (urnet-tools
+# reads skip-version).
+function Start-NewProvider {
+    param(
+        [String]$Folder,
+        [String]$BinaryPath,
+        [String]$ToolsPath,
+        [String]$NewVersion,
+        [Hashtable]$Previous
+    )
+    $SkipVersionPath = Join-Path $Folder -ChildPath "skip-version"
+    if (Invoke-Tools $ToolsPath @("start")) {
+        Write-Host "Checking that $NewVersion stays running (about 20 seconds)"
+        if (Test-ProviderStaysUp $Folder) {
+            Remove-Item -LiteralPath $SkipVersionPath -Force -ErrorAction SilentlyContinue
+            return
+        }
+        Write-Host "The provider stopped. Its last log lines:"
+        Get-Content -LiteralPath (Join-Path $Folder -ChildPath "provider.log") -Tail 5 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
+    }
+
+    $Failed = "$NewVersion doesn't stay running on this PC"
+    if (-not $Previous.Path) {
+        throw "$Failed, and there's no other version here to go back to. See: urnet-tools logs"
+    }
+    $Before = $Previous.Version
+    if (-not $Before) {
+        $Before = "the version from before"
+    }
+    Write-Host "$Failed; going back to $Before"
+    Get-ProviderProcess $Folder | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+    # Renamed, not deleted: it may still be closing. The next install deletes it.
+    $FailedPath = "$BinaryPath.old-$(Get-Random)"
+    try {
+        Move-Item -LiteralPath $BinaryPath -Destination $FailedPath
+        Move-Item -LiteralPath $Previous.Path -Destination $BinaryPath
+    }
+    catch {
+        if (-not (Test-Path -LiteralPath $BinaryPath)) {
+            Move-Item -LiteralPath $FailedPath -Destination $BinaryPath -ErrorAction SilentlyContinue
+        }
+        throw "$Failed, and $Before couldn't be put back ($($_.Exception.Message)); it's in $($Previous.Path)"
+    }
+    Remove-Item -LiteralPath $FailedPath -Force -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath (Join-Path $Folder -ChildPath "version") -Value $Previous.Version
+    Set-Content -LiteralPath (Join-Path $Folder -ChildPath "date") -Value $Previous.Date
+
+    if (-not (Invoke-Tools $ToolsPath @("start")) -or -not (Test-ProviderStaysUp $Folder)) {
+        throw "$Failed. $Before is back, but it doesn't stay running either, so $NewVersion may not be the cause. See: urnet-tools logs   Then run: urnet-tools start"
+    }
+    Set-Content -LiteralPath $SkipVersionPath -Value $NewVersion
+    throw "$Failed. $Before is back and running. Updates skip $NewVersion for 7 days; to try it again, run: urnet-tools reinstall --tag $NewVersion"
+}
+
 # Install-ScriptFile installs Name (urnet-tools.ps1, urnetwork-updater.ps1):
 # from LocalPath when the installer runs from a folder that has it, else the
 # release's copy (<name>-<version>.ps1, listed in its signed SHA256SUMS),
@@ -917,7 +993,11 @@ function Invoke-Install {
         # and only then is the running one restarted.
         $Running = Get-ProviderProcess $Folder
         $Aside = ""
+        $Previous = @{ Path = ""; Version = ""; Date = "" }
+        $SameProgram = $false
         if (Test-Path -LiteralPath $InstalledBinaryPath) {
+            $NewHash = (Get-FileHash -LiteralPath $BinaryPath -Algorithm SHA256).Hash.ToLower()
+            $SameProgram = Test-FileSha256 -Path $InstalledBinaryPath -Expected $NewHash
             $Aside = "$InstalledBinaryPath.old"
             if (Test-Path -LiteralPath $Aside) {
                 $Aside = "$InstalledBinaryPath.old-$(Get-Random)"
@@ -934,6 +1014,14 @@ function Invoke-Install {
                 Move-Item -LiteralPath $Aside -Destination $InstalledBinaryPath -ErrorAction SilentlyContinue
             }
             throw "Couldn't put the new urnetwork$BinarySuffix in place ($($_.Exception.Message)). The installed version is unchanged. If antivirus is scanning it, try again in a minute."
+        }
+        # What to go back to if the new version doesn't stay running.
+        if ($Aside -and -not $SameProgram) {
+            $Previous = @{
+                Path = $Aside
+                Version = "$(Get-Content -LiteralPath (Join-Path $Folder -ChildPath "version") -ErrorAction SilentlyContinue)".Trim()
+                Date = "$(Get-Content -LiteralPath (Join-Path $Folder -ChildPath "date") -ErrorAction SilentlyContinue)".Trim()
+            }
         }
 
         if ($OnWindows) {
@@ -963,7 +1051,7 @@ function Invoke-Install {
             Write-Host "Restarting the running provider on the new version"
             $Running | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
             Start-Sleep -Seconds 1
-            $null = Invoke-Tools $InstalledToolsPath @("start")
+            Start-NewProvider -Folder $Folder -BinaryPath $InstalledBinaryPath -ToolsPath $InstalledToolsPath -NewVersion $ReleaseVersion -Previous $Previous
         }
     }
     finally {
@@ -1110,7 +1198,13 @@ function Invoke-Install {
                 # so an install stuck before registering heals on its own.
                 $StartNow = $AddToStartup -or -not $NonInteractive -or -not $Registered
                 if ($SignedIn -and -not $NoStart -and $StartNow -and (Get-ProviderProcess $Folder).Count -eq 0) {
-                    $null = Invoke-Tools $InstalledToolsPath @("start")
+                    if ($Registered -and $Previous.Path) {
+                        # Started here for the first time over an earlier version.
+                        Start-NewProvider -Folder $Folder -BinaryPath $InstalledBinaryPath -ToolsPath $InstalledToolsPath -NewVersion $ReleaseVersion -Previous $Previous
+                    }
+                    else {
+                        $null = Invoke-Tools $InstalledToolsPath @("start")
+                    }
                 }
             }
         }

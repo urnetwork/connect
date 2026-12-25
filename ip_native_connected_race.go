@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -14,12 +15,14 @@ import (
 // The race owns this receipt from the original source ordinal to the generated
 // reset. Its source channel identifies the worker without retaining its graph.
 type nativeRaceOpening struct {
-	source       <-chan struct{}
-	ordinal      uint64
-	serial       uint64
-	isn          uint32
-	offer        *connectSynOffer
-	winner       *multiClientAffinitySelection
+	source  <-chan struct{}
+	ordinal uint64
+	serial  uint64
+	isn     uint32
+	offer   *connectSynOffer
+	// weak: the opening outlives its race, held for a refused reset or as the
+	// losing exit's connect evidence, and must not keep the winner's exit
+	winner       weak.Pointer[multiClientAffinitySelection]
 	epoch        uint64
 	resetOrdinal uint64
 	// The provider's queued-opening evidence (ip_native_queued_opening.go):
@@ -78,8 +81,8 @@ func (group *parsedPacketGroup) solicitConnectedRaceReset(source *SendSequence, 
 	}
 	update.stateLock.Lock()
 	defer update.stateLock.Unlock()
-	winner := opening.winner
-	opening.winner = nil
+	winner := opening.winner.Value()
+	opening.winner = weak.Pointer[multiClientAffinitySelection]{}
 	if opening.source != source.ctx.Done() || ordinal <= opening.ordinal || ordinal-opening.ordinal > math.MaxUint16 ||
 		!opening.offer.materialized.Load() || winner == nil || update.client.loadSelection() != winner ||
 		winner.client == group.completionClient ||

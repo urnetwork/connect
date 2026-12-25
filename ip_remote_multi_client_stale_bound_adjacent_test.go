@@ -122,7 +122,7 @@ func TestNativeStaleBoundGateSelectionAbaPreservesReceipt(t *testing.T) {
 		update := h.update(path)
 		original := update.client.loadSelection()
 		update.stateLock.Lock()
-		clock := update.synWaitStart
+		clock := update.synWaitStart.time()
 		update.stateLock.Unlock()
 		var replacement *multiClientAffinitySelection
 		h.multiClient.beforePacketGroupGateForTest = func(current *multiClientChannelUpdate, snapshot *multiClientChannel, group *parsedPacketGroup) {
@@ -139,7 +139,7 @@ func TestNativeStaleBoundGateSelectionAbaPreservesReceipt(t *testing.T) {
 		h.multiClient.beforePacketGroupGateForTest = nil
 		update.stateLock.Lock()
 		preserved := update.client.loadSelection() == replacement && replacement != original &&
-			update.synWaitSelection == original && update.synWaitStart.Equal(clock) && !update.receivedInbound.Load()
+			update.synWaitSelection == original && update.synWaitStart.time().Equal(clock) && !update.receivedInbound.Load()
 		update.stateLock.Unlock()
 		if accepted || !preserved || len(h.exit("a").syns(path)) != 1 || len(h.exit("b").syns(path)) != 0 {
 			t.Fatal("selection ABA changed retained coverage, current receipt or accepted-clock authority")
@@ -183,7 +183,7 @@ func TestNativeStaleBoundGateRefusedFreshSourceKeepsOwnership(t *testing.T) {
 		h, path, _, _ := privateStaleGateFixture(t, 51206)
 		update := h.update(path)
 		update.stateLock.Lock()
-		epoch, clock := update.sequenceAdmissionEpoch, update.synWaitStart
+		epoch, clock := update.sequenceAdmissionEpoch, update.synWaitStart.time()
 		update.stateLock.Unlock()
 		started := credit.base.started.Load()
 		h.multiClient.groupRaceCandidatesForTest = func(*parsedPacketGroup) []*multiClientChannel {
@@ -200,7 +200,7 @@ func TestNativeStaleBoundGateRefusedFreshSourceKeepsOwnership(t *testing.T) {
 		h.multiClient.beforePacketGroupGateForTest = nil
 		update.stateLock.Lock()
 		unchanged := update.client.Load() == nil && update.sequenceAdmissionEpoch == epoch &&
-			update.synWaitStart.Equal(clock) && !update.receivedInbound.Load()
+			update.synWaitStart.time().Equal(clock) && !update.receivedInbound.Load()
 		update.stateLock.Unlock()
 		count, size := credit.source.resendQueue.QueueSize()
 		if accepted || !unchanged || credit.base.started.Load() != started+1 || count != 1 || size <= 1 ||

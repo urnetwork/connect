@@ -428,6 +428,23 @@ func (self *WebRtcManager) ExtenderCarrierExchanger(extenderClientId Id) WebRtcE
 	}
 }
 
+// ExtenderCarrierSignaling reports whether the signaling of the webrtc carrier can
+// reach anyone: whether this client has a connection to the platform, which relays
+// every offer and answer, with a channel that closes when that changes
+// (ExtenderActivatorSettings.WebRtcSignaling). A manager whose signal sender does
+// not say, as one that is not a client's, can always; its channel is nil.
+func (self *WebRtcManager) ExtenderCarrierSignaling() (connected bool, change <-chan struct{}) {
+	if sender, ok := self.signalSender.(signalConnectionSender); ok {
+		return sender.signalConnection()
+	}
+	return true, nil
+}
+
+// A signal sender that knows whether it is connected.
+type signalConnectionSender interface {
+	signalConnection() (connected bool, change <-chan struct{})
+}
+
 // ExtenderCarrierSignalingStats reports what the carrier signaling refused.
 func (self *WebRtcManager) ExtenderCarrierSignalingStats() WebRtcExtenderSignalingStats {
 	return self.extenderCarrier.stats()

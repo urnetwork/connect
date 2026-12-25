@@ -342,6 +342,8 @@ type IcmpBuffer[BufferId comparable] struct {
 	receiveCallback                receiveTransferPacketFunction
 	receiveTransferPacketsCallback receiveTransferPacketsBatchFunction
 	icmpBufferSettings             *IcmpBufferSettings
+	// the owning nat's icmp flow counters; nil counts nothing
+	flowCounters *natProtocolFlowCounters
 	// the NAT's egress hook, which each new flow asks before its first echo;
 	// nil for a buffer built outside a NAT
 	egress *localUserNatEgress
@@ -403,6 +405,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			} else {
 				sequence.Cancel()
 				delete(self.sequences, bufferId)
+				self.flowCounters.unindexed()
 				sourceSequences := self.sourceSequences[sequence.source]
 				delete(sourceSequences, bufferId)
 				if 0 == len(sourceSequences) {
@@ -420,6 +423,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			// limit the total flows per source to avoid blowing up the ulimit
 			if sourceSequences := self.sourceSequences[source]; self.icmpBufferSettings.UserLimit <= len(sourceSequences) {
 				applyLruMapLimitPreferring(sourceSequences, self.icmpBufferSettings.UserLimit-1, icmpShedFirst, func(bufferId BufferId, sequence *IcmpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]icmp limit source %s->%s\n",
@@ -437,6 +441,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			// and fd ceiling
 			if self.icmpBufferSettings.GlobalLimit <= len(self.sequences) {
 				applyLruMapLimitPreferring(self.sequences, self.icmpBufferSettings.GlobalLimit-1, icmpShedFirst, func(bufferId BufferId, sequence *IcmpSequence) bool {
+					self.flowCounters.flowLimitEvicted()
 					if self.log.V(1).Enabled() {
 						self.log.Infof(
 							"[lnr]icmp limit global %s->%s\n",
@@ -463,15 +468,22 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			self.icmpBufferSettings,
 		)
 		if sequence == nil {
+			// the ledger refused the flow's claim
+			self.flowCounters.flowLedgerRefused(
+				self.icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(self.icmpBufferSettings),
+				natFlowProgressByteCount(self.icmpBufferSettings.Mtu),
+			)
 			return nil
 		}
 		createdSequence = sequence
 		sequence.receiveTransferPacketsCallback = self.receiveTransferPacketsCallback
+		sequence.flowCounters = self.flowCounters
 		sequence.egressFlow.nat = self.egress
 		sequence.egressFlow.source = newEgressSource(icmp.egressPeer)
 		flowMemory := sequence.memory
 		sequence.memory = natMemoryReservation{}
 		self.sequences[bufferId] = sequence
+		self.flowCounters.indexed()
 		sourceSequences := self.sourceSequences[source]
 		if sourceSequences == nil {
 			sourceSequences = map[BufferId]*IcmpSequence{}
@@ -490,6 +502,7 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 				// clean up
 				if sequence == self.sequences[bufferId] {
 					delete(self.sequences, bufferId)
+					self.flowCounters.unindexed()
 					sourceSequences := self.sourceSequences[sequence.source]
 					delete(sourceSequences, bufferId)
 					if 0 == len(sourceSequences) {
@@ -504,14 +517,10 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 
 	memory, admitted := reserveNatMemory(self.icmpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 	if !admitted {
+		self.flowCounters.packetLedgerRefused(self.icmpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
 		return false, nil
 	}
 	accepted := false
-	defer func() {
-		if !accepted {
-			memory.release()
-		}
-	}()
 	sendItem := &IcmpSendItem{
 		memory:      memory,
 		source:      source,
@@ -522,14 +531,38 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 	}
 	// a flow reads its peer once, when it opens; a queued echo keeps none
 	sendItem.icmp.egressPeer = nil
+	defer func() {
+		if !accepted {
+			sendItem.flowUploads.release(memory.bytes)
+			memory.release()
+		}
+	}()
+	// held until the flow's socket takes it: a flow's first echo may take the
+	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
+	holdUpload := func(sequence *IcmpSequence) bool {
+		sendItem.flowUploads.release(memory.bytes)
+		sendItem.flowUploads = nil
+		if !sequence.uploads.hold(memory, self.icmpBufferSettings.Mtu) {
+			self.flowCounters.packetLedgerRefused(memory.budget, memory.bytes)
+			return false
+		}
+		if memory.budget != nil {
+			sendItem.flowUploads = &sequence.uploads
+		}
+		return true
+	}
 	sequence := initSequence(nil)
-	if sequence == nil {
+	if sequence == nil || !holdUpload(sequence) {
 		return false, nil
 	}
 	if before := self.icmpBufferSettings.beforeSequenceSendForTest; before != nil {
 		before(sequence)
 	}
-	if success, err := sequence.send(sendItem, timeout); err == nil {
+	if success, full, err := sequence.sendReportingFull(sendItem, timeout); err == nil {
+		if full {
+			// dropped: the caller returns the echo
+			self.flowCounters.flowQueueFullDropped()
+		}
 		accepted = success
 		return success, nil
 	} else if sequence == createdSequence {
@@ -543,11 +576,15 @@ func (self *IcmpBuffer[BufferId]) icmpSend(
 			return false, nil
 		}
 		sequence = initSequence(sequence)
-		if sequence == nil {
+		if sequence == nil || !holdUpload(sequence) {
 			return false, nil
 		}
 		var err error
-		accepted, err = sequence.send(sendItem, timeout)
+		var full bool
+		accepted, full, err = sequence.sendReportingFull(sendItem, timeout)
+		if full {
+			self.flowCounters.flowQueueFullDropped()
+		}
 		return accepted, err
 	}
 }
@@ -565,6 +602,7 @@ func (self *IcmpBuffer[BufferId]) removeSequenceWithLock(bufferId BufferId, sequ
 		return
 	}
 	delete(self.sequences, bufferId)
+	self.flowCounters.unindexed()
 	sourceSequences := self.sourceSequences[sequence.source]
 	delete(sourceSequences, bufferId)
 	if len(sourceSequences) == 0 {
@@ -599,7 +637,9 @@ func (self *IcmpBuffer[BufferId]) setSourceRetired(
 }
 
 type IcmpSendItem struct {
-	memory      natMemoryReservation
+	memory natMemoryReservation
+	// the flow whose uploads count memory, nil when none do
+	flowUploads *natFlowUploads
 	source      TransferPath
 	transferKey TransferKey
 	provideMode protocol.ProvideMode
@@ -612,7 +652,9 @@ type IcmpSendItem struct {
 // identifier restored. transfer to this sequence is lossless and in order;
 // the backend is datagram best-effort like the network itself.
 type IcmpSequence struct {
-	memory                         natMemoryReservation
+	memory natMemoryReservation
+	// the echoes its socket has yet to take
+	uploads                        natFlowUploads
 	ctx                            context.Context
 	cancel                         context.CancelFunc
 	log                            Logger
@@ -630,7 +672,10 @@ type IcmpSequence struct {
 	sendTimer *time.Timer
 
 	idleCondition *IdleCondition
-	egressFlow    egressFlowState
+	// the owning nat's icmp flow counters, for the echoes the kernel had no
+	// room for; nil counts nothing
+	flowCounters *natProtocolFlowCounters
+	egressFlow   egressFlowState
 
 	source        TransferPath
 	transferState transferState
@@ -684,10 +729,9 @@ func newIcmpSequenceWithTransferKey(
 	destinationIp net.IP,
 	icmpBufferSettings *IcmpBufferSettings,
 ) *IcmpSequence {
-	memory, admitted := reserveNatMemory(
-		icmpBufferSettings.MemoryBudget,
-		natIcmpFlowMemoryByteCount(icmpBufferSettings)+icmpEchoesInFlightByteCount(icmpBufferSettings),
-	)
+	// the flow's lifetime claim, leaving the flows' progress room free
+	// (reserveNatFlowMemory)
+	memory, admitted := reserveNatFlowMemory(icmpBufferSettings.MemoryBudget, natIcmpFlowMemoryByteCount(icmpBufferSettings), natFlowProgressByteCount(icmpBufferSettings.Mtu))
 	if !admitted {
 		return nil
 	}
@@ -733,61 +777,68 @@ func (self *IcmpSequence) IpPath() *IpPath {
 }
 
 func (self *IcmpSequence) send(sendItem *IcmpSendItem, timeout time.Duration) (bool, error) {
+	accepted, _, err := self.sendReportingFull(sendItem, timeout)
+	return accepted, err
+}
+
+// As send, and whether a refusal was the queue still full at the timeout (at
+// once for zero), which leaves sendItem with its caller.
+func (self *IcmpSequence) sendReportingFull(sendItem *IcmpSendItem, timeout time.Duration) (accepted bool, full bool, err error) {
 	self.sendMutex.Lock()
 	defer self.sendMutex.Unlock()
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	if !self.idleCondition.UpdateOpen() {
-		return false, nil
+		return false, false, nil
 	}
 	defer self.idleCondition.UpdateClose()
 	self.transferState.update(sendItem.source, sendItem.transferKey)
 
 	select {
 	case <-self.ctx.Done():
-		return false, errors.New("Done.")
+		return false, false, errors.New("Done.")
 	default:
 	}
 
 	// fast path without arming a timer
 	select {
 	case self.sendItems <- sendItem:
-		return true, nil
+		return true, false, nil
 	default:
 	}
 
 	if timeout < 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		}
 	} else if timeout == 0 {
 		select {
 		case <-self.ctx.Done():
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
-			return true, nil
+			return true, false, nil
 		default:
-			return false, nil
+			return false, true, nil
 		}
 	} else {
 		timeoutChan := resetOrCreateTimer(&self.sendTimer, timeout)
 		select {
 		case <-self.ctx.Done():
 			self.sendTimer.Stop()
-			return false, errors.New("Done.")
+			return false, false, errors.New("Done.")
 		case self.sendItems <- sendItem:
 			self.sendTimer.Stop()
-			return true, nil
+			return true, false, nil
 		case <-timeoutChan:
-			return false, nil
+			return false, true, nil
 		}
 	}
 }
@@ -1008,6 +1059,13 @@ func (self *IcmpSequence) Run() {
 				if self.log.V(2).Enabled() {
 					self.log.Infof("[f%d]icmp forward %d\n", sendIter, len(sendItem.icmp.payload))
 				}
+			} else if datagramWriteFoundNoRoom(err) {
+				// lost, as at a full queue; the egress goes on
+				self.flowCounters.flowQueueFullDropped()
+				if self.log.V(1).Enabled() {
+					self.log.Infof("[f%d]icmp forward %d dropped = %s\n", sendIter, len(sendItem.icmp.payload), err)
+				}
+				err = nil
 			} else if self.log.V(1).Enabled() {
 				self.log.Infof("[f%d]icmp forward error = %s\n", sendIter, err)
 			}

@@ -238,7 +238,7 @@ func TestPacketTranslationServerRetriesATemporaryRead(t *testing.T) {
 	})
 
 	// 5, 10, 20, 40 and 80 ms pass before the read that succeeds
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	header := dnsCarrierTestHeader(0x11, 1, 0)
 	_, datagram, err := encodeDnsRequest(1, header, []byte("after the failures"), buf, fixture.tld)
 	if err != nil {
@@ -376,7 +376,7 @@ func TestPacketTranslationServerDropsADatagramTooLongToRead(t *testing.T) {
 		settings.Log = log
 	})
 
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	header := dnsCarrierTestHeader(0x12, 1, 0)
 	_, datagram, err := encodeDnsRequest(1, header, []byte("after the long ones"), buf, fixture.tld)
 	if err != nil {

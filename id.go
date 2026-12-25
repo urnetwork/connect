@@ -99,6 +99,15 @@ func (self Id) Bytes() []byte {
 	return self[0:16]
 }
 
+// The millisecond the id was minted at: its first 48 bits, as NewId writes
+// them (and the platform's ids, server.NewId, which is NewId). An id minted
+// another way has no meaningful time.
+func (self Id) Time() time.Time {
+	ms := uint64(self[0])<<40 | uint64(self[1])<<32 | uint64(self[2])<<24 |
+		uint64(self[3])<<16 | uint64(self[4])<<8 | uint64(self[5])
+	return time.UnixMilli(int64(ms))
+}
+
 func (self Id) LessThan(b Id) bool {
 	return self.Cmp(b) < 0
 }

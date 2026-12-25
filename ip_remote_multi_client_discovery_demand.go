@@ -129,6 +129,39 @@ func (self *multiClientWindow) beginDiscoveryDemandSlot(owner *multiClientEvalua
 // The normal receiver owns the handoff. A demand result for an older request
 // is retired before evaluation and does not consume a new acquisition slot.
 func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvaluationOwner, args *multiClientChannelArgs) bool {
+	// A dial of a backup the user replaced since it was dialed: retired as a
+	// backup the window holds is (ip_remote_multi_client_sticky_backup.go),
+	// and refused as below, so the same pass asks for the new backup.
+	if self.stickyBackupRetires(args) {
+		self.retireStickyBackupDial(args)
+		loggerOrDefault(self.log).Infof("%s\n", relEvent(
+			"sticky_backup",
+			"window", self.windowName(),
+			"provider", args.Destination.Tail(),
+			"action", "refuse",
+		))
+		self.returnStrictPassCandidate(owner)
+		self.generatorMonitor.NotifyAll()
+		return false
+	}
+	// Listed before an exit the user named became due, as a candidate the
+	// enumerator minted ahead and held while the sticky window lost its fixed
+	// exit: the window's next exit is the named one
+	// (ip_remote_multi_client_sticky.go). Refused here, before the demand slot
+	// is taken, as a candidate listed under a retired profile is returned
+	// unbuilt. The offer it used is the pass's again, and the enumerator lists
+	// now, so the same pass asks for the named exit.
+	if self.stickyNamedRefuses(args) {
+		loggerOrDefault(self.log).Infof("%s\n", relEvent(
+			"sticky_named",
+			"window", self.windowName(),
+			"provider", args.Destination.Tail(),
+			"action", "refuse",
+		))
+		self.returnStrictPassCandidate(owner)
+		self.generatorMonitor.NotifyAll()
+		return false
+	}
 	// Listed before its provider failed in this window: the cool-off
 	// (ip_remote_multi_client_cooloff.go) refuses it here, before the demand
 	// slot is taken, so the expansion retires its args and waits for the
@@ -137,12 +170,17 @@ func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvalu
 	if !args.deferredClientArgs && self.cooloffRefuses(args.Destination, args.cooloffListing) {
 		return false
 	}
-	// Listed before the generator excluded a hop of it: the user removed the
-	// provider (RemoveProvider), or a reliability verdict cut it. Refused the
-	// same way, so a removed provider is never dialed from a listing that
-	// predates its removal. A fixed generator's deferred destination is never
-	// excluded at runtime.
-	if exclusions, ok := self.generator.(multiClientGeneratorExclusions); ok && !args.deferredClientArgs && exclusions.excludesDestination(args.Destination) {
+	// Listed before the generator excluded a hop of it, the user removed the
+	// provider (RemoveProvider), or a reliability verdict cut it; or listed
+	// before the user removed a hop of it from this window, whatever the
+	// generator excludes (ip_remote_multi_client_removed_providers.go).
+	// Refused the same way, so a removed provider is never dialed from a
+	// listing that predates its removal. A fixed generator's deferred
+	// destination is never excluded at runtime.
+	exclusions, exclusionsOk := self.generator.(multiClientGeneratorExclusions)
+	if !args.deferredClientArgs &&
+		(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+			self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"exclusion",
 			"window", self.windowName(),
@@ -256,7 +294,7 @@ func (self *multiClientWindow) discoveryDemandMembersLiveWithLock(members map[Id
 }
 
 func discoveryDemandAttemptLive(update *multiClientChannelUpdate, stamp uint64) bool {
-	return update != nil && update.discoveryAttemptStamp.Load() == stamp && update.ctx.Err() == nil &&
+	return update != nil && update.discoveryAttemptStamp.Load() == stamp && !update.IsDone() &&
 		!update.receivedInbound.Load() && !update.sourceReset.Load() && !update.sequenceCloseReady.Load()
 }
 
@@ -348,7 +386,7 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 	if generator, ok := self.generator.(*ApiMultiClientGenerator); ok {
 		refresh := self.serviceRefreshSnapshot()
 		if refresh.hasCurrentLineage() {
-			if preparation, version := generator.prepareReplacementH1ForMint(refresh.update.ctx); preparation != nil {
+			if preparation, version := generator.prepareReplacementH1ForMint(refresh.update.context()); preparation != nil {
 				if self.trackServiceRefreshH1Preparation(refresh.owner, preparation) {
 					read.h1Preparation, read.h1PreparationPolicyVersion = preparation, version
 					read.stopH1PreparationCancel = context.AfterFunc(read.ctx, func() {
@@ -369,6 +407,9 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 	// the request names the window list
 	// (ip_remote_multi_client_window_destinations.go)
 	windowDestinations := self.windowListDestinations()
+	// the count of the exits the user named the answer is listed under, read
+	// before the request (stickyNamedRefuses)
+	namedGeneration, _ := self.stickyNamedGeneration()
 	destinations, err := callDiscoveryDemand(self, read, timeout, func(ctx context.Context) (map[MultiHopId]DestinationStats, error) {
 		if err := read.ctx.Err(); err != nil {
 			return nil, &discoveryDemandLocalCancel{cause: err}
@@ -419,7 +460,7 @@ func (self *multiClientWindow) listDiscoveryDemand(read *discoveryDemandRead, ex
 			continue
 		}
 		keepPreparation = true
-		return []enumeratedDestination{{destination: destination, stats: stats}}, false, nil
+		return []enumeratedDestination{{destination: destination, stats: stats, stickyNamedGeneration: namedGeneration}}, false, nil
 	}
 	return nil, allRefused, nil
 }
@@ -499,7 +540,7 @@ type discoveryAttemptObservation struct {
 func (self *multiClientChannelUpdate) observeDiscoveryAttempt(candidates []*multiClientChannel, now time.Time, source *IpPath) (discoveryAttemptObservation, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if len(candidates) == 0 || self.ctx.Err() != nil || self.receivedInbound.Load() || self.sequenceCloseReady.Load() ||
+	if len(candidates) == 0 || self.IsDone() || self.receivedInbound.Load() || self.sequenceCloseReady.Load() ||
 		self.sourceReset.Load() || !self.dialFailedSynSeen || self.discoveryAttemptStarted.IsZero() ||
 		(source != nil && self.dialFailedSyn != source.SequenceNumber) {
 		return discoveryAttemptObservation{}, false
@@ -511,7 +552,7 @@ func (self *multiClientChannelUpdate) observeDiscoveryAttempt(candidates []*mult
 			break
 		}
 	}
-	if !exhausted && now.Sub(self.discoveryAttemptStarted) < inferredDialFailureTimeout {
+	if !exhausted && now.Sub(self.discoveryAttemptStarted.time()) < inferredDialFailureTimeout {
 		return discoveryAttemptObservation{}, false
 	}
 	return discoveryAttemptObservation{stamp: self.discoveryAttemptStamp.Load()}, true
@@ -581,7 +622,7 @@ func (self *multiClientWindow) requestDiscoveryDemand(update *multiClientChannel
 	if observation.serviceOwner != nil && (self.serviceRefreshOwner != observation.serviceOwner || !self.serviceRefreshLiveWithLock()) {
 		return
 	}
-	if update.discoveryAttemptStamp.Load() != observation.stamp || update.ctx.Err() != nil ||
+	if update.discoveryAttemptStamp.Load() != observation.stamp || update.IsDone() ||
 		update.receivedInbound.Load() || update.sourceReset.Load() || update.sequenceCloseReady.Load() {
 		return
 	}

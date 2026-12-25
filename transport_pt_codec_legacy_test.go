@@ -16,7 +16,7 @@ import (
 // question and a second header-only "pump" question, and adds no opt record;
 // legacyDecodeDnsRequest reads only the question section.
 
-func legacyEncodeDnsRequest(id uint16, header [18]byte, packet []byte, buf [1024]byte, tld []byte) (n int, out []byte, err error) {
+func legacyEncodeDnsRequest(id uint16, header [18]byte, packet []byte, buf []byte, tld []byte) (n int, out []byte, err error) {
 	enc := base32.HexEncoding.WithPadding(base32.NoPadding)
 
 	b := dnsmessage.NewBuilder(buf[:0], dnsmessage.Header{
@@ -78,7 +78,7 @@ func legacyEncodeDnsRequest(id uint16, header [18]byte, packet []byte, buf [1024
 	return
 }
 
-func legacyDecodeDnsRequest(packet []byte, buf [1024]byte, tlds [][]byte) (id uint16, header [18]byte, out []byte, tld []byte, err error, otherData bool) {
+func legacyDecodeDnsRequest(packet []byte, buf []byte, tlds [][]byte) (id uint16, header [18]byte, out []byte, tld []byte, err error, otherData bool) {
 	enc := base32.HexEncoding.WithPadding(base32.NoPadding)
 
 	p := &dnsmessage.Parser{}
@@ -174,8 +174,8 @@ func dnsCarrierTestHeader(seed byte, count uint8, index uint8) [18]byte {
 // This guards the question itself: a change to its first label or its tld
 // placement would strand every deployed extender.
 func TestDnsRequestNewShapeDecodesOnTheLegacyDecoder(t *testing.T) {
-	var encodeBuf [1024]byte
-	var decodeBuf [1024]byte
+	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
+	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
 
 	tld := []byte("pt.example.")
 	tlds := [][]byte{[]byte("other.example."), tld}

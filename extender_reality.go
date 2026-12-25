@@ -201,11 +201,9 @@ func ExtenderRealitySessionIdAuthorized(plaintext [extenderRealitySessionIdPlain
 // it seals a time the server rejects and falls back to the legacy dial.
 func ExtenderRealitySessionIdInWindow(plaintext [extenderRealitySessionIdPlaintextByteCount]byte, now time.Time, window time.Duration) bool {
 	_, sealedTime, _ := extenderRealitySessionIdFields(plaintext)
-	skew := now.Sub(sealedTime)
-	if skew < 0 {
-		skew = -skew
-	}
-	return skew <= window
+	// a clock more than 292 years behind saturates Sub at the least duration,
+	// whose negation is itself; Abs makes that the greatest
+	return now.Sub(sealedTime).Abs() <= window
 }
 
 // Constant-time equality of two equal-length byte slices, so the short-id check

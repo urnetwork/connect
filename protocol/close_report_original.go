@@ -74,7 +74,7 @@ func (self OriginalCloseReport) Verify() error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(self.PublicKey[:], data, self.Signature[:]) {
+	if !VerifyEd25519(self.PublicKey[:], data, self.Signature[:]) {
 		return errors.New("original close report client signature differs")
 	}
 	return nil

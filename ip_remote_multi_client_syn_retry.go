@@ -90,14 +90,14 @@ func (self *parsedPacketGroup) prepareSynRetry(source TransferPath, mode protoco
 			return
 		}
 	}
-	request := &tcpSynRetryRequest{source: source, provideMode: mode, pin: self.pin}
+	request := &tcpSynRetryRequest{source: source, provideMode: mode, pin: self.pin()}
 	// Compare only while the caller still owns these bytes. Queued descriptors
 	// retain the scalar attestation, never authority from their borrowed packet.
 	if len(self.packets) == 1 && !path.Rst && !path.Fin {
 		update.stateLock.Lock()
 		if owner := update.synRetry; owner != nil && owner.serial != 0 &&
 			owner.sequence == path.SequenceNumber && owner.source == source &&
-			owner.provideMode == mode && owner.pin == self.pin && owner.validWithLock(update) &&
+			owner.provideMode == mode && owner.pin == self.pin() && owner.validWithLock(update) &&
 			0 < len(owner.packet) && (bytes.Equal(owner.packet, self.packets[0].packet) || sameSynRetryMetadata(owner.packet, self.packets[0].packet)) {
 			request.update = update
 			request.nativeOwnerSerial = owner.serial
@@ -290,7 +290,17 @@ func (self sendGroupDisposition) retainSynRetry(source *SendSequence, frames []*
 		metadata = (metadata + 63) / 64 * 64
 		metadata = addReceiveQueueByteCount(metadata, retainedMessageCapacity(ByteCount(remoteCapacity)*ByteCount(unsafe.Sizeof(Id{}))))
 		noBudget := protocolClassPureTcpControl(packet)
-		credit, reserved := source.reserveRetainedControlMemory(addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(len(packet))), metadata), noBudget)
+		requiredBytes := addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(len(packet))), metadata)
+		var credit *transferRetainedControlCredit
+		reserved := false
+		if noBudget {
+			// the source's queue charges a pure control nothing; the flow
+			// keeps it, so the flows' ledger does
+			// (ip_remote_multi_client_flow_memory.go)
+			credit, reserved = update.sequenceParent.reserveFlowControlMemory(source, requiredBytes)
+		} else {
+			credit, reserved = source.reserveRetainedControlMemory(requiredBytes, false)
+		}
 		if !reserved {
 			continue
 		}
@@ -636,7 +646,7 @@ func (self *RemoteUserNatMultiClient) dispatchSynRetry(owner *tcpSynRetry, order
 	}
 	request := &tcpSynRetryRequest{source: owner.source, provideMode: owner.provideMode, pin: owner.pin, update: update, serial: owner.serial, raceOrder: order, openingSerial: openingSerial, openingSelection: openingSelection}
 	group := &parsedPacketGroup{
-		ipPath: path, pin: owner.pin, byteCount: ByteCount(len(packet)), synRetry: request,
+		ipPath: path, pinAppId: owner.pin.appId, pinSite: owner.pin.site, byteCount: ByteCount(len(packet)), synRetry: request,
 		affinitySynReuse: openingSerial != 0 && openingSelection != nil,
 		packets:          []parsedPacket{{packet: packet, ipPath: path, payload: payload, pin: owner.pin}},
 	}

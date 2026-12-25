@@ -347,7 +347,7 @@ func TestRunnerKickSourceAnchor(t *testing.T) {
 		if !strings.Contains(body, "&kickGeneration)") || !strings.Contains(body, "self.waitDialPacing(") {
 			t.Errorf("%s: the pre-dial wait does not read the iteration's kick generation", signature)
 		}
-		if !strings.Contains(body, "self.cancelOnKick(dialCtx, kickGeneration, cancelDial)") {
+		if !strings.Contains(body, "self.cancelOnKick(kickGeneration, cancelDial)") {
 			t.Errorf("%s: a kick does not cancel the in-flight dial", signature)
 		}
 	}

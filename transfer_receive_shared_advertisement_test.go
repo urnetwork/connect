@@ -14,14 +14,15 @@ import (
 )
 
 // A numerically equal encoded advertisement is not a shared retained-memory
-// grant. Two real parked owners can exhaust RX below both learned windows.
+// grant. Real parked owners, one a sequence, can exhaust RX below every learned
+// window.
 func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const laneCount = 2
+		const laneCount = 3
 		const frameCount = 8
-		const retainedCost = ByteCount(30544)
+		const retainedCost = ByteCount(18256)
 		const rxLimit = laneCount * retainedCost
 		const rootLimit = ByteCount(1024 * 1024)
 		root := NewTransferMemoryBudget(rootLimit)
@@ -52,7 +53,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 		}
 		var retryTarget atomic.Pointer[Id]
 		var actualTargetRetries atomic.Uint64
-		layout := consumerPaidPackByteLayout{label: "two-public-shared-advertisements", leafBytes: rxLimit,
+		layout := consumerPaidPackByteLayout{label: "public-shared-advertisements", leafBytes: rxLimit,
 			rootBytes: rootLimit, countLimit: 64, byteLimit: 128 * 1024}
 		fixture, logger, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil,
 			func(receiver bool, settings *ClientSettings) {
@@ -102,14 +103,14 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 			}
 		})
 		started := time.Now()
-		var receipts [7]atomic.Bool
-		var completionTimes [7]atomic.Int64
+		var receipts [3*laneCount + 1]atomic.Bool
+		var completionTimes [3*laneCount + 1]atomic.Int64
 		var originals []consumerPaidPackByteWire
 		send := func(index, frames int) consumerPaidPackByteWire {
 			t.Helper()
 			slot := len(originals)
 			if slot == len(receipts) {
-				t.Fatal("bounded public source exceeded its seven originals")
+				t.Fatal("bounded public source exceeded its originals")
 			}
 			wire := consumerPaidPackByteSend(t, fixture, uint32(index+1), frames, slot,
 				&receipts[slot], &completionTimes[slot], started)
@@ -154,7 +155,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 				current[index].scan.retainedByteCount != retainedCost || tail[index].scan.retainedByteCount != retainedCost ||
 				current[index].scan.protocolFrameCount != 0 || tail[index].scan.protocolFrameCount != 0 ||
 				fixture.receiver.ContractManager().ReceiveNoContract(fixture.sender.ClientId()) {
-				t.Fatal("two-sequence setup lost signed authority, exact current identity or actual DATA cost")
+				t.Fatal("a sequence's setup lost signed authority, exact current identity or actual DATA cost")
 			}
 			barriers[index].firstId = tail[index].scan.messageId
 			barriers[index].armed.Store(true)
@@ -168,7 +169,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 		if receivers[0] == receivers[1] || senders[0] == senders[1] ||
 			rx.UsedByteCount() != rxLimit || head.UsedByteCount() != 0 || root.UsedByteCount() != rxLimit ||
 			pack.Stats().QuotaByteCount != 0 || len(fixture.receiverOut) != 0 || fixture.deliveredCount != laneCount {
-			t.Fatal("two actual owners did not isolate full shared physical RX below the unchanged root and Head caps")
+			t.Fatal("the actual owners did not isolate full shared physical RX below the unchanged root and Head caps")
 		}
 		// The sender publishes its own immutable item census. Queue scalar
 		// copies use the queue lock after the window snapshot, never escaped items.
@@ -251,7 +252,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 		if invalidOwner || retainedTails != laneCount || first.SelectiveAckCount != 0 || second.SelectiveAckCount != 0 {
 			t.Fatal("predecode refusal lost a real retained owner or published a false selective receipt")
 		}
-		t.Logf("PUBLIC_SHARED_ENCODED_ADVERTISEMENTS sequences=2 windows=%d,%d effective=%d,%d encoded_debt=%d,%d refused_wire=%d refused_retained=%d rx_used=%d rx_cap=%d head_used=0 head_cap=%d root_used=%d root_cap=%d predecode_refusals=1 false_receipts=0",
+		t.Logf("PUBLIC_SHARED_ENCODED_ADVERTISEMENTS sequences=3 windows=%d,%d effective=%d,%d encoded_debt=%d,%d refused_wire=%d refused_retained=%d rx_used=%d rx_cap=%d head_used=0 head_cap=%d root_used=%d root_cap=%d predecode_refusals=1 false_receipts=0",
 			advertisements[0], advertisements[1], firstWindow, secondWindow, firstDebt, secondDebt, encoded, retainedCost,
 			rx.UsedByteCount(), rxLimit, head.TotalByteCount(), root.UsedByteCount(), rootLimit)
 		// Both exact currents acquire genuine Head ownership before either
@@ -299,7 +300,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 				t.Fatal("an actual admitted original did not complete by real cumulative ACK")
 			}
 		}
-		if fixture.deliveredCount != laneCount+5*frameCount || root.UsedByteCount() != 0 || tx.UsedByteCount() != 0 ||
+		if fixture.deliveredCount != laneCount+(2*laneCount+1)*frameCount || root.UsedByteCount() != 0 || tx.UsedByteCount() != 0 ||
 			pack.Stats().QuotaByteCount != 0 || fixture.sender.ctx.Err() != nil || fixture.receiver.ctx.Err() != nil || len(logger.messages()) != 0 {
 			t.Fatal("shared advertisement recovery lost a parent, payload, or final physical/quota refund")
 		}
@@ -317,7 +318,7 @@ func TestReceiveSharedSmallAdvertisementsGateActualPublicOriginals(t *testing.T)
 		assertMessagePoolOwnership(t)
 		const frameCount = 8
 		const advertised = ByteCount(16*1024 + 1)
-		const rxLimit = ByteCount(2 * 30544)
+		const rxLimit = ByteCount(2 * 18256)
 		const rootLimit = ByteCount(1024 * 1024)
 		root := NewTransferMemoryBudget(rootLimit)
 		rx := NewTransferMemoryBudgetWithParent(rxLimit, root)

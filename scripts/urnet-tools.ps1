@@ -182,6 +182,8 @@ $LastCheckPath = Join-Path $InstalledPath -ChildPath "last-update-check"
 $UpdaterLogPath = Join-Path $InstalledPath -ChildPath "updater.log"
 $UpdaterPIDPath = Join-Path $InstalledPath -ChildPath "urnetwork-updater.pid"
 $ProviderLogPath = Join-Path $InstalledPath -ChildPath "provider.log"
+# The version an install went back from, because it didn't stay running here.
+$SkipVersionPath = Join-Path $InstalledPath -ChildPath "skip-version"
 
 # The background provider starts at sign-in with the saved (user or
 # machine) environment, so that decides its state folder. A value set only in
@@ -237,6 +239,17 @@ function Read-TextFile {
 
 function Get-InstalledTag {
     return Read-TextFile $VersionPath
+}
+
+# Test-SkippedVersion is whether updates skip Tag: an install went back from it
+# in the last 7 days, because it didn't stay running here.
+function Test-SkippedVersion {
+    param([String]$Tag)
+    if ((Read-TextFile $SkipVersionPath) -ne $Tag) {
+        return $false
+    }
+    $Age = [DateTime]::UtcNow - (Get-Item -LiteralPath $SkipVersionPath).LastWriteTimeUtc
+    return ($Age.TotalDays -ge 0 -and $Age.TotalDays -lt 7)
 }
 
 function Get-ScriptsBaseUrl {
@@ -699,7 +712,7 @@ function Invoke-Uninstall {
     $Files = @(
         $BinaryPath, $ToolsPath, $UpdaterPath, (Join-Path $InstalledPath -ChildPath "urnet-tools.cmd"),
         $VersionPath, $InstallDatePath, $ScriptsUrlPath, $AutoUpdateOffPath, $IntervalPath,
-        $LastCheckPath, $UpdaterLogPath, $UpdaterPIDPath,
+        $LastCheckPath, $UpdaterLogPath, $UpdaterPIDPath, $SkipVersionPath,
         $ProviderLogPath, "$ProviderLogPath.1", "$ProviderLogPath.err"
     )
     foreach ($File in $Files) {
@@ -876,6 +889,11 @@ function Invoke-Main {
             $Tag = Get-LatestTag
             if ($InstalledTag -eq $Tag) {
                 Write-Host "URnetwork is up to date ($InstalledTag)"
+                return
+            }
+            if (Test-SkippedVersion $Tag) {
+                Write-Host "Keeping ${InstalledTag}: $Tag didn't stay running here, so updates skip it for 7 days"
+                Write-Host "To try it again: urnet-tools reinstall --tag $Tag"
                 return
             }
             Write-Host "Updating URnetwork from $InstalledTag to $Tag"

@@ -249,7 +249,7 @@ func testPrivateProviderEncodedAckCustodyWithCancel(t *testing.T, headFrameCount
 			privateProviderAssertImmediateCount(t, f, original.pack, 0)
 		}
 		if f.deliveredCount != 11+headFrameCount || sequence.nextSequenceNumber != 12 ||
-			sequence.receiveQueue.Len() != 0 || rx.Stats() != pressure.before || recovery.Stats() != childBefore ||
+			sequence.receiveQueue.Len() != 0 || transferMemoryAdmissionStats(rx) != pressure.before || recovery.Stats() != childBefore ||
 			len(tcp.sendItems) != 1 || f.receiver.ReceiveStats().ReceiveDecodePressureDropCount != before.ReceiveDecodePressureDropCount ||
 			f.receiver.ReceiveStats().ReceiveQueueEvictionCount != before.ReceiveQueueEvictionCount ||
 			f.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount != before.ReceiveQueueTentativeEvictionCount {

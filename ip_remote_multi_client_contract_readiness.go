@@ -29,6 +29,10 @@ type providerEvaluationAttempt struct {
 	contractWaiters   atomic.Int32
 	contractFailed    atomic.Bool
 	providerContact   atomic.Bool
+	// when the candidate last dropped a message of its provider because the
+	// device had no memory to open it, a monotonicTime, zero for none
+	// (Client.noteReceiveDecodeRefused)
+	receiveRefusedTime atomic.Int64
 }
 
 // Nil is the ordinary non-multi-client path and adds no ownership or observer.
@@ -59,6 +63,22 @@ func (self *providerEvaluationAttempt) noteProviderWrite(destinationId Id) {
 		self.owner.providerContact.Store(true)
 		self.providerContact.Store(true)
 	}
+}
+
+// Notes a message of the provider that the device had no memory to open.
+func (self *providerEvaluationAttempt) noteReceiveRefused(sourceId Id) {
+	if self != nil && self.destinationId == sourceId {
+		self.receiveRefusedTime.Store(int64(monotonicTimeOf(time.Now())))
+	}
+}
+
+// When the device last had no memory to open a message of the provider, zero
+// for never.
+func (self *providerEvaluationAttempt) receiveRefusedAt() time.Time {
+	if self == nil {
+		return time.Time{}
+	}
+	return monotonicTime(self.receiveRefusedTime.Load()).time()
 }
 
 // Snapshot before cancellation can release an in-progress acquisition wait.
@@ -116,15 +136,21 @@ func (self *multiClientWindow) candidateCarrierNeverRegistered(client *multiClie
 //   - "carrier registered late": the carrier has been up for less than the
 //     share, as a phone's is when it came up late, waiting for its carrier
 //     budget or dialing over a slow link, or came back after a drop;
+//   - "device had no room to send": the system refused the candidate's packets
+//     within the share;
+//   - "device had no memory to receive": the device's memory was full of what
+//     others hold, and within the share it dropped what the provider answered
+//     (Client.noteReceiveDecodeRefused);
 //   - "device link silent": the device's link is silent (a resume's recovery
 //     window, or a tunnel-wide silence the uplink gate holds), or was rebased
 //     within the share (a network change, a resume, the end of such a
 //     silence).
 //
-// Only the ping deadline asks: an answer the provider refused is evidence at
-// any age. A bare channel and a window without the parent's evidence read the
-// carrier alone. Takes the generator's lock and the leaf locks behind the
-// evidence; call with no window lock held.
+// Only the end of the ping's time asks, as its deadline or as the end of its
+// wait for a required session (recordEvaluationPingFailure): an answer the
+// provider refused is evidence at any age. A bare channel and a window without
+// the parent's evidence read the carrier alone. Takes the generator's lock and
+// the leaf locks behind the evidence; call with no window lock held.
 func (self *multiClientWindow) candidateLinkLate(client *multiClientChannel, startedAt time.Time, now time.Time) string {
 	share := min(self.settings.EvaluationMinCarrierShare, 1)
 	if share <= 0 || client == nil || client.client == nil {
@@ -146,6 +172,15 @@ func (self *multiClientWindow) candidateLinkLate(client *multiClientChannel, sta
 	}
 	if now.Sub(upSince) < minUp {
 		return "carrier registered late"
+	}
+	// what the window sent until then may not have left the device
+	// (transport_send_room.go)
+	if now.Sub(routeManager.carriersRefusedAt()) < minUp {
+		return "device had no room to send"
+	}
+	// the provider answered until then, and the device dropped its answers
+	if client.args != nil && now.Sub(client.args.providerEvaluation.receiveRefusedAt()) < minUp {
+		return "device had no memory to receive"
 	}
 	if self.linkEvidenceFunc != nil {
 		evidence := self.linkEvidenceFunc(now)

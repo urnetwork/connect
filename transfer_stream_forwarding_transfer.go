@@ -72,7 +72,7 @@ func (self *SendSequence) streamForwardingIntroduction(
 		return nil
 	}
 	previous := self.forwardingOffer.Load()
-	if previous != nil && previous.grant.expirationTimeUnixMillis > now.UnixMilli() {
+	if previous != nil && !previous.grant.expiredAt(now) {
 		return nil
 	}
 	offer := newStreamForwardingOffer(contract, self.sequenceId, messageId, now, reciprocal)
@@ -97,7 +97,7 @@ func (self *ReceiveSequence) noteStreamForwardingIntroduction(
 	}
 	now := time.Now()
 	previous := self.forwardingAnswer.Load()
-	if previous != nil && previous.grant.expirationTimeUnixMillis > now.UnixMilli() {
+	if previous != nil && !previous.grant.expiredAt(now) {
 		return
 	}
 	carrier := item.decodedOwner.receivePack.carrier
@@ -131,7 +131,7 @@ func streamForwardingDeliveryCovers(selective, immediate, contractMissing bool,
 func (self *ReceiveSequence) streamForwardingDeliveryAcceptance(ack sequenceAck) []byte {
 	answer := self.forwardingAnswer.Load()
 	if answer == nil || self.ctx.Err() != nil ||
-		answer.grant.expirationTimeUnixMillis <= time.Now().UnixMilli() ||
+		answer.grant.expiredAt(time.Now()) ||
 		!streamForwardingDeliveryCovers(ack.selective, ack.deliveredImmediately, ack.contractMissing,
 			ack.sequenceNumber, answer.sequenceNumber, ack.messageId, answer.grant.introductionId) {
 		return nil

@@ -69,24 +69,16 @@ func writeDohWire(w http.ResponseWriter, r *http.Request, records []netip.Addr, 
 	w.Write(resp)
 }
 
-func TestDohLaunchStaggerClosedStopCancels(t *testing.T) {
-	stop := make(chan struct{})
-	close(stop)
-	if waitDohLaunchStagger(context.Background(), stop, time.Hour) {
-		t.Fatal("closed stop channel must cancel the stagger wait")
-	}
-}
-
 func TestDohLaunchStaggerCanceledContextCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if waitDohLaunchStagger(ctx, make(chan struct{}), time.Hour) {
+	if waitDohLaunchStagger(ctx, time.Hour) {
 		t.Fatal("canceled context must cancel the stagger wait")
 	}
 }
 
 func TestDohLaunchStaggerTimerAdmitsHedge(t *testing.T) {
-	if !waitDohLaunchStagger(context.Background(), make(chan struct{}), time.Nanosecond) {
+	if !waitDohLaunchStagger(context.Background(), time.Nanosecond) {
 		t.Fatal("timer expiry must admit the next hedge")
 	}
 }
@@ -99,20 +91,14 @@ func TestDohLaunchStaggerCancellationAtTimerBoundary(t *testing.T) {
 	const waiterCount = 1024
 	start := make(chan struct{})
 	completed := make(chan struct{}, waiterCount)
-	for i := range waiterCount {
-		go func(i int) {
+	for range waiterCount {
+		go func() {
 			<-start
-			if i%2 == 0 {
-				stop := make(chan struct{})
-				close(stop)
-				waitDohLaunchStagger(context.Background(), stop, time.Nanosecond)
-			} else {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				waitDohLaunchStagger(ctx, make(chan struct{}), time.Nanosecond)
-			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			waitDohLaunchStagger(ctx, time.Nanosecond)
 			completed <- struct{}{}
-		}(i)
+		}()
 	}
 	close(start)
 

@@ -4347,10 +4347,11 @@ invocation; those are labelled by what they need, "live link", "relay
 stall", "receiver budget", "vnet fast path". Two skips are not
 `-short` skips and must be called out.
 
-`TestP2pReadinessRequiresProbeQuality` is skipped unconditionally, pending
+`TestP2pReadinessRequiresProbeQuality` was skipped unconditionally, pending
 candidate P1, which would define a probe-quality readiness gate in
-`transport_p2p_probe`. It is the one test in the suite waiting on a
-candidate.
+`transport_p2p_probe`. It was the one test in the suite waiting on a
+candidate. Its body was empty, so it was removed on 2026-12-22; a change that
+adds the gate adds its test (item 13 of section 5).
 
 `TestDeliveredBytesRingIsNotRetainedWhenOff` skips only when the delivered
 bytes bound is on by default. It ships off, so this test runs.

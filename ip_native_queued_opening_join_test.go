@@ -62,7 +62,7 @@ func newQueuedOpeningJoinFixture(t *testing.T) *queuedOpeningJoinFixture {
 	offer.materialized.Store(true)
 
 	update := &multiClientChannelUpdate{
-		ctx: ctx, sequenceAdmissionEpoch: 7, synOpeningSerial: 1,
+		parentCtx: ctx, sequenceAdmissionEpoch: 7, synOpeningSerial: 1,
 		dialFailedSynSeen: true, dialFailedSyn: queuedJoinIsn,
 	}
 	original := &parsedPacketGroup{

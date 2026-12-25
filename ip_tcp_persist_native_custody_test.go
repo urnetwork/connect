@@ -643,6 +643,48 @@ func (self *persistNativeFixture) waitCapacity() bool {
 	}
 }
 
+// Waits, in the raw protocol admission's own arrival order, until every Pack
+// that held one of its slots has let it go, and hands the slots straight
+// back. A send loop releases a Pack's slot after the Pack's route write
+// returns, so the receiver can take and even hold the written Pack before
+// the slot is free. False when the fixture ends or the admission closes
+// first. Only fixture-owned waits call this, never a discriminating
+// ready-only offer.
+func (self *persistNativeFixture) awaitProtocolSlotRelease(sequence *SendSequence) bool {
+	admission := sequence.protocolAdmission
+	// every NoBudget Pack takes the protocol admission under the empty key,
+	// which may hold every slot
+	key := sendSchedulingKey{}
+	admission.mutex.Lock()
+	capacity := admission.capacity
+	admission.mutex.Unlock()
+	takenCount := 0
+	defer func() {
+		for range takenCount {
+			admission.release(key)
+		}
+	}()
+	for takenCount < capacity {
+		acquired, closed, waiter := admission.tryAcquire(key, true)
+		if closed {
+			return false
+		}
+		if !acquired {
+			select {
+			case <-waiter.ready:
+				if !waiter.granted {
+					return false
+				}
+			case <-self.ctx.Done():
+				admission.abandon(waiter)
+				return false
+			}
+		}
+		takenCount++
+	}
+	return true
+}
+
 var errPersistNativeSerialReceipt = errors.New("serialized native offer retired a different source generation")
 
 // Takes the terminal of the wire an accepted offer published. previous is the
@@ -919,6 +961,13 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		if len(zeroOffer.copy) == 0 || !protocolClassPureTcpControl(zeroOffer.copy) {
 			t.Fatal("protocol pressure lacks the original native zero-window ACK bytes")
 		}
+		// The claim proves the original reached the receiver, not that its
+		// send loop has let go of the one raw protocol slot: a Pack releases
+		// its slot only after its route write returns, and the seed's ready
+		// offer is refused while the original still holds it.
+		if !f.awaitProtocolSlotRelease(wire.sequence) {
+			t.Fatal("the original zero-window ACK never released its raw protocol slot", f.ctx.Err())
+		}
 		f.protocolSeedActive.Store(true)
 		seed := f.offer(MessagePoolCopy(zeroOffer.copy), false)
 		if !seed.accepted || seed.count != 1 || seed.collapseDrops != 0 || seed.header != zero {
@@ -928,11 +977,21 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		admission.mutex.Lock()
 		protocolCount, protocolCapacity, protocolWaiters := admission.count, admission.capacity, len(admission.waiters)
 		admission.mutex.Unlock()
-		if protocolCount != 1 || protocolCapacity != 1 || protocolWaiters != 0 ||
-			wire.sequence.immediateSendLimit != 1 || f.protocolSeedWire.Load() != nil || wire.sequence.resendQueue.Len() != 1 {
-			t.Fatalf("actual protocol pressure lacks retained1/raw1 custody: count=%d cap=%d waiters=%d", protocolCount, protocolCapacity, protocolWaiters)
+		// The send loop owns the resend queue, and a due recovery detaches the
+		// held original while it rewrites it. The queue's lock covers the
+		// queue and the detached identity together (detachResendItem).
+		queue := wire.sequence.resendQueue
+		queue.stateLock.Lock()
+		retainedCount := queue.Len()
+		if wire.sequence.detachedAck.active {
+			retainedCount++
 		}
-		t.Logf("actual protocol capacity: retained=%d raw=%d/%d DATA_gate_closed=%t", wire.sequence.resendQueue.Len(), protocolCount, protocolCapacity, wire.sequence.resendCapacityUnavailable.Load())
+		queue.stateLock.Unlock()
+		if protocolCount != 1 || protocolCapacity != 1 || protocolWaiters != 0 ||
+			wire.sequence.immediateSendLimit != 1 || f.protocolSeedWire.Load() != nil || retainedCount != 1 {
+			t.Fatalf("actual protocol pressure lacks retained1/raw1 custody: retained=%d count=%d cap=%d waiters=%d", retainedCount, protocolCount, protocolCapacity, protocolWaiters)
+		}
+		t.Logf("actual protocol capacity: retained=%d raw=%d/%d DATA_gate_closed=%t", retainedCount, protocolCount, protocolCapacity, wire.sequence.resendCapacityUnavailable.Load())
 		if number, retained := wire.sequence.retainedAckSequenceNumber(wire.message); !retained || number != wire.number || f.held.Load() == nil {
 			t.Fatal("held zero-window ACK lost its exact queued/detached retry owner")
 		}
@@ -949,8 +1008,12 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 	}
 	// Both stream edges come from actual native SYN/SYN-ACK packets, rather
 	// than assuming the provider's independently selected initial sequence.
+	// The provider's NAT hands the request to its upstream writer before it
+	// advances the ACK it stamps on return data, so the response's first
+	// segment may acknowledge less than the whole request, never more.
 	syn, synAck, firstData := f.syn.Load(), f.synAck.Load(), f.firstReturnData.Load()
-	if syn == nil || synAck == nil || firstData == nil || firstData.ack != zero.seq ||
+	if syn == nil || synAck == nil || firstData == nil || firstData.seq != synAck.seq+1 ||
+		uint32(firstData.ack-(syn.seq+1)) > uint32(len(request)) ||
 		zero.seq != syn.seq+1+uint32(len(request)) || synAck.ack != syn.seq+1 ||
 		synAck.source != zero.destination || synAck.destination != zero.source || synAck.sourcePort != zero.destinationPort || synAck.destinationPort != zero.sourcePort {
 		t.Fatal("actual SYN/SYN-ACK did not pin the exact HTTP stream edges")
@@ -977,7 +1040,9 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		}
 		pooled := messagePoolCopyPacketBuffer(packet)
 		packet.DecRef()
-		if !holdZero && !f.waitCapacity() {
+		// The previous offer's Transfer ACK can come back before its send loop
+		// releases the raw slot; the control's ready offers wait for both.
+		if !holdZero && (!f.waitCapacity() || !f.awaitProtocolSlotRelease(wire.sequence)) {
 			MessagePoolReturn(pooled)
 			t.Fatal("positive native reopen had no published source capacity")
 		}
@@ -1077,6 +1142,11 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		claim.complete(true)
 		f.await(f.zeroAcked, "released zero-window ACK genuine peer feedback")
 		f.await(f.protocolSeedAcked, "queued protocol ACK actual wire/receipt drain")
+		// The seed's Transfer ACK can come back before its send loop, past
+		// the route write, releases the seed's raw slot.
+		if !f.awaitProtocolSlotRelease(wire.sequence) {
+			t.Fatal("actual protocol ACK drain did not release its raw slot", f.ctx.Err())
+		}
 		admission := wire.sequence.protocolAdmission
 		admission.mutex.Lock()
 		remaining := admission.count

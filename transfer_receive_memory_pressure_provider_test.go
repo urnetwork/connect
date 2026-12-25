@@ -32,6 +32,7 @@ type receiveProviderPressureFixture struct {
 	prepaidBytes          ByteCount
 	natStandingBytes      ByteCount
 	smallPrefix           bool
+	pairedFrames          bool
 	diagnosticsMessageId  Id
 	diagnosticsSequenceId Id
 	closed                bool
@@ -57,7 +58,8 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 		natBudget:                  NewTransferMemoryBudgetWithParent(mib(3), root),
 		foreignBudget:              NewTransferMemoryBudgetWithParent(mib(4), root),
 		path:                       reliableDeliveryTestPath(4), gate: make(chan struct{}), entered: make(chan *providerReliablePacket, 16), ackCounts: map[uint64]int{},
-		smallPrefix: smallPrefix,
+		smallPrefix:  smallPrefix,
+		pairedFrames: smallPrefix || !holdTails,
 	}
 	self.windowRoundFixture = newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 		settings.ProtocolVersion = 2
@@ -149,19 +151,26 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 			MessagePoolReturn(packet)
 			t.Fatal("provider pressure did not create a raw TCP frame")
 		}
-		accepted, err := self.sender.SendWithTimeoutDetailed(frame, self.receiver.ClientId(), func(err error) {
+		frames := []*protocol.Frame{frame}
+		if self.frameCount(number) == 2 {
+			frames = append(frames, &protocol.Frame{MessageType: protocol.MessageType_TestSimpleMessage,
+				MessageBytes: MessagePoolCopy(bytes.Repeat([]byte{byte(number)}, 1000))})
+		}
+		accepted := self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 			if err == nil {
 				self.ackedCount++
 				self.ackCounts[number]++
 			}
 		}, time.Second)
-		if !accepted || err != nil {
-			MessagePoolReturn(frame.MessageBytes)
+		if !accepted {
+			for _, frame := range frames {
+				MessagePoolReturn(frame.MessageBytes)
+			}
 			t.Fatal("provider pressure sender refused an original")
 		}
 		original := self.takePack(number)
 		self.nextNumber = number + 1
-		if original.pack.Nack || original.pack.SequenceNumber != number || len(original.pack.Frames) != 1 ||
+		if original.pack.Nack || original.pack.SequenceNumber != number || len(original.pack.Frames) != self.frameCount(number) ||
 			original.pack.Frames[0].MessageType != protocol.MessageType_IpIpPacketToProvider ||
 			!bytes.Equal(original.pack.SequenceId, warm.pack.SequenceId) {
 			t.Fatal("provider pressure changed reliable source identity or frame type")
@@ -256,6 +265,16 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 	return self
 }
 
+// With pairedFrames an original brings, beside its TCP packet, a message the
+// provider does not read: its decoded cost is then above its downstream claim
+// and above all that a 1-byte packet holds. The small original comes alone.
+func (self *receiveProviderPressureFixture) frameCount(number uint64) int {
+	if self.pairedFrames && !(self.smallPrefix && number == 2) {
+		return 2
+	}
+	return 1
+}
+
 func (self *receiveProviderPressureFixture) reserveForeign(bytes ByteCount) {
 	self.t.Helper()
 	if bytes < 0 || !self.foreignBudget.TryReserve(bytes) {
@@ -281,7 +300,7 @@ func (self *receiveProviderPressureFixture) retryHead() {
 	retry := self.naturalRetry(original)
 	scan, status := scanReceiveMemoryPack(retry.bytes, TransferPath{SourceId: self.sender.ClientId(), DestinationId: self.receiver.ClientId()})
 	if status != receiveMemoryPackScanReady || scan.retainedByteCount != self.decodeBytes || retry.pack.Nack ||
-		len(retry.pack.Frames) != 1 || !bytes.Equal(retry.pack.Frames[0].MessageBytes, original.pack.Frames[0].MessageBytes) {
+		len(retry.pack.Frames) != self.frameCount(1) || !bytes.Equal(retry.pack.Frames[0].MessageBytes, original.pack.Frames[0].MessageBytes) {
 		self.t.Fatal("provider retry changed paid decode size or original TCP bytes")
 	}
 	self.forward(retry, self.receiverIn)
@@ -433,7 +452,11 @@ func (self *receiveProviderPressureFixture) drain() {
 		}
 	}
 	synctest.Wait()
-	if self.deliveredCount != 12 || self.ackedCount != 12 || self.sequence.nextSequenceNumber != 12 ||
+	delivered := 1
+	for number := uint64(1); number <= 11; number++ {
+		delivered += self.frameCount(number)
+	}
+	if self.deliveredCount != delivered || self.ackedCount != 12 || self.sequence.nextSequenceNumber != 12 ||
 		self.sequence.receiveQueue.Len() != 0 || self.sequence.memoryPressure.activeSet || self.sequence.memoryPressure.pendingSet ||
 		self.rx.UsedByteCount() != 0 || self.sequence.ctx.Err() != nil || self.dials.Load() != 0 ||
 		self.receiver.ReceiveStats().ReceiveQueueEvictionCount != 0 {

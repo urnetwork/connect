@@ -67,7 +67,7 @@ func (self OriginalWorkOwnerEnrollment) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(self.PublicKey[:], raw, self.Signature[:]) {
+	if !VerifyEd25519(self.PublicKey[:], raw, self.Signature[:]) {
 		return errors.New("whole-work owner signature is invalid")
 	}
 	return errors.Join(ctx.Err(), context.Cause(ctx))

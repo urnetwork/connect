@@ -135,6 +135,21 @@ func TestApiMultiClientGeneratorJoinsUnlinkedH1MigrationOwners(t *testing.T) {
 	}
 	message = nil // only the real H1 writer retains the submitted message
 	waitCloseWaitBarrier(t, ctx, blocked.writeStarted, "old H1 socket write")
+	// The old receive worker must be parked in its socket read, which only the
+	// socket close wakes. The carrier is connected before the worker first
+	// reads, and a worker that has not parked sees the migration's cancel at
+	// its loop top and cleans up with no socket close.
+	for {
+		readingCount, notify := blocked.readingCount.Get()
+		if 0 < readingCount {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("old H1 receive worker did not park in its read")
+		case <-notify:
+		}
+	}
 	args := &MultiClientGeneratorClientArgs{ClientId: client.ClientId(), ClientAuth: auth}
 	generator.transportLock.Lock()
 	generator.transportIdle = make(chan struct{})

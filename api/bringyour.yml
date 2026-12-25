@@ -65,9 +65,9 @@ info:
     member and is taken as the team's first Owner's membership, its role asked
     the same way.
 
-    This api process also serves the sim-latency competition under
-    `/competition`. Those routes are a separate, fail-closed security domain
-    with their own opaque role-scoped tokens, and they are documented in
+    The sim-latency competition, which this api process served under
+    `/competition`, ended on 2026-12-21. Only its published round results
+    are still served there, read-only; they are documented in
     `sn/api/competition.yml`, not here.
 
     Operations marked `x-internal: true` are not part of the public API:
@@ -111,6 +111,8 @@ security:
 # One tag per operation: the ur.io API reference group it is filed under, in
 # the reference's order. The reference groups by first path segment (a known
 # group, else Other), so a new operation takes the tag of its first segment.
+# The one exception is Experimental: the reference files an operation with that
+# tag there, whatever its path, and shows the tag's description above it.
 tags:
   - name: Authentication
     description: |
@@ -179,8 +181,6 @@ tags:
         `/vdp.txt`)
       - the ad and tracker blocker's signed list (`/blocker/update`), which
         an app with the blocker on downloads whole about once a day
-      - lag.dev (`/lag`): a guest session, the extenders it can measure and
-        the tickets of a track
       - client public keys (`/key`) and client log upload (`/log`)
       - abuse (`/abuse`): reports from ur.io's form, and a network's own
         abuse cases, appeals and standing
@@ -221,6 +221,25 @@ tags:
         a PKCE code, a refresh token, an access token -- except
         `/oauth/authorize` and `/oauth/consent`, which the ur.io consent page
         calls with the signed-in user's URnetwork JWT.
+  - name: Experimental
+    description: |
+      These routes work today, but they're new and can still change: their
+      fields, their limits and how they behave. Check this page before you
+      build on them, and again when you update.
+
+      For now they are the API of [lag.dev](https://lag.dev), URnetwork's
+      latency test:
+
+      - **Drift test** (`/lag/drift-test`): checks that a visitor's
+        connection ends in the country their IP address says. Your server
+        makes two calls, `POST` and `GET /lag/drift-test`, on a network with
+        Embed enabled. The widget on your page makes the other three. The
+        [Embed guide](https://ur.io/docs/embed#drift-test) walks through it,
+        and [the demo](https://lag.dev/?t=demo) runs without an account.
+      - **Latency test** (`/lag/session`, `/lag/extenders`, `/lag/track`):
+        the calls lag.dev makes to measure a browser's latency to URnetwork's
+        extenders around the world. The TypeScript SDK's lag module,
+        `@urnetwork/sdk/lag`, makes them and runs the measurement sessions.
 
 paths:
   /privacy.txt:
@@ -367,7 +386,6 @@ paths:
 
   /blocker/update:
     get:
-      x-status: planned
       tags: [Other]
       summary: The blocker's signed list
       description: |
@@ -649,6 +667,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LeaderboardResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /stats/points-leaderboard:
     post:
@@ -701,6 +721,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PointsLeaderboardResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /auth/login:
     post:
@@ -1472,6 +1494,10 @@ paths:
         with connected apps and tools.
         The code is tied to the caller session,
         and will be expired with any of the caller's sessions.
+        With neither `uses` nor `duration_minutes` it redeems once and lives a
+        minute: enough for an app to open a page already signed in to its
+        account. Pass it in the page's URL fragment, never in its path or
+        query, which the browser's history and servers' logs keep.
         This is a subset of an OAuth flow. For the full OAuth 2.1 / OpenID
         Connect flow see the `/oauth` routes.
 
@@ -1732,7 +1758,9 @@ paths:
         Refusals come back in the result `error` as a 200. A well-formed
         wallet signature that does not verify for `wallet_address` over the
         challenge (in practice the wallet signed with another account than
-        the address entered) has `error.code` `signature_mismatch`.
+        the address entered) has `error.code` `signature_mismatch`. A sign-in
+        that belongs to another account has `sign_in_in_use`: neither account
+        changes, and the caller keeps its network with everything paid on it.
       operationId: authAddAuth
       security:
         - BearerAuth: []
@@ -1780,7 +1808,6 @@ paths:
 
   /auth/email-change:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: The account's pending email change
       description: |
@@ -1801,7 +1828,6 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
     post:
-      x-status: planned
       tags: [Authentication]
       summary: Start a verified email change
       description: |
@@ -1851,7 +1877,6 @@ paths:
 
   /auth/email-change/confirm:
     post:
-      x-status: planned
       tags: [Authentication]
       summary: Confirm a waiting email change
       description: |
@@ -1904,7 +1929,6 @@ paths:
 
   /auth/email-change/cancel:
     post:
-      x-status: planned
       tags: [Authentication]
       summary: Cancel a waiting email change
       description: |
@@ -1931,7 +1955,6 @@ paths:
 
   /auth/microsoft/start:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Start Sign in with Microsoft in the browser
       description: |
@@ -1977,7 +2000,6 @@ paths:
 
   /auth/microsoft/callback:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Sign in with Microsoft return
       description: |
@@ -2039,7 +2061,6 @@ paths:
 
   /auth/x/start:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Start Sign in with X in the browser
       description: |
@@ -2082,7 +2103,6 @@ paths:
 
   /auth/x/callback:
     get:
-      x-status: planned
       tags: [Authentication]
       summary: Sign in with X return
       description: |
@@ -2254,14 +2274,24 @@ paths:
 
         An agent that pays over x402 may ask for the terms instead of the
         error: with the request header `X-UR-X402: 1`, a refusal with
-        `error.upgrade_required` answers HTTP 402 with the terms for a Pro
-        month when x402 inline payments are enabled and a price can be
-        quoted, so the agent can pay and retry the same request with
+        `error.upgrade_required` answers HTTP 402 with the terms for a Team
+        month (`team_1month`) when x402 sells it (`/x402/skus` lists it), so
+        the agent can pay and retry the same request with
         `PAYMENT-SIGNATURE` (x402 v2) or `X-PAYMENT` (x402 v1) (see `/x402`).
+        Agents are not sold UR Pro. Where no Team month is sold the answer is
+        the 200 with the error: data packs and compute credit do not lift a
+        plan limit, so they are not quoted for one.
         x402 has no header a client sends before it is quoted, so without
         `X-UR-X402: 1` every refusal is the 200 with the error, which the
         apps, the browser extension and ur.io prompt on. A request that
         carries a payment is never quoted again.
+
+        An agent's `error.message` offers no UR Pro. To a caller that sends
+        `X-UR-X402: 1` or a payment, that signs in with an API key, or whose
+        network is an agent's own sign-up, it states the same limit, what
+        x402 sells an agent now, and that a person can add a plan at
+        https://ur.io. The messages quoted below are the ones people's
+        clients get.
 
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
@@ -2283,14 +2313,16 @@ paths:
           `error.client_limit_exceeded` and the message "Your plan allows 5
           new proxies a minute. Try again in a minute, or upgrade to UR Pro
           for more." A Pro network's message stops after "Try again in a
-          minute".
+          minute". `error.retry_after_seconds` is the time until the network
+          may create again, 1 to 60.
         For a free network both refusals also set `error.upgrade_required`,
         so they answer the way the plan limit above does: 200 with the
-        error, or HTTP 402 with the terms for a Pro month to a caller that
-        asks for them with `X-UR-X402: 1`. Only a new proxy is refused: the
-        network's existing proxies keep working, those over a lowered cap
-        too, and the network can create again once it holds fewer than its
-        cap. A re-auth of an existing client counts toward neither limit.
+        error, or HTTP 402 with the terms for a Team month, once sold, to a
+        caller that asks for them with `X-UR-X402: 1`. Only a new proxy is
+        refused: the network's existing proxies keep working, those over a
+        lowered cap too, and the network can create again once it holds
+        fewer than its cap. A re-auth of an existing client counts toward
+        neither limit.
 
         A network on an Embed plan has a per-network client allowance that
         sets both client limits and its active proxy cap.
@@ -2342,13 +2374,14 @@ paths:
         whose exit IP no other unique-exit proxy of the network shares (an
         exact IPv4 address, or an IPv6 /64). It counts toward the active
         proxy cap and the create rate like any hosted proxy. Its create is
-        refused before anything is created, and without spending the cap or
-        the rate, when:
+        refused before anything is created, and without spending the cap,
+        when one of these is true. Only the last, without an exit, counts
+        toward the create rate, like a create:
         - the network is not on UR Pro: `error.upgrade_required` with the
           message "Unique exit IPs are a UR Pro feature. Upgrade to UR Pro to
-          create unique-exit proxies." (HTTP 402 with the terms for a Pro
-          month to a caller that asks with `X-UR-X402: 1`, like the plan
-          limit above)
+          create unique-exit proxies." (HTTP 402 with the terms for a Team
+          month, once sold, to a caller that asks with `X-UR-X402: 1`, like
+          the plan limit above)
         - the location names one provider (`connect_location_id.client_id`):
           "A unique exit picks its own provider: use a country, region, city,
           group or best available location."
@@ -2362,7 +2395,8 @@ paths:
 
         `proxy_config.exit_class` and `exit_location_ids` are refused in
         the same way, before anything is created and without spending the
-        cap or the rate, when:
+        cap, when one of these is true. Only a residential exit that is not
+        available counts toward the create rate:
         - `exit_class` is not `residential`: 'exit_class must be
           "residential".'
         - the network is not on UR Pro: `error.upgrade_required` with the
@@ -2413,10 +2447,10 @@ paths:
         "402":
           description: |
             The caller asked for x402 terms (`X-UR-X402: 1`), a plan limit
-            that UR Pro lifts refused the request (`error.upgrade_required`),
-            and x402 inline payments are enabled: the terms for a Pro month,
-            in x402 v2 in the `PAYMENT-REQUIRED` header and in x402 v1 as the
-            body. Their `error` is the refusal's message, then the price and,
+            that a plan lifts refused the request (`error.upgrade_required`),
+            and x402 sells a Team month: its terms, in x402 v2 in the
+            `PAYMENT-REQUIRED` header and in x402 v1 as the body. Their
+            `error` is the refusal's message for an agent, then the price and,
             since x402 clients refuse a payment over $1 by default, the cap to
             allow. Pay, then retry the same request with `PAYMENT-SIGNATURE`
             (v2) or `X-PAYMENT` (v1) (see `/x402/purchase`). A payment that
@@ -2543,6 +2577,8 @@ paths:
                 $ref: "#/components/schemas/ClientDataCapResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
     post:
       tags: [Network]
       summary: Set a client's data caps
@@ -2670,6 +2706,8 @@ paths:
                 $ref: "#/components/schemas/ClientAclGroupResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
     post:
       tags: [Network]
       summary: Set a client's ACL group
@@ -3164,6 +3202,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -3254,6 +3294,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderLatencyReportResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-release:
     post:
@@ -3302,6 +3344,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderReleaseResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-block-report:
     post:
@@ -3334,6 +3378,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderBlockReportResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-camouflage-report:
     post:
@@ -3378,6 +3424,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderCamouflageReportResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/ping-report:
     post:
@@ -3435,6 +3483,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderPingReportResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/extender-measurement-cert:
     get:
@@ -3511,6 +3561,8 @@ paths:
                 $ref: "#/components/schemas/ExtenderMeasurementCertResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /v1/seed.bin:
     get:
@@ -5781,6 +5833,8 @@ paths:
           description: More reports than one post carries.
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: Too many posts from this client; retry after `Retry-After`.
 
@@ -6069,6 +6123,12 @@ paths:
         SOCKS sign-ins are refused, their WireGuard peers dropped and their
         OpenVPN connections refused at the next handshake; HTTP and HTTPS keep
         working.
+
+        Hosted proxies can't send email over SMTP port 25: every such
+        connection is blocked. The first attempt on a network warns it
+        (an email to the admin, and `smtp_warning` here) instead of
+        suspending it; another attempt more than a day and less than 30
+        days after the warning suspends the network.
       operationId: networkProxies
       security:
         - BearerAuth: []
@@ -6177,6 +6237,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
     post:
       tags: [Network]
       summary: Set this device's unique exit
@@ -6219,6 +6281,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/client-exit/rotate:
     post:
@@ -6269,6 +6333,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -6299,6 +6365,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClientExitResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/proxy/wg-config:
     post:
@@ -6528,6 +6596,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkPeersResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /team-launch/notice:
     post:
@@ -6634,6 +6704,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesGetResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /preferences/confirm-email:
     post:
@@ -6683,6 +6755,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PreferencesEpochEarningsEmailResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /preferences/set-epoch-earnings-email:
     post:
@@ -6834,6 +6908,8 @@ paths:
                 $ref: "#/components/schemas/FeedbackSendResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -6961,6 +7037,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UploadLogFileResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/provider-locations:
     get:
@@ -7084,8 +7162,10 @@ paths:
         an API key or a client token. No other request reads a credential.
         Without one, or for a network that is not on UR Pro, the answer is
         200 with `error.upgrade_required`, the message "Residential-only
-        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class.",
-        and no providers. A credential that does not verify is a 401, and an
+        exits are a UR Pro feature. Upgrade to UR Pro to use exit_class."
+        (an agent's names no plan to buy, and says that a person can add one
+        at https://ur.io), and no providers. A credential that does not
+        verify is a 401, and an
         `exit_class` other than `residential` is a 400 that says so.
 
         A request with `carrier` keeps only discovered providers whose exit
@@ -7134,6 +7214,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkRankingResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/ranking-visibility:
     post:
@@ -7282,6 +7364,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GetNetworkBlockedLocationsResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/reliability:
     get:
@@ -7298,6 +7382,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GetNetworkReliabilityResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/provider-status:
     get:
@@ -7417,6 +7503,8 @@ paths:
               description: "`private, no-cache`, as for the 200."
               schema:
                 type: string
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/user:
     get:
@@ -7922,6 +8010,8 @@ paths:
                 $ref: "#/components/schemas/SubmitProviderClientVerdictResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /network/prober-credential:
     get:
@@ -8049,6 +8139,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WalletValidateAddressResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /wallet/circle-init:
     post:
@@ -8170,6 +8262,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionBalanceResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /test/balance-drain:
     post:
@@ -8283,6 +8377,121 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/plan-change/preview:
+    post:
+      tags: [Subscription]
+      summary: Preview the change to yearly
+      description: |
+        What it costs now to change the network's monthly card plan to the
+        yearly one: the year's price less the unused days of the month already
+        paid for. Changes nothing. Show the customer these amounts, and send
+        `proration_time` and `amount_due` back unchanged to
+        /subscription/stripe/plan-change within 30 minutes.
+
+        The year costs what it costs in the price tier the plan was bought at.
+        It starts now, or when other Pro the network has already paid for ends,
+        and `end_time` is its end. A month that was itself paid ahead (it was
+        bought beside another plan) has no unused days to take off: `credit` is
+        absent, and the year starts after the month.
+
+        A refusal returns `error` with a 200 (StripePlanChangeError).
+      operationId: stripePlanChangePreview
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripePlanChangePreviewArgs"
+            example:
+              plan: yearly
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripePlanChangePreviewResult"
+              examples:
+                tenDaysUsed:
+                  summary: 20 days of a $5 month are left
+                  value:
+                    amount_due: {amount_micros: 36670000, currency: USD}
+                    price: {amount_micros: 40000000, currency: USD}
+                    credit: {amount_micros: 3330000, currency: USD}
+                    credit_end_time: "2027-01-11T18:00:00Z"
+                    end_time: "2027-12-22T18:00:00Z"
+                    renew_price: {amount_micros: 40000000, currency: USD}
+                    proration_time: "2026-12-22T18:00:00Z"
+                noCardPlan:
+                  summary: Nothing to change; open the usual checkout
+                  value:
+                    error:
+                      code: plan_change_unavailable
+                      reason: no_card_plan
+                      message: There is no monthly card plan to change.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /subscription/stripe/plan-change:
+    post:
+      tags: [Subscription]
+      summary: Change to yearly
+      description: |
+        Charge the plan's card the amount the customer confirmed, and change the
+        monthly card plan to the yearly one. The subscription stays the same
+        one: one plan, one renewal.
+
+        `status` is `changed` once it is paid. It is `confirm` when the bank
+        wants to confirm the payment: open `confirm_url`, Stripe's page for this
+        invoice, and poll /subscription/balance. The plan stays monthly until
+        then, and for good when it isn't confirmed within 23 hours.
+
+        Exactly `amount_due` is charged. When the change no longer costs that,
+        or `proration_time` is more than 30 minutes old, nothing is charged
+        (`quote_expired`): preview it again and ask the customer again. A
+        declined card charges nothing and leaves the monthly plan as it is
+        (`card_declined`).
+
+        Sending the same `proration_time` and `amount_due` again charges
+        nothing more and gives the same answer, also after a lost answer.
+      operationId: stripePlanChange
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripePlanChangeArgs"
+            example:
+              plan: yearly
+              proration_time: "2026-12-22T18:00:00Z"
+              amount_due: {amount_micros: 36670000, currency: USD}
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripePlanChangeResult"
+              examples:
+                changed:
+                  value:
+                    status: changed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
   /subscription/cancel:
     post:
       tags: [Subscription]
@@ -8366,6 +8575,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionCheckBalanceCodeResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /subscription/redeem-balance-code:
     post:
@@ -8405,6 +8616,8 @@ paths:
                 $ref: "#/components/schemas/SubscriptionRedeemBalanceCodeResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8444,6 +8657,8 @@ paths:
                 $ref: "#/components/schemas/SubscriptionCreatePaymentIdResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8504,6 +8719,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8567,6 +8784,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8655,6 +8874,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -8672,23 +8893,28 @@ paths:
       summary: What an agent can buy
       description: |
         The catalog an agent can buy from, so a skill can discover it without
-        triggering a `402`. Pro and data prices come from the Pro price
-        list. Compute credits use the ledger's $5 step. The catalog
-        omits any SKU without a price. It
+        triggering a `402`. Prices come from the Pro price list and, for
+        compute credits, from the ledger's $5 step, never from the x402
+        configuration, so an agent is quoted the same number a human pays on
+        any other rail; a sku with no price is not offered at all. It
         names the x402 protocol versions spoken (v2 and v1), each network's
         x402 v2 (CAIP-2) id, and each sku's exact `amount` in atomic units of
         the asset, from which an agent sets its client's per-payment cap:
         x402 clients refuse a payment over $1 by default.
 
-        When listed and supported by the ledger, `compute_credits`
-        quotes one $5 step. `quantity` is the quoted step count and
-        `quantity_max` is the most a payment can buy. The other SKUs
-        are `pro_1month`, `data_1tib`, `data_10tib` and `data_256gib`.
+        The skus are the data packs (`data_1tib`, `data_10tib` and
+        `data_256gib`) and, once sold, the Team month (`team_1month`), a
+        further seat (`team_seat_1month`) and compute credit
+        (`compute_credit_<N>`). When the compute ledger is available,
+        `compute_credits` quotes one $5 step: `quantity` is the quoted step
+        count and `quantity_max` is the most a payment can buy. UR Pro is not
+        sold to agents and is not listed: a person can add a plan at
+        https://ur.io.
         `data_256gib` is 256 GiB of data for $0.75 (`amount`
         "750000"): the pack for clients with a $1 per-payment cap, such as
         Cloudflare Agents' `withX402Client`, which cannot raise it. It is
         sold only over x402 and with Gamma, and it adds data only: it does
-        not lift a limit that UR Pro lifts.
+        not lift a limit that a plan lifts.
       operationId: x402Skus
       security: []
       responses:
@@ -8700,6 +8926,81 @@ paths:
                 $ref: "#/components/schemas/X402SkusResult"
         "404":
           description: x402 is not configured or not enabled on this deployment.
+
+  /x402/agent/{sku_id}:
+    post:
+      tags: [Other]
+      summary: Quote or buy one agent sku, with or without an account
+      description: |
+        One agent sku's route (`team_1month`, a data pack, `compute_credit_<N>`
+        in $5 steps to $100), so each is a resource of its own for x402
+        discovery. Without a network session it is `POST /x402/purchase`'s
+        402 before sign-in: quoted 402 with the Bazaar's discovery extension,
+        and paid, an agent-only network made once per settle transaction with
+        its `api_key` and `seedphrase` answered once. Keep both: the key is an
+        agent key, which cannot administer the network, and the seedphrase
+        does (`POST /auth/login`). Signed in, it buys for that network, within
+        the agent key's caps. The body may be empty, or name `network`;
+        `sku_id`, when given, must match the path.
+      operationId: x402AgentPurchase
+      parameters:
+        - name: sku_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: network
+          in: query
+          required: false
+          description: the x402 v1 name of the network paid on, when the payment does not name one
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paid. With no account, the network made and its credentials, shown once.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: An unknown sku, UR Pro (`pro_1month`), or one an agent without an account may not buy.
+        "402":
+          description: The sku's x402 terms (v2 in the PAYMENT-REQUIRED header, v1 in the body).
+        "409":
+          description: The payment was used already; nothing was made.
+        "429":
+          description: The paid agent sign-ups are at today's budget; nothing was charged.
+
+  /.well-known/x402:
+    get:
+      tags: [Other]
+      summary: x402 discovery of the agents' sku routes
+      description: |
+        With no sign-in: `version` 1, `resources` (the `POST /x402/agent/{sku_id}`
+        urls, the Team month first, never the Pro month) and `instructions`,
+        as x402scan reads them.
+      operationId: x402WellKnown
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - resources
+                properties:
+                  version:
+                    type: integer
+                  resources:
+                    type: array
+                    items:
+                      type: string
+                  instructions:
+                    type: string
+        "404":
+          description: x402 is off.
 
   /x402/purchase:
     post:
@@ -8713,7 +9014,22 @@ paths:
         SAME request with the signed payment in `PAYMENT-SIGNATURE` (v2) or
         `X-PAYMENT` (v1), which is settled and granted. The receipt is the
         body and, in the payment's version, the `PAYMENT-RESPONSE` (v2) or
-        `X-PAYMENT-RESPONSE` (v1) header. Requires a network session.
+        `X-PAYMENT-RESPONSE` (v1) header.
+
+        Without a network session (owner 2026-12-18, "Yes, 402 before
+        sign-in"), the agents' skus are quoted and sold: a Team month, data
+        packs and compute credit, never `pro_1month` and no seat. With no
+        body the Team month is quoted, or a data pack until it is sold. The
+        v2 terms declare the Bazaar's
+        discovery extension (`extensions.bazaar`) and the service's metadata
+        with a PNG icon. A payment, within the paid agent sign-ups' daily
+        budget (429 before anything moves when it is reached), makes an
+        agent-only network bound to the paying wallet, once per settle
+        transaction, grants the sku to it, and answers its `api_key` and
+        `seedphrase` once (`created_network`). Keep both: the key is an agent
+        key, which cannot administer the network, and the seedphrase does
+        (`POST /auth/login`). The same payment again is refused 409 and makes
+        nothing. `POST /x402/agent/{sku_id}` is the same for one sku, and `GET /.well-known/x402` lists those routes.
 
         For `compute_credits`, `quantity` counts $5 steps from 1 to 20.
         Zero or omission buys one step. For other SKUs omit `quantity`,
@@ -8742,7 +9058,12 @@ paths:
         `POST /network/auth-client`, where an agent meets the plan's limits,
         for an agent that asks for terms with `X-UR-X402: 1`. An agent that
         did not ask reads `error.upgrade_required` there and can buy
-        `pro_1month` here, then retry, or pay on its auth-client retry.
+        `team_1month` here once it is sold, then retry.
+
+        `pro_1month` is not sold: a request for its terms is answered 400
+        with what is. A payment for its terms that an earlier version quoted
+        is settled and granted in full until 2027-01-31; after that it is
+        answered 400 and nothing is charged.
 
         With an idempotency key: a 402 is not kept, so the paid retry may
         carry the key of the request that asked for the terms; the payment
@@ -8890,7 +9211,7 @@ paths:
                   value:
                     version: 1
                     name: URnetwork
-                    description: A decentralized VPN and proxy network. UR Pro plans and data, paid from an SN25 gamma deposit or over x402, entirely by API.
+                    description: A decentralized VPN and proxy network. A person pays for a plan or data from an SN25 gamma deposit; an agent buys what the x402 catalog lists. Both work entirely by API.
                     publishers:
                       - netuid: 25
                         hotkey: 5CyQFykVpfa9xgZVGgBsiNUpjbo1EihBTSkPvDC1FZbL1wxG
@@ -9139,37 +9460,37 @@ paths:
 
         A plan is never charged for days another Pro payment pays for:
 
-        - Beside another Pro subscription that renews (the App Store, Google
-          Play, or a card subscription, also one whose renewal Stripe is still
-          retrying), a plan is refused (`already_subscribed`); a prepaid
-          crypto year refuses nothing. A plan started before such a
-          subscription began waits while it pays for the days the plan would
-          buy, and is charged only if it ends before the purchase expires.
+        - A plan is sold beside any other plan, and starts when the days
+          already paid for end, or at the payment when that is later. A free
+          trial delays nothing. Once the plan is paid, the server turns the
+          renewal of the other plan off where it can (a card or Google Play
+          plan); `gamma_other_plan` in /subscription/balance names it, and
+          says when only the customer can cancel it (the App Store).
         - A plan bought while the network's Gamma renewal (or an automatic
           upgrade at the client limit) waits to be charged replaces it: the
           renewal waits while the purchase is open, is voided once the
           purchase is paid, and goes ahead if the purchase expires unpaid.
         - While a Gamma payment for the network's Pro plan is being charged
           (its renewal, an upgrade at the client limit, or another plan), a
-          plan is refused (`already_subscribed`): that spend may still land,
-          so it cannot be voided. Asking again for the purchase being charged
-          returns it. Check again in a few minutes.
-        - A plan purchase made before another Gamma plan of the network was
-          paid is never charged: of two plans opened together, the first the
-          deposit can pay is charged and the other is not. Its status says so
-          (`already_subscribed`).
+          plan is sold as a second purchase. It is charged right after that
+          one, and starts when that one's paid time ends; if that one fails,
+          it is charged alone. If that one takes longer than 5 minutes, this
+          one expires and nothing is taken for it (`payment_in_progress` in
+          its status). The plan being charged is asked for again, and
+          returned, by a request without an idempotency key, with its own
+          key, or with a `coldkey`; a request with a key of its own is a
+          second purchase. The welcome offer is sold once.
+        - A plan purchase made before the charge of another Gamma plan of the
+          network began is never charged once that one is paid: of two plans
+          opened together, the first the deposit can pay is charged and the
+          other is not. Its status says so (`already_subscribed`).
 
-        Otherwise a plan bought while the network has a paid Gamma plan starts
-        at once, as an upgrade; the rest of the paid term is not carried over.
         A data pack is not Pro, and is sold beside any of these.
 
         A refusal returns `error` with a 200 (GammaPaymentError):
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
-        says why), `plan_unavailable`, `item_unavailable`,
-        `guest_sign_in_required` (plans only), `offer_unavailable`,
-        `already_subscribed` (plans only: another Pro subscription renews, or
-        a Gamma payment for the network's Pro plan is being charged),
+        says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
         `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
         account belongs to another coldkey), `rate_limited` or
         `start_failed`.
@@ -9291,18 +9612,6 @@ paths:
                     error:
                       code: asset_unavailable
                       message: "Minting gamma is paused: the chain's TAO/USD price is more than 300 blocks old. Try again later, or pay with TAO or x402."
-                renewalBeingCharged:
-                  summary: A plan while the Gamma renewal is being charged
-                  value:
-                    error:
-                      code: already_subscribed
-                      message: "A Gamma payment for your Pro plan is being charged now (its renewal, an upgrade at your client limit, or a plan you bought), so no Gamma payment was started: paying for a plan as well would charge you twice for the same days. Check again in a few minutes, once it is paid."
-                otherProRenews:
-                  summary: A plan beside another Pro subscription that renews
-                  value:
-                    error:
-                      code: already_subscribed
-                      message: "You already have a Pro subscription that renews, so no Gamma payment was started: paying with Gamma as well would charge you twice for the same days. Cancel that subscription, then pay with Gamma once it has ended."
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
@@ -9357,15 +9666,17 @@ paths:
           `credit_failed`: the spend landed and the credit keeps failing).
         - `confirming`: our spend is pending or landed and the credit is
           being written, or the deposit covers the price and the next biller
-          run spends it.
+          run spends it. Also a second purchase that is charged right after
+          the one being charged now.
         - `expired`: past `expires_at` with nothing spent (`quote_expired`).
-          Unspent gamma stays in the deposit for the next purchase.
+          Unspent gamma stays in the deposit for the next purchase. A second
+          purchase that waited 5 minutes for the one being charged expires
+          early, with `error.code` `payment_in_progress`: try again in a few
+          minutes, or pay another way.
         - covered, a plan only: `seen` (`pending` with no gamma at the hotkey
           yet) with `error.code` `already_subscribed`. Another payment pays
           for the days the plan would buy, so it is not charged now, whatever
-          the deposit holds; `error.message` says which: another Pro
-          subscription pays for or still bills those days (the plan is charged
-          only if that one ends before `expires_at`), another Gamma payment for
+          the deposit holds; `error.message` says which: another Gamma payment for
           the network's Pro plan is being charged (if that one is paid, this
           one is not), or another Gamma plan was paid after this purchase
           started (it is never charged; unspent gamma stays in the deposit).
@@ -9455,6 +9766,17 @@ paths:
                     error:
                       code: already_subscribed
                       message: "Another Gamma payment for your Pro plan was paid after this one was started, so this one is not charged: both would pay for the same days."
+                waitEnded:
+                  summary: A second purchase that waited too long for the first
+                  value:
+                    intent_id: 0b6f2f7e-4f1c-4a8e-9d1a-1f6a2b3c4d5e
+                    status: expired
+                    plan: yearly
+                    amount_gamma: "40"
+                    remaining_gamma: "0"
+                    error:
+                      code: payment_in_progress
+                      message: "Your last payment with Gamma is taking longer than usual, so this one was canceled. Nothing was taken for it. Try again in a few minutes, or pay another way."
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -9533,12 +9855,9 @@ paths:
         decimal amount of gamma; "0" or "" removes it). A field left out is
         unchanged. The answer is the settings as they now are; a refusal
         returns `error` and applies nothing in the request:
-        `item_unavailable`, `invalid_request`, or `already_subscribed` for
-        `auto_renew: true` while another Pro subscription of the network
-        renews (the App Store, Google Play, or a card subscription, also one
-        whose renewal Stripe is still retrying): both would bill the same
-        days. That answer carries the settings unchanged. Turning automatic
-        renewal off is always allowed. Network credential only.
+        `item_unavailable` or `invalid_request`. Automatic renewal can be
+        turned on beside another Pro subscription: it charges nothing for days
+        that one pays for (see GET). Network credential only.
 
         Turning a switch off cancels the open automatic charges it governs
         that are not yet sent to the chain: the renewal waiting at the end of
@@ -9593,21 +9912,6 @@ paths:
                         amount_gamma: "5"
                         status: confirming
                     notice: "The renewal of your plan (URnetwork Pro monthly, 5 gamma) was already being charged when you turned this off. A payment already sent to the chain can't be recalled, so it can still be charged this once, but none after it while the switch is off."
-                otherProRenews:
-                  summary: Renewal not turned on beside another renewing subscription
-                  value:
-                    auto_renew: false
-                    auto_topup: true
-                    topup_item_id: data_1tib
-                    monthly_limit_gamma: ""
-                    month_spent_gamma: "0"
-                    renew_plan: monthly
-                    deposit_hotkey: "<deposit_hotkey>"
-                    deposit_hotkeys: ["<deposit_hotkey>"]
-                    charging: []
-                    error:
-                      code: already_subscribed
-                      message: "You have another Pro subscription that renews, so Gamma renewal was not turned on: both would charge you for the same days. Cancel that subscription, then turn Gamma renewal on once it has ended."
         "401":
           description: Missing or invalid bearer token.
         "403":
@@ -9661,6 +9965,8 @@ paths:
                 $ref: "#/components/schemas/GammaClaimChallengeResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
   /pay/gamma/claim:
     post:
       tags: [Other]
@@ -9674,8 +9980,10 @@ paths:
         at the gamma price of the 1 TiB data pack, rounded down to a whole
         MiB (`data_bytes`); with `plan` (`monthly` or `yearly`) it buys that
         Pro plan at the caller's price, when the claimable amount covers it,
-        and the rest stays claimable. Credit follows within a minute: poll
-        /pay/gamma/status with `intent_id` and `status_token`.
+        and the rest stays claimable. A claimed plan starts when the days
+        already paid for end, and turns another plan's renewal off, as a
+        purchase does (/pay/gamma/intent). Credit follows within a minute:
+        poll /pay/gamma/status with `intent_id` and `status_token`.
 
         One hotkey's claims are serialized, so the same gamma is claimed
         once; a second claim answers `nothing_to_claim`. Refusals return
@@ -9683,9 +9991,8 @@ paths:
         challenge for this hotkey and service), `claim_expired`,
         `signature_invalid`, `deposit_hotkey`, `nothing_to_claim`,
         `insufficient_gamma` (the plan costs more than is claimable),
-        `plan_unavailable`, `already_subscribed` (another Pro subscription
-        renews, or a Gamma plan charge is in flight), `asset_unavailable`,
-        `rate_limited`, `start_failed`.
+        `plan_unavailable`, `asset_unavailable`, `rate_limited`,
+        `start_failed`.
 
         A signed challenge claims once for each `plan`: a claim sent again
         with the same challenge and plan, with any idempotency key or none, is
@@ -9717,6 +10024,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -10414,6 +10723,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeviceSetNameResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /connect:
     get:
@@ -10594,22 +10905,24 @@ paths:
 
   /lag/session:
     post:
-      tags: [Other]
+      tags: [Experimental]
       summary: Start a lag.dev guest session
       description: |
-        Create a lag.dev guest: a guest network marked to expire, with one
-        client, and answer that client's JWT (lag.dev/PLAN.md A1). lag.dev
-        keeps the JWT and reuses it until `expires_at`, when the operator
-        removes the guest network and the JWT stops working (A2).
+        Start a guest session: a temporary network with one client. The
+        client's JWT, `by_client_jwt`, works on `GET /lag/extenders` and
+        `POST /lag/track`; every other route refuses it with 403. Keep it
+        and use it until `expires_at`, when the guest is removed and the JWT
+        stops working.
 
-        No credential. Any request body is ignored; lag.dev sends `{}`.
-        Guest sessions are limited to 10 an hour per /24 (IPv6 /48) of the
-        caller, shared by everyone in it. A refusal is a 200 with `error`:
-        `limit` with the rest of the window in `retry_after_ms`, or
-        `unavailable` when the guest could not be created.
+        No credential, and any request body is ignored. At most 10 sessions
+        an hour can start from one /24 IPv4 or /48 IPv6 network, shared by
+        everyone on it.
 
-        Its answer, the guest client's JWT, is kept 5 minutes for an
-        idempotency key.
+        A refusal is a 200 with `error`: `limit`, with the rest of the hour
+        in `retry_after_ms`, or `unavailable` when the guest could not be
+        created.
+
+        The answer is kept 5 minutes for an idempotency key.
       operationId: lagSession
       security: []
       parameters:
@@ -10634,27 +10947,20 @@ paths:
 
   /lag/extenders:
     get:
-      tags: [Other]
+      tags: [Experimental]
       summary: Extenders lag.dev can measure
       description: |
-        A sample of up to 64 extenders that serve the lag.dev measurement
-        API now, randomized per request and spread across countries
-        (lag.dev/PLAN.md A4). An extender is offered only while its
-        measurement certificate is issued, unexpired and not withdrawn, and
-        its measurement name is published, meaning Route 53 answers for it
-        (C8): an extender that is deactivated, gated, a canary, opted out by
-        its owner, waiting on a new certificate request, or whose name is
-        not yet published is not.
+        A random sample of up to 64 extenders that can be measured now,
+        spread across countries. Each call draws a new sample.
 
-        There is one entry per extender. `host` is its measurement name,
-        its id under the measurement zone, which resolves to its active
-        addresses `ips`, IPv4 first, so the browser connects to the name on
-        whichever family it has. `location` is where the operator places
-        it: its derived location, else MaxMind GeoLite2 City for its first
-        address. These extenders are already public through certificate
-        transparency and DNS.
+        There is one entry per extender. Connect to its name, `host`, which
+        resolves to its addresses, `ips`. `location` is where URnetwork
+        places it: a location derived from measurements, else the one MaxMind
+        GeoLite2 City gives for its first address. An extender whose owner
+        opted out of measurement is never listed.
 
-        Requires a CLIENT jwt, the lag.dev guest's or any other client's.
+        Requires a client JWT: a guest's, from `POST /lag/session`, or any
+        other client's.
       operationId: lagExtenders
       security:
         - BearerAuth: []
@@ -10667,50 +10973,44 @@ paths:
                 $ref: "#/components/schemas/LagExtendersResult"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /lag/track:
     post:
-      tags: [Other]
+      tags: [Experimental]
       summary: Tickets for a lag.dev track
       description: |
-        Every ticket of a lag.dev track in one call (lag.dev/PLAN.md A6). A
-        track is up to 12 extenders, the 8 dots and then up to 4 spares; a
-        ticket's `position` is its extender's place in the request. Each
-        ticket admits one measurement session on its extender: it must open
-        within 2 minutes (`expires_at`), and once open it pings for as long
-        as the browser keeps it, with at most one load of 5 s down and 5 s
-        up. Tickets are signed by the operator's root key, the one that
-        signs extender records. An extender that cannot be measured now is
-        left out, so a position can be missing; none at all is
-        `unavailable`.
+        Get the tickets of a track, one run of the latency test on up to 12
+        extenders from `GET /lag/extenders`: the 8 lag.dev shows, then up to
+        4 spares.
 
-        With `track_id`, the call reissues tickets in that track instead,
-        for a dot whose session dropped, so it reconnects without leaving
-        its track: each extender is given with its `position`, and each
-        pair must be one the track already holds. Only the client the track
-        was issued to can reissue it, within an hour of its issue. A track
-        gets one reissue per position and 8 in all; past either, the call is
-        refused with `limit`. An unknown track, another client's, an older
-        one, or a pair the track does not hold is `unavailable`.
+        Each ticket admits one measurement session on its extender. The
+        session must open before `expires_at`, 2 minutes after the call. It
+        then pings for as long as the browser keeps it open, with at most one
+        load of 5 s down and 5 s up. A ticket's `position` is its extender's
+        place in the request, from 0. An extender that can't be measured now
+        is left out, so a position can be missing. When none can be measured,
+        the call is refused with `unavailable`.
 
-        Requires a CLIENT jwt. New tracks are limited to 12 an hour per
-        client, 60 an hour per /24 (IPv6 /48) of the caller, and 30 an hour
-        per signing agent (a request's `Signature-Agent`, Web Bot Auth),
-        wherever that agent's browsers run; reissues do not count toward
-        them. A refusal is a 200 with `error`.
+        To reconnect a dropped session, call again with the `track_id` and
+        each dropped extender's `position` in the track. The new tickets
+        belong to the same track. Only the client that got the track can do
+        this, within an hour, once per position and 8 times per track; past
+        that, the call is refused with `limit`. A track or position it can't
+        reconnect is refused with `unavailable`.
 
-        A new track keeps the caller's network (its autonomous system) and
-        the GeoLite2 City place of the caller's address, with the city's
-        coordinates when the place names a city, looked up when the track is
-        issued. The address itself, a prefix of it or a hash of it is never
-        stored. A track from a signing agent, or from an address in a hosting
-        or cloud network, is marked automated, with which of the two it was
-        and nothing more; its results count in no aggregate.
+        Requires a client JWT, as `GET /lag/extenders` does. A client can
+        start 12 tracks an hour, and one /24 IPv4 or /48 IPv6 network 60,
+        shared by everyone on it. Reconnecting doesn't count. A refusal is a
+        200 with `error`.
 
-        The lagdev command line and MCP server name themselves with an
-        `X-Lag-Client` header, `cli` or `mcp`, and the track keeps which
-        client ran it. A browser sends none, which means `web`; the header is
-        not among the allowed CORS request headers.
+        The track keeps the network (autonomous system) and the city-level
+        place of the caller's address, but never the address, its prefix or a
+        hash of it. The hourly limit counts under a peppered hash of the /24
+        or /48. A track that comes from a hosting or cloud network, or whose
+        request carries a `Signature-Agent` header, is marked automated and
+        left out of lag.dev's statistics.
       operationId: lagTrack
       security:
         - BearerAuth: []
@@ -10748,6 +11048,8 @@ paths:
                 $ref: "#/components/schemas/IdempotencyRefusal"
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -10755,57 +11057,55 @@ paths:
 
   /lag/drift-test:
     post:
-      tags: [Network]
+      tags: [Experimental]
       summary: Allocate a drift test
       description: |
-        Allocate a drift test (lag.dev/DRIFTTEST.md P2): a token for one
-        visitor, whose widget is the frame `embed_url` on your page. The
-        widget measures the visitor's round trips to about 12 URnetwork
-        extenders, and the verdict says whether they place the visitor in the
-        country their IP address says. Read the verdict with
-        `GET /lag/drift-test` when the visitor moves on, for example on
-        submit: retests can change it for 15 minutes after the first run.
+        Allocate a drift test for one visitor: a check that their connection
+        ends in the country their IP address says. Call it from your server,
+        then show the widget by framing the answer's `embed_url` on your
+        page. The widget pings about 12 URnetwork extenders from the
+        visitor's browser. Read the verdict with `GET /lag/drift-test` when
+        the visitor moves on, for example when they submit your form.
 
-        `client_ip` is required: the visitor's address as your server sees
-        it. A run counts only when it starts from that address; the api keeps
-        only a peppered hash of its /29 (IPv6 /56), and deletes it once no run
-        can start, and its country, which every run is judged against. The
-        widget starts runs over `client_ip`'s address family. A run that still
-        starts from the other family reads `client_ip_matches: null`; it
-        counts only when its address is in `client_ip`'s country, and then
-        the verdict's `bound` is false.
+        `client_ip` is the visitor's address as your server sees it. A run
+        counts only when it starts from the same network, its /29 for IPv4 or
+        its /56 for IPv6, and every run is judged against this address's
+        country. URnetwork keeps only a peppered hash of that network, and
+        deletes it once no run can start. The widget starts its runs over
+        `client_ip`'s address family. A run that can only use the other
+        family reads `client_ip_matches: null`; it counts only from
+        `client_ip`'s country, and then the verdict's `bound` is false.
 
-        The token is `dt1_` and 43 characters of base64url, 32 random bytes.
-        The api stores only its SHA-256. It is good for 6 runs, one at a
-        time; the first must start before `expires_at` (`ttl_seconds`, 60 to
-        3600, default 300), and retests are allowed for 15 minutes after the
-        first start. `parent_origins` narrows the network's allowed parent
-        origins (`bringyourctl network drift-test`); without either list any
-        `https:` origin is accepted, and so is an unknown one. For
-        development, `http://localhost` and `http://127.0.0.1` on any port
-        count wherever `https:` origins do. `confidence` is 0.95 or 0.99, the
-        default; 0.999 is refused as `invalid`, since an honest 99.9% region
-        is too wide to reject anything near. `reference` is at most 128
-        characters and is returned as given.
+        The token is good for 6 runs, one at a time. The first must start
+        before `expires_at`, 5 minutes after the call unless `ttl_seconds`
+        says otherwise. Retests can start for 15 minutes after the first run
+        starts. URnetwork keeps only the token's SHA-256.
 
-        An Embed API: the network's root JWT or an API key, on a network the
-        URnetwork team has enabled Embed for. Every refusal carries
-        `{"error": {"code", "message"}}` with its status:
-        - `400`, `invalid`: a missing or invalid `client_ip`, or a field out
-          of range;
-        - `403`, `embed`: the network is not Embed-enabled, with the message
-          "Embed isn't enabled for this network.", checked before any other
-          work; `disabled`: the URnetwork team switched the network's drift
-          tests off. A client token is refused by the route itself, as on
-          every network route;
-        - `429`, `limit`: more than 600 allocations a minute for the
-          network, with `retry_after_ms` and a `Retry-After` header in whole
+        `parent_origins` names the pages that may show this token's widget,
+        within your network's allowed origins if it has them. Without either
+        list, any `https:` page may show it, and so may a page whose origin
+        is unknown. For development, `http://localhost` and
+        `http://127.0.0.1` work on any port.
+
+        Requires an API key or the root JWT of a network with Embed enabled,
+        which the URnetwork team does network by network (see
+        `GET /network/embed`). Each refusal has its own status, and the body
+        `{"error": {"code", "message", "retry_after_ms"}}`:
+        - `400`, `invalid`: `client_ip` is missing or isn't an IP address, or
+          a field is out of range;
+        - `403`, `embed`: the network doesn't have Embed enabled; the message
+          is "Embed isn't enabled for this network.";
+        - `403`, `disabled`: the URnetwork team switched this network's drift
+          tests off;
+        - `429`, `limit`: more than 600 allocations in a minute for the
+          network. Wait `retry_after_ms`, or the `Retry-After` header's
           seconds;
         - `503`, `unavailable`: drift tests are switched off for every
           network.
 
-        The refusals of the record of idempotency keys (400, 409 and 422; see
-        `Idempotency-Key`) carry an `IdempotencyRefusal` instead.
+        A client JWT is refused with 403 and a plain text message, and the
+        idempotency key's own refusals (400, 409 and 422; see
+        `Idempotency-Key`) carry an `IdempotencyRefusal`.
       operationId: lagDriftTestAllocate
       security:
         - BearerAuth: []
@@ -10867,40 +11167,42 @@ paths:
               schema:
                 $ref: "#/components/schemas/LagDriftErrorResult"
     get:
-      tags: [Network]
+      tags: [Experimental]
       summary: Read a drift test
       description: |
-        A drift test's state, its runs and its verdict (lag.dev/DRIFTTEST.md
-        P4), for the network that allocated it.
+        Read a drift test's state, its runs and its verdict, from your
+        server, with a credential of the network that allocated it.
 
-        `state` is `created` before the first run, `active` while a run can
-        start or is being processed, `closed` once neither holds (6 runs, or
-        the retest window over), when the verdict is final, `expired` when no
-        run started in time, and `failed` after an internal error.
+        `state` is:
+        - `created` until the first run starts;
+        - `active` while a run can start or is being processed;
+        - `closed` after 6 runs, or once the time for retests is over: the
+          verdict is final;
+        - `expired` when no run started in time;
+        - `failed` after an internal error.
 
-        `result` appears once a run has completed, and each completed run
-        replaces it. It is computed by the api from the extenders' signed
-        reports, never from figures the browser supplies, pooling the last 3
-        runs that count: those from `client_ip` (or its other family) whose
-        stop the reports support, with at least 6 extenders of 8 round
-        trips. `pending_run` names a run whose verdict is not in yet, usually
-        for about 2 s after the visitor finished it.
+        `result` is null until a run has completed, and each completed run
+        replaces it. It pools the last 3 runs that count. A run counts when
+        it started from `client_ip`'s network, or over the other address
+        family from its country, when at least 6 extenders each answered 8
+        pings or more, and when the extenders' reports support the moment it
+        stopped. `pending_run` names a run whose verdict isn't in yet: read
+        again in a second or two.
 
-        The visitor is outside the IP country only when the whole uncertainty
-        region at `confidence` lies outside it: then `disagree`, with
-        `margin_km` positive. `drift.country_code` is the country the pings
-        place the visitor in, else the nearest within 300 km, else null. No
-        coordinates are returned. `relay_suspected` is advisory: a last-mile
-        offset far above normal for the visitor's continent and network type,
-        as a relay adds; it does not change the verdict. `calibration` names
-        the model the verdict was judged with, and `geometry_version` the
-        borders, so it can be reproduced.
+        `verdict` is `agree`, `disagree` or `inconclusive`. URnetwork
+        computes it from the reports the extenders sign, never from figures
+        the browser supplies. It is `disagree` only when the whole region the
+        visitor can be in, at `confidence`, lies outside the IP country; then
+        `drift.margin_km` is positive. `drift.country_code` is the country
+        the pings place the visitor in, else the nearest within 300 km, else
+        null. No coordinates are returned. `drift.relay_suspected` doesn't
+        change the verdict: it is true when the delay every path shares is
+        far above normal, as a relay adds.
 
-        An Embed API, refused as `POST /lag/drift-test` is: `403` `embed` for
-        a network that is not Embed-enabled, and a client token by the route
-        itself. A drift test of a network whose drift tests are switched off
-        still reads. An id of another network, or past the 7 days drift tests
-        are kept, is `404` `not_found`.
+        Refused as `POST /lag/drift-test` is, except that a network whose
+        drift tests were switched off can still read its tests. A test of
+        another network, or one older than the 7 days tests are kept, is
+        `404`, `not_found`.
       operationId: lagDriftTestGet
       security:
         - BearerAuth: []
@@ -10937,43 +11239,43 @@ paths:
 
   /lag/drift-test/start:
     post:
-      tags: [Other]
+      tags: [Experimental]
       summary: Start a drift test run
       description: |
-        Start a drift test's next run (lag.dev/DRIFTTEST.md P5): its tickets
-        to the extenders the api chose around the caller's address (E2), 12
-        and up to 4 spares in positions 12-15, each for pings only. A ticket's
-        load caps are 1 ms, 1 stream and 1 byte each way, which every
-        extender version bounds any load to (E3), so its hello names 250 ms,
-        250 ms and 1 stream; the widget never asks for a load. The lag.dev
-        widget calls this; a customer's server never needs to.
+        Start a drift test's next run. The lag.dev widget makes this call;
+        your server never needs to. The answer has the tickets for 12
+        extenders, chosen around the place of the visitor's IP address, and
+        up to 4 spares. Each ticket admits one session that only pings, with
+        no download or upload.
 
-        No credential but the token, in the body so no log line carries it.
-        `parent_origin` is the frame's parent, from its ancestor origins or
-        referrer, empty when unknown. Refused with status 200 and
-        `{"error": {"code", "retry_after_ms"}}`: `expired` for an unknown
-        token as well as one whose first run did not start in time, one
-        revoked, or one whose network lost Embed or had its drift tests
-        switched off, so the api never confirms a token exists; `closed` when
-        it is out of runs or past its retest window; `busy` while another run
-        of it is still measuring; `origin` for a parent origin that is not
-        allowed; `limit` past 120 runs an hour per /24 (IPv6 /48), with
-        `retry_after_ms`; and `unavailable` when too few extenders can be
-        measured, the borders are missing, or drift tests are switched off.
+        The token in the body is the only credential. `parent_origin` is the
+        origin of the page that shows the widget, empty when unknown. A run
+        from another network than `client_ip`'s is measured, but never enters
+        the verdict.
 
-        A run from another address than the token's `client_ip` is still
-        measured, and never enters a verdict.
+        A refusal is a 200 with `{"error": {"code", "message",
+        "retry_after_ms"}}`:
+        - `expired`: the token is unknown, its first run didn't start in
+          time, or its network can't run drift tests any more;
+        - `closed`: the token has used its 6 runs, or the time for retests is
+          over;
+        - `busy`: another run of the token is still measuring;
+        - `origin`: this page may not show the widget;
+        - `limit`: more than 120 runs in an hour from one /24 IPv4 or /48
+          IPv6 network, shared by everyone on it;
+        - `unavailable`: no run can start now, for example because too few
+          extenders can be measured.
 
-        The token `demo` runs for anyone, on any `https:` page: tickets as a
-        run's, which the extenders never report, `demo: true` and no
-        `drift_test_id`. It stores nothing but a rate limit of 30 an hour per
-        /24 (IPv6 /48), and no api can read how it went.
+        The token `demo` runs for anyone, on any `https:` page, 30 times an
+        hour from one /24 or /48. Its answer has `demo: true` and no
+        `drift_test_id`. Nothing about a demo run is stored except that
+        hourly count, so no route can read how it went.
 
-        The body holds a secret (the drift test's token), so an idempotency
-        key is bound to the body: the same key with another body is a new
-        request, which runs, and is never refused 422. Answers are kept 5
-        minutes for their key. The refusals of the record of idempotency keys
-        (400 and 409; see `Idempotency-Key`) carry an `IdempotencyRefusal`.
+        The body holds a secret, the token, so an idempotency key is bound to
+        the body: the same key with another body is a new request, which
+        runs, and is never refused with 422. The answer is kept 5 minutes for
+        its key. The key's own refusals (400 and 409; see `Idempotency-Key`)
+        carry an `IdempotencyRefusal`.
       operationId: lagDriftTestStart
       security: []
       parameters:
@@ -11010,18 +11312,23 @@ paths:
 
   /lag/drift-test/finish:
     post:
-      tags: [Other]
+      tags: [Experimental]
       summary: Finish a drift test run
       description: |
-        The widget closed a run's sessions (lag.dev/DRIFTTEST.md P5), for the
-        reason in `stop`: `converged`, `clear`, `interrupted` or `cap`. The
-        api checks the stop against the extenders' signed reports; a stop
-        they do not support, before the cap, keeps the run out of the
-        verdict. Idempotent: a finished run keeps its first stop. The run
-        completes as soon as its reports are in, or 20 s after its finish.
+        Say that a run is over and why. The lag.dev widget makes this call;
+        your server never needs to. `stop` is:
+        - `converged`: more pings wouldn't make the estimate more precise;
+        - `clear`: the result was already decisive;
+        - `interrupted`: the extenders stopped answering;
+        - `cap`: the run reached its time limit, `measure_ms`.
 
-        No credential but the token. The `demo` token has no runs to finish
-        and is refused with 400.
+        URnetwork checks `stop` against the extenders' signed reports. A run
+        that stopped early without their support stays out of the verdict.
+        The run completes once its reports are in, or 20 s after it finished.
+        Finishing a run again changes nothing: the first `stop` stays.
+
+        The token in the body is the only credential. The `demo` token has no
+        runs to finish and is refused with 400.
       operationId: lagDriftTestFinish
       security: []
       requestBody:
@@ -11046,19 +11353,21 @@ paths:
 
   /lag/drift-test/result:
     post:
-      tags: [Other]
+      tags: [Experimental]
       summary: What the drift test widget shows
       description: |
-        Only what the widget shows the visitor (lag.dev/DRIFTTEST.md P5): the
-        state, the newest run and its state, the verdict, the IP country's
-        name, the runs in the verdict, and whether a retest is allowed. Never
-        the country the pings point to, a distance or the fit: the token
-        holder may be the person being checked. Read the verdict with
-        `GET /lag/drift-test` instead; a message from the frame can be forged
-        by any script on the page.
+        Read what the lag.dev widget shows the visitor: the test's state, the
+        newest run, the verdict, the IP country's name, and whether a retest
+        is allowed. It never says which country the pings point to or how far
+        away it is, since whoever holds the token may be the person being
+        checked.
 
-        No credential but the token. The `demo` token's verdict is the
-        frame's own, and it is refused with 400.
+        Your server reads the full verdict with `GET /lag/drift-test`
+        instead. Don't take a verdict from the page: any script on it can
+        forge one.
+
+        The token in the body is the only credential. The `demo` token is
+        refused with 400, since the widget computes a demo's verdict itself.
       operationId: lagDriftTestResult
       security: []
       requestBody:
@@ -11222,6 +11531,108 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /account/api-key/revoke:
+    post:
+      tags: [Account]
+      summary: Account Revoke API Key
+      description: |
+        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
+        key signs in nowhere from now on, its OAuth tokens end at the hosted
+        MCP within a minute, and every client and proxy it opened is removed
+        now. The key's row stays, revoked, so its usage keeps its name. A key
+        may revoke itself and no other. A key that expires, or is removed, ends
+        its clients and proxies too, within a minute.
+      operationId: accountRevokeApiKey
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeApiKeyArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeApiKeyResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/api-key/policy:
+    post:
+      tags: [Account]
+      summary: Account Set Agent Key Policy
+      description: |
+        An agent key's caps, set by the network signed in (never by a key):
+        spend caps in dollars and transfer caps in GiB, a day and a month,
+        allowed locations (two-letter country codes or location ids), an
+        expiry, and its x402 payment cap, at most $100 a payment (sidecar
+        DESIGN-MCP.md §51.5). A revoke already set stays set.
+      operationId: accountSetApiKeyPolicy
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetApiKeyPolicyArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetApiKeyPolicyResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /account/usage:
+    get:
+      tags: [Account]
+      summary: Account Agent Key Usage
+      description: |
+        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
+        §51.12): bytes, enclave hours, model calls, compute charges, searches
+        and x402 purchases with their settlement ids. Never a site, a
+        destination, content, a DNS query or an address. A caller signed in
+        with a key, or a token minted for one, sees that key's alone; the
+        network signed in sees every key's. Rows are kept 400 days.
+      operationId: accountGetUsage
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: key
+          in: query
+          required: false
+          description: a key id; absent is every key the caller may see
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: false
+          description: the first UTC day, YYYY-MM-DD; 30 days before to by default
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: the last UTC day, YYYY-MM-DD; today by default
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetApiKeyUsageResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
   /account/payout-wallet:
     post:
       tags: [Account]
@@ -11323,6 +11734,8 @@ paths:
             text/plain:
               schema:
                 type: string
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /account/payments:
     get:
@@ -11539,6 +11952,8 @@ paths:
                 $ref: "#/components/schemas/AccountEpochsResult"
         "400":
           description: The limit is not an integer, or is negative.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /account/referral-code:
     get:
@@ -11556,6 +11971,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkReferralResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /referral-code/validate:
     post:
@@ -11601,6 +12018,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReferralNetworkResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /account/unlink-referral-network:
     get:
@@ -11662,6 +12081,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransferStatsResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /solana/payment-intent:
     post:
@@ -11669,10 +12090,13 @@ paths:
       summary: Create a Solana Pay intent for Pro
       description: |
         When paying for a subscription with Solana, we track the order through this intent.
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too: `offer_unavailable`,
+        A legacy guest network (no sign-in method) can pay, as with every other
+        way to pay (`guest_can_pay` in /subscription/balance). A refusal carries
+        its own `error.code` (PurchaseError): `offer_unavailable`,
         `plan_unavailable` or `start_failed`.
+
+        The plan starts where the Pro the network has already paid for ends,
+        as for /pay/crypto/intent.
 
         The client's `reference` is the intent's natural key: a request sent
         again with it makes no second intent, and is refused with
@@ -11703,6 +12127,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -11757,6 +12183,8 @@ paths:
                 $ref: "#/components/schemas/SolanaPaymentTransactionResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /stripe/payment-intent:
     post:
@@ -11768,9 +12196,8 @@ paths:
         ephemeral key is the network's Stripe customer's, so an Embed
         network's client JWT is refused (403); a network JWT, an API key and
         a client JWT of any other network are served.
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError); a payment that
-        could not be started with `start_failed`.
+        A payment that could not be started is refused with `error.code`
+        `start_failed` (PurchaseError).
       operationId: stripePaymentIntent
       security:
         - BearerAuth: []
@@ -12256,6 +12683,8 @@ paths:
                     error:
                       code: asset_unavailable
                       message: Paying with this coin is temporarily unavailable.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: Too many requests from this address this minute. Plain text body.
 
@@ -12326,6 +12755,14 @@ paths:
         its address and quote and gets a new `status_token`. Earlier
         tokens stay valid.
 
+        A plan is sold beside any other plan of the network, whether it renews
+        or not. It starts where the Pro the network has already paid for ends
+        (a card period, an earlier year paid with a coin, a gift year), and at
+        the payment when there is none, so it adds its days after those. A
+        free trial delays nothing. `crypto_term` in GET /subscription/balance
+        shows the plan's end at once; GET /subscription/details lists it once
+        it starts.
+
         A refusal returns `error` with a 200 and a stable `error.code`
         (PurchaseError). `invalid_request` covers unknown assets, a missing
         or conflicting plan or item, a missing or invalid credit quantity
@@ -12333,7 +12770,7 @@ paths:
         means the asset is off, unconfigured or cannot be quoted now.
         `plan_unavailable` includes monthly Pro and all compute tiers.
         `item_unavailable` includes an unavailable compute ledger.
-        `guest_sign_in_required` applies to plans and compute credits.
+        `guest_sign_in_required` applies to compute credits alone.
         `offer_unavailable` covers an unavailable welcome offer.
         `rate_limited` applies to too many invoices in a minute.
 
@@ -12631,6 +13068,8 @@ paths:
           $ref: "#/components/responses/IdempotencyKeyInvalid"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -12754,9 +13193,11 @@ paths:
           to a coin's shared deposit address whose amount is no open
           invoice's). `error.code` is `underpaid` for the first two. A UI
           shows the review copy for any value.
-        - `confirming`: at least 99.5% of `amount` arrived (or, after expiry,
-          a late payment worth the price at the rate of when it was first
-          seen), with fewer than `confirmations_required` confirmations.
+        - `confirming`: `amount` arrived, or a little less (or, after expiry,
+          a late payment worth the price, or a little less, at the rate of
+          when it was first seen), with fewer than `confirmations_required`
+          confirmations. A payment may be short by the larger of 1% of the
+          price and 5 US cents, and never by more than 5% of the price.
         - `seen`: something arrived, but less than that; `remaining` is how
           much more to send to the same address, before `expires_at`. A
           top-up to the same address counts toward the invoice.
@@ -13220,6 +13661,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -13296,6 +13739,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyRefusal"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -13312,8 +13757,7 @@ paths:
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
         the same bearer (a network JWT or an API key; an Embed network's
-        client JWT is refused with 403, as there), and a guest account
-        may buy, since the codes are the delivery. The request is that of
+        client JWT is refused with 403, as there). The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
         cards and the friend emails; plus `coldkey`, as /pay/gamma/intent
@@ -13349,8 +13793,13 @@ paths:
         A voided purchase reads `review` with `review_reason` `voided` on
         /pay/gamma/status, and its order stays `pending` and no longer
         counts toward the daily friend emails. While an earlier gift's spend
-        is in flight (sent to the chain, or landed and being credited), a new
-        gift purchase is refused with `payment_in_progress`.
+        is in flight (sent to the chain, or landed and being credited), it is
+        not voided: a gift with an idempotency key of its own is a second
+        purchase, charged right after that one, or in its place if it fails.
+        If that one takes longer than 5 minutes, the new one expires and
+        nothing is taken for it (`payment_in_progress` in its status). A
+        request without a key, or with a `coldkey`, may be the same gift
+        asked for again, and is refused with `payment_in_progress`.
         /pay/gift/gamma-cancel voids an order's purchase, for paying another
         way.
 
@@ -13384,9 +13833,9 @@ paths:
         `deposit_coldkey_mismatch` (every hotkey of the account belongs to
         another coldkey; ask again with `coldkey`), `rate_limited` (too many
         attempts from this address or this account, or too many open Gamma
-        purchases), `payment_in_progress` (an earlier gift's Gamma payment is
-        still being processed; try again in a few minutes) or
-        `start_failed`.
+        purchases), `payment_in_progress` (without an idempotency key, or with
+        a `coldkey`: an earlier gift's Gamma payment is still being processed;
+        try again in a few minutes) or `start_failed`.
 
         Its answer commits with the order's purchase, as /pay/gamma/intent's
         does. A repeat of a key whose request made the order gets the order,
@@ -13661,12 +14110,12 @@ paths:
 
         - An order whose purchase can still be charged: neither paid nor
           voided, before its `expires_at` (`purchase.status.status` `pending`
-          or `seen`). An account has one at a time, since a new gift purchase
-          voids it.
+          or `seen`, or `confirming` once the deposit covers it). An account
+          has one at a time, since a new gift purchase voids it.
         - An order whose purchase is being charged: its spend sent to the
           chain, or landed and being credited (`confirming`, or `review` with
-          `review_reason` `credit_failed`), also past its `expires_at`. A new
-          gift purchase is refused with `payment_in_progress` meanwhile.
+          `review_reason` `credit_failed`), also past its `expires_at`. A
+          gift bought meanwhile is charged right after it.
         - An order paid in the last day (`status` `paid`): giving again would
           be a second order, charged too when the deposit covers it.
 
@@ -13928,10 +14377,23 @@ paths:
         The subscription is granted by the `invoice.paid` webhook, never by the
         client; the client only polls /subscription/balance afterwards.
 
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too, for example `already_subscribed`,
-        `plan_unavailable` or `start_failed`.
+        A plan is sold beside any plan that is not a card plan, and refused
+        beside one (`already_subscribed`). Its first period starts when the
+        days the network has already paid for end, or at the payment when that
+        is later, and Stripe's next charge moves to the end of that period. A
+        free trial delays nothing. The server then turns the renewal of the
+        other plan off where it can (Google Play, Gamma); `card_other_plan` in
+        /subscription/balance names it, and says when only the customer can
+        cancel it (the App Store).
+
+        A card plan refuses another one once it is paid. While its first
+        payment is still being taken, or its checkout is still open, a new one
+        is sold. If both are paid, both are credited, one after the other; the
+        one credited last goes on, and the other's renewal is turned off and
+        named in `card_other_plan`.
+
+        A refusal carries its own `error.code` (PurchaseError), for example
+        `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripeCreateCheckoutSession
       security:
         - BearerAuth: []
@@ -13956,6 +14418,8 @@ paths:
                 $ref: "#/components/schemas/StripeCreateCheckoutSessionResult"
         "400":
           $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
@@ -15158,7 +15622,6 @@ paths:
 
   /sn/wallet/disconnect-code:
     post:
-      x-status: planned
       tags: [Other]
       summary: Send the code that confirms a payout wallet disconnect
       description: |
@@ -15209,7 +15672,6 @@ paths:
 
   /sn/wallet/disconnect:
     post:
-      x-status: planned
       tags: [Other]
       summary: Disconnect the network's payout wallet
       description: |
@@ -15294,6 +15756,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SnHeadResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /sn/head/binding:
     post:
@@ -15328,7 +15792,6 @@ paths:
   /sn/fleet/device:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: What the server asks of a device of a claiming network
       description: |
@@ -15337,8 +15800,11 @@ paths:
         that authorized a fleet hotkey. When the network chose this device, the answer
         carries its binding, the hotkey's signature and the coldkey's authorization, all
         of which the device checks itself before it signs (sdk `sn_fleet_device.go`).
-        While binding is closed the answer says so and carries no work. Client tokens
-        only.
+        While binding is closed the answer says so and carries no work. Asking is also
+        what makes the network's claim count this device as one that could fill a spot,
+        unless it says it pinned another coldkey or hotkey than the authorization's: then
+        the answer carries the authorization alone, for the device to see what changed.
+        Client tokens only.
       operationId: snFleetDevice
       security:
         - BearerAuth: []
@@ -15346,7 +15812,19 @@ paths:
         - name: need_consent
           in: query
           required: false
-          description: "`1` when the device has no pinned coldkey: the answer carries the network's newest consent, as it was signed."
+          description: "`1` when the device has no pinned coldkey: the answer carries the network's newest consent, as it was signed. It also resets the device: one that left or refused may be chosen again."
+          schema:
+            type: string
+        - name: coldkey
+          in: query
+          required: false
+          description: The coldkey this device pinned, as 0x-hex of 32 bytes. Left out with no pin.
+          schema:
+            type: string
+        - name: hotkey
+          in: query
+          required: false
+          description: The hotkey this device pinned, as 0x-hex of 32 bytes. Left out with no pin.
           schema:
             type: string
       responses:
@@ -15362,7 +15840,6 @@ paths:
   /sn/fleet/device/signature:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: A device's signature on its own binding, or why it refused
       description: |
@@ -15391,7 +15868,6 @@ paths:
   /sn/fleet/device/binding:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: A device's own newest binding on chain
       description: |
@@ -15413,7 +15889,6 @@ paths:
   /sn/fleet/device/leave:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: Leave a fleet from the next epoch
       description: |
@@ -15443,7 +15918,6 @@ paths:
   /sn/fleet/claim:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The network's Top 200 claim
       description: |
@@ -15467,7 +15941,6 @@ paths:
   /sn/fleet/authorization:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The coldkey's signed authorization of a fleet hotkey
       description: |
@@ -15497,7 +15970,6 @@ paths:
   /sn/fleet/hotkey-signatures:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The hotkey's signatures on the newest manifest's bindings
       description: |
@@ -15525,13 +15997,16 @@ paths:
   /sn/fleet/top-up:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The network's one top-up
       description: |
         Sends the network's coldkey what registering costs: the live burn plus its fee,
-        once per network, only for a network the app prompts to claim. It fails closed with
-        no funded key, and when the burn has spiked. The network owner's session only.
+        once per network, only for a network the app prompts to claim. It needs a stored
+        hotkey authorization, a device that could fill the spot (`counts.checked`) and
+        registering to be open (`register_after_block`), when it is asked for and again
+        when it is sent. One that certainly paid nothing
+        can be asked for again an hour later. It fails closed with no funded key, and when
+        the burn has spiked. The network owner's session only.
       operationId: snFleetTopUp
       security:
         - BearerAuth: []
@@ -15749,6 +16224,8 @@ paths:
             the ones given.
         "401":
           description: A bearer token was sent and does not authenticate.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: "`snapshot` names no snapshot."
         "410":
@@ -15780,6 +16257,8 @@ paths:
                 $ref: "#/components/schemas/SnTopMeResult"
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /sn/pool/claim:
     get:
@@ -15810,6 +16289,8 @@ paths:
                 $ref: "#/components/schemas/SnPoolClaimResult"
         "400":
           description: "`legacy_coldkey` is not an ss58 address."
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: |
             The epoch's retained payout artifact cannot back a claim: its store
@@ -16655,6 +17136,8 @@ paths:
             incomplete, non-canonical or names another client.
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: Every observation slot is busy, or the account byte budget is exhausted.
         "503":
@@ -16698,6 +17181,8 @@ paths:
           description: The framing is invalid or the batch request could not be decoded.
         "401":
           description: Missing or invalid client bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "405":
           description: Not a `POST`.
         "408":
@@ -16798,6 +17283,8 @@ paths:
                       message: holdout
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: |
             Too many requests from this address. The body is PLAIN TEXT, not JSON: a rate limit is
@@ -16911,6 +17398,8 @@ paths:
           description: More than 200 events in the batch, or a malformed body.
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: |
             Too many event calls from this address. The body is PLAIN TEXT, not JSON: a rate limit is
@@ -16952,10 +17441,14 @@ paths:
         /network/auth-client`); any credential is accepted.
 
         A report the server refuses (a `report_id` that is not 32 lower case
-        hex digits, an unknown `platform`, `source` or `kind`, or a report
-        larger than 256 KiB as stored) refuses the whole call with a 400, and
-        the refusal is final: the client forgets the report and does not send
-        it again. Budgeted per caller address (30 calls an hour): over budget
+        hex digits, an unknown `platform`, `source` or `kind`, a report that
+        does not say what happened, or one larger than 256 KiB as stored)
+        refuses the whole call with a 400, and the refusal is final: the client
+        forgets the report and does not send it again. A report says what
+        happened with at least one of an exception type, code, name or class, a
+        signal, a termination reason, a hang duration, or a frame with its
+        `binary_name` or `binary_uuid`; the app, os and device alone do not.
+        Budgeted per caller address (30 calls an hour): over budget
         the response is 429 with a Retry-After header. On a 429, a 503 or no
         answer the client tries the report three times, 15 s apart, and then
         again at its next start, without asking the user again.
@@ -17016,6 +17509,8 @@ paths:
             body. Final: the client forgets the report.
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "429":
           description: |
             Too many crash report calls from this address. The body is PLAIN TEXT, not JSON: a rate limit is
@@ -17421,16 +17916,17 @@ paths:
         Android flavors, Windows and Linux; never the play flavor or
         iOS/macOS). The server creates or reuses the Stripe customer
         (metadata `network_id`) and the subscription at the caller's
-        regional tier price: the yearly plan with the 14-day trial and, when
+        regional tier price: the yearly plan with the 14-day trial (none beside
+        Pro the network already paid for: it is charged at once) and, when
         the caller's welcome offer is redeemable, the 25% coupon applied
         server-side; the monthly plan without a trial and, when the caller
         holds an active Stripe win-back offer (`winback_offer` on
         /subscription/balance), its discount on the first month, applied
         server-side (`winback_offer_applied`). The sheet confirms
-        the returned intent: a SetupIntent for the yearly plan
+        the returned intent: a SetupIntent for a purchase with a trial
         (`intent_type: setup`, `setup_intent_client_secret`) or the first
-        invoice's PaymentIntent for the monthly plan (`intent_type: payment`,
-        `payment_intent_client_secret`). Configure the sheet with
+        invoice's PaymentIntent for one without (`intent_type: payment`,
+        `payment_intent_client_secret`; also a yearly plan with no trial). Configure the sheet with
         `customer_id`, `ephemeral_key_secret` and `publishable_key`; pass the
         Stripe API version the mobile SDK requires as `stripe_version`. The
         ephemeral key is the network's Stripe customer's, so an Embed
@@ -17443,10 +17939,12 @@ paths:
         the trial ends and the tier is recorded on the subscription.
         Calling again replaces a pending, unfinished sheet.
 
-        A legacy guest network (no sign-in method) is refused with
-        `error.code` `guest_sign_in_required` (PurchaseError). Every other
-        refusal carries its own code too, for example `already_subscribed`,
-        `plan_unavailable` or `start_failed`.
+        A plan is sold beside any plan that is not a card plan, with its days
+        and next charge after the ones already paid for, as in
+        /stripe/create-checkout-session.
+
+        A refusal carries its own `error.code` (PurchaseError), for example
+        `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripePaymentSheet
       security:
         - BearerAuth: []
@@ -17546,7 +18044,10 @@ paths:
         the publishable key, the welcome-offer coupon id when the caller's
         offer is redeemable, and `yearly_trial_days`: the free trial the
         yearly plan's subscription starts with, the number Checkout and the
-        payment sheet start it with (0 for none; the monthly plan has none).
+        payment sheet start it with. It is 0 for none: the purchase is then
+        charged at once. The monthly plan has none, and nor has a network with
+        Pro it already paid for (`paid_time_end` in the balance), whose year
+        starts where that ends.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -17582,6 +18083,8 @@ paths:
                     error: null
         "401":
           description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   # ----- optimization loop results (mmm/onboarding/PLAN.md, implemented by S3) -----
 
@@ -29304,6 +29807,10 @@ components:
         network's root token (a network JWT) or an API key. The route did
         nothing. The body is the plain text message "A client token cannot
         administer the network. Use the network's root token or an API key."
+
+        An agent key is refused with 403 too, on every route but
+        `GET /account/usage` and `POST /account/api-key/revoke`, with the
+        plain text message of `AgentKeyRefused`.
       content:
         text/plain:
           schema:
@@ -29321,6 +29828,10 @@ components:
         network is served. The route did nothing. The body is the plain text
         message "A client token cannot administer the network. Use the
         network's root token or an API key."
+
+        An agent key is refused with 403 too, with the plain text message of
+        `AgentKeyRefused`. So is the client JWT of a client an agent key
+        opened, on any network, with the message above.
       content:
         text/plain:
           schema:
@@ -29328,6 +29839,20 @@ components:
           example: A client token cannot administer the network. Use the network's root token or an API key.
     # The answers the record of idempotency keys gives for itself (the
     # IdempotencyKey parameter), for the routes that take a key.
+    AgentKeyRefused:
+      description: |
+        The bearer token is an agent key: an API key made with caps, or the
+        key an x402 purchase answered. An agent key uses the network within
+        its caps and never administers it (see `BearerAuth`), and this route
+        is not one it may call. The route did nothing. Sign in as the
+        network: with a network JWT, or an API key without caps. The body is
+        the plain text message "An agent key cannot call this route; sign in
+        as the network."
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: An agent key cannot call this route; sign in as the network.
     IdempotencyKeyInvalid:
       description: |
         The idempotency key is malformed: not 16 to 255 printable ASCII
@@ -29427,6 +29952,9 @@ components:
         text message "A sidecar token needs a proof of its client key on this
         route." It is 403, not 401, so a client does not sign out: sign a new
         proof and retry.
+
+        An agent key is refused with 403 too, with the plain text message of
+        `AgentKeyRefused`.
       content:
         text/plain:
           schema:
@@ -29629,6 +30157,18 @@ components:
         response. Send it the same way, `Authorization: Bearer urn_...`. It
         authenticates as the network, like a network JWT, until it is removed
         with `POST /account/api-key/remove`.
+
+        Agent key: an API key with caps, for a program the network trusts only
+        that far: one made with `agent`, or given caps with
+        `POST /account/api-key/policy`, and the key an x402 purchase with no
+        account answers. It never administers the network. It may call only
+        `POST /network/auth-client`, `POST /network/remove-client` (for the
+        clients it opened), `POST /network/find-providers2`,
+        `POST /x402/purchase`, `POST /x402/agent/{sku_id}`,
+        `GET /account/usage` (its own) and `POST /account/api-key/revoke`
+        (itself). Every other route that takes this token answers it with 403
+        (`AgentKeyRefused`). When it is revoked, removed or expires, the
+        clients and proxies it opened are removed and their client JWTs stop.
     BrevoWebhookAuth:
       type: http
       scheme: basic
@@ -29960,10 +30500,11 @@ components:
             failed and the proxy waits for a new one (the replacement caps,
             or `manual` and `strict` replace modes until
             `/network/proxy/rotate-exit`). `no_supply`: the exit failed and
-            no other unique exit is available in the location yet; the
-            proxy is retried automatically in `auto` mode. `pending`, for a
-            `strict` proxy only: its new exit, after a create or a rotate,
-            is not confirmed yet. The new exit carries nothing until it is;
+            no other unique exit is available in the location yet; an
+            `auto` proxy is retried automatically, and goes back to its own
+            exit, with the same `exit_id`, if that answers again first.
+            `pending`, for a `strict` proxy only: its new exit, after a
+            create or a rotate, is not confirmed yet. The new exit carries nothing until it is;
             after a rotate the old exit can still carry traffic for up to
             about 20 seconds first.
 
@@ -30880,6 +31421,39 @@ components:
             type: string
         acquisition:
           $ref: "#/components/schemas/NetworkAcquisition"
+        agent:
+          description: |
+            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
+            §51.5): by `wallet_auth` or a seedphrase only. The network is
+            agent_only until a person attaches. Free sign-ups are under the
+            per-source limit, unchanged.
+          type: boolean
+        agent_payment:
+          $ref: "#/components/schemas/NetworkCreateAgentPayment"
+
+    NetworkCreateAgentPayment:
+      description: |
+        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
+        an x402 payment for `sku_id`, a Team month, a data pack or compute
+        credit (never the Pro month). Without `payment` the sign-up is
+        answered 402 with the sku's terms in its body (`x402`, the v1 terms;
+        `payment_required`, the v2 terms). With it, once the sign-up's
+        credentials are proven, the payment settles in place of the
+        per-source limit, under the paid sign-ups' own daily budget (429 when
+        it is reached, before anything is charged), and the sku is granted to
+        the new network (`agent_purchase` in the result).
+      type: object
+      required:
+        - sku_id
+      properties:
+        sku_id:
+          type: string
+        payment:
+          description: base64 of the x402 PaymentPayload, as a PAYMENT-SIGNATURE or X-PAYMENT header carries it
+          type: string
+        network:
+          description: the x402 v1 name of the network paid on, when the payment does not name one
+          type: string
 
     NetworkAcquisition:
       description: |
@@ -30960,6 +31534,22 @@ components:
           type: string
         is_pro:
           type: boolean
+        agent_purchase:
+          description: a paid agent sign-up's purchase by its settle transaction; granted is false when the grant failed after the payment settled, and the reconciler grants it
+          type: object
+          required:
+            - sku_id
+            - transaction
+            - granted
+          properties:
+            sku_id:
+              type: string
+            transaction:
+              type: string
+            network:
+              type: string
+            granted:
+              type: boolean
         verification_required:
           type: object
           required:
@@ -31719,16 +32309,17 @@ components:
               description: |
                 A unique-exit create (`proxy_config.unique_exit`) found no
                 exit in the location that the network does not already hold.
-                Nothing was created, and neither the proxy cap nor the create
-                rate was spent: try another location, or best available.
+                Nothing was created and the proxy cap was not spent, but the
+                attempt counts toward the create rate: try another location,
+                or best available.
               type: boolean
             no_residential_supply:
               description: |
                 A residential-locked create (`proxy_config.exit_class`)
                 without `unique_exit` found no residential exit where the
-                proxy draws. Nothing was created, and neither the proxy cap
-                nor the create rate was spent: try another location, or
-                later.
+                proxy draws. Nothing was created and the proxy cap was not
+                spent, but the attempt counts toward the create rate: try
+                another location, or later.
               type: boolean
             wg_preshared_key_unavailable:
               description: |
@@ -31744,6 +32335,12 @@ components:
                 neither the proxy cap nor the create rate was spent: try again
                 in a few minutes.
               type: boolean
+            retry_after_seconds:
+              description: |
+                Set when the hosted proxy create rate refused: the seconds
+                until the network may create again, 1 to 60. Absent for the
+                active proxy cap, which time does not free.
+              type: integer
             message:
               type: string
             code:
@@ -33428,6 +34025,34 @@ components:
                 issued, and the credentials a proxy already holds stop
                 working at the proxy. While false, every plan uses them.
               type: boolean
+        smtp_warning:
+          description: |
+            `/network/proxies` only, and only while the network has a live
+            warning: a hosted proxy of the network tried to send email over
+            SMTP port 25. The connection was blocked, as every hosted proxy
+            connection to port 25 is, and the network was warned instead of
+            suspended. Another attempt from `repeat_ban_start_time` (a day
+            after the warning) until `repeat_ban_end_time` (30 days after
+            it) suspends the network; an attempt after that warns again.
+            The apps and ur.io show it where they list the proxies.
+          type: object
+          required:
+            - warn_time
+            - repeat_ban_start_time
+            - repeat_ban_end_time
+          properties:
+            warn_time:
+              description: When the attempt the warning is about was recorded.
+              type: string
+              format: date-time
+            repeat_ban_start_time:
+              description: From this time another attempt suspends the network.
+              type: string
+              format: date-time
+            repeat_ban_end_time:
+              description: The warning ends; an attempt from then warns again.
+              type: string
+              format: date-time
 
     NetworkPeer:
       type: object
@@ -34847,10 +35472,28 @@ components:
             seedphrase sign-in): a legacy guest network. Read from the live
             auth methods on every call, so it stays true after a token refresh
             (which signs every jwt without the `guest_mode` claim) and turns
-            false as soon as a login method is added with /auth/add-auth. A
-            client must not sell a plan to a guest network: nothing can sign
-            back in to it. Absent from older
-            servers, where a client falls back to the jwt `guest_mode` claim.
+            false as soon as a login method is added with /auth/add-auth.
+            Absent from older servers, where a client falls back to the jwt
+            `guest_mode` claim.
+        guest_can_pay:
+          type: boolean
+          description: |
+            True with `guest`: every purchase takes this network's payment, and
+            the client asks for a sign-in after it (`paid_without_sign_in`).
+            Absent otherwise. A server that does not send it beside `guest`
+            refuses the purchase with `guest_sign_in_required`, so the client
+            adds the sign-in first there.
+        paid_without_sign_in:
+          type: boolean
+          description: |
+            True while the network has something paid (a plan of any store, a
+            card's free trial included, or paid data) and nothing signs back in
+            to it: no wallet, seedphrase or SSO sign-in, and no email or phone
+            whose code was entered. What was paid for is then lost with the
+            device. The client asks for a sign-in right after the payment and
+            at every start, and warns before it signs out. An email or phone
+            added with /auth/add-auth counts once its code is entered, so
+            `guest` can be false while this is still true. Absent when false.
         price_tier:
           $ref: "#/components/schemas/PriceTier"
         onboarding_offer:
@@ -34910,6 +35553,45 @@ components:
             Zcash, Monero, TAO, Bitcoin or ETH) whose grace has not ended;
             absent when there is none.
           $ref: "#/components/schemas/CryptoTerm"
+        crypto_other_plan:
+          description: |
+            Another Pro plan of the network that renewed when a plan it paid
+            for with a coin was credited: turned off by the server, or for the
+            customer to cancel. Absent before the credit, when no other plan
+            renewed, when the customer had canceled it already, and from older
+            servers. With several plans, one that still renews is named first.
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        card_other_plan:
+          description: |
+            The same after a card plan was credited; its `credit_time` is that
+            of the card payment. Its `store` is `stripe` when two card plans
+            were paid; it is then left out while a payment of the plan that
+            goes on fails (`payment_past_due`).
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        gamma_other_plan:
+          description: |
+            The same after a plan paid with gamma was credited; its
+            `credit_time` is that of the gamma payment.
+          $ref: "#/components/schemas/CryptoOtherPlan"
+        paid_time_end:
+          type: string
+          format: date-time
+          description: |
+            When a plan bought now by card, with a coin or with gamma would
+            start, while Pro the network has already paid for pushes it back.
+            Absent when nothing does (no plan, or only a free trial, a free
+            grant or a grace period), and from older servers. A store purchase
+            starts when it is made.
+        store_overlap_added:
+          type: boolean
+          description: |
+            True from a server that adds the days of an App Store or Google
+            Play plan that were paid for already to the end of the paid time:
+            the store charges for its plan from the day it is bought, and every
+            charged period adds its own overlap once, a free trial none. A
+            refund takes its days back. Offer a store's plan to a network with
+            Pro only while this is true; older servers leave it out, and there
+            the overlapping days are lost.
 
     Subscription:
       type: object
@@ -35318,12 +36000,16 @@ components:
             A stable code for the refusal, so a client can pick a localized
             message or flow. One of:
             `guest_sign_in_required`: the network is a legacy guest network
-            with no sign-in method. Plans and compute credit invoices
-            require one. Add a sign-in method (POST /auth/add-auth) first.
-            The apps open their add-sign-in sheet. Store-verified purchases
-            and webhooks are never refused this way.
-            `already_subscribed`: the network already has an active Pro
-            subscription; nothing was charged.
+            with no sign-in method, and the purchase is compute credits, which
+            require one. Every other purchase takes a guest's payment; only a
+            server that does not send `guest_can_pay` in /subscription/balance
+            refuses those too. Add a sign-in method (POST /auth/add-auth)
+            first.
+            `already_subscribed`: Stripe still bills a card plan of the
+            network; nothing was charged. A canceled one, or any other plan, is
+            no reason to refuse a new one. A Pro checkout the network paid
+            in the last two days and that is not credited yet is credited
+            first. One whose payment is still being taken refuses nothing.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the item cannot be sold now.
@@ -35375,9 +36061,10 @@ components:
             purchase was voided is not counted.
             `payment_in_progress`: an earlier gift's Gamma payment is still
             being processed (sent to the chain, or landed and being
-            credited), so a new gift purchase with Gamma
-            (/pay/gift/gamma-intent), or the cancel of that purchase
-            (/pay/gift/gamma-cancel), must wait; try again in a few minutes.
+            credited), so the same gift asked for again without an
+            idempotency key (/pay/gift/gamma-intent), or the cancel of that
+            purchase (/pay/gift/gamma-cancel), must wait; try again in a few
+            minutes.
             `incorrect_cvc`: a Stripe trial's card failed its CVC check when
             it was attached, so the trial did not start, no Pro was credited,
             and the card is never charged. Only the purchase report
@@ -36939,6 +37626,7 @@ components:
           type: number
         trial_days:
           type: integer
+          description: the free trial this purchase starts with, in days; 0 is none, and the card is charged when the sheet is confirmed
         trial_end_at:
           type: string
           format: date-time
@@ -36986,8 +37674,10 @@ components:
           type: integer
           description: |
             the free trial the yearly plan's subscription starts with, in
-            days, as Checkout and the payment sheet start it; 0 is no trial.
-            The monthly plan has none.
+            days, as Checkout and the payment sheet start it for this
+            network; 0 is no trial, and the purchase is charged at once.
+            While `paid_time_end` is set in the balance it is 0. The monthly
+            plan has none.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -38426,7 +39116,12 @@ components:
                 practice the wallet signed with another account than the
                 address entered, or signed other text. Sign the issued
                 challenge with the entered address. The challenge is not used
-                up. Absent from older servers and for every other refusal;
+                up.
+                `sign_in_in_use`: the sign-in belongs to another account.
+                Neither account changes. Offer another sign-in, and never sign
+                in to the other account by itself: a guest's paid network is
+                lost with this device's session.
+                Absent from older servers and for every other refusal;
                 clients fall back to `message` for an absent or unknown code.
               type: string
             message:
@@ -40110,6 +40805,183 @@ components:
             The key's lifetime, at most 365 days (31,536,000 seconds), which is
             also the lifetime of a key created without one.
           type: integer
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicyArgs"
+
+    AgentKeyPolicyArgs:
+      type: object
+      description: |
+        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
+        optional; an absent cap is no cap.
+      properties:
+        spend_cap_day_usd:
+          type: number
+        spend_cap_month_usd:
+          type: number
+        byte_cap_day_gib:
+          type: number
+        byte_cap_month_gib:
+          type: number
+        locations:
+          description: two-letter country codes or location ids the key's proxies may use
+          type: array
+          items:
+            type: string
+        expire_time:
+          type: string
+          format: date-time
+        payment_cap_usd:
+          description: the most one x402 payment made with the key may be, more than $0 and at most $100
+          type: number
+
+    AgentKeyPolicy:
+      type: object
+      required:
+        - api_key_id
+        - update_time
+      properties:
+        api_key_id:
+          type: string
+        spend_cap_day_nano_usd:
+          type: integer
+          format: int64
+        spend_cap_month_nano_usd:
+          type: integer
+          format: int64
+        byte_cap_day:
+          type: integer
+          format: int64
+        byte_cap_month:
+          type: integer
+          format: int64
+        locations:
+          type: array
+          items:
+            type: string
+        expire_time:
+          type: string
+          format: date-time
+        revoke_time:
+          type: string
+          format: date-time
+        payment_cap_nano_usd:
+          type: integer
+          format: int64
+        update_time:
+          type: string
+          format: date-time
+
+    RevokeApiKeyArgs:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+
+    RevokeApiKeyResult:
+      type: object
+      required:
+        - removed_client_count
+      properties:
+        revoke_time:
+          type: string
+          format: date-time
+        removed_client_count:
+          type: integer
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    SetApiKeyPolicyArgs:
+      type: object
+      required:
+        - id
+        - policy
+      properties:
+        id:
+          type: string
+        policy:
+          $ref: "#/components/schemas/AgentKeyPolicyArgs"
+
+    SetApiKeyPolicyResult:
+      type: object
+      properties:
+        policy:
+          $ref: "#/components/schemas/AgentKeyPolicy"
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+
+    GetApiKeyUsageResult:
+      type: object
+      required:
+        - days
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        days:
+          type: array
+          items:
+            type: object
+            required:
+              - key
+              - day
+            properties:
+              key:
+                type: string
+              day:
+                type: string
+              byte_count:
+                type: integer
+                format: int64
+              enclave_hours:
+                type: number
+              model_calls:
+                type: integer
+                format: int64
+              charge_usd:
+                type: number
+              searches:
+                type: integer
+                format: int64
+              purchase_count:
+                type: integer
+                format: int64
+              purchase_usd:
+                type: number
+              purchases:
+                type: array
+                items:
+                  type: object
+                  required:
+                    - transaction_id
+                    - sku_id
+                    - amount_usd
+                  properties:
+                    transaction_id:
+                      type: string
+                    sku_id:
+                      type: string
+                    amount_usd:
+                      type: number
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
 
     CreateApiKeyResult:
       type: object
@@ -40130,6 +41002,8 @@ components:
         expire_time:
           description: datetime
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicy"
         error:
           type: object
           required:
@@ -40164,6 +41038,8 @@ components:
         creator:
           description: uuid. The user who made the key; absent on a legacy key.
           type: string
+        agent:
+          $ref: "#/components/schemas/AgentKeyPolicy"
 
     GetApiKeysResult:
       type: object
@@ -41268,6 +42144,9 @@ components:
         hotkey_signature:
           description: 0x-hex hotkey signature over the binding's digest.
           type: string
+        leave_again:
+          description: "This device left, and its binding is still open past this epoch with no revocation on its way: it sends its Leave again. Absent when there is nothing to send."
+          type: boolean
 
     SnFleetDeviceSignatureArgs:
       type: object
@@ -41376,7 +42255,11 @@ components:
         - bound
         - refused
         - still_to_update
+        - checked
       properties:
+        checked:
+          description: Devices that could be chosen for a spot now, that is ones that can sign, asked for work recently and can be measured. An app that reads 0, or no value from an older server, registers nothing and asks for no top-up, since the spot would stay empty.
+          type: integer
         chosen:
           type: integer
         ready:
@@ -41422,6 +42305,7 @@ components:
         - next_epoch_start_block
         - register_after_block
         - register_before_block
+        - no_device
         - counts
         - top_up
       properties:
@@ -41450,9 +42334,16 @@ components:
         next_epoch_start_block:
           type: integer
         register_after_block:
+          description: |
+            Registering this network's hotkey opens at this block and closes after
+            `register_before_block`. It can be more than an epoch away. Until then a claim
+            only authorizes, which is free, and a top-up is refused.
           type: integer
         register_before_block:
           type: integer
+        no_device:
+          description: "`counts.checked` is 0 and every online device has had its turn to ask since the authorization, so waiting longer won't help: a device has to be updated, started or reset."
+          type: boolean
         manifest:
           $ref: "#/components/schemas/SnFleetManifestState"
         hotkey_work:
@@ -43229,8 +44120,7 @@ components:
 
     LagError:
       description: |
-        A refusal of a lag.dev call, answered with status 200
-        (lag.dev/PLAN.md A1, A6).
+        A refusal of a latency test call, answered with status 200.
       type: object
       required:
         - code
@@ -43337,8 +44227,9 @@ components:
           type: string
         position:
           description: |
-            For a reissue, the dot's position in its track. Ignored for a
-            new track, whose positions are the request order.
+            The extender's position in the track, to reconnect a session
+            (with `track_id`). Ignored for a new track, whose positions are
+            the request order.
           type: integer
 
     LagTrackArgs:
@@ -43347,10 +44238,10 @@ components:
         - extenders
       properties:
         track_id:
-          description: Set to reissue tickets in a track issued to the caller within the last hour.
+          description: The track to reconnect dropped sessions in, one the caller got within the last hour. Leave it out for a new track.
           type: string
         extenders:
-          description: The 8 dots, then up to 4 spares.
+          description: The extenders to measure, up to 8, then up to 4 spares.
           type: array
           minItems: 1
           maxItems: 12
@@ -43371,7 +44262,7 @@ components:
           description: The extender's measurement name, which the session connects to.
           type: string
         position:
-          description: The dot's position in the track, 0-7 for the dots and 8-11 for the spares.
+          description: The extender's place in the track's request, from 0.
           type: integer
         ticket:
           description: |
@@ -43438,8 +44329,9 @@ components:
 
     LagDriftError:
       description: |
-        A refusal of a drift test call (lag.dev/DRIFTTEST.md P5): with status
-        200 on the widget's routes, and with its status on the network's.
+        A refusal of a drift test call: with status 200 on the three routes
+        the widget calls, except `invalid`, and with a status of its own on
+        `POST` and `GET /lag/drift-test`.
       type: object
       required:
         - code
@@ -43447,10 +44339,11 @@ components:
       properties:
         code:
           description: |
-            The network's routes: `invalid` (400), `embed`, `disabled` and
-            `client_token` (403), `not_found` (404), `limit` (429) and
-            `unavailable` (503). The widget's: `expired`, `closed`, `busy`,
-            `origin`, `limit` and `unavailable` (200), and `invalid` (400).
+            On `POST` and `GET /lag/drift-test`: `invalid` (400), `embed`,
+            `disabled` and `client_token` (403), `not_found` (404), `limit`
+            (429) and `unavailable` (503). On the routes the widget calls:
+            `expired`, `closed`, `busy`, `origin`, `limit` and `unavailable`
+            (200), and `invalid` (400).
           type: string
           enum: [invalid, embed, disabled, client_token, not_found, expired, closed, busy, origin, limit, unavailable]
         message:
@@ -43479,16 +44372,17 @@ components:
           example: 203.0.113.7
         parent_origins:
           description: |
-            The pages the widget may run on, which narrow the network's list:
+            The origins of the pages that may show the widget, at most 16.
+            They narrow your network's allowed origins and never widen them:
             `https:` origins, or for development `http://localhost` and
-            `http://127.0.0.1` on any port, at most 16.
+            `http://127.0.0.1` on any port.
           type: array
           maxItems: 16
           items:
             type: string
             example: https://example.com
         confidence:
-          description: The verdict's confidence (V6, V11). Default 0.99.
+          description: The verdict's confidence. Default 0.99.
           type: number
           enum: [0.95, 0.99]
         reference:
@@ -43496,7 +44390,7 @@ components:
           type: string
           maxLength: 128
         ttl_seconds:
-          description: Until the first run must start, s. Default 300.
+          description: How long the first run has to start, in seconds. Default 300.
           type: integer
           minimum: 60
           maximum: 3600
@@ -43513,7 +44407,7 @@ components:
           type: string
           format: uuid
         token:
-          description: "`dt1_` and the base64url of 32 random bytes. The api keeps only its SHA-256."
+          description: "The widget's credential: `dt1_` and 43 characters of base64url, 32 random bytes."
           type: string
         embed_url:
           description: The widget's frame source, `https://lag.dev/?t=<token>`.
@@ -43547,7 +44441,7 @@ components:
           type: string
           format: date-time
         measured_ms:
-          description: From its sessions' opening to their close, as the extenders' reports show it.
+          description: How long the run pinged, in milliseconds, as the extenders' reports show it.
           type: integer
         stop:
           description: The widget's reason to end the run.
@@ -43555,16 +44449,16 @@ components:
           enum: [converged, clear, interrupted, cap]
         client_ip_matches:
           description: |
-            Whether the run started from `client_ip`; null when it started
-            from the other address family, which counts only from
-            `client_ip`'s country. A run that does not match never enters a
-            verdict.
+            Whether the run started from `client_ip`'s network, its /29 or
+            /56; null when it started over the other address family, which
+            counts only from `client_ip`'s country. A run that doesn't match
+            never enters the verdict.
           type: [boolean, "null"]
         extenders:
-          description: The extenders the run was ticketed with, spares apart.
+          description: How many extenders the run was given, without the spares.
           type: integer
         answered:
-          description: The extenders that answered, once the run is complete.
+          description: How many extenders answered, once the run is complete.
           type: integer
         in_verdict:
           description: Whether the run is in the current verdict.
@@ -43587,18 +44481,18 @@ components:
       properties:
         country_code:
           description: |
-            client_ip's country, ISO 3166-1 alpha-2, lower case, looked up when
-            the test was allocated. Every run is judged against it, never
+            `client_ip`'s country, ISO 3166-1 alpha-2, lower case, looked up
+            when the test was allocated. Every run is judged against it, never
             against the country of the address a run started from.
           type: string
         country_name:
           type: string
         family:
-          description: The address family of the runs judged, 4 or 6; client_ip's before any run.
+          description: The address family of the runs judged, 4 or 6; `client_ip`'s before any run.
           type: integer
 
     LagDriftEllipse:
-      description: The fit's 1σ ellipse.
+      description: The 1σ uncertainty ellipse around the place the pings point to.
       type: object
       required:
         - major
@@ -43631,17 +44525,17 @@ components:
       properties:
         country_code:
           description: |
-            The country containing the fit, else the nearest within 300 km;
-            null at sea.
+            The country the pings place the visitor in, else the nearest
+            within 300 km, else null.
           type: [string, "null"]
         distance_km:
           description: |
-            From the fit to the IP country, toward its nearest point in the
-            region's own metric; 0 inside. Null when the IP country has no
-            borders.
+            From the place the pings point to, to the IP country, where the
+            uncertainty region comes closest; 0 inside it. Null when the IP
+            country has no borders to measure to.
           type: [number, "null"]
         significance_km:
-          description: The region's radius in that direction, at the confidence.
+          description: The uncertainty region's radius in that direction, at the test's confidence.
           type: [number, "null"]
         margin_km:
           description: |
@@ -43652,19 +44546,20 @@ components:
         ellipse_km:
           $ref: "#/components/schemas/LagDriftEllipse"
         last_mile_ms:
-          description: The last-mile offset b of each run in the verdict, ms.
+          description: Each counted run's last-mile offset, in milliseconds, which is the delay every path shares, such as an access link or a tunnel.
           type: array
           items:
             type: number
         relay_suspected:
           description: |
-            Advisory: a last-mile offset far above normal, as a relay adds.
-            The verdict is unchanged.
+            Whether the last-mile offset is far above normal, as a relay
+            adds. It doesn't change the verdict.
           type: boolean
         fit_chi2_per_dof:
+          description: How well the round trips fit the model, about 1 as expected and higher when they scatter more.
           type: number
         extenders:
-          description: The distinct extenders in the fit.
+          description: How many extenders the verdict used.
           type: integer
 
     LagDriftResult:
@@ -43703,11 +44598,10 @@ components:
             type: integer
         bound:
           description: |
-            Whether every run in the verdict matched client_ip in its family.
-            False when a run from client_ip's other family counted, which it
-            does only from client_ip's own country, or when no run is in the
-            verdict. A customer that needs protection against relays can
-            require it.
+            Whether every run in the verdict started from `client_ip`'s
+            network. False when a run over the other address family counted,
+            which it does only from `client_ip`'s country, or when no run is
+            in the verdict. Require it for protection against relays.
           type: boolean
         pending_run:
           description: A run whose verdict is not in yet, else null.
@@ -43716,12 +44610,12 @@ components:
           type: number
         k:
           description: |
-            The region's k the verdict was judged at (V11): the largest of its
-            runs', each from V11's table for `client_ip`'s continent at the
-            token's confidence. Absent while no run is in the verdict.
+            The size of the region the verdict judged, as a multiple of the
+            1σ ellipse. It depends on the test's confidence and `client_ip`'s
+            continent. Absent while no run is in the verdict.
           type: number
         geometry_version:
-          description: The borders the verdict was judged against.
+          description: The version of the country borders the verdict was judged against.
           type: string
           example: ne-admin0-10m-v5.1.2
         ip:
@@ -43733,9 +44627,9 @@ components:
 
     LagDriftCalibration:
       description: |
-        The model a verdict was judged with (V3, V4): the weekly
-        calibration's id and when it ran, both null for the design's
-        defaults, κ, σ₀, and the relay threshold for the window's newest run.
+        The timing model the verdict was judged with, so it can be
+        reproduced. URnetwork calibrates it weekly from its own network; the
+        id and time are null when the verdict used the model's defaults.
       type: object
       required:
         - calibration_id
@@ -43751,13 +44645,13 @@ components:
           type: [string, "null"]
           format: date-time
         kappa:
-          description: The route error as a share of distance.
+          description: "κ: the route error, as a share of the distance."
           type: number
         sigma0_ms:
-          description: The timing floor, ms.
+          description: "σ₀: the timing floor, in milliseconds."
           type: number
         relay_threshold_ms:
-          description: The last-mile offset above which a relay is suspected, ms.
+          description: The last-mile offset above which a relay is suspected, in milliseconds.
           type: number
 
     LagDriftTest:
@@ -43794,7 +44688,7 @@ components:
           type: [string, "null"]
           format: date-time
         retest_until:
-          description: Retests may start until this.
+          description: Retests can start until this time.
           type: [string, "null"]
           format: date-time
         updated_at:
@@ -43820,24 +44714,21 @@ components:
           type: string
         parent_origin:
           description: |
-            The frame's parent origin, empty when unknown: an `https:` origin,
-            or for development `http://localhost` or `http://127.0.0.1` on any
-            port.
+            The origin of the page that shows the widget, empty when unknown:
+            an `https:` origin, or for development `http://localhost` or
+            `http://127.0.0.1` on any port.
           type: string
         unpinned:
           description: |
-            Set when the frame, pointed at `pin`, couldn't reach it: the run
-            goes ahead from client_ip's other family. Such a run counts only
-            from client_ip's own country, and leaves the verdict unbound.
+            Set when the widget couldn't reach the origin in `pin`: the run
+            goes ahead over the other address family. It then counts only
+            from `client_ip`'s country, and the verdict's `bound` is false.
           type: boolean
 
     LagDriftIpPlace:
       description: |
-        The place the run's fits measure from, which the radar centers on:
-        the start address's place at its city's own point, else `client_ip`'s
-        country, with no region or city, at the middle of the box around its
-        largest outline. The frame's fits start from this point, as the
-        server's do.
+        The place the widget's radar centers on: the city of the visitor's IP
+        address, else the middle of the country.
       type: object
       required: []
       properties:
@@ -43869,7 +44760,7 @@ components:
           description: The extender's measurement name, which the session connects to.
           type: string
         position:
-          description: 0-11 for the run's extenders, 12-15 for the spares, opened only for a session that fails to open.
+          description: 0 to 11 for the run's extenders, 12 to 15 for the spares, each used only when another session fails to open.
           type: integer
         ticket:
           description: |
@@ -43881,8 +44772,8 @@ components:
 
     LagDriftStartResult:
       description: |
-        A start that arrives over client_ip's other family without `unpinned`
-        is answered with `pin` alone: no run is used and no limit is counted.
+        A call that arrives over the other address family than `client_ip`'s,
+        without `unpinned`, is answered with `pin` alone, and uses no run.
         Every other answer has `runs_left`.
       type: object
       required: []
@@ -43902,20 +44793,20 @@ components:
           description: The runs the token can start after this one.
           type: integer
         measure_ms:
-          description: The run's cap from its sessions' opening, ms.
+          description: The longest the run may ping, in milliseconds.
           type: integer
           example: 12000
         confidence:
-          description: The token's confidence, at which the radar draws the region.
+          description: The test's confidence, at which the widget draws the region.
           type: number
         k:
           description: |
-            The region's k at the token's confidence for `client_ip`'s
-            continent, from V11's table, which the run is judged at; for the
-            `demo` token, for its own address's continent.
+            The size of the region the run is judged with, as a multiple of
+            the 1σ ellipse. It depends on the test's confidence and
+            `client_ip`'s continent, or for the `demo` token the visitor's.
           type: number
         k_early:
-          description: The k a `clear` stop is judged at, never below the verdict's.
+          description: The same for stopping early as `clear`, never below `k`.
           type: number
         ip:
           $ref: "#/components/schemas/LagDriftIpPlace"
@@ -43931,10 +44822,10 @@ components:
           $ref: "#/components/schemas/LagDriftError"
         pin:
           description: |
-            The API's origin in client_ip's family, such as
-            `https://api-v4.bringyour.com`, for a start that arrived over the
-            other family. The frame sends the same start there, and once more
-            here with `unpinned` if it can't connect within 3 s.
+            The API's origin in `client_ip`'s address family, such as
+            `https://api-v4.bringyour.com`. The widget sends the same call
+            there, and once more here with `unpinned` if it can't connect
+            within 3 s.
           type: string
           format: uri
 
@@ -44859,6 +45750,190 @@ components:
           items:
             $ref: "#/components/schemas/CryptoPaymentAsset"
 
+    SubscriptionPrice:
+      type: object
+      description: An amount of money, exactly.
+      required:
+        - amount_micros
+        - currency
+      properties:
+        amount_micros:
+          type: integer
+          format: int64
+          description: |
+            The amount in millionths of the currency's unit: 39.99 is 39990000.
+        currency:
+          type: string
+          description: ISO 4217, upper case.
+    StripePlanChangePreviewArgs:
+      type: object
+      required:
+        - plan
+      properties:
+        plan:
+          type: string
+          description: The plan to change to.
+          enum:
+            - yearly
+    StripePlanChangePreviewResult:
+      type: object
+      description: The cost of the change, or `error`.
+      properties:
+        amount_due:
+          description: |
+            What the card is charged when the change is confirmed. Send it back
+            unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        price:
+          description: The year's price, with a discount the plan carries.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        credit:
+          description: |
+            What was taken off for the unused days of the month. Absent when
+            there are none.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        credit_end_time:
+          type: string
+          format: date-time
+          description: When that month would have ended. Absent without `credit`.
+        end_time:
+          type: string
+          format: date-time
+          description: When the year ends and the plan renews.
+        renew_price:
+          description: What the plan renews at, a year.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        proration_time:
+          type: string
+          format: date-time
+          description: |
+            The second the amount was worked out for. Send it back unchanged.
+        error:
+          $ref: "#/components/schemas/StripePlanChangeError"
+    StripePlanChangeArgs:
+      type: object
+      required:
+        - plan
+        - proration_time
+        - amount_due
+      properties:
+        plan:
+          type: string
+          description: The plan to change to.
+          enum:
+            - yearly
+        proration_time:
+          type: string
+          format: date-time
+          description: As the preview answered it.
+        amount_due:
+          description: As the preview answered it, and the customer confirmed it.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripePlanChangeResult:
+      type: object
+      description: What became of the change, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `changed`: it is paid, and the plan is yearly. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`.
+          enum:
+            - changed
+            - confirm
+        confirm_url:
+          type: string
+          description: Stripe's page for the change's invoice, with `confirm`.
+        error:
+          $ref: "#/components/schemas/StripePlanChangeError"
+    StripePlanChangeError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          description: |
+            `plan_change_unavailable`: there is no card plan to change (`reason`
+            `no_card_plan`); a new plan is sold by the usual checkout.
+            `already_subscribed`: the plan is yearly already, or its last
+            payment failed and is still open (`reason`); nothing was charged.
+            `quote_expired`: the amount is no longer the one shown; nothing was
+            charged. `card_declined`: nothing was charged, and the plan stays
+            monthly. `payment_unknown`: a payment was started, and Stripe has
+            not said how it ended; read the plan again before another attempt.
+            `plan_unavailable`: the yearly plan has no price now.
+            `start_failed`: Stripe could not be asked; nothing was charged, and
+            a retry may work. `invalid_request`: a field is missing or another
+            plan is named.
+          enum:
+            - plan_change_unavailable
+            - already_subscribed
+            - quote_expired
+            - card_declined
+            - payment_unknown
+            - plan_unavailable
+            - start_failed
+            - invalid_request
+        message:
+          type: string
+        reason:
+          type: string
+          description: |
+            Why, with `plan_change_unavailable` and `already_subscribed`; absent
+            otherwise.
+          enum:
+            - no_card_plan
+            - already_yearly
+            - past_due
+    CryptoOtherPlan:
+      type: object
+      description: |
+        A plan that renews beside another one that was just credited. The
+        server turns its renewal off where it can (a card plan or
+        trial, Google Play, Gamma); only the customer can cancel one in the App
+        Store.
+      required:
+        - store
+        - trial
+        - renewal_off
+        - credit_time
+        - end_time
+        - manage_url
+      properties:
+        store:
+          type: string
+          enum:
+            - stripe
+            - apple
+            - google
+            - gamma
+        trial:
+          type: boolean
+          description: The other plan is a free trial.
+        renewal_off:
+          type: boolean
+          description: |
+            `true`: the server turned the renewal off for this payment, sent
+            for 30 days after `credit_time`. `false`: the plan still renews,
+            and the customer has to cancel it at `manage_url`; sent for as long
+            as it renews.
+        credit_time:
+          type: string
+          format: date-time
+          description: |
+            When the new plan's payment was credited. The same for every answer
+            about it, so a client can remember that a notice was closed.
+        end_time:
+          type: string
+          format: date-time
+          description: |
+            When the other plan's paid time or trial ends, and its next charge
+            while it renews.
+        manage_url:
+          type: string
+          description: Where the customer manages the other plan.
     CryptoTerm:
       type: object
       description: |
@@ -45477,6 +46552,13 @@ components:
               transaction_id:
                 type: string
                 description: The store handle for support; invoice id, original transaction id, purchase token, payment reference or crypto invoice id.
+              paid_ahead:
+                type: boolean
+                description: |
+                  True for a card plan that was bought beside other paid Pro,
+                  until the end of the days it bought: they start after that
+                  Pro. Changing such a month to yearly takes nothing off the
+                  price, and the year starts after it. Left out otherwise.
               crypto_asset:
                 type: string
                 description: |
@@ -46767,9 +47849,11 @@ components:
       properties:
         sku_id:
           description: |
-            `pro_1month`, `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
+            `data_1tib`, `data_10tib` or `data_256gib` (256 GiB
             for $0.75, the pack for clients with a $1 per-payment cap, sold
-            only over x402 and with Gamma), or `compute_credits` when available.
+            only over x402 and with Gamma), `compute_credits` when available,
+            and once sold `team_1month`, `team_seat_1month` or
+            `compute_credit_<N>`. Never `pro_1month`.
           type: string
         description:
           type: string
@@ -46781,7 +47865,7 @@ components:
             it (USDC has 6 decimals: "5000000" is $5.00).
           type: string
         pro:
-          description: True for the Pro-month sku, which grants the Pro entitlement. The data skus never do.
+          description: Always false in the catalog, which does not sell UR Pro.
           type: boolean
         byte_count:
           type: integer
@@ -54021,11 +55105,9 @@ components:
             The PurchaseError codes `invalid_request`, `asset_unavailable`,
             `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
             `guest_sign_in_required`, `invalid_email`, `rate_limited`,
-            `start_failed` and `quote_expired`; `already_subscribed`: a plan
-            (or Gamma renewal) refused, or a plan's status covered, because
-            another payment pays for or bills the same days (another Pro
-            subscription that renews, or another Gamma payment for the
-            network's Pro plan); and Gamma's own:
+            `start_failed` and `quote_expired`; `already_subscribed`: a plan's
+            status covered, because another Gamma payment for the network's Pro
+            plan pays for the same days; and Gamma's own:
             `insufficient_gamma`: the deposit holds, or held when we spent,
             less gamma than the price.
             `daily_cap_exceeded`: the deposit's daily spend cap does not
@@ -54054,12 +55136,14 @@ components:
             to `mint_liquidity_exceeded`, `SlippageTooHigh` (less than the
             mint's minimum) to `mint_slippage`, `TaoUsdPriceUnavailable` and
             `GammaDisabled` to `asset_unavailable`.
+            /pay/gamma/status, and /pay/gift/gamma-intent for a gift asked for
+            again: `payment_in_progress`, an earlier Gamma payment of the
+            account is still being processed. In a status, this purchase
+            waited 5 minutes for it and expired; nothing was taken for it.
             /pay/gift/gamma-intent only, a gift order refused, as PurchaseError
             describes each: `gift_sales_closed`, `invalid_quantity`,
             `invalid_recipients`, `invalid_send_on`, `message_too_long`,
-            `gift_note_has_link`, `gift_daily_limit`, and
-            `payment_in_progress` (an earlier gift's Gamma payment is still
-            being processed).
+            `gift_note_has_link` and `gift_daily_limit`.
           enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
         message:
           type: string

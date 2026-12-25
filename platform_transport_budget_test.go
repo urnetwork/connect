@@ -2,7 +2,9 @@ package connect
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -802,4 +804,69 @@ func TestPlatformTransportBudgetAutoModesFollowMemoryTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A claim past the budget waits for admission with no goroutine
+// (whenAdmitted): then is not called while the claim cannot be admitted, and
+// is called once when a release admits it, from the releasing call, once when
+// its context ends first, after which Acquire releases the claim, and once
+// when the claim is closed. A carrier past the budget's claims starts its
+// goroutines from then; before, it held one blocked in Acquire for as long as
+// it waited.
+func TestPlatformTransportBudgetClaimPastTheBudgetWaitsWithNoGoroutine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := NewPlatformTransportBudget(10, 0)
+		wait := func(ctx context.Context) (*platformTransportBudgetReservation, *atomic.Int64) {
+			claim := budget.register(platformTransportBudgetH1, 10, true)
+			var thenCount atomic.Int64
+			claim.whenAdmitted(ctx, func() { thenCount.Add(1) })
+			return claim, &thenCount
+		}
+		first, firstThen := wait(t.Context())
+		if firstThen.Load() != 1 || !first.IsAcquired() {
+			t.Fatalf("a claim that fits: then called %d times, acquired %t, want once and acquired at once", firstThen.Load(), first.IsAcquired())
+		}
+
+		// a release admits the waiting claim, from the releasing call
+		second, secondThen := wait(t.Context())
+		synctest.Wait()
+		if secondThen.Load() != 0 || second.IsAcquired() {
+			t.Fatal("a claim past the budget was admitted, or its then called")
+		}
+		first.Release()
+		if secondThen.Load() != 1 || !second.IsAcquired() {
+			t.Fatalf("after a release: then called %d times, acquired %t, want once and acquired", secondThen.Load(), second.IsAcquired())
+		}
+
+		// its context ends: then is called once, and Acquire releases it
+		thirdCtx, thirdCancel := context.WithCancel(t.Context())
+		third, thirdThen := wait(thirdCtx)
+		synctest.Wait()
+		if thirdThen.Load() != 0 || budget.Stats().PendingH1Count != 1 {
+			t.Fatalf("a claim past the budget: then called %d times, %d claims pending, want none and one", thirdThen.Load(), budget.Stats().PendingH1Count)
+		}
+		thirdCancel()
+		synctest.Wait()
+		if thirdThen.Load() != 1 || third.IsAcquired() {
+			t.Fatalf("a claim whose context ended: then called %d times, acquired %t, want once and not acquired", thirdThen.Load(), third.IsAcquired())
+		}
+		if third.Acquire(thirdCtx) {
+			t.Fatal("Acquire admitted a claim whose context ended")
+		}
+
+		// it is closed: then is called once
+		fourth, fourthThen := wait(t.Context())
+		fourth.Release()
+		synctest.Wait()
+		if fourthThen.Load() != 1 || fourth.IsAcquired() {
+			t.Fatalf("a closed claim: then called %d times, acquired %t, want once and not acquired", fourthThen.Load(), fourth.IsAcquired())
+		}
+		if stats := budget.Stats(); stats.PendingH1Count != 0 || stats.UsedTransportCount != 1 {
+			t.Fatalf("%+v, want only the admitted claim", stats)
+		}
+		second.Release()
+		if stats := budget.Stats(); stats.UsedByteCount != 0 {
+			t.Fatalf("the budget holds %d after every release", stats.UsedByteCount)
+		}
+	})
 }

@@ -34,7 +34,7 @@ func TestStreamAuthorizationBootstrapExpiredReservationRetirement(t *testing.T) 
 	state.Lock()
 	now = base
 	state.Unlock()
-	for i := 0; i < maxStreamAuthorizationRecords-2; i++ {
+	for i := 0; i < manager.authorization.recordLimit-2; i++ {
 		manager.retireStreamAuthorization(NewId(), NewId().Bytes())
 	}
 	expired := newBootstrapClockOpen(serverMillis)
@@ -43,7 +43,7 @@ func TestStreamAuthorizationBootstrapExpiredReservationRetirement(t *testing.T) 
 	generation := RequireIdFromBytes(expired.AuthorizationGeneration)
 	queueBootstrapClockOpen(t, manager, expired)
 	state.Lock()
-	reserved := len(state.records) == maxStreamAuthorizationRecords-1 && len(state.pending) == 1
+	reserved := len(state.records) == manager.authorization.recordLimit-1 && len(state.pending) == 1
 	// This is the exact post-clock-commit state with selected pending replay.
 	state.clockLocal = base
 	state.clockServer = serverMillis
@@ -87,7 +87,7 @@ func TestStreamAuthorizationBootstrapExpiredReservationRetirement(t *testing.T) 
 	t.Logf("expired reservation: retired=%t capacity_reused=%t revoke_retained=%t unrelated_gc=%t replay_admitted=%t records=%d pending=%d",
 		expiryRetired, capacityReused, revokeRetained, gcCompleted, replayAdmitted, recordCount, pendingCount)
 	if !expiryRetired || capacityReused || !revokeRetained || !gcCompleted || replayAdmitted ||
-		!stillRetired || pendingCount != 0 || recordCount > maxStreamAuthorizationRecords {
+		!stillRetired || pendingCount != 0 || recordCount > manager.authorization.recordLimit {
 		t.Fatal("expired reservation lost its exact retirement fence across capacity reuse and unrelated GC")
 	}
 }

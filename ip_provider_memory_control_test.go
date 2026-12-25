@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -110,7 +111,19 @@ func TestNatProviderMemoryMixedControlPacksNormalizeBorrowedRoots(t *testing.T) 
 	}
 }
 
+// The count is the refused callback's own. The client's, the nat's and the
+// provider's goroutines start with them, and allocate inside AllocsPerRun's
+// runs whenever the measuring goroutine yields (see
+// TestSubprotocolSendAllocations), so the count is taken in a process of its
+// own and in a bubble, once every one of them is durably blocked.
 func TestNatProviderMemoryProtocolCallbacksOmitByteClaimsAndJoinClose(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	synctest.Test(t, natProviderMemoryProtocolCallbacksOmitByteClaimsAndJoinClose)
+}
+
+func natProviderMemoryProtocolCallbacksOmitByteClaimsAndJoinClose(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	budget := NewTransferMemoryBudget(mib(2))
 	nat := newNatProviderMemoryNat(t, budget)
@@ -166,6 +179,7 @@ func TestNatProviderMemoryProtocolCallbacksOmitByteClaimsAndJoinClose(t *testing
 	for index := range oversized {
 		oversized[index] = frames[0]
 	}
+	synctest.Wait()
 	if allocations := testing.AllocsPerRun(100, func() { provider.ClientReceive(source, oversized, peer) }); allocations != 0 || len(entered) != 0 || budget.Stats() != before {
 		t.Fatalf("oversized protocol callback escaped the count bound: allocations=%g", allocations)
 	}

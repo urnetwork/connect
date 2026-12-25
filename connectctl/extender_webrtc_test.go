@@ -7,6 +7,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,12 +100,18 @@ func TestExtenderJwtClientIdReadsTheClientClaim(t *testing.T) {
 	}
 }
 
-// Root cause: the command exited whenever tcp did not bind, since the operator
-// accepted no activation without tcp; with the webrtc carrier a host behind
-// nat is accepted on webrtc alone (C2a). Observable: with --webrtc and no tcp
-// port the run starts, lists the carrier, answers on the manager its offers
-// arrive on, and stops answering when it ends.
-func TestExtenderCommandServesOnTheWebRtcCarrierWhenTcpDoesNotBind(t *testing.T) {
+// A run of the command with --webrtc whose tcp port does not bind, so it is
+// accepted on webrtc alone. Its offers arrive on `manager`.
+type testWebRtcExtenderRun struct {
+	run             *extenderRun
+	operator        *testExtenderOperator
+	signalingClosed chan struct{}
+	cancel          context.CancelFunc
+	runDone         chan error
+}
+
+func newTestWebRtcExtenderRun(t *testing.T, manager *connect.WebRtcManager) *testWebRtcExtenderRun {
+	t.Helper()
 	operator := newTestExtenderOperator(t)
 	operatorAddress := operator.server.Listener.Addr().String()
 	_, operatorPort, err := net.SplitHostPort(operatorAddress)
@@ -122,9 +129,13 @@ func TestExtenderCommandServesOnTheWebRtcCarrierWhenTcpDoesNotBind(t *testing.T)
 	quicPort := quicPacketConn.LocalAddr().(*net.UDPAddr).Port
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	manager := connect.NewWebRtcManager(ctx, testDropSignalSender{}, connect.DefaultWebRtcSettings())
-	signalingClosed := make(chan struct{})
+	t.Cleanup(cancel)
+	webRtcRun := &testWebRtcExtenderRun{
+		operator:        operator,
+		signalingClosed: make(chan struct{}),
+		cancel:          cancel,
+		runDone:         make(chan error, 1),
+	}
 
 	runs := make(chan *extenderRun, 1)
 	stateDir := t.TempDir()
@@ -152,26 +163,49 @@ func TestExtenderCommandServesOnTheWebRtcCarrierWhenTcpDoesNotBind(t *testing.T)
 		configureNetworkClient: testHermeticNetworkClient,
 		webRtc:                 true,
 		webRtcSignaling: func(ctx context.Context) (*connect.WebRtcManager, func(), error) {
-			return manager, func() { close(signalingClosed) }, nil
+			return manager, func() { close(webRtcRun.signalingClosed) }, nil
 		},
 		onStart: func(run *extenderRun) {
 			runs <- run
 		},
 	}
-	runDone := make(chan error, 1)
 	go func() {
-		runDone <- runExtender(ctx, options)
+		webRtcRun.runDone <- runExtender(ctx, options)
 	}()
 
-	var run *extenderRun
 	select {
-	case run = <-runs:
-	case err := <-runDone:
+	case webRtcRun.run = <-runs:
+	case err := <-webRtcRun.runDone:
 		t.Fatalf("the extender exited: %v", err)
 	case <-time.After(60 * time.Second):
 		t.Fatal("the extender did not start")
 	}
-	carriers := run.server.Carriers()
+	return webRtcRun
+}
+
+// Ends the run and waits for it.
+func (self *testWebRtcExtenderRun) close(t *testing.T) {
+	t.Helper()
+	self.cancel()
+	select {
+	case <-self.runDone:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the extender did not end")
+	}
+}
+
+// Root cause: the command exited whenever tcp did not bind, since the operator
+// accepted no activation without tcp; with the webrtc carrier a host behind
+// nat is accepted on webrtc alone (C2a). Observable: with --webrtc and no tcp
+// port the run starts, lists the carrier, answers on the manager its offers
+// arrive on, and stops answering when it ends.
+func TestExtenderCommandServesOnTheWebRtcCarrierWhenTcpDoesNotBind(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := connect.NewWebRtcManager(ctx, testDropSignalSender{}, connect.DefaultWebRtcSettings())
+	webRtcRun := newTestWebRtcExtenderRun(t, manager)
+
+	carriers := webRtcRun.run.server.Carriers()
 	if !slices.Contains(carriers, connect.ExtenderCarrierWebRtc) || slices.Contains(carriers, connect.ExtenderCarrierTcp) {
 		t.Fatalf("carriers = %v, expected webrtc and no tcp", carriers)
 	}
@@ -179,18 +213,53 @@ func TestExtenderCommandServesOnTheWebRtcCarrierWhenTcpDoesNotBind(t *testing.T)
 		t.Fatal("the carrier's answerer is not installed on the manager")
 	}
 
-	cancel()
-	select {
-	case <-runDone:
-	case <-time.After(60 * time.Second):
-		t.Fatal("the extender did not end")
-	}
+	webRtcRun.close(t)
 	if manager.HasExtenderCarrierAnswerer() {
 		t.Fatal("the answerer outlived the run")
 	}
 	select {
-	case <-signalingClosed:
+	case <-webRtcRun.signalingClosed:
 	default:
 		t.Fatal("the signaling client was not closed")
+	}
+}
+
+// Root cause: the command posted its activation as soon as its listeners were bound,
+// ahead of its client's connection to the platform, which is how the operator reaches
+// it for the webrtc test (G3, S8). Observable: with no connection it posts nothing and
+// says what it waits for, and it posts the carrier once connected.
+func TestExtenderCommandOffersWebRtcOnceItsClientIsConnected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := connect.NewClientWithDefaults(ctx, connect.NewId(), connect.NewNoContractClientOob())
+	defer client.Close()
+	webRtcRun := newTestWebRtcExtenderRun(t, client.WebRtcManager())
+	defer webRtcRun.close(t)
+
+	waiting := func() bool {
+		families := webRtcRun.run.activator.Status().Families
+		return 0 < len(families) && !slices.ContainsFunc(families, func(family *connect.ExtenderFamilyActivationStatus) bool {
+			return !strings.Contains(family.LastError, "waits for this device's connection")
+		})
+	}
+	for deadline := time.Now().Add(60 * time.Second); !waiting(); {
+		if deadline.Before(time.Now()) {
+			t.Fatalf("families = %+v, expected each to wait", webRtcRun.run.activator.Status().Families)
+		}
+		select {
+		case args := <-webRtcRun.operator.activations:
+			t.Fatalf("posted %v with the client not connected", args.Carriers)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	client.RouteManager().UpdateTransport(connect.NewSendGatewayTransport(), []connect.Route{make(chan []byte)})
+	select {
+	case args := <-webRtcRun.operator.activations:
+		if !slices.Contains(args.Carriers, connect.ExtenderCarrierWebRtc) {
+			t.Fatalf("posted %v, expected webrtc", args.Carriers)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("no activation was posted once the client connected")
 	}
 }

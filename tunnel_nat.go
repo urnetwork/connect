@@ -53,6 +53,7 @@ package connect
 // the port table, under its own lock. Safe for concurrent use.
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -144,26 +145,33 @@ func tunnelNatIpv6Index(ip []byte) (int, bool) {
 // its sockets' tun, a probe's, and on a proxy one for each WireGuard peer.
 const tunnelNatHeldScanCount = 8
 
+// One continuous hold of an address. A remap after the last release gets a
+// fresh generation, even when a sender still has the old snapshot.
+type tunnelNatMapping struct {
+	local   netip.Addr
+	holders int  // guarded by the nat's state lock
+	retired bool // guarded by the port table's state lock
+}
+
 // The local addresses the nat holds, by family, and for a family with more
 // than tunnelNatHeldScanCount of them, the same as a set. Immutable once
 // published.
 type tunnelNatHeld struct {
-	locals [2][]netip.Addr
-	sets   [2]map[netip.Addr]struct{}
+	locals [2][]*tunnelNatMapping
+	sets   [2]map[netip.Addr]*tunnelNatMapping
 }
 
-// Whether the nat holds local. Allocation free.
-func (self *tunnelNatHeld) holds(family int, local netip.Addr) bool {
+// The held generation of local, or nil. Allocation free.
+func (self *tunnelNatHeld) mapping(family int, local netip.Addr) *tunnelNatMapping {
 	if set := self.sets[family]; set != nil {
-		_, ok := set[local]
-		return ok
+		return set[local]
 	}
 	for _, held := range self.locals[family] {
-		if held == local {
-			return true
+		if held.local == local {
+			return held
 		}
 	}
-	return false
+	return nil
 }
 
 // The entry of family at index.
@@ -179,7 +187,7 @@ func tunnelNatEntryAddr(family int, index int) netip.Addr {
 type TunnelNat struct {
 	stateLock sync.Mutex
 	// each held local address, with how many holders share it
-	localMappings map[netip.Addr]int
+	localMappings map[netip.Addr]*tunnelNatMapping
 	held          atomic.Pointer[tunnelNatHeld]
 	// each flow's address and port, and each TCP connection's timestamp
 	// offset for the scrub of the header fields the device's stacks write,
@@ -202,7 +210,7 @@ type TunnelNat struct {
 }
 
 // TunnelNatMaxFlowCount is the most flows a TunnelNat holds, by default and at
-// most (tunnel_nat_ports.go): 4.5 MiB at 288 bytes a flow.
+// most (tunnel_nat_ports.go): about 4.5 MiB at 264 to 313 bytes a flow.
 const TunnelNatMaxFlowCount = tunnelNatPortMaxFlowCount
 
 // TunnelNatSettings configures a TunnelNat. Construct with
@@ -211,8 +219,65 @@ type TunnelNatSettings struct {
 	// The most flows the nat holds, for a host that bounds a device's memory
 	// below the default: a full table evicts as one at the default does, a
 	// sixteenth of its cap, the cheapest first. A count that is not positive,
-	// or is above TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount.
+	// or is above TunnelNatMaxFlowCount, takes TunnelNatMaxFlowCount. With a
+	// MemoryBudget the cap is what the ledger holds, at most this.
 	MaxFlowCount int
+	// Idle lifetime of a connection. Outlasts the provider's idle reaper
+	// so a live connection keeps its port. Non-positive uses the default.
+	TcpIdleTimeout time.Duration
+	// Idle lifetime after reset or both closes, allowing final retransmits.
+	// Non-positive uses the default.
+	TcpCloseTimeout time.Duration
+	// Idle time after which eviction ranks a flow with unanswered ones,
+	// matching the provider's reaper. Non-positive uses the default.
+	TcpReapTimeout time.Duration
+	// Idle lifetime of datagrams and pings. Non-positive uses the default.
+	UdpIdleTimeout time.Duration
+	// Shorter idle lifetime of answered name queries to clear lookup bursts.
+	// Non-positive uses the default.
+	DnsAnsweredTimeout time.Duration
+	// Minimum interval between idle sweeps on open while the table has room.
+	// A full table always sweeps. Non-positive uses the default.
+	SweepInterval time.Duration
+	// The ledger the nat's flows are counted in, a share of its device's
+	// memory (tunnel_nat_ports.go, "Memory"). A new flow counts
+	// FlowOpenMemoryByteCount before it opens and keeps FlowMemoryByteCount,
+	// and FlowTableMemoryByteCount while the tables grow, so the nat's cap is
+	// the ledger's total, less an open, over their sum. The ledger never
+	// refuses a flow (owner 2026-12-19: count all, limit the big; a flow is
+	// small work): the cap, a plain count, bounds the table, and a live flow's
+	// packets count nothing. The ledger's total is read once, at
+	// construction. Nil counts nothing, and MaxFlowCount alone caps the table.
+	MemoryBudget *TransferMemoryBudget
+	// The heap one flow holds for its life, its own state: the flow, 88
+	// bytes in a 96-byte allocation (TestTunnelNatFlowMemory). Given back
+	// when the flow ends: expired, evicted, ended with its tun's mapping, or
+	// replaced by a new connection on its tuple. Non-positive counts none.
+	FlowMemoryByteCount ByteCount
+	// The heap the nat's tables hold for each flow they have held at once
+	// since they were made: the flow's entry in each of the two maps, at the
+	// load a map that has just grown has, and grown again where the
+	// tombstones of evicted and expired flows grew it, and its entry in the
+	// eviction's candidates, 16 bytes. The tables are remade once a cap's
+	// worth of flows has ended (tunnel_nat_ports.go remakeTablesWithLock), so
+	// that growth is bounded: a full table at the sdk's caps of 1,022 to
+	// 2,339 flows, offered up to 128 times its cap, held 264 to 313 bytes for
+	// each flow of its cap with the flow and its candidate; at caps of 1,000
+	// to 3,300, a cap's worth of flows offered past a full table, up to 382
+	// (TestTunnelNatFlowMemory). 352 bytes, 448 with the flow's own. Go's maps
+	// keep their size once grown, so this is held until the tables are
+	// remade or the nat is closed (Close). Non-positive counts none.
+	FlowTableMemoryByteCount ByteCount
+	// The heap a new flow's open allocates: the flow, its map entries and
+	// their share of each map's growth, and the draws of its address, port
+	// and ids. 338 to 511 bytes measured a flow over 1,000 to 3,300 flows
+	// opened, 429 to 480 to the sdk's caps (TestTunnelNatFlowMemory; 455 at
+	// the iOS packet tunnel's sdk bound,
+	// TestMemoryBoundScratchProviderTunnelNatFlowOpenAllocation). 576 bytes.
+	// Counted before a flow opens, what the flow keeps (FlowMemoryByteCount
+	// and FlowTableMemoryByteCount) taken from it and the rest given back
+	// once it has opened. At least the two it keeps.
+	FlowOpenMemoryByteCount ByteCount
 	// How often, at most, the nat logs the packets Egress dropped from a
 	// source it does not hold, once for each family (IPv4, IPv6, and anything
 	// that is neither), an unguarded Info line (log.go: abnormal behavior).
@@ -230,6 +295,15 @@ type TunnelNatSettings struct {
 func DefaultTunnelNatSettings() *TunnelNatSettings {
 	return &TunnelNatSettings{
 		MaxFlowCount:                TunnelNatMaxFlowCount,
+		TcpIdleTimeout:              15 * time.Minute,
+		TcpCloseTimeout:             60 * time.Second,
+		TcpReapTimeout:              300 * time.Second,
+		UdpIdleTimeout:              5 * time.Minute,
+		DnsAnsweredTimeout:          30 * time.Second,
+		SweepInterval:               30 * time.Second,
+		FlowMemoryByteCount:         96,
+		FlowTableMemoryByteCount:    352,
+		FlowOpenMemoryByteCount:     576,
 		UnheldSourceDropLogInterval: 1 * time.Minute,
 	}
 }
@@ -251,8 +325,8 @@ func NewTunnelNatWithMaxFlowCount(maxFlowCount int) *TunnelNat {
 // NewTunnelNatWithSettings returns a TunnelNat with settings.
 func NewTunnelNatWithSettings(settings *TunnelNatSettings) *TunnelNat {
 	self := &TunnelNat{
-		localMappings: map[netip.Addr]int{},
-		ports:         newTunnelNatPorts(settings.MaxFlowCount),
+		localMappings: map[netip.Addr]*tunnelNatMapping{},
+		ports:         newTunnelNatPorts(*settings),
 		log:           loggerOrDefault(settings.Log),
 	}
 	if 0 < settings.UnheldSourceDropLogInterval {
@@ -264,7 +338,8 @@ func NewTunnelNatWithSettings(settings *TunnelNatSettings) *TunnelNat {
 	return self
 }
 
-// MaxFlowCount returns the most flows the nat holds.
+// MaxFlowCount returns the most flows the nat holds: its settings'
+// MaxFlowCount, or with a MemoryBudget what the ledger holds, at most that.
 func (self *TunnelNat) MaxFlowCount() int {
 	if self == nil {
 		return 0
@@ -309,7 +384,12 @@ func (self *TunnelNat) Map(localAddresses []netip.Addr) (unmap func(), err error
 	var mapped []netip.Addr
 	for _, local := range familyLocals {
 		if local.IsValid() {
-			self.localMappings[local] += 1
+			mapping := self.localMappings[local]
+			if mapping == nil {
+				mapping = &tunnelNatMapping{local: local}
+				self.localMappings[local] = mapping
+			}
+			mapping.holders += 1
 			mapped = append(mapped, local)
 		}
 	}
@@ -327,18 +407,18 @@ func (self *TunnelNat) Map(localAddresses []netip.Addr) (unmap func(), err error
 // Publishes the held addresses. Callers hold stateLock.
 func (self *TunnelNat) publishWithLock() {
 	next := &tunnelNatHeld{}
-	for local := range self.localMappings {
+	for local, mapping := range self.localMappings {
 		family := 0
 		if local.Is6() {
 			family = 1
 		}
-		next.locals[family] = append(next.locals[family], local)
+		next.locals[family] = append(next.locals[family], mapping)
 	}
 	for family, locals := range next.locals {
 		if tunnelNatHeldScanCount < len(locals) {
-			set := make(map[netip.Addr]struct{}, len(locals))
+			set := make(map[netip.Addr]*tunnelNatMapping, len(locals))
 			for _, local := range locals {
-				set[local] = struct{}{}
+				set[local.local] = local
 			}
 			next.sets[family] = set
 		}
@@ -352,15 +432,32 @@ func (self *TunnelNat) release(locals []netip.Addr) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	for _, local := range locals {
-		self.localMappings[local] -= 1
-		if 0 < self.localMappings[local] {
+		mapping := self.localMappings[local]
+		mapping.holders -= 1
+		if 0 < mapping.holders {
 			continue
 		}
 		delete(self.localMappings, local)
 		// a later mapping of the address starts fresh
-		self.ports.forget(local)
+		self.ports.forget(mapping)
 	}
 	self.publishWithLock()
+}
+
+// Ends every flow, whoever mapped its source, and gives back the flows'
+// tables, with all the nat counts in its ledger. For the nat's owner, once
+// its multi clients have closed: the tables keep their size while the nat
+// lives, and a tun may never unmap, so a nat no one sends through would hold
+// both for as long as anything references its owner. A packet that comes after
+// it, a send already past its multi client's close, is dropped: it opens no
+// flow, and Egress counts it as one from a held source with no room. Map and
+// unmap still work, and hold nothing but the addresses. Idempotent, and safe
+// for concurrent use as the rest is.
+func (self *TunnelNat) Close() {
+	if self == nil {
+		return
+	}
+	self.ports.close()
 }
 
 // Holds reports whether the nat holds a local address, for tests and logs.
@@ -373,28 +470,30 @@ func (self *TunnelNat) Holds(local netip.Addr) bool {
 	if local.Is6() {
 		family = 1
 	}
-	return self.held.Load().holds(family, local)
+	return self.held.Load().mapping(family, local) != nil
 }
 
-// The family of a packet whose source the nat holds, or false, counting a
-// packet it does not hold (dropUnheld).
-func (self *TunnelNat) heldFamily(packet []byte) (int, bool) {
+// Bind a send to the generation holding its source before parsing the flow.
+func (self *TunnelNat) heldMapping(packet []byte) *tunnelNatMapping {
 	family := tunnelNatUnheldFamily(packet)
-	held := self.held.Load()
+	var local netip.Addr
 	switch family {
 	case 0:
-		if Ipv4HeaderSizeWithoutExtensions <= len(packet) &&
-			held.holds(0, netip.AddrFrom4([4]byte(packet[ipv4SourceOffset:ipv4SourceOffset+4]))) {
-			return 0, true
+		if Ipv4HeaderSizeWithoutExtensions <= len(packet) {
+			local = netip.AddrFrom4([4]byte(packet[ipv4SourceOffset : ipv4SourceOffset+4]))
 		}
 	case 1:
-		if Ipv6HeaderSize <= len(packet) &&
-			held.holds(1, netip.AddrFrom16([16]byte(packet[ipv6SourceOffset:ipv6SourceOffset+16]))) {
-			return 1, true
+		if Ipv6HeaderSize <= len(packet) {
+			local = netip.AddrFrom16([16]byte(packet[ipv6SourceOffset : ipv6SourceOffset+16]))
+		}
+	}
+	if local.IsValid() {
+		if mapping := self.held.Load().mapping(family, local); mapping != nil {
+			return mapping
 		}
 	}
 	self.dropUnheld(family, 1)
-	return 0, false
+	return nil
 }
 
 // The family a packet from a source the nat does not hold is counted by, the
@@ -520,10 +619,11 @@ func (self *TunnelNat) egress(packet []byte) tunnelNatEgressResult {
 	if self == nil {
 		return tunnelNatEgressLeft
 	}
-	if _, ok := self.heldFamily(packet); !ok {
+	mapping := self.heldMapping(packet)
+	if mapping == nil {
 		return tunnelNatEgressUnheld
 	}
-	leave, ok, noConnection := self.ports.egress(packet, false, time.Now())
+	leave, ok, noConnection := self.ports.egress(mapping, packet, false, time.Now())
 	if !ok || !tunnelNatRewriteSource(packet, leave.entry) {
 		self.mappedDropCount.Add(1)
 		if noConnection {
@@ -539,12 +639,12 @@ func (self *TunnelNat) egress(packet []byte) tunnelNatEgressResult {
 // device sends, which waits for its datagram's other fragments and then leaves
 // with them (egressFragments). A fragment from a source the nat does not hold
 // is dropped, and counted, as Egress drops any packet from one.
-func (self *TunnelNat) admitFragment(packet []byte) bool {
+func (self *TunnelNat) admitFragment(packet []byte) (*tunnelNatMapping, bool) {
 	if self == nil {
-		return true
+		return nil, true
 	}
-	_, ok := self.heldFamily(packet)
-	return ok
+	mapping := self.heldMapping(packet)
+	return mapping, mapping != nil
 }
 
 // egressFragments gives the fragments of one datagram from a held local
@@ -562,10 +662,21 @@ func (self *TunnelNat) admitFragment(packet []byte) bool {
 // datagram and its fragments as they were. tunnelNatEgressUnheld reports a
 // source the nat no longer holds, each fragment counted. Rewrites in place.
 func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) tunnelNatEgressResult {
+	return self.egressMappedFragments(nil, reassembled, fragments)
+}
+
+// A generation captured at the fragment gate must still own the address
+// when reassembly completes and when the port table admits the send.
+func (self *TunnelNat) egressMappedFragments(admitted *tunnelNatMapping, reassembled []byte, fragments [][]byte) tunnelNatEgressResult {
 	if self == nil {
 		return tunnelNatEgressLeft
 	}
-	if _, ok := self.heldFamily(reassembled); !ok {
+	mapping := self.heldMapping(reassembled)
+	if mapping != nil && admitted != nil && admitted != mapping {
+		self.dropUnheld(tunnelNatUnheldFamily(reassembled), len(fragments))
+		return tunnelNatEgressUnheld
+	}
+	if mapping == nil {
 		// every fragment is dropped, and the datagram counted one
 		self.dropUnheld(tunnelNatUnheldFamily(reassembled), len(fragments)-1)
 		return tunnelNatEgressUnheld
@@ -576,7 +687,7 @@ func (self *TunnelNat) egressFragments(reassembled []byte, fragments [][]byte) t
 			return tunnelNatEgressDropped
 		}
 	}
-	leave, ok, noConnection := self.ports.egress(reassembled, true, time.Now())
+	leave, ok, noConnection := self.ports.egress(mapping, reassembled, true, time.Now())
 	if !ok {
 		self.mappedDropCount.Add(1)
 		if noConnection {
@@ -692,10 +803,27 @@ func (self *TunnelNat) returnFragment(packet []byte, ipPath *IpPath) bool {
 	default:
 		return false
 	}
-	local, localPort, ok := self.ports.pathLocal(ipPath.Protocol, ipPath.Version, entry, entryPort, remote, remotePort, time.Now())
-	if !ok || !tunnelNatSetFragmentPort(packet, false, uint16(localPort)) {
+	if ipPath.Protocol != IpProtocolUdp {
 		return false
 	}
+	if headers.laterFragment {
+		local, _, ok := self.ports.pathLocal(ipPath.Protocol, ipPath.Version, entry, entryPort, remote, remotePort, time.Now())
+		return ok && tunnelNatRewriteDestination(packet, local)
+	}
+	// The gate delivers a complete datagram in offset order. Only the
+	// first fragment has ports and records the reply, as a whole packet does.
+	transport := headers.transport(packet)
+	index, ok := tunnelNatPortEntryOf(entry)
+	if !ok || headers.protocol != ipProtocolNumberUdp || !tunnelNatPortHeaderWhole(headers.protocol, transport) ||
+		int(binary.BigEndian.Uint16(transport[:2])) != remotePort || int(binary.BigEndian.Uint16(transport[2:4])) != entryPort {
+		return false
+	}
+	endpoint := tunnelNatPortEndpointOf(remote, transport[:2])
+	local, port, _, ok := self.ports.restorePort(headers.protocol, index, uint16(entryPort), endpoint, 0, time.Now())
+	if !ok {
+		return false
+	}
+	tunnelNatPortSet(headers.protocol, headers.ipv4, transport, 2, port)
 	return tunnelNatRewriteDestination(packet, local)
 }
 

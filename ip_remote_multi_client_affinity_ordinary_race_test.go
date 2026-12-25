@@ -35,8 +35,8 @@ func testAffinityOrdinaryRenewal(t *testing.T, version, count, winnerIndex int,
 		parent.settings.DestinationAffinity = false
 		parent.ip4PathUpdates = map[Ip4Path]*multiClientChannelUpdate{}
 		parent.ip6PathUpdates = map[Ip6Path]*multiClientChannelUpdate{}
-		parent.affinityIp4Paths = map[Ip4Path]map[Ip4Path]time.Time{}
-		parent.affinityIp6Paths = map[Ip6Path]map[Ip6Path]time.Time{}
+		parent.affinityIp4Paths = affinityIndex[Ip4Path]{}
+		parent.affinityIp6Paths = affinityIndex[Ip6Path]{}
 		parent.flowUpdates = map[*multiClientChannelUpdate]bool{}
 		settings := ReliabilitySettingsFrom(parent.settings)
 		settings.AffinityMaxTime = maxTime

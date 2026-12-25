@@ -190,7 +190,7 @@ func TestNativeSynAdmissionClockDelayedCurrentReceiptArmsBeforeDequeue(t *testin
 			t.Fatal("current-receipt native handoff did not return its actual successful admission")
 		}
 		f.update.stateLock.Lock()
-		clock, client := f.update.synWaitStart, f.update.synWaitClient
+		clock, client := f.update.synWaitStart.time(), f.update.synWaitClient
 		f.update.stateLock.Unlock()
 		if clock.IsZero() || clock.Before(acceptedAt) || client != f.selected || len(f.route) != 0 {
 			t.Error("NATIVE_SYN_CURRENT_SELECTION_MISSING_ADMISSION_CLOCK: current accepted receipt did not arm before source dequeue")
@@ -199,7 +199,7 @@ func TestNativeSynAdmissionClockDelayedCurrentReceiptArmsBeforeDequeue(t *testin
 		f.unpark()
 		f.acknowledgeAll(template)
 		f.update.stateLock.Lock()
-		preserved := f.update.synWaitStart.Equal(clock) && f.update.synWaitClient == client
+		preserved := f.update.synWaitStart.time().Equal(clock) && f.update.synWaitClient == client
 		f.update.stateLock.Unlock()
 		if !preserved || f.update.client.loadSelection() != selection || f.terminal.Load() != 1 {
 			t.Fatal("source dequeue or ACK renewed a valid admission clock or changed its current selection")
@@ -232,7 +232,7 @@ func TestNativeSynAdmissionClockRefusedNewGenerationPreservesAcceptedClock(t *te
 		}
 		f.requireParked()
 		f.update.stateLock.Lock()
-		clock, client := f.update.synWaitStart, f.update.synWaitClient
+		clock, client := f.update.synWaitStart.time(), f.update.synWaitClient
 		f.update.stateLock.Unlock()
 		if clock.IsZero() || client != f.selected || len(f.route) != 0 {
 			t.Fatal("accepted old SYN lacks its pre-dequeue admission clock")
@@ -242,7 +242,7 @@ func TestNativeSynAdmissionClockRefusedNewGenerationPreservesAcceptedClock(t *te
 			t.Fatal("different-ISN SYN bypassed the occupied actual source queue")
 		}
 		f.update.stateLock.Lock()
-		preserved := f.update.synWaitStart.Equal(clock) && f.update.synWaitClient == client
+		preserved := f.update.synWaitStart.time().Equal(clock) && f.update.synWaitClient == client
 		f.update.stateLock.Unlock()
 		key, ok := destinationServiceFailureKeyFor(path, f.selected)
 		if !ok {
@@ -258,7 +258,7 @@ func TestNativeSynAdmissionClockRefusedNewGenerationPreservesAcceptedClock(t *te
 		f.unpark()
 		f.acknowledgeAll(old)
 		f.update.stateLock.Lock()
-		oldOrdered := f.update.synGenerationSeen && f.update.synGenerationNumber == 83000 && f.update.synWaitStart.Equal(clock)
+		oldOrdered := f.update.synGenerationSeen && f.update.synGenerationNumber == 83000 && f.update.synWaitStart.time().Equal(clock)
 		f.update.stateLock.Unlock()
 		if !oldOrdered {
 			t.Fatal("real old-SYN dequeue failed to preserve its earlier accepted clock")
@@ -270,7 +270,7 @@ func TestNativeSynAdmissionClockRefusedNewGenerationPreservesAcceptedClock(t *te
 		f.acknowledgeAll(next)
 		f.update.stateLock.Lock()
 		newOrdered := f.update.synGenerationSeen && f.update.synGenerationNumber == 84000 &&
-			!f.update.synWaitStart.Before(acceptedAt) && f.update.synWaitClient == f.selected
+			!f.update.synWaitStart.time().Before(acceptedAt) && f.update.synWaitClient == f.selected
 		f.update.stateLock.Unlock()
 		if !newOrdered || f.update.client.loadSelection() != selection {
 			t.Fatal("actual admitted new-SYN source order did not replace only its own generation and clock")

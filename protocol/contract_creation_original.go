@@ -137,7 +137,7 @@ func (self OriginalContractRequest) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(self.PublicKey[:], raw, self.Signature[:]) {
+	if !VerifyEd25519(self.PublicKey[:], raw, self.Signature[:]) {
 		return errors.New("original contract request signature differs")
 	}
 	return ctx.Err()
@@ -265,7 +265,7 @@ func (self OriginalContractAdmission) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(self.PublicKey[:], raw, self.Signature[:]) {
+	if !VerifyEd25519(self.PublicKey[:], raw, self.Signature[:]) {
 		return errors.New("original contract admission signature differs")
 	}
 	return ctx.Err()

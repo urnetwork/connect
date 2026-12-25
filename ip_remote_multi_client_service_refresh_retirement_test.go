@@ -57,7 +57,7 @@ func newServiceRefreshRetirementFixture(t *testing.T, port int) *serviceRefreshR
 	f.update.stateLock.Lock()
 	valid := len(f.update.dialFailedClients) == 5 && f.update.synRetryRemoteTailRefusedWithLock(f.victim) &&
 		f.update.client.Load() == nil && !f.update.receivedInbound.Load() && !f.update.sourceReset.Load()
-	f.stamp, f.serial, f.attemptStarted, f.credit = f.update.discoveryAttemptStamp.Load(), f.owner.serial, f.update.discoveryAttemptStarted, f.owner.credit
+	f.stamp, f.serial, f.attemptStarted, f.credit = f.update.discoveryAttemptStamp.Load(), f.owner.serial, f.update.discoveryAttemptStarted.time(), f.owner.credit
 	f.update.stateLock.Unlock()
 	if !valid || h.metrics().DialFailuresIntercepted != 5 {
 		t.Fatal("full-exhaustion retirement lacks five real same-service refusals on the original source")
@@ -125,10 +125,10 @@ func (self *serviceRefreshRetirementFixture) requireOriginalAttempt(t *testing.T
 	owner := self.update.synRetry
 	valid := owner == self.owner && owner != nil && owner.serial == self.serial && owner.packet != nil && owner.credit == self.credit &&
 		!self.credit.released.Load() && owner.validGenerationWithLock(self.update) &&
-		self.update.discoveryAttemptStarted.Equal(self.attemptStarted) && self.update.dialFailedSynSeen && self.update.dialFailedSyn == self.path.SequenceNumber
+		self.update.discoveryAttemptStarted.time().Equal(self.attemptStarted) && self.update.dialFailedSynSeen && self.update.dialFailedSyn == self.path.SequenceNumber
 	census := map[string]any{"same_owner": owner == self.owner, "owner_present": owner != nil, "credit_released": self.credit.released.Load(),
 		"update_done": self.update.IsDone(), "source_reset": self.update.sourceReset.Load(), "received": self.update.receivedInbound.Load(),
-		"same_attempt_time": self.update.discoveryAttemptStarted.Equal(self.attemptStarted), "syn_seen": self.update.dialFailedSynSeen,
+		"same_attempt_time": self.update.discoveryAttemptStarted.time().Equal(self.attemptStarted), "syn_seen": self.update.dialFailedSynSeen,
 		"same_syn": self.update.dialFailedSyn == self.path.SequenceNumber, "stamp_before": self.stamp, "stamp_after": stamp}
 	if owner != nil {
 		census["same_serial"], census["packet_present"], census["same_credit"], census["generation_valid"], census["references"] = owner.serial == self.serial, owner.packet != nil, owner.credit == self.credit, owner.validGenerationWithLock(self.update), owner.references

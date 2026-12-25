@@ -10,8 +10,6 @@ import (
 	"time"
 
 	quic "github.com/urnetwork/quic-go"
-	"github.com/urnetwork/quic-go/qlog"
-	"github.com/urnetwork/quic-go/qlogwriter"
 )
 
 // This is part of the carrier's lease, not another independently spendable
@@ -132,10 +130,6 @@ type quicSendFlight struct {
 	datagramBytes int64
 	datagramOrder uint64
 	mtu           int
-	ptoProbes     int
-	ptoPending    bool
-	ptoBefore     int
-	ptoPacket     int64
 	latestStream  quic.StreamID
 	ackedFin      quic.StreamID
 	closed        bool
@@ -162,36 +156,37 @@ func newQuicSendFlightWithLimits(limits quicSendFlightLimits) *quicSendFlight {
 	}
 }
 
-// installQuicSendFlight preserves diagnostics and creates a distinct owner
-// for each connection, including each candidate of a happy-eyeballs race.
+// installQuicSendFlight creates a distinct owner for each connection,
+// including each candidate of a happy-eyeballs race. The flight hears the
+// connection's sent, acknowledged and lost frames from its send flight hook
+// (quic.SendFlightHook, URnetwork's quic-go), which builds no qlog event, so
+// the config's tracer, a diagnostic, is left as it is: one that records the
+// handshake only (H3QuicPacketStats.HandshakeOnly) stops at the handshake's
+// end while the flight hears the connection's whole life.
 func installQuicSendFlight(config *quic.Config) {
 	installQuicSendFlightWithLimits(config, defaultQuicSendFlightLimits())
 }
 
 // installQuicSendFlightWithLimits is installQuicSendFlight for a connection
-// whose flight has its own limits.
+// whose flight has its own limits. It replaces a send flight hook the config
+// had.
 func installQuicSendFlightWithLimits(config *quic.Config, limits quicSendFlightLimits) {
-	previous := config.Tracer
-	config.Tracer = func(ctx context.Context, isClient bool, id quic.ConnectionID) qlogwriter.Trace {
-		var next qlogwriter.Trace
-		if previous != nil {
-			next = previous(ctx, isClient, id)
-		}
+	config.SendFlightHook = func(ctx context.Context, isClient bool, id quic.ConnectionID) quic.SendFlightHook {
 		flight := newQuicSendFlightWithLimits(limits)
 		flight.mtu = max(1200, int(config.InitialPacketSize))
-		return &quicSendFlightTrace{flight: flight, next: next}
+		return &quicSendFlightHook{flight: flight}
 	}
 }
 
 func quicSendFlightForConn(conn *quic.Conn) *quicSendFlight {
-	if trace, ok := conn.QlogTrace().(*quicSendFlightTrace); ok {
-		return trace.flight
+	if hook, ok := conn.SendFlightHook().(*quicSendFlightHook); ok {
+		return hook.flight
 	}
 	return nil
 }
 
 // bind is called after Dial. A guard failure only signals this goroutine from
-// the tracer: CloseWithError waits for QUIC's event loop and cannot run inside
+// the hook: CloseWithError waits for QUIC's event loop and cannot run inside
 // a packet callback. Registered writers are canceled synchronously first.
 func (self *quicSendFlight) bind(conn *quic.Conn) {
 	go func() {
@@ -225,9 +220,10 @@ func (self *quicSendFlight) cancelFailedWriters() {
 	writers := self.writers
 	self.mutex.Unlock()
 	if failed {
-		// v0.61 logs PacketSent after packetization released both the stream
-		// and framer locks. CancelWrite is non-waiting and stops further frame
-		// allocation synchronously. Do not replace this with CloseWithError.
+		// The hook hears SentPacket after packetization released both the
+		// stream and framer locks. CancelWrite is non-waiting and stops further
+		// frame allocation synchronously. Do not replace this with
+		// CloseWithError.
 		for _, writer := range writers {
 			if writer != nil {
 				writer.stream.CancelWrite(0)
@@ -263,6 +259,7 @@ func (self *quicSendFlight) snapshot() quicSendFlightSnapshot {
 
 func (self *quicSendFlight) newWriter(stream quicSendFlightStream) *quicSendFlightWriter {
 	writer := &quicSendFlightWriter{flight: self, stream: stream, resetPacket: -1}
+	writer.admitFunc = writer.admit
 	self.mutex.Lock()
 	registered := false
 	for i := range self.writers {
@@ -356,6 +353,32 @@ func (self *quicSendFlight) waitIdle(ctx context.Context) error {
 	return self.wait(ctx, true, nil)
 }
 
+// waitSent waits until every root that writers have buffered has been sent, once
+// at least, whether or not it was acknowledged.
+func (self *quicSendFlight) waitSent(ctx context.Context) error {
+	for {
+		self.mutex.Lock()
+		done := self.pending == 0
+		err := self.err
+		if self.closed && err == nil {
+			err = net.ErrClosed
+		}
+		self.mutex.Unlock()
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-self.notify:
+		case <-self.failed:
+		}
+	}
+}
+
 func (self *quicSendFlight) requestStreamID() quic.StreamID {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
@@ -405,8 +428,8 @@ func (self *quicSendFlight) writerLocked(stream quic.StreamID) *quicSendFlightWr
 // In pinned quic-go v0.61, processing STOP_SENDING / a zero-reliability reset
 // returns nextFrame and the retransmission queue to their pools. Packet-owned
 // roots are different: their ACK/loss callbacks still own and release them.
-// PacketReceived is emitted after handling the frames, so this transition is
-// observed only after QUIC has relinquished the queued roots.
+// The hook hears ReceivedPacket after the frames are handled, so this
+// transition is observed only after QUIC has relinquished the queued roots.
 func (self *quicSendFlight) stoppedLocked(stream quic.StreamID) {
 	retained := false
 	for i := range self.frames {
@@ -433,17 +456,17 @@ func (self *quicSendFlight) stoppedLocked(stream quic.StreamID) {
 	}
 }
 
-func (self *quicSendFlight) sentResetLocked(packet int64, frame *qlog.ResetStreamFrame) {
-	if frame.ReliableSize != 0 {
+func (self *quicSendFlight) sentResetLocked(packet int64, stream quic.StreamID, reliableSize int64) {
+	if reliableSize != 0 {
 		// RESET_STREAM_AT can still own a reliable prefix. The API path does
 		// not use that extension; retain its charges rather than guess.
 		return
 	}
-	self.stoppedLocked(frame.StreamID)
-	if writer := self.writerLocked(frame.StreamID); writer != nil {
+	self.stoppedLocked(stream)
+	if writer := self.writerLocked(stream); writer != nil {
 		if writer.resetPacket >= 0 && writer.resetPacket != packet {
-			// PTO transfers the entire packet, including any sibling roots,
-			// even when quic-go emits no PacketLost for that transfer.
+			// a RESET sent again has left its old packet, and any sibling roots
+			// with it, even if the hook heard no loss or move of that packet
 			self.lostLocked(writer.resetPacket)
 		}
 		writer.reset = true
@@ -579,7 +602,7 @@ func (self *quicSendFlight) addFrameLocked(frame quicSendFlightFrame) {
 	self.failLocked()
 }
 
-func (self *quicSendFlight) sentFrameLocked(packet int64, frame *qlog.StreamFrame) {
+func (self *quicSendFlight) sentFrameLocked(packet int64, frame *quic.SendFlightFrame) {
 	// Client request/reliable streams only. The bounded SETTINGS/control
 	// streams belong to the separately reserved QUIC control-state envelope.
 	if frame.StreamID%4 != 0 || frame.Length == 0 && !frame.Fin {
@@ -594,9 +617,9 @@ func (self *quicSendFlight) sentFrameLocked(packet int64, frame *qlog.StreamFram
 			continue
 		}
 		// Retransmissions are an entire frame or its prefix. A prefix split
-		// allocates a second pooled root, which admission left free. PTO
-		// moves an entire old packet, even though v0.61 does not emit
-		// PacketLost for that move.
+		// allocates a second pooled root, which admission left free. A frame
+		// sent again has left its old packet, with all that packet owned, even
+		// if the hook heard no loss or move of that packet.
 		if old.abandoned || start != old.start || old.end < end {
 			self.failLocked()
 			return
@@ -625,52 +648,42 @@ func (self *quicSendFlight) sentFrameLocked(packet int64, frame *qlog.StreamFram
 	self.addFrameLocked(quicSendFlightFrame{stream: frame.StreamID, start: start, end: end, packet: packet, fin: frame.Fin, abandoned: abandoned})
 }
 
-func (self *quicSendFlight) sent(event qlog.PacketSent) {
-	if event.Header.PacketType != qlog.PacketType1RTT {
-		return
-	}
+// A 1-RTT packet sent (the hook hears only 1-RTT packets).
+func (self *quicSendFlight) sent(packet *quic.SendFlightPacket) {
 	self.mutex.Lock()
 	if self.closed {
 		self.mutex.Unlock()
 		return
 	}
-	if self.ptoProbes > 0 {
-		self.ptoPending = true
-		self.ptoBefore = self.packetCountLocked()
-		self.ptoPacket = int64(event.Header.PacketNumber)
-	}
 	ackEliciting := false
-	for _, frame := range event.Frames {
-		switch frame := frame.Frame.(type) {
-		case *qlog.AckFrame, *qlog.ConnectionCloseFrame:
-		case *qlog.StreamFrame:
+	for i := range packet.Frames {
+		frame := &packet.Frames[i]
+		switch frame.Type {
+		case quic.SendFlightAckFrame, quic.SendFlightConnectionCloseFrame:
+		case quic.SendFlightStreamFrame:
 			ackEliciting = true
-			self.sentFrameLocked(int64(event.Header.PacketNumber), frame)
-		case *qlog.DatagramFrame:
+			self.sentFrameLocked(packet.PacketNumber, frame)
+		case quic.SendFlightDatagramFrame:
 			ackEliciting = true
-			self.sentDatagramLocked(int64(event.Header.PacketNumber), frame.Length)
-		case *qlog.ResetStreamFrame:
+			self.sentDatagramLocked(packet.PacketNumber, frame.Length)
+		case quic.SendFlightResetStreamFrame:
 			ackEliciting = true
-			self.sentResetLocked(int64(event.Header.PacketNumber), frame)
+			self.sentResetLocked(packet.PacketNumber, frame.StreamID, frame.ReliableSize)
 		default:
 			ackEliciting = true
 		}
 	}
 	// PMTU probes contain only PING and exceed the currently validated MTU.
 	// They are explicitly not outstanding in quic-go's PTO ordering.
-	if len(event.Frames) == 1 && self.mtu > 0 && event.Raw.Length > self.mtu {
-		if _, ping := event.Frames[0].Frame.(*qlog.PingFrame); ping {
-			ackEliciting = false
-		}
+	if len(packet.Frames) == 1 && self.mtu > 0 && packet.Length > self.mtu &&
+		packet.Frames[0].Type == quic.SendFlightPingFrame {
+		ackEliciting = false
 	}
 	if ackEliciting {
-		if self.ptoProbes > 0 {
-			self.ptoProbes--
-		}
 		added := false
 		for i := range self.packets {
 			if !self.packets[i].used {
-				self.packets[i] = quicSendFlightPacket{packet: int64(event.Header.PacketNumber), used: true}
+				self.packets[i] = quicSendFlightPacket{packet: packet.PacketNumber, used: true}
 				added = true
 				break
 			}
@@ -678,34 +691,26 @@ func (self *quicSendFlight) sent(event qlog.PacketSent) {
 		if !added {
 			self.failLocked()
 		}
-	} else if self.ptoPending {
-		// An ACK-only probe does not emit a sent-packet metrics update. Its
-		// silently discarded roots cannot be correlated from public events.
-		// Retain their charges and end this generation instead of guessing.
-		self.ptoPending = false
-		self.failLocked()
 	}
 	self.signalLocked()
 	self.mutex.Unlock()
 	self.cancelFailedWriters()
 }
 
-func (self *quicSendFlight) received(event qlog.PacketReceived) {
-	if event.Header.PacketType != qlog.PacketType1RTT {
-		return
-	}
+// A 1-RTT packet received: its ACK and STOP_SENDING frames, in order.
+func (self *quicSendFlight) received(packet *quic.SendFlightPacket) {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
-	for _, frame := range event.Frames {
-		if stop, ok := frame.Frame.(*qlog.StopSendingFrame); ok {
-			self.stoppedLocked(stop.StreamID)
+	for i := range packet.Frames {
+		frame := &packet.Frames[i]
+		if frame.Type == quic.SendFlightStopSendingFrame {
+			self.stoppedLocked(frame.StreamID)
 			continue
 		}
-		ack, ok := frame.Frame.(*qlog.AckFrame)
-		if !ok {
+		if frame.Type != quic.SendFlightAckFrame {
 			continue
 		}
-		for _, r := range ack.AckRanges {
+		for _, r := range frame.AckRanges {
 			for _, writer := range self.writers {
 				if writer != nil && writer.resetPacket >= 0 && int64(r.Smallest) <= writer.resetPacket && writer.resetPacket <= int64(r.Largest) {
 					writer.resetAcked = true
@@ -735,69 +740,11 @@ func (self *quicSendFlight) received(event qlog.PacketReceived) {
 	self.signalLocked()
 }
 
-func (self *quicSendFlight) lost(event qlog.PacketLost) {
-	if event.Header.PacketType == qlog.PacketType1RTT {
-		self.mutex.Lock()
-		self.lostLocked(int64(event.Header.PacketNumber))
-		self.mutex.Unlock()
-	}
-}
-
-func (self *quicSendFlight) pto(event qlog.LossTimerUpdated) {
-	if event.Type != qlog.LossTimerUpdateTypeExpired || event.TimerType != qlog.TimerTypePTO ||
-		qlog.EncryptionLevelToPacketType(event.EncLevel) != qlog.PacketType1RTT {
-		return
-	}
+// A 1-RTT packet lost, or moved: a probe timeout took its frames.
+func (self *quicSendFlight) lost(packetNumber int64) {
 	self.mutex.Lock()
-	self.ptoProbes = 2
+	self.lostLocked(packetNumber)
 	self.mutex.Unlock()
-}
-
-func (self *quicSendFlight) packetCountLocked() int {
-	count := 0
-	for _, p := range self.packets {
-		if p.used {
-			count++
-		}
-	}
-	return count
-}
-
-// QueueProbePacket does not log its ownership moves. After each probe,
-// SentPacket emits MetricsUpdated when the outstanding-packet count changes.
-// That count identifies exactly how many oldest packets were moved, including
-// DATAGRAM-only packets discarded while searching for a retransmittable frame.
-// An omitted / zero count is unchanged here: the just-sent probe means the
-// actual outstanding count cannot be zero. Any subsequent event finalizes
-// this unchanged case; on receive, PTOCountUpdated(0) precedes ACK metrics.
-func (self *quicSendFlight) finishPto(metrics *qlog.MetricsUpdated) {
-	self.mutex.Lock()
-	defer self.mutex.Unlock()
-	if !self.ptoPending {
-		return
-	}
-	self.ptoPending = false
-	count := self.ptoBefore
-	if metrics != nil && metrics.PacketsInFlight > 0 {
-		count = metrics.PacketsInFlight
-	}
-	if self.packetCountLocked() < count {
-		self.failLocked()
-		return
-	}
-	for self.packetCountLocked() > count {
-		first := int64(-1)
-		for _, p := range self.packets {
-			if p.used && p.packet != self.ptoPacket && (first < 0 || p.packet < first) {
-				first = p.packet
-			}
-		}
-		if first < 0 {
-			self.failLocked()
-			return
-		}
-		self.lostLocked(first)
-	}
 }
 
 type quicSendFlightWriter struct {
@@ -813,6 +760,9 @@ type quicSendFlightWriter struct {
 	reset       bool
 	resetAcked  bool
 	resetPacket int64
+	// admit as a func value, made once with the writer: a method value passed
+	// on for each write is a closure the runtime allocates
+	admitFunc func(int) int
 }
 
 func (self *quicSendFlightWriter) writeDeadline() time.Time {
@@ -845,17 +795,7 @@ func (self *quicSendFlightWriter) Write(b []byte) (int, error) {
 		if stream, ok := self.stream.(interface {
 			WriteWithLimit([]byte, func(int) int) (int, error)
 		}); ok {
-			n, err = stream.WriteWithLimit(chunk, func(maxBytes int) int {
-				self.flight.mutex.Lock()
-				defer self.flight.mutex.Unlock()
-				if self.flight.closed || self.flight.err != nil ||
-					self.flight.frameCount+self.flight.pending >= self.flight.limits.writeLimit() {
-					return 0
-				}
-				self.flight.pending++
-				self.pending++
-				return maxBytes
-			})
+			n, err = stream.WriteWithLimit(chunk, self.admitFunc)
 		} else {
 			n, err = self.stream.Write(chunk)
 		}
@@ -874,91 +814,62 @@ func (self *quicSendFlightWriter) Write(b []byte) (int, error) {
 	return written, nil
 }
 
-type quicSendFlightTrace struct {
+// The limit of a write: admits one root, of up to maxBytes, while the flight
+// has credit; quic-go calls it as it buffers the write.
+func (self *quicSendFlightWriter) admit(maxBytes int) int {
+	self.flight.mutex.Lock()
+	defer self.flight.mutex.Unlock()
+	if self.flight.closed || self.flight.err != nil ||
+		self.flight.frameCount+self.flight.pending >= self.flight.limits.writeLimit() {
+		return 0
+	}
+	self.flight.pending++
+	self.pending++
+	return maxBytes
+}
+
+// The flight's quic.SendFlightHook. Each call applies its own, then cancels
+// the writers of a failed flight.
+type quicSendFlightHook struct {
 	flight *quicSendFlight
-	next   qlogwriter.Trace
 }
 
-func (self *quicSendFlightTrace) SupportsSchemas(schema string) bool {
-	return schema == qlog.EventSchema || self.next != nil && self.next.SupportsSchemas(schema)
-}
+var _ quic.SendFlightHook = (*quicSendFlightHook)(nil)
 
-func (self *quicSendFlightTrace) AddProducer() qlogwriter.Recorder {
-	var next qlogwriter.Recorder
-	if self.next != nil {
-		next = self.next.AddProducer()
-	}
-	return &quicSendFlightRecorder{flight: self.flight, next: next}
-}
-
-type quicSendFlightRecorder struct {
-	flight *quicSendFlight
-	next   qlogwriter.Recorder
-}
-
-func (self *quicSendFlightRecorder) RecordEvent(event qlogwriter.Event) {
-	switch event := event.(type) {
-	case qlog.MetricsUpdated:
-		self.flight.finishPto(&event)
-	case *qlog.MetricsUpdated:
-		self.flight.finishPto(event)
-	case qlog.PacketSent, *qlog.PacketSent, qlog.PacketReceived, *qlog.PacketReceived,
-		qlog.PacketLost, *qlog.PacketLost, qlog.LossTimerUpdated, *qlog.LossTimerUpdated,
-		qlog.PTOCountUpdated, *qlog.PTOCountUpdated, qlog.ConnectionClosed, *qlog.ConnectionClosed,
-		qlog.MTUUpdated, *qlog.MTUUpdated:
-		// HTTP/3 has a separate producer. Its concurrently created headers
-		// and DATA frames must not finalize the QUIC producer's pending PTO.
-		self.flight.finishPto(nil)
-	}
-	switch event := event.(type) {
-	case qlog.PacketSent:
-		self.flight.sent(event)
-	case *qlog.PacketSent:
-		self.flight.sent(*event)
-	case qlog.PacketReceived:
-		self.flight.received(event)
-	case *qlog.PacketReceived:
-		self.flight.received(*event)
-	case qlog.PacketLost:
-		self.flight.lost(event)
-	case *qlog.PacketLost:
-		self.flight.lost(*event)
-	case qlog.LossTimerUpdated:
-		self.flight.pto(event)
-	case *qlog.LossTimerUpdated:
-		self.flight.pto(*event)
-	case qlog.PTOCountUpdated:
-		if event.PTOCount == 0 {
-			self.flight.mutex.Lock()
-			self.flight.ptoProbes = 0
-			self.flight.mutex.Unlock()
-		}
-	case *qlog.PTOCountUpdated:
-		if event.PTOCount == 0 {
-			self.flight.mutex.Lock()
-			self.flight.ptoProbes = 0
-			self.flight.mutex.Unlock()
-		}
-	case qlog.MTUUpdated:
-		self.flight.mutex.Lock()
-		self.flight.mtu = int(event.Value)
-		self.flight.mutex.Unlock()
-	case *qlog.MTUUpdated:
-		self.flight.mutex.Lock()
-		self.flight.mtu = int(event.Value)
-		self.flight.mutex.Unlock()
-	case qlog.ConnectionClosed, *qlog.ConnectionClosed:
-		self.flight.close()
-	}
+// quic.SendFlightHook
+func (self *quicSendFlightHook) SentPacket(packet *quic.SendFlightPacket) {
+	self.flight.sent(packet)
 	self.flight.cancelFailedWriters()
-	if self.next != nil {
-		self.next.RecordEvent(event)
-	}
 }
 
-func (self *quicSendFlightRecorder) Close() error {
-	if self.next != nil {
-		return self.next.Close()
-	}
-	return nil
+// quic.SendFlightHook
+func (self *quicSendFlightHook) ReceivedPacket(packet *quic.SendFlightPacket) {
+	self.flight.received(packet)
+	self.flight.cancelFailedWriters()
+}
+
+// quic.SendFlightHook
+func (self *quicSendFlightHook) LostPacket(packetNumber int64) {
+	self.flight.lost(packetNumber)
+	self.flight.cancelFailedWriters()
+}
+
+// quic.SendFlightHook
+func (self *quicSendFlightHook) MovedPacket(packetNumber int64) {
+	self.flight.lost(packetNumber)
+	self.flight.cancelFailedWriters()
+}
+
+// quic.SendFlightHook
+func (self *quicSendFlightHook) MTUUpdated(mtu int) {
+	self.flight.mutex.Lock()
+	self.flight.mtu = mtu
+	self.flight.mutex.Unlock()
+	self.flight.cancelFailedWriters()
+}
+
+// quic.SendFlightHook
+func (self *quicSendFlightHook) Closed() {
+	self.flight.close()
+	self.flight.cancelFailedWriters()
 }

@@ -535,9 +535,13 @@ rides a connect roll.
 7. **DNS HTTPS records**, optional while no common browser implements the
    hybrid kem (§4): add `ech_names: [api.bringyour.com,
    connect.bringyour.com, gossip.bringyour.com]` under services.yml `dns`,
-   then `warpctl dns plan main`, which must show only `+ HTTPS` changes for
-   those names, then `warpctl dns sync main`. Check `dig +short
-   api.bringyour.com TYPE65 @1.1.1.1`. Re-run the sync after every publish.
+   then `warpctl dns plan main --domain=bringyour.com`, which must show only
+   `+ HTTPS` changes for those names, then `warpctl dns sync main
+   --domain=bringyour.com`. Keep both scoped: an unscoped run also syncs the
+   Cloudflare zones, which warpctl has never synced, and would make 134
+   unrelated changes there (`main-lb.<domain>` created and the web names
+   re-pointed, as of 2026-12-17). Check `dig +short api.bringyour.com TYPE65
+   @1.1.1.1`. Re-run the scoped sync after every publish.
 8. **Alerts**: on warp main since 2026-12-07; deploy grafana if it has not
    run since, with the version guard (never over a newer build).
 9. **ww.dev at the registrar and Cloudflare.** The registration (Squarespace)
@@ -556,8 +560,8 @@ rides a connect roll.
     handshakes, not as errors.
 12. **Roll back** as in §6: `go run ./echctl retire --file=...
     --all` (`keys: []`, the file and certificates kept), check, commit and
-    push, then `warpctl dns sync main` (the records go), deliver, roll
-    connect.
+    push, then `warpctl dns sync main --domain=bringyour.com` (the records
+    go; scoped as in step 7), deliver, roll connect.
 
 ## 9. Not done here
 

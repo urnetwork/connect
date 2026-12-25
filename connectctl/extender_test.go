@@ -534,10 +534,14 @@ func extenderPeerProbes(
 	// co-signed.
 	knownPeer := newPeer(250 * time.Millisecond)
 	unknownPeer := newPeer(0)
+	// The record lists no carrier, so nothing of the command dials the peer: the
+	// network client, the mesh and the pinger dial only what a record lists. A
+	// failed dial would put the peer's one address on hold, and the cap below
+	// neither counts nor evicts a held record.
 	record, err := connect.SignExtenderRecord(operator.rootPrivateKey, &protocol.ExtenderRecordBody{
 		PublicKey: knownPeer.ExtenderPublicKey,
 		Addresses: []*protocol.ExtenderAddress{
-			{Ip: "203.0.113.9", IpVersion: 4, Carriers: []string{connect.ExtenderCarrierTcp}},
+			{Ip: "203.0.113.9", IpVersion: 4},
 		},
 		TcpPort:      443,
 		CountryCode:  "zz",
@@ -599,6 +603,21 @@ func extenderPeerProbes(
 	}
 	if line := extenderPeerPingerStatusLine(run.peerPinger.Status()); !strings.HasPrefix(line, "extender peer pings: 1 peers") {
 		t.Fatalf("status line = %q", line)
+	}
+
+	// A peer whose record the directory's cap let go for room is still one the
+	// operator vouched for (GEOMAP §2.4, D26), and the gate the command serves
+	// keeps its key: with 512 records held of some five thousand extenders, a
+	// gate that asked for a held record refused nine peers in ten as unknown.
+	// This extender's own record is kept, so a cap of one evicts the peer's.
+	run.directory.SetMaxActiveRecordCount(1)
+	if run.directory.IsActiveKey(knownPeer.ExtenderPublicKey) {
+		t.Fatal("the cap kept the known peer's record")
+	}
+	evicted := probe(knownPeer)
+	if evicted.Outcome != connect.ExtenderPingCosigned ||
+		!connect.VerifyExtenderProbeVerdict(extenderPublicKey, evicted.Attestation, evicted.Verdict) {
+		t.Fatalf("the evicted peer came to %q reason %d (%v, %v)", evicted.Outcome, evicted.Reason, evicted.Verdict, evicted.VerdictErr)
 	}
 }
 

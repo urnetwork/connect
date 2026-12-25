@@ -31,7 +31,7 @@ func (self *TransferMemoryBudget) tryReserveQuotaWithLock(byteCount ByteCount, s
 		if budget == nil {
 			return false
 		}
-		total := budget.totalByteCount.Load()
+		total := budget.liveTotalByteCount()
 		used := budget.usedByteCount.Load() + budget.quotaByteCount.Load()
 		if total < byteCount || total-byteCount < used {
 			return false
@@ -88,7 +88,7 @@ func (self *TransferMemoryBudget) receiveQuotaAvailable(stop *TransferMemoryBudg
 		if budget == nil {
 			return 0
 		}
-		available = min(available, max(0, budget.totalByteCount.Load()-budget.usedByteCount.Load()-budget.quotaByteCount.Load()))
+		available = min(available, max(0, budget.liveTotalByteCount()-budget.usedByteCount.Load()-budget.quotaByteCount.Load()))
 	}
 	return available
 }

@@ -220,6 +220,40 @@ func (self *parsedPacketGroup) collapsePromotionByteCount() ByteCount {
 	return bytes
 }
 
+// What the group holds on the heap besides its packets, each object as the heap
+// sizes it: the descriptor, the list of its packets, their paths with their
+// addresses and server names, and its observers' records.
+func (self *parsedPacketGroup) heldByteCount() ByteCount {
+	byteCount := HeapObjectByteCount(int(unsafe.Sizeof(*self))) +
+		HeapObjectByteCount(cap(self.packets)*int(unsafe.Sizeof(parsedPacket{})))
+	if path := self.ipPath; path != nil {
+		// the members' paths borrow its addresses
+		byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*path))) +
+			HeapObjectByteCount(len(path.SourceIp)+len(path.DestinationIp))
+	}
+	memberPathCount := 0
+	for index := range self.packets {
+		packet := &self.packets[index]
+		if packet.ipPath != nil {
+			byteCount += HeapObjectByteCount(len(packet.ipPath.ServerName))
+			if packet.ipPath != self.ipPath {
+				memberPathCount += 1
+			}
+		}
+		if packet.transportAttribution != nil && packet.transportAttribution != self.transportAttribution {
+			byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*packet.transportAttribution)))
+		}
+	}
+	byteCount += HeapObjectByteCount(memberPathCount * int(unsafe.Sizeof(IpPath{})))
+	if self.transportAttribution != nil {
+		byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*self.transportAttribution)))
+	}
+	if self.admissionObservations != nil {
+		byteCount += HeapObjectByteCount(int(unsafe.Sizeof(*self.admissionObservations)))
+	}
+	return byteCount
+}
+
 // The serializer has already reserved this charge jointly with its item.
 // Splitting it changes ownership, never the parent's total or availability.
 func (self *parsedPacketGroup) retainGroupMemory(budget *TransferMemoryBudget, bytes ByteCount) {
@@ -453,8 +487,8 @@ func (self *parsedPacketGroup) observeCollapseAdmissionWithLock(sourceOrdered bo
 			update.sequenceAdmissionStateSeen = true
 		}
 	}
-	if admittedAt := self.admissionTime; update.sequenceTime.Before(admittedAt) {
-		update.sequenceTime = admittedAt
+	if admittedAt := self.admissionTime; update.sequenceTime.time().Before(admittedAt) {
+		update.sequenceTime = monotonicTimeOf(admittedAt)
 	}
 }
 
@@ -833,13 +867,18 @@ func (self *parsedPacketGroup) sendGroupDisposition(start, end int, materialized
 	if materialized && self.receiveAckOffer.use != nil && self.completionFlags.Load()&groupCompletionAck != 0 {
 		disposition := receiveAckSourceDispatched
 		offer := &self.receiveAckOffer
-		if offer.clockOffset != 0 && offer.disposition.Load()&receiveAckClockSecured == 0 {
+		const written = receiveAckClockSecured | receiveAckQuestionWritten
+		if (offer.clockOffset != 0 || offer.silence != 0) && offer.disposition.Load()&written != written {
 			// A retained reset-only prefix cannot supply the clock for a
-			// response-bearing suffix that the source later disposes.
-			for index := start; index < end; index++ {
-				if !terminalReceiveAckReset(self.packets[index].ipPath) {
+			// response-bearing suffix that the source later disposes, nor one
+			// that asks nothing the silence of a question in the suffix.
+			for index := start; index < end && disposition&written != written; index++ {
+				path := self.packets[index].ipPath
+				if !terminalReceiveAckReset(path) {
 					disposition |= receiveAckClockSecured
-					break
+				}
+				if receiveAckAsks(path) {
+					disposition |= receiveAckQuestionWritten
 				}
 			}
 		}
@@ -914,6 +953,7 @@ func (self *parsedPacketGroup) sendAckResult(_ ByteCount, err error) {
 	defer func() {
 		self.completionFlags.Or(groupCompletionTerminal)
 		self.releaseCollapseMemory()
+		self.releaseLoserReset()
 	}()
 	if self.completionFlags.Load()&groupCompletionTracked != 0 {
 		update := self.collapseAdmission.update
@@ -1102,8 +1142,8 @@ func (self *multiClientChannelUpdate) commitCollapseClaimsWithLock(client *multi
 		self.sequenceAdmissionAck, self.sequenceAdmissionWindow, self.sequenceAdmissionStateSeen = state.ackNumber, state.window, true
 		self.ackPerformance = state.performance
 	}
-	if self.sequenceTime.Before(state.admittedAt) {
-		self.sequenceTime = state.admittedAt
+	if self.sequenceTime.time().Before(state.admittedAt) {
+		self.sequenceTime = monotonicTimeOf(state.admittedAt)
 	}
 	self.egressFinSeen, self.egressFinSequence = state.finSeen, state.finSequence
 	self.egressAckSeen, self.egressAckSequence = state.ackSeen, state.ackSequence
@@ -1113,7 +1153,7 @@ func (self *multiClientChannelUpdate) commitCollapseClaimsWithLock(client *multi
 // A source-dequeued but wholly unwritten reset has no retained descriptor.
 // Reconcile its numeric semantic boundary without fabricating a range or SYN bit.
 func (self *multiClientChannelUpdate) resetCandidateControlWithLock(client *multiClientChannel, state *tcpCandidateControlState, syn bool) {
-	admittedAt := self.sequenceTime
+	admittedAt := self.sequenceTime.time()
 	if admittedAt.Before(state.admittedAt) {
 		admittedAt = state.admittedAt
 	}
@@ -1128,7 +1168,7 @@ func (self *multiClientChannelUpdate) resetCandidateControlWithLock(client *mult
 	if syn {
 		self.restartSynWaitWithLock(client, self.client.loadSelection(), &path, state.admittedAt)
 	}
-	self.sequenceTime = admittedAt
+	self.sequenceTime = monotonicTimeOf(admittedAt)
 	self.sequenceSynSeen = false
 	self.sequenceClient, self.sequenceSourceId, self.sequenceControlOrder = client, state.sourceId, order
 	self.sequenceResetSourceId, self.sequenceResetOrder = state.sourceId, order

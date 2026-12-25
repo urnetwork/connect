@@ -13,7 +13,9 @@ import (
 // The operator's post-quantum proof of each record goes only to a client that
 // asks for it (G8): a client with post quantum off gets the records as it
 // always did, in the sample and in the stream, and they verify under the root
-// keys; a client that asks gets the proof too.
+// keys; a client that asks gets the proof too. The directory keeps the proofs
+// because the feed serves it: a directory no feed serves drops each one once
+// its record is checked (connect.ExtenderDirectory.ServePostQuantumProofs).
 func TestGossipFeedSendsPostQuantumProofsOnlyWhenAsked(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -21,6 +23,8 @@ func TestGossipFeedSendsPostQuantumProofsOnlyWhenAsked(t *testing.T) {
 	rootKey := newTestKey(t)
 	extenderKey := newTestKey(t)
 	directory := newTestDirectory(t, rootKey)
+	feed := NewFeedServer(ctx, directory, extenderKey.publicKey, DefaultFeedServerSettings())
+	t.Cleanup(feed.Close)
 	// the extender's own directory checks no proof, so any bytes stand for one
 	proof := bytes.Repeat([]byte{0x7e}, 64)
 	issueTime := time.Now()
@@ -29,8 +33,6 @@ func TestGossipFeedSendsPostQuantumProofsOnlyWhenAsked(t *testing.T) {
 	if _, err := directory.ApplyRecord(record, connect.ExtenderSourceGossip); err != nil {
 		t.Fatal(err)
 	}
-	feed := NewFeedServer(ctx, directory, extenderKey.publicKey, DefaultFeedServerSettings())
-	t.Cleanup(feed.Close)
 
 	for _, postQuantum := range []bool{false, true} {
 		client := newTestFeedRequestClient(t, feed, &protocol.ExtenderFeedRequest{

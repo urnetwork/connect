@@ -54,7 +54,7 @@ func testReceiveConsumerOrdinaryPrefix(t *testing.T, mode string) {
 				t.Error(cause)
 			}
 		})
-		const smallCost, largeCost = ByteCount(1536), ByteCount(5120)
+		const smallCost, largeCost = ByteCount(1280), ByteCount(3072)
 		const rxLimit = smallCost + largeCost
 		rootLimit, headLimit := 2*rxLimit, rxLimit
 		if mode == "head-cap" {

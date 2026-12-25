@@ -66,7 +66,16 @@ func TestMultiClientAckRouteFailuresSurviveRetirement(t *testing.T) {
 }
 
 // Disabled construction allocates no owner counter set and never records into one.
+//
+// The count is the snapshot's own. The fixture's client starts its goroutines
+// just before it, and they allocate inside AllocsPerRun's runs whenever the
+// measuring goroutine yields (see TestSubprotocolSendAllocations), so the
+// count is taken in a process of its own, once every goroutine of the bubble
+// is durably blocked.
 func TestMultiClientAckRouteFailureDiagnosticsOptIn(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		for _, enabled := range []bool{false, true} {
@@ -80,6 +89,7 @@ func TestMultiClientAckRouteFailureDiagnosticsOptIn(t *testing.T) {
 			if enabled != (client.receiveAckRouteWriteFailures != nil) || enabled != (client.ackRouteWriteFailureOwner != nil) || enabled != (owner != nil) {
 				t.Fatalf("enabled=%t: constructor did not preserve diagnostic opt-in", enabled)
 			}
+			synctest.Wait()
 			if allocations := testing.AllocsPerRun(100, func() {
 				if window.ackRouteWriteFailures.load(false).snapshot() != nil {
 					t.Fatal("unused diagnostic owner fabricated failures")

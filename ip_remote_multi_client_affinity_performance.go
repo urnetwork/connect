@@ -55,9 +55,9 @@ type tcpAckPerformance struct {
 	totalBytes uint64
 	peakRate   float64
 
-	bucketStart  time.Time
+	bucketStart  monotonicTime
 	bucketBytes  uint64
-	lastProgress time.Time
+	lastProgress monotonicTime
 }
 
 func (self *tcpAckPerformance) reset() {
@@ -103,21 +103,21 @@ func (self *tcpAckPerformance) observe(now time.Time, ack bool, sequence uint32)
 	self.sequence = sequence
 
 	if self.bucketStart.IsZero() {
-		self.bucketStart = now
-	} else if elapsed := now.Sub(self.bucketStart); tcpAckPerformanceWindow <= elapsed {
+		self.bucketStart = monotonicTimeOf(now)
+	} else if elapsed := now.Sub(self.bucketStart.time()); tcpAckPerformanceWindow <= elapsed {
 		self.finishBucket(elapsed)
-		self.bucketStart = now
+		self.bucketStart = monotonicTimeOf(now)
 		self.bucketBytes = 0
 	}
 	self.bucketBytes += uint64(delta)
 	self.totalBytes += uint64(delta)
-	self.lastProgress = now
+	self.lastProgress = monotonicTimeOf(now)
 }
 
 func (self *tcpAckPerformance) snapshot() (peakRate float64, totalBytes uint64) {
 	peakRate = self.peakRate
 	if self.bucketBytes != 0 {
-		duration := self.lastProgress.Sub(self.bucketStart)
+		duration := self.lastProgress.time().Sub(self.bucketStart.time())
 		if duration < tcpAckPerformancePartialFloor {
 			duration = tcpAckPerformancePartialFloor
 		}
@@ -226,12 +226,12 @@ func affinityPerformanceDestinationSetForUpdate(
 	if addr, ok := netIPAddr(update.ipPath.DestinationIp); ok {
 		destinations.add(affinityPerformanceDestination{addr: addr.Unmap()})
 	}
-	for affinityPath := range update.affinityIp4Paths {
+	for _, affinityPath := range update.affinityIp4Paths {
 		if name := canonicalAffinityPerformanceGroupName(affinityPath.ServerName); name != "" {
 			destinations.add(affinityPerformanceDestination{name: name})
 		}
 	}
-	for affinityPath := range update.affinityIp6Paths {
+	for _, affinityPath := range update.affinityIp6Paths {
 		if name := canonicalAffinityPerformanceGroupName(affinityPath.ServerName); name != "" {
 			destinations.add(affinityPerformanceDestination{name: name})
 		}
@@ -325,9 +325,9 @@ func (self *RemoteUserNatMultiClient) recordAffinityPerformance(
 
 	update.stateLock.Lock()
 	peakRate, ackedBytes := update.ackPerformance.snapshot()
-	openTime := update.openTime
+	openTime := update.openTime.time()
 	update.stateLock.Unlock()
-	activeDuration := update.activityTime.Sub(openTime)
+	activeDuration := update.activityTime.time().Sub(openTime)
 	priorRate := float64(max(client.EstimatedByteCountPerSecond(), 0))
 	evidenceWeight := affinityPerformanceEvidenceWeight(priorRate, activeDuration, ackedBytes)
 	if evidenceWeight <= 0 {
@@ -460,12 +460,12 @@ func affinityPerformanceUpdateMatches(
 		if destination.name == "" {
 			continue
 		}
-		for path := range update.affinityIp4Paths {
+		for _, path := range update.affinityIp4Paths {
 			if path.ServerName == destination.name {
 				return true
 			}
 		}
-		for path := range update.affinityIp6Paths {
+		for _, path := range update.affinityIp6Paths {
 			if path.ServerName == destination.name {
 				return true
 			}
@@ -502,7 +502,7 @@ func (self *RemoteUserNatMultiClient) affinityPerformanceLiveScoreWithLock(
 		}
 		update.stateLock.Lock()
 		peakRate, ackedBytes := update.ackPerformance.snapshot()
-		openTime := update.openTime
+		openTime := update.openTime.time()
 		update.stateLock.Unlock()
 		if ackedBytes == 0 {
 			continue
@@ -577,7 +577,7 @@ func (self *RemoteUserNatMultiClient) affinityPerformanceAllowsFlowDonor(
 
 	donor.stateLock.Lock()
 	peakRate, ackedBytes := donor.ackPerformance.snapshot()
-	openTime := donor.openTime
+	openTime := donor.openTime.time()
 	donor.stateLock.Unlock()
 	if ackedBytes == 0 {
 		// A SYN-ACK alone says the connection exists, not how fast it can move

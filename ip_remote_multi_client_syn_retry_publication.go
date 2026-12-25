@@ -272,7 +272,7 @@ func (self *RemoteUserNatMultiClient) enqueuePublishedSynOwner(client *multiClie
 // published provider gets no replay. The caller holds the flow lock.
 func (self *RemoteUserNatMultiClient) synRetrySourceSilentWithLock(update *multiClientChannelUpdate) bool {
 	bound := self.settings.SynRetryPublicationMaxSourceSilence
-	return 0 < bound && !update.nativeSynOfferTime.IsZero() && bound <= time.Since(update.nativeSynOfferTime)
+	return 0 < bound && !update.nativeSynOfferTime.IsZero() && bound <= time.Since(update.nativeSynOfferTime.time())
 }
 
 // The deferred FIFO is ordered by one immutable per-owner delay. Its head is

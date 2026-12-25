@@ -26,7 +26,11 @@ const allocationCountForeignEnv = "URNETWORK_TEST_ALLOCATION_COUNT_FOREIGN"
 // Besides the test, its only goroutines are the testing framework's, waiting
 // for the test, and glog's flush daemon, asleep on a 30 s ticker started with
 // the process. So the count is the measured code's alone, exact as
-// AllocsPerRun reports it.
+// AllocsPerRun reports it. The live heap, the goroutine stacks and the memory
+// profile are the process's too, so a test that reads them as its owners'
+// cost runs here for the same reason. It has one processor, as AllocsPerRun
+// sets for its runs: with many, the live heap reads now and then a few KiB more
+// than the test holds.
 func allocationsInFreshProcess(t *testing.T) bool {
 	t.Helper()
 	if root := os.Getenv(allocationCountRootEnv); root != "" {
@@ -49,7 +53,11 @@ func runAllocationCountChild(t *testing.T, root string, foreign string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	bodyTimeout := time.Minute
+	// The longest child takes about 30 s of processor time under race, which on
+	// a busy host has been more than a minute. The limit is the same without
+	// race: a branch on it here would make every test that counts allocations a
+	// race-relaxed one (TestRaceRelaxedTestsRunWithoutRace).
+	bodyTimeout := 5 * time.Minute
 	if deadline, ok := t.Deadline(); ok {
 		bodyTimeout = min(bodyTimeout, time.Until(deadline)-10*time.Second)
 	}
@@ -65,11 +73,11 @@ func runAllocationCountChild(t *testing.T, root string, foreign string) ([]byte,
 		"-test.timeout="+bodyTimeout.String(),
 	)
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, allocationCountRootEnv+"=") && !strings.HasPrefix(entry, allocationCountForeignEnv+"=") {
+		if !strings.HasPrefix(entry, allocationCountRootEnv+"=") && !strings.HasPrefix(entry, allocationCountForeignEnv+"=") && !strings.HasPrefix(entry, "GOMAXPROCS=") {
 			command.Env = append(command.Env, entry)
 		}
 	}
-	command.Env = append(command.Env, allocationCountRootEnv+"="+root, allocationCountForeignEnv+"="+foreign)
+	command.Env = append(command.Env, allocationCountRootEnv+"="+root, allocationCountForeignEnv+"="+foreign, "GOMAXPROCS=1")
 	output, err := command.CombinedOutput()
 	return output, errors.Join(err, ctx.Err())
 }

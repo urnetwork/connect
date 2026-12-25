@@ -28,6 +28,9 @@ const (
 	natProviderControlBytes  ByteCount = 32 * 1024
 	natProviderIngressBytes  ByteCount = 32 * 1024
 	natSmtpFlowBytes         ByteCount = 160 * 1024
+	// One owner's smtp connection times (smtpOwnerConnections), apart from its
+	// offsets: the record, its slice header and its map slot.
+	natSmtpOwnerConnectionsFixedBytes ByteCount = 128
 	// Fixed accounting rows of the existing callback partition, not batch
 	// policy: two equal slots, a per-operation row, and per-packet wrapping.
 	natProviderTcpReturnSlotBytes            ByteCount = 32 * 1024
@@ -92,7 +95,7 @@ func newNatProviderSecurityPolicy(ctx context.Context, settings *RemoteUserNatPr
 			stats,
 		)
 	}
-	stats.maxDestinationsPerResult = 32
+	stats.settings.MaxDestinationsPerResult = 32
 	if settings.SecurityPolicyGenerator != nil && reflect.ValueOf(settings.SecurityPolicyGenerator).Pointer() ==
 		reflect.ValueOf(DisableSecurityPolicyWithStats).Pointer() {
 		return DisableSecurityPolicyWithStats(ctx, stats)

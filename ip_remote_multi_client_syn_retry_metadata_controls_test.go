@@ -100,7 +100,7 @@ func TestNativeSynMetadataRefreshKeepsIdentityAndControlFences(t *testing.T) {
 	}{
 		{name: "source", alter: func(f *nativeSynAttestationFixture) { f.source.SourceId = NewId() }},
 		{name: "mode", alter: func(f *nativeSynAttestationFixture) { f.owner.provideMode = 1 }},
-		{name: "pin", alter: func(f *nativeSynAttestationFixture) { f.group.pin.appId += "-other" }},
+		{name: "pin", alter: func(f *nativeSynAttestationFixture) { f.group.pinAppId += "-other" }},
 		{name: "generation", alter: func(f *nativeSynAttestationFixture) { f.update.synGenerationNumber++ }},
 		{name: "reset", alter: func(f *nativeSynAttestationFixture) { f.update.sourceReset.Store(true) }},
 		{name: "answered", alter: func(f *nativeSynAttestationFixture) { f.update.receivedInbound.Store(true) }},

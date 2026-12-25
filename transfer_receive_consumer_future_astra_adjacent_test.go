@@ -12,7 +12,7 @@ import (
 )
 
 // Source prefix ACKs and a joined receiver retirement create the future head.
-// Four live foreign owners supply pressure without undersizing the RX policy.
+// Seven live foreign owners supply pressure without undersizing the RX policy.
 type consumerFutureAdjacentFixture struct {
 	fixture         *windowRoundFixture
 	log             *receiveGapTestLogger
@@ -28,9 +28,9 @@ type consumerFutureAdjacentFixture struct {
 func newConsumerFutureAdjacentFixture(t *testing.T) *consumerFutureAdjacentFixture {
 	t.Helper()
 	assertMessagePoolOwnership(t)
-	root := NewTransferMemoryBudget(2 * 22016)
-	rx := NewTransferMemoryBudgetWithParent(22016, root)
-	child := NewTransferMemoryBudgetWithParent(22016, root)
+	root := NewTransferMemoryBudget(2 * 22784)
+	rx := NewTransferMemoryBudgetWithParent(22784, root)
+	child := NewTransferMemoryBudgetWithParent(22784, root)
 	t.Cleanup(func() {
 		for _, budget := range []*TransferMemoryBudget{rx, child, root} {
 			assertRetainedBudgetBalance(t, budget)
@@ -41,13 +41,13 @@ func newConsumerFutureAdjacentFixture(t *testing.T) *consumerFutureAdjacentFixtu
 	})
 	fixture, log := newConsumerTentativeHeadFixture(t, rx, child)
 	repairBytes := fixture.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
-	if repairBytes != DefaultReceiveBufferSettings().ReceiveHeadContractRepairByteCount || repairBytes+3*1536 > rx.TotalByteCount() {
+	if repairBytes != DefaultReceiveBufferSettings().ReceiveHeadContractRepairByteCount || repairBytes+3*1280 > rx.TotalByteCount() {
 		t.Fatal("future adjacent leaf cannot fund ordinary default policy")
 	}
 	last := map[uint32]uint64{}
 	foreignHead := writeConsumerFutureHeldData(t, fixture, 1, 1280, last)
 	var foreignTails []*windowRoundFrame
-	for range 4 {
+	for range 7 {
 		foreignTails = append(foreignTails, writeConsumerFutureHeldData(t, fixture, 1, 1280, last))
 	}
 	predecessor := writeConsumerFutureHeldData(t, fixture, 0, 32, last)
@@ -65,8 +65,8 @@ func newConsumerFutureAdjacentFixture(t *testing.T) *consumerFutureAdjacentFixtu
 	for index, frame := range foreignTails {
 		fixture.forward(frame, fixture.receiverIn)
 		item := foreign.receiveQueue.GetByMessageId(RequireIdFromBytes(frame.pack.MessageId))
-		if item == nil || item.committed || item.QueueByteCount() != 5120 || item.memoryBudget != rx ||
-			foreign.holdPromise.set || rx.UsedByteCount() != ByteCount(index+1)*5120 || len(fixture.receiverOut) != 0 {
+		if item == nil || item.committed || item.QueueByteCount() != 3072 || item.memoryBudget != rx ||
+			foreign.holdPromise.set || rx.UsedByteCount() != ByteCount(index+1)*3072 || len(fixture.receiverOut) != 0 {
 			t.Fatal("future adjacent actual foreign custody premise failed")
 		}
 	}
@@ -74,11 +74,11 @@ func newConsumerFutureAdjacentFixture(t *testing.T) *consumerFutureAdjacentFixtu
 	sequence := findConsumerAdjacentSequence(t, fixture, tail)
 	original := sequence.receiveQueue.GetByMessageId(RequireIdFromBytes(tail.pack.MessageId))
 	if sequence == old || original == nil || original.committed || original.head || !original.ack ||
-		original.QueueByteCount() != 1536 || original.memoryBudget != rx || original.decodedOwner == nil ||
+		original.QueueByteCount() != 1280 || original.memoryBudget != rx || original.decodedOwner == nil ||
 		!original.decodedOwner.receivePack.receiveConsumerData || original.decodedOwner.receivePack.heldHeadRepairEligible ||
 		sequence.nextSequenceNumber != 0 || sequence.receiveContract != nil || sequence.holdPromise.set ||
 		sequence.heldHeadRepair.eligibleCount != 0 || sequence.heldHeadRepair.reservedByteCount != 0 ||
-		rx.UsedByteCount() != 22016 || root.UsedByteCount() != 22016 || child.UsedByteCount() != 0 || len(fixture.receiverOut) != 0 {
+		rx.UsedByteCount() != 22784 || root.UsedByteCount() != 22784 || child.UsedByteCount() != 0 || len(fixture.receiverOut) != 0 {
 		t.Fatal("future adjacent paid tentative original premise failed")
 	}
 	retry := pressureContractNaturalRetry(t, fixture, tail.pack)
@@ -89,7 +89,7 @@ func newConsumerFutureAdjacentFixture(t *testing.T) *consumerFutureAdjacentFixtu
 	path := TransferPath{SourceId: fixture.sender.ClientId(), DestinationId: fixture.receiver.ClientId()}
 	scan, status := scanReceiveMemoryPack(retry.bytes, path)
 	if status != receiveMemoryPackScanReady || !scan.loanSafe || scan.frameCount != 1 || scan.consumerFrameCount != 1 ||
-		scan.messageId != original.messageId || scan.sequenceId != sequence.sequenceId || scan.retainedByteCount <= 1536 ||
+		scan.messageId != original.messageId || scan.sequenceId != sequence.sequenceId || scan.retainedByteCount <= 1280 ||
 		scan.retainedByteCount > child.TotalByteCount() || scan.retainedByteCount > root.Available() {
 		t.Fatal("future adjacent physical retry envelope premise failed")
 	}
@@ -123,7 +123,7 @@ func TestReceiveConsumerFutureAdjacentInvalidMacUsesOrdinaryVerifier(t *testing.
 			if actual == f.sequence && owner != nil && stage == "pack_released" && owner.receiveItem.messageId == f.original.messageId {
 				observed = true
 				paid = owner.receiveItem.memoryBudget == f.child && owner.receiveItem.QueueByteCount() == cost &&
-					f.child.UsedByteCount() == cost && f.rx.UsedByteCount() == 22016 && f.root.UsedByteCount() == 22016+cost &&
+					f.child.UsedByteCount() == cost && f.rx.UsedByteCount() == 22784 && f.root.UsedByteCount() == 22784+cost &&
 					owner.receivePack.ingressLoanByteCount == 0 && len(owner.receivePack.TransferFrameBytes) == 0 &&
 					len(owner.pack.Frames) == 0 && owner.pack.Tag == nil && !owner.receivePack.receiveConsumerData &&
 					owner.receivePack.sequenceQueueByteCount == 0 && !owner.receivePack.sequenceQueueReserved &&
@@ -135,7 +135,7 @@ func TestReceiveConsumerFutureAdjacentInvalidMacUsesOrdinaryVerifier(t *testing.
 		if !observed || !paid || f.sequence.ctx.Err() == nil || !f.sequence.rejectRetransmits ||
 			f.sequence.nextSequenceNumber != 0 || f.sequence.receiveContract != nil || len(f.sequence.openReceiveContracts) != 0 ||
 			ackUpdates.Load() != 0 || f.fixture.deliveredCount != 1 || f.fixture.ackedCount != 1 || len(f.log.messages()) == 0 ||
-			f.child.UsedByteCount() != 0 || f.rx.UsedByteCount() != 20480 || f.root.UsedByteCount() != 20480 ||
+			f.child.UsedByteCount() != 0 || f.rx.UsedByteCount() != 21504 || f.root.UsedByteCount() != 21504 ||
 			f.sequence.heldHeadRepair.owner != nil {
 			t.Fatal("future child proof bypassed verification, ACKed or mis-refunded its original")
 		}
@@ -231,7 +231,7 @@ func TestReceiveConsumerFutureAdjacentDuplicateStaleAndCancel(t *testing.T) {
 			cost := pack.decodedOwner.receiveItem.QueueByteCount()
 			if pack.decodedOwner.receiveItem.memoryBudget != f.child || f.sequence.heldHeadRepair.owner != pack.decodedOwner ||
 				cost != decodedPackOwnerQueueByteCount+receiveMemoryScanCopyRoot(len(pack.Pack.ContractFrame.MessageBytes)) ||
-				len(pack.Pack.Frames) != 0 || len(pack.TransferFrameBytes) != 0 || f.root.UsedByteCount() != 22016+cost {
+				len(pack.Pack.Frames) != 0 || len(pack.TransferFrameBytes) != 0 || f.root.UsedByteCount() != 22784+cost {
 				t.Fatal("future proof copy has no exclusive child claim")
 			}
 			refuseConsumerAdjacentWire(t, f.fixture, f.root, f.child, f.retry.bytes, "occupied future proof")
@@ -258,7 +258,7 @@ func TestReceiveConsumerFutureAdjacentDuplicateStaleAndCancel(t *testing.T) {
 					t.Fatal("orphan child proof acquired payload authority")
 				}
 			}
-			if f.rx.UsedByteCount() != 20480 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 20480+cost ||
+			if f.rx.UsedByteCount() != 21504 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 21504+cost ||
 				f.sequence.heldHeadRepair.owner != pack.decodedOwner || f.sequence.heldHeadRepair.reservedByteCount != 0 ||
 				f.sequence.heldHeadRepair.eligibleCount != 0 || f.sequence.nextSequenceNumber != 0 || f.sequence.receiveContract != nil ||
 				ackUpdates.Load() != 0 || f.fixture.deliveredCount != 1 || f.fixture.ackedCount != 1 {
@@ -266,7 +266,7 @@ func TestReceiveConsumerFutureAdjacentDuplicateStaleAndCancel(t *testing.T) {
 			}
 			pack.messagePoolReturn()
 			pack = nil
-			if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 20480 || f.sequence.heldHeadRepair.owner != nil ||
+			if f.child.UsedByteCount() != 0 || f.root.UsedByteCount() != 21504 || f.sequence.heldHeadRepair.owner != nil ||
 				f.sequence.holdPromise.ingressHead != nil || f.sequence.holdPromise.reservedByteCount != 0 {
 				t.Fatal("last future proof return refunded RX or retained its child claim")
 			}

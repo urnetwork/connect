@@ -192,6 +192,9 @@ type extenderBlockEvidenceState struct {
 	suspects        map[string]*extenderBlockSuspect
 	nextSerial      uint64
 	quietUntilTimes map[string]time.Time
+	// the entries put in each map since it was made (putHeldEntry)
+	suspectPutCount int
+	quietPutCount   int
 }
 
 // Turns the evidence on with `settings`, or off with nil or a disabled one.
@@ -199,6 +202,7 @@ type extenderBlockEvidenceState struct {
 func (self *ExtenderDirectory) SetBlockEvidence(settings *ExtenderBlockEvidenceSettings) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	defer self.settleHeldWithLock()
 
 	state := &self.blockEvidence
 	if settings == nil || !settings.Enabled {
@@ -230,12 +234,15 @@ func (self *ExtenderDirectory) ForgetBlockEvidence() {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.blockEvidenceForgetWithLock()
+	self.settleHeldWithLock()
 }
 
 func (self *ExtenderDirectory) blockEvidenceForgetWithLock() {
 	state := &self.blockEvidence
 	state.suspects = nil
 	state.quietUntilTimes = nil
+	state.suspectPutCount = 0
+	state.quietPutCount = 0
 	for _, keyRecord := range self.keyHexRecords {
 		keyRecord.connectDrawn = false
 	}
@@ -248,6 +255,8 @@ func (self *ExtenderDirectory) BlockEvidencePathChanged() {
 	defer self.stateLock.Unlock()
 
 	self.blockEvidence.suspects = nil
+	self.blockEvidence.suspectPutCount = 0
+	self.settleHeldWithLock()
 }
 
 // Whether a record of the current directory can be a suspect (rule 1).
@@ -286,11 +295,11 @@ func (self *ExtenderDirectory) blockEvidenceFailedWithLock(address *extenderDire
 		state.suspects = map[string]*extenderBlockSuspect{}
 	}
 	state.nextSerial += 1
-	state.suspects[keyHex] = &extenderBlockSuspect{
+	putHeldEntry(&state.suspects, &state.suspectPutCount, keyHex, &extenderBlockSuspect{
 		serial:          state.nextSerial,
 		armTime:         now,
 		settleUntilTime: now.Add(state.settings.AttemptSettleTimeout),
-	}
+	})
 	self.blockEvidenceMonitorWithLock().NotifyAll()
 }
 
@@ -337,7 +346,7 @@ func (self *ExtenderDirectory) blockEvidenceQuietWithLock(keyHex string, quietUn
 	if state.quietUntilTimes == nil {
 		state.quietUntilTimes = map[string]time.Time{}
 	}
-	state.quietUntilTimes[keyHex] = quietUntilTime
+	putHeldEntry(&state.quietUntilTimes, &state.quietPutCount, keyHex, quietUntilTime)
 	if len(state.quietUntilTimes) <= extenderBlockMaxQuietCount {
 		return
 	}
@@ -424,6 +433,7 @@ func (self *ExtenderDirectory) BlockEvidenceLook(ipVersions []int) ExtenderBlock
 	if !state.settings.Enabled {
 		return look
 	}
+	defer self.settleHeldWithLock()
 	dueKeyHexes := []string{}
 	attemptKeyHexes := []string{}
 	addressKeys := map[string]string{}
@@ -619,4 +629,5 @@ func (self *ExtenderDirectory) BlockEvidenceReported(publicKey []byte) {
 	}
 	delete(state.suspects, keyHex)
 	self.blockEvidenceQuietWithLock(keyHex, now.Add(state.settings.ReportedQuietTimeout))
+	self.settleHeldWithLock()
 }

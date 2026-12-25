@@ -529,11 +529,16 @@ func TestEchSecondRejectionMovesOnWithoutPlainSni(t *testing.T) {
 	if string(result.bodyBytes) != "ok" || standIn.dialCount.Load() == 0 {
 		t.Fatalf("api response %q after %d stand-in dials, want ok over the stand-in", result.bodyBytes, standIn.dialCount.Load())
 	}
+	// captured once: the race's losing dialers may still send hellos
 	serverNames := testEchHelloServerNames(t, server)
 	if slices.Contains(serverNames, testTlsHelloServerName) {
 		t.Fatalf("a hello presented the edge name in the clear: %q", serverNames)
 	}
-	assertTestEchHellosHideEdgeName(t, server, len(serverNames))
+	for _, serverName := range serverNames {
+		if serverName != testEchPublicName {
+			t.Fatalf("a hello presented %q in the clear, want only the public name: %q", serverName, serverNames)
+		}
+	}
 	if stats := settings.EchConfigStore.Stats(); stats.RejectedCount == 0 || stats.BlockedCount != 0 {
 		t.Fatalf("stats %+v, want rejections and no blocked judgment", stats)
 	}

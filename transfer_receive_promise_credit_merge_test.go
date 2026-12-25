@@ -150,7 +150,7 @@ func TestReceiveDeliveryPacketCreditMoveKeepsCommonRootCounters(t *testing.T) {
 	rootBytes := MessagePoolRootByteCount(packet)
 	transferBytes := ByteCount(320) + natPacketMemoryByteCount(packet)
 	reserved, released := root.reservedByteCount.Load(), root.releasedByteCount.Load()
-	if memory, ok := receipt.takePacketCredit(target, transferBytes); ok {
+	if memory, _, ok := receipt.takePacketCredit(target, transferBytes); ok {
 		memory.release()
 		t.Fatal("zero-capacity target admitted a prepaid packet")
 	}
@@ -160,8 +160,9 @@ func TestReceiveDeliveryPacketCreditMoveKeepsCommonRootCounters(t *testing.T) {
 		t.Fatal("target refusal changed a source owner or common-root counter")
 	}
 	target.SetTotalByteCount(transferBytes)
-	moved, accepted = receipt.takePacketCredit(target, transferBytes)
-	if !accepted || moved.budget != target || moved.bytes != transferBytes ||
+	var prepaidMove bool
+	moved, prepaidMove, accepted = receipt.takePacketCredit(target, transferBytes)
+	if !accepted || !prepaidMove || moved.budget != target || moved.bytes != transferBytes ||
 		item.queueByteCount != charge-transferBytes || item.deliveryPrepaid != prepaid-transferBytes ||
 		item.queueByteCount < rootBytes || source.UsedByteCount() != item.queueByteCount || target.UsedByteCount() != transferBytes ||
 		root.UsedByteCount() != root.TotalByteCount() || root.reservedByteCount.Load() != reserved || root.releasedByteCount.Load() != released {

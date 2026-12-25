@@ -254,7 +254,18 @@ callback until its consumer releases the connection.
 A9. Limits. Relay read and write timeouts 30 s as today. Header read
 deadline 10 s, which also bounds the outer handshake and, as the HTTP
 server's read timeout, the request body. Forward dial 5 s (A7). Per-source concurrent connections 64, total 4096, both
-settings. Idle QUIC connections close after 30 s.
+settings. Idle QUIC connections close after 30 s. A connection over a limit is
+closed without a response, and counted by the limit that refused it, beside the
+number open (`ConnectionStats`); so are one closed at accept (A12), a request
+over the proxy's limits (A5), and a measurement connection over its subnet's
+share. `connectctl extender` logs the counts at the first refusal and then once
+a minute while there are more. Of the server's failures it logs two kinds, at the
+same rate: a failed dial of a forward (A7) or of a hop (A11), one line for each
+stage, and a query the dns forwarder refused (A6), one line for each of its limits.
+A forward to a host under a `*.` entry of the whitelist is logged with the entry,
+since the client chose the rest of the name. Most of the other failures are the
+clients' own, such as a handshake that ends early, and none of them is logged, nor
+is a dial that ended because its client left. No line or count says who was refused.
 
 A10. Spoof list and dial. `SpoofDomains()` in connect root returns the
 bundled list, loaded from an embedded xor-masked gzip resource decoded on
@@ -863,6 +874,17 @@ resets the counter and stamps `last_probe_success_time`. The read of an
 extender's remaining active addresses is locked, so two probes losing both
 families of one extender in the same tick cannot each see the other still
 active and leave the extender active with no address and no revocation.
+
+Each pass begins by revoking the published extenders whose client is no longer
+active: removed by its network, alone or in bulk, with its network, or as an
+idle client (`model/network_extender_removed_client.go`, 2026-12-21). At most
+2,000 a pass, in batches of 100, each revoked as above with its addresses
+deactivated. A removed client does not come back, and its host's activations
+are refused 401 (G3), so nothing else would withdraw the record while the host
+keeps answering probes. The bootstrap sample, the dns answer, the release and
+the recovery probes leave such an extender out before the pass reaches it. A
+host that signs in again activates the same key under its new client, and that
+record is newer than the revocation.
 
 A pass's failures count only when the prober could have passed them
 (server 6845ebf36, 2026-11-11; `taskworker/work/extender_probe_common_mode.go`,
@@ -1547,7 +1569,8 @@ the site names, and nothing of the text or the chain of the error it came from, 
 stage or a new kind of error is scrubbed with nothing further done. Only `forward dial`,
 `datagram forward dial`, `nlayer hop dial` and `nlayer probe dial` keep the whole error,
 since each dials what the operator named (A5, A7, A11) and the client's address only
-chooses the family. Those are what an operator reads, and the role logs the first two.
+chooses the family. Those are what an operator reads: the role logs the first two, and
+connectctl all four (A9), each without the dials that ended because the client left.
 
 The extender's http servers keep no log of their own, since every line of theirs an
 operator might read names the client or repeats what the client sent: a broken h2
@@ -1559,10 +1582,22 @@ the gossip and feed services, log neither a connection's address nor the text of
 socket's error.
 
 G3. Activation loop. Each family keeps its own schedule. A family is posted
-at start, on its own 24 hour tick, and when a trigger makes it due: the own
-key observed revoked in the directory and a network change make every family
-due, and the hourly caller address check makes due the family whose address
-moved. A pass posts the families that are due, in ip version order, each to
+at start, on its own daily tick, and when a trigger makes it due. Each
+identity has a re-activation slot, an offset within the hour drawn from a
+sha-256 of its public key (2026-12-18, net_extender_activate_slot.go): the
+tick is the last slot at or before 24 hours from the success, and a process
+posts a family at the first slot from its start when the process before it,
+of the same identity, ran at least an hour, saved it as activated at most 10
+minutes ago, and the operator's record has not expired; a restart loop still
+posts every run at once. So a fleet that restarts or activates
+together posts across the hour, at the same time each day, and a first
+activation, a host that was down, a role turned on by the user and every
+trigger but a revocation still post at once. The triggers: a network change
+makes every family due, the hourly caller address check makes due the family
+whose address moved, and the own key observed revoked in the directory makes
+every family due within 5 minutes, each after its own draw
+(`RevokedPostJitter`, 2026-12-21), since the operator revokes many keys
+together when a network removes its clients in bulk (C3). A pass posts the families that are due, in ip version order, each to
 its family api url with the client jwt through a direct-only client
 strategy, since an activation that crossed an extender would publish the
 extender's address; it applies the bootstrap records to the directory and
@@ -1571,7 +1606,17 @@ budget, 60 s, and not the strategy's 15 s, which bound every request until
 2026-11-27 (support inbox 8791): the operator answers only once its probe has
 run, and for a host whose tcp carrier it does not reach the webrtc test ends
 up to 15 s after the judging began, before the store (S8). Every other request
-of the strategy keeps its 15 s. A success moves the family to its tick. A failure holds
+of the strategy keeps its 15 s. A post offers the webrtc carrier only while the
+host's client has a connection to the platform (`WebRtcSignaling`,
+net_extender_activate_signaling.go, 2026-12-22), since the operator's webrtc
+test reaches the host through it (S8). On a host that serves tcp too, a post
+that comes due before the connection waits for it at most 30 s, then goes
+without webrtc; if that post is refused, the family is due again as soon as the
+client connects, whatever its hold, unless the operator named a wait or refused
+the key. A host with webrtc alone posts nothing until then, and its status says
+so. A refusal that says the client was not connected is held on the backoff,
+never for the day: until 2026-12-22 a host behind nat that posted ahead of its
+own connection waited a day for its next post. A success moves the family to its tick. A failure holds
 that family alone, 10 minutes doubling to 6 hours, and a success resets its
 hold, so a family the operator keeps refusing never re-posts one that works.
 A refusal that carries `retry_after_seconds` (C2: a spent activation budget,
@@ -1582,6 +1627,16 @@ operator that predates the field gets the hold. A refusal of the key as
 another network's (C2c) holds its family until its tick and leaves its hold as
 it was, since no wait changes it, and is told to the role (`OnRefused`), which
 makes a key of the network's own when it can (2026-11-03).
+A 401 is the operator refusing the client jwt, not this host, which is what
+every post is answered once the network removes the client: no family is
+posted again, whatever trigger comes, until the host has another jwt
+(`net_extender_token_refusal.go`, 2026-12-21). The loop looks for one at each
+pass and at least every 10 minutes, and at once when the host says it changed
+(`TokenChanged`), and then posts every family held for it. The host's other
+loops that post with the jwt -- the ping reports, the camouflage report, the
+measurement certificate and its reports -- share the same word
+(`ExtenderTokenRefusal`) and stop with it. A refused jwt that never changes is
+tried once a day, so a refusal the operator got wrong heals without a restart.
 A family without a global address on the host (`FamilySupported`) is not
 posted and is looked at again every 10 minutes, without doubling, since the
 look is local; one that gains an address is posted within 10 minutes however
@@ -4102,7 +4157,10 @@ pipe, is a vantage of its own. `SampleRecords(count, own, vantage)` serves the
 extender's own record first when it is open, then the epoch's order of the
 vantage's partition interleaved by family (`balanceRecordsByIpFamily`, which
 keeps the order it is given); the stream forwards an applied open record only
-when `OpenPartitionContains(vantage, key)`, and every revocation. The sample
+when `OpenPartitionContains(vantage, key)`, and every revocation. The directory
+keeps that deal as its open records change
+(`net_extender_directory_feed_partition.go`), so the question, asked for each
+subscriber and each applied record, reads no other record. The sample
 and stream partition the same complete open pool, including the server's own
 record; placing that record first happens after partitioning and never changes
 the partition count. The sample
@@ -4269,11 +4327,13 @@ into 16 KiB messages (the size every implementation accepts), reports a
 passed deadline as the `net.Error` timeout every `net.Conn` does (net/http
 asserts exactly that on the read it interrupts at a hijack, and cancels
 the request context -- the extender's forward -- when it is not), and on
-close waits, bounded by 5 s, for what it wrote to be acknowledged before
+close drains, bounded by 5 s, until what it wrote is acknowledged before
 it closes the peer connection, since that close aborts the association and
 drops what is in flight; a dead association, which never acknowledges and
-which nothing on the peer connection reports, ends the wait through a
-read that fails at once. Not built for js/wasm: the browser owns webrtc
+which nothing on the peer connection reports, ends the drain through a
+read that fails at once. A dialer's close returns after 250 ms at most and
+leaves the rest of the drain to run behind it; an extender's close waits it
+out (design note, the close of a carrier). Not built for js/wasm: the browser owns webrtc
 there (stub). The sdk turns it on by default on both sides (S6, S8, owner
 2026-11-11): the role answers on the provider client's manager and a device
 dials through it; connect's own defaults leave it off (the directory gate,
@@ -4311,6 +4371,9 @@ carrier (`ExtenderDirectorySettings.WebRtcCarrierEnabled`, off by default,
 `SetWebRtcCarrierEnabled` at run time) and the record carries the
 rendezvous id, since a webrtc dial with no signaling path can only fail
 and a failure counts against the address's other carriers.
+A device enables it while the client its dials signal through has a connection
+to the platform, not merely while that client exists
+(`WebRtcExtenderDialSignaling`, 2026-12-22).
 `ExtenderDirectory.WebRtcClientId(publicKey)` is the lookup a device's
 resolver signals by. With the carrier enabled the strategy expands a
 webrtc dialer per candidate that lists it through the mode dispatch it
@@ -4875,6 +4938,8 @@ with the database.
 | extender carriers | 429 with no body and a `Retry-After` for an action over an admission limit; a subnet past its refusals is closed at accept, before TLS (A12) |
 | `extender.ExtenderSettings` | `AdmissionSubnetsPerMinute`, `AdmissionActionsPerSubnetPerMinute`, `AdmissionRefusalsPerSubnetPerMinute`, `AdmissionRetryAfterMin`, `AdmissionRetryAfterMax`, `AdmissionIpv4PrefixBitCount`, `AdmissionIpv6PrefixBitCount`, `AdmissionMinSubnetCount`, `AdmissionUnlimitedSources`, `NLayerLimitedBackoff`, and the test seam `AdmissionNow` added (A12) |
 | `extender.ExtenderServer` | `AdmissionStats()` and `ExtenderAdmissionStats` (A12) |
+| `extender.ExtenderServer` | `ConnectionStats()` and `ExtenderConnectionStats` (A9) |
+| `extender.ExtenderSettings` | `ConnectionRefusedHandler` added; `ErrorHandler` hears a query the dns forwarder's limits refused as `ExtenderErrorStageDnsLimit`, before as `dns query` (A9) |
 | `extender.ExtenderNLayerHopStats` | `LimitedCount`, `LimitedUntil` added (A12) |
 | `connect.ExtenderLimitedError` | new, for a 429, with the `RetryAfter` it carried; `connect.JitterExtenderLimitedBackoff` (A12) |
 | `connect.ExtenderDirectorySettings` | `ExtenderLimitedBackoff` added (A12) |
@@ -4904,6 +4969,7 @@ with the database.
 | `extender.ExtenderSettings` | `ErrorHandler` hears a stage's name and a class of failure, and the whole error only of the four dial stages, of which `ExtenderErrorStageNLayerHopDial` and `ExtenderErrorStageNLayerProbeDial` are added; a site's error text no longer names an address, a host or a query name (G2) |
 | `extender.ExtenderServer` | `Carriers` and `DnsPorts` read what is serving now, and nothing once it has ended; `Done` added (G2) |
 | `ExtenderActivator` | `TcpCarrierReturned`, `CarriersChanged` and `State` added, with the settings `CarrierReturnJitter`, `PreviousState` and `ReplacedPostJitter`; no post without a required carrier (G2, G3) |
+| `ExtenderActivator` | a post answered 401 is not repeated until the jwt changes; `TokenChanged` added, with the settings `TokenRefusal` (`ExtenderTokenRefusal`, also on the ping reporter, the camouflage reporter and the measurement lifecycle) and `RevokedPostJitter`, 5 minutes: a revocation of the own key no longer posts at once (G3) |
 | packet translation, server modes | a datagram that cannot be written, or on windows is too long to read, is lost, however long that goes on; a temporary read error is waited out; a closed socket or any other read error ends it; `EndError` added; no socket error it logs, keeps or returns names an address (G2) |
 | `sdk.ExtenderProvideStatus` | `Listening` is the tcp carrier serving; `ListenError` also carries what ended it, and no family reads as activated meanwhile (G2, N3) |
 | `POST /network/extender-activate` answer | a key another network holds is refused with the fixed `error` of C2c and no `retry_after_seconds`; old providers read it as any refusal (C2c) |
@@ -5532,7 +5598,7 @@ Implementation review follow-up, 2026-10-07:
   completed losing attempts close their own connections after cancellation.
 - The WebRTC stream adapter supports concurrent net.Conn calls. Read ownership,
   write chunk ordering, deadline changes, and close draining are coordinated;
-  close joins the drain reader and does not mistake an expired read deadline for
+  the drain joins its reader and does not mistake an expired read deadline for
   a dead association. Signaling answer delivery is nonblocking and atomic with
   waiter retirement. Carrier shutdown cancels and joins pending dials, and offer
   exchange receives a finite negotiation deadline.
@@ -6548,3 +6614,32 @@ keeps receipts; a request without them is answered `update_required`.
   each epoch and deleted a day after it; a release writes only count rows,
   under the country's lock. Client: the sdk keeps the receipts with the release
   schedule and sends them with each release and block report.
+
+## Design note: the close of a carrier (2026-12-22)
+
+A connection behind an extender ends with a last packet or record that its own
+close writes: H3's CONNECTION_CLOSE, a TLS close notify, the end of an H1
+stream. That write lands in the carrier, and the carrier is closed right after
+it. A carrier that drops what it has buffered loses it, and the platform then
+holds the connection, and routes into it, until its idle timeout.
+
+- **QUIC and DNS carriers** (`streamConn`). `Close` ends the reads and writes in
+  progress and returns without waiting for the network. The carrier lives on
+  behind it for `extenderCarrierFinishTimeout`, 5 s, at most: it ends its
+  stream, which delivers what was written, and is released when the extender
+  has ended its half. A carrier that runs out of time has at least sent
+  everything once. It is then released without a CONNECTION_CLOSE of its own,
+  which would make the extender drop what it has not read yet.
+- **Memory.** A carrier that lives on stays charged to the platform transport
+  budget. An H3 transport's claim covers the carrier under it and goes back
+  with the transport, so such a carrier takes a claim of its own at its close.
+  The claim holds nobody up: the first claim refused for capacity ends it. With
+  no room for one, the carrier is released before `Close` returns.
+- **A write in progress.** QUIC finishes the packet it is writing before it
+  closes, and a carrier without flow control room holds that write. The close
+  of an H3 connection behind an extender gives it 250 ms
+  (`h3CloseWriteTimeout`), so a path that went silent during an upload does not
+  hold up the reconnect.
+- **WebRTC carrier.** The drain of S1 is the same: a dialer's close waits for it
+  for 250 ms at most and leaves the rest to run behind it. An extender's close
+  waits it out, since the extender counts a connection until its close returns.

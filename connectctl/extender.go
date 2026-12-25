@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"net/url"
@@ -117,6 +116,9 @@ type extenderOptions struct {
 	// onStart, when set, receives the running extender once every part is up.
 	// The test reads the live objects through it.
 	onStart func(run *extenderRun)
+	// onServeEnd, when set, runs once the server has ended and before the
+	// command hears of it. The test holds the end there.
+	onServeEnd func()
 	// admissionLogTimeout, when set, replaces extenderAdmissionLogTimeout as
 	// how often the admission counts are read for the log. The test reads
 	// them without waiting out the minute.
@@ -487,8 +489,8 @@ func parseExtenderHopSpec(hopSpec string) (*connect.ExtenderConfig, error) {
 	if !serverNameSet {
 		// the name a client dialer would present (A10): never the operator's,
 		// and none at all while the list is empty
-		if spoofDomains := connect.SpoofDomains(); 0 < len(spoofDomains) {
-			profile.ServerName = spoofDomains[mathrand.IntN(len(spoofDomains))]
+		if spoofDomain := connect.RandomSpoofDomainForCountry(""); spoofDomain != "" {
+			profile.ServerName = spoofDomain
 		}
 	}
 	if secretFilePath != "" {
@@ -553,6 +555,9 @@ type extenderRun struct {
 	activator      *connect.ExtenderActivator
 	pingReporter   *connect.ExtenderPingReporter
 	peerPinger     *connect.ExtenderPeerPinger
+	// what the operator said of --jwt, which every loop that posts with it reads and
+	// says (G3)
+	tokenRefusal *connect.ExtenderTokenRefusal
 	// the lag.dev measurement key and certificate (lag.dev/PLAN.md C4), nil
 	// when this extender serves no measurement API
 	measurementCert *extender.ExtenderMeasurementCert
@@ -609,6 +614,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		networkHost:    connect.ExtenderNetworkHostName(apiHost),
 		serveDone:      make(chan error, 1),
 		carriersChange: make(chan struct{}, 1),
+		tokenRefusal:   connect.NewExtenderTokenRefusal(),
 	}
 	success := false
 	defer func() {
@@ -664,6 +670,11 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	if store := run.directoryStore(); store != nil {
 		directorySettings.Store = store
 	}
+	// the feed server below serves the directory for the life of the
+	// process, with the post-quantum proofs of what it holds to the clients
+	// that ask (G8): so the directory keeps them from its load on, and a
+	// restart serves the proofs it stored
+	directorySettings.KeepPostQuantumProofs = true
 	run.directory = connect.NewExtenderDirectory(ctx, directorySettings)
 	run.closers = append(run.closers, run.directory.Close)
 
@@ -704,6 +715,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	reporterSettings := connect.DefaultExtenderPingReporterSettings()
 	reporterSettings.ApiUrl = options.apiUrl
 	reporterSettings.ByJwt = func() string { return options.jwt }
+	reporterSettings.TokenRefusal = run.tokenRefusal
 	reporterSettings.ClientStrategy = run.clientStrategy
 	run.pingReporter = connect.NewExtenderPingReporter(ctx, reporterSettings)
 	run.closers = append(run.closers, run.pingReporter.Close)
@@ -713,8 +725,12 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	serverSettings.GossipConnHandler = run.listener.Handle
 	serverSettings.FeedConnHandler = run.feedServer.Serve
 	// a peer that pings this extender is judged against the records the
-	// operator vouched for, the same directory the feed serves (GEOMAP §2.4)
-	serverSettings.ProbePeerVerifier = run.directory.IsActiveKey
+	// operator vouched for, the same directory the feed serves (GEOMAP §2.4):
+	// those it holds, and those its caps let go for room alone, which it keeps
+	// the keys of while the gate is served
+	probePeerVerifier, releaseProbePeers := run.directory.ServeProbePeers()
+	run.closers = append(run.closers, releaseProbePeers)
+	serverSettings.ProbePeerVerifier = probePeerVerifier
 	serverSettings.ListenErrorHandler = func(carrier string, err error) {
 		Err.Printf("extender %s carrier is not listening: %s", carrier, err)
 	}
@@ -726,6 +742,14 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		default:
 		}
 	}
+	// what the server refuses and what fails in it, which it logs none of
+	eventLog := newExtenderEventLog(extenderEventLogInterval, func(line string) {
+		Out.Printf("%s", line)
+	})
+	run.closers = append(run.closers, eventLog.close)
+	eventLog.configureServer(serverSettings, run.allowedHosts(), func() extender.ExtenderConnectionStats {
+		return run.server.ConnectionStats()
+	})
 	serverSettings.Listen = options.listen
 	serverSettings.ListenPacket = options.listenPacket
 	serverSettings.DnsPrivilegedPort = options.dnsPrivilegedPort
@@ -801,7 +825,11 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		})
 	}
 	go func() {
-		run.serveDone <- run.server.ListenAndServe()
+		err := run.server.ListenAndServe()
+		if options.onServeEnd != nil {
+			options.onServeEnd()
+		}
+		run.serveDone <- err
 	}()
 	if run.camouflage != nil {
 		// before the server goes down, whose splice dial the passes use
@@ -818,11 +846,20 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	case <-time.After(extenderStartTimeout):
 		return nil, fmt.Errorf("the extender carriers did not bind")
 	}
+	// why the server ended before a carrier was bound: its refusal of the
+	// settings, or a close
+	startError := func(err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			err = fmt.Errorf("the extender ended before its carriers were bound")
+		}
+		return err
+	}
 	select {
 	case err := <-run.serveDone:
-		if err != nil {
-			return nil, err
-		}
+		return nil, startError(err)
 	default:
 	}
 	Out.Printf("extender carriers: %s", strings.Join(run.server.Carriers(), ","))
@@ -833,10 +870,12 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	// a host behind nat is accepted on, and the run goes on without the port.
 	if !slices.Contains(run.server.Carriers(), connect.ExtenderCarrierTcp) {
 		if !slices.Contains(run.server.Carriers(), connect.ExtenderCarrierWebRtc) {
-			return nil, fmt.Errorf(
-				"the extender tcp carrier did not bind: %w",
-				run.server.ListenErrors()[connect.ExtenderCarrierTcp],
-			)
+			if err := run.server.ListenErrors()[connect.ExtenderCarrierTcp]; err != nil {
+				return nil, fmt.Errorf("the extender tcp carrier did not bind: %w", err)
+			}
+			// no bind was tried, so the server is ending: it releases Listening
+			// just before it returns why
+			return nil, startError(<-run.serveDone)
 		}
 		Err.Printf(
 			"extender tcp carrier did not bind, serving on the webrtc carrier: %s",
@@ -864,6 +903,7 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	}
 	activatorSettings.HelloUrl = options.apiUrl
 	activatorSettings.ByJwt = func() string { return options.jwt }
+	activatorSettings.TokenRefusal = run.tokenRefusal
 	activatorSettings.ClientStrategy = run.clientStrategy
 	activatorSettings.PublicKey = run.publicKey
 	activatorSettings.TcpPort = options.tcpPort
@@ -873,8 +913,30 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	// record lists (L2)
 	activatorSettings.DnsPorts = run.server.DnsPorts
 	activatorSettings.Carriers = run.server.Carriers
+	if run.webRtcManager != nil {
+		// the operator tests the webrtc carrier through the client's connection,
+		// so a post that offers it waits for that to be up (G3)
+		activatorSettings.WebRtcSignaling = run.webRtcManager.ExtenderCarrierSignaling
+	}
 	activatorSettings.Directory = run.directory
 	activatorSettings.OnActivated = run.activated
+	if keyFile := run.identityKeyFile(); keyFile != "" {
+		// a kept identity keeps its activations beside it, and a restarted
+		// process posts a family the operator still holds at the identity's slot
+		// rather than with the rest of a fleet that restarted together
+		// (net_extender_activate_slot.go)
+		activationsFile := keyFile + ".activations"
+		saved, err := connect.ReadExtenderSavedActivationsFile(activationsFile)
+		if err != nil {
+			Out.Printf("extender: saved activations: %s", err)
+		}
+		activatorSettings.SavedActivations = saved
+		activatorSettings.SaveActivations = func(saved *connect.ExtenderSavedActivations) {
+			if err := connect.WriteExtenderSavedActivationsFile(activationsFile, saved); err != nil {
+				Out.Printf("extender: save activations: %s", err)
+			}
+		}
+	}
 	if options.configureActivator != nil {
 		options.configureActivator(activatorSettings)
 	}
@@ -951,6 +1013,7 @@ func (self *extenderRun) camouflageReporterSettings() *connect.ExtenderCamouflag
 	settings := connect.DefaultExtenderCamouflageReporterSettings()
 	settings.ApiUrl = self.options.apiUrl
 	settings.ByJwt = func() string { return self.options.jwt }
+	settings.TokenRefusal = self.tokenRefusal
 	settings.Post = func(ctx context.Context, requestUrl string, requestBodyBytes []byte, byJwt string) ([]byte, error) {
 		return connect.HttpPostWithStrategyRaw(ctx, self.clientStrategy, requestUrl, requestBodyBytes, byJwt)
 	}
@@ -1261,6 +1324,7 @@ func (self *extenderRun) measurementSettings(serverSettings *extender.ExtenderSe
 	lagSettings.ByJwt = func() string {
 		return jwt
 	}
+	lagSettings.TokenRefusal = self.tokenRefusal
 	lagSettings.ClientStrategy = self.clientStrategy
 	if self.options.configureLagLifecycle != nil {
 		self.options.configureLagLifecycle(lagSettings)

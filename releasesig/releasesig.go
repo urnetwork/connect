@@ -39,6 +39,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -224,7 +225,12 @@ type SigLine struct {
 	Signature []byte
 }
 
-var sigLinePattern = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,31}) ([0-9a-f]{16}) ([A-Za-z0-9+/]+={0,2})$`)
+// One signature line, compiled on first use: a process that never reads a
+// signature file does not carry it from init (the ios network extension's
+// memory budget).
+var sigLinePattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,31}) ([0-9a-f]{16}) ([A-Za-z0-9+/]+={0,2})$`)
+})
 
 // ParseSigs reads SHA256SUMS.sigs strictly. nil reads as no lines.
 func ParseSigs(sigs []byte) ([]SigLine, error) {
@@ -245,7 +251,7 @@ func ParseSigs(sigs []byte) ([]SigLine, error) {
 	seen := map[string]bool{}
 	var sigLines []SigLine
 	for _, line := range lines[1:] {
-		match := sigLinePattern.FindStringSubmatch(line)
+		match := sigLinePattern().FindStringSubmatch(line)
 		if match == nil {
 			return nil, fmt.Errorf("bad line %q", truncate(line, 40))
 		}
@@ -381,10 +387,13 @@ type version struct {
 	parts [4]uint64
 }
 
-var versionPattern = regexp.MustCompile(`^v?(\d{4})\.(\d{1,2})\.(\d{1,2})(?:[-+](\d+))?$`)
+// Compiled on first use, as sigLinePattern.
+var versionPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^v?(\d{4})\.(\d{1,2})\.(\d{1,2})(?:[-+](\d+))?$`)
+})
 
 func parseVersion(s string) (version, error) {
-	match := versionPattern.FindStringSubmatch(s)
+	match := versionPattern().FindStringSubmatch(s)
 	if match == nil {
 		return version{}, fmt.Errorf("%q is not a release version (yyyy.m.d)", s)
 	}

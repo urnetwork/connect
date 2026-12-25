@@ -61,7 +61,7 @@ func (self *dnsEdnsTestServer) peer(t *testing.T, port int) *memoryPacketConn {
 func (self *dnsEdnsTestServer) request(t *testing.T, peer *memoryPacketConn, edns bool) *pumpItem {
 	t.Helper()
 	self.nextId++
-	var buf [1024]byte
+	buf := make([]byte, dnsCarrierCodecByteCount)
 	header := dnsCarrierTestHeader(byte(self.nextId), 0, 0)
 	encode := encodeDnsRequest
 	if !edns {

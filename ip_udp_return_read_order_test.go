@@ -83,10 +83,18 @@ func newUdpReturnReadOrderFixture(t *testing.T, flowCount int, configureUdp func
 		<-provider.memoryOperations.Done()
 	})
 	// A read reserves its full pre-read credit, then trims it to the one
-	// packet it wrote.
+	// packet it wrote. Once its Pack's wire is built, a written datagram
+	// keeps its acknowledgement's memory and what its Pack holds (its
+	// 2-KiB-class root, the packet and its Pack and Transfer framing, and its
+	// item), and the provider's send sequence one rewrite's scratch and
+	// growth (settleRetainedSendItem).
+	packetBytes := Ipv4HeaderSizeWithoutExtensions + UdpHeaderSize + udpReturnReadOrderPayloadByteCount
 	readCredit := providerUdpReadCredit(self.sequences[0], udpReturnReadOrderPayloadByteCount, false)
-	writtenCredit := providerDatagramPacketCredit(Ipv4HeaderSizeWithoutExtensions+UdpHeaderSize+udpReturnReadOrderPayloadByteCount, false)
-	resendBudget.SetTotalByteCount(readCredit + writtenCredit + writtenCredit/2)
+	admission := (&sendItem{}).retainedMemoryByteCount(ByteCount(packetBytes)+512+32, 1, false)
+	probe := &sendItem{transferFrameBytes: make([]byte, packetBytes+128)}
+	written := providerDatagramAckMemoryByteCount + probe.heldMemoryByteCount()
+	rewrite := admission - probe.heldMemoryByteCount() - (probe.admissionOwnerByteCount(1) - probe.heldOwnerByteCount())
+	resendBudget.SetTotalByteCount(readCredit + rewrite + written + written/2)
 	return self
 }
 

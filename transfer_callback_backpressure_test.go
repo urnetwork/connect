@@ -108,13 +108,11 @@ func TestSendSequenceCloseCallbackBackpressureIsDestinationLocal(t *testing.T) {
 	}
 }
 
-// TestReceiveSequenceReplacementTakesItsPackWithoutWaiting models a receive
-// worker parked in a callback. A newer generation cancels that worker without
-// parking the shared receive pump on its exit, and keeps its first Pack: the
-// replacement is installed at once and holds the Pack in its own handoff queue,
-// reading nothing until the old worker exits (QD-1232). Before, the Pack was
-// dropped and waited for its sender's resend.
-func TestReceiveSequenceReplacementTakesItsPackWithoutWaiting(t *testing.T) {
+// TestReceiveSequenceReplacementReturnsWithoutWaiting models a receive worker
+// parked in a callback. A newer generation cancels that worker, and its first
+// Pack is kept for that worker's exit instead of parking the shared receive
+// pump on it.
+func TestReceiveSequenceReplacementReturnsWithoutWaiting(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	settings := DefaultClientSettings()
@@ -156,6 +154,8 @@ func TestReceiveSequenceReplacementTakesItsPackWithoutWaiting(t *testing.T) {
 		delete(receiveBuffer.receiveSequences, oldId)
 		delete(receiveBuffer.headReceiveSequenceIds, headKey)
 		receiveBuffer.mutex.Unlock()
+		// as the parked worker does at its end
+		receiveBuffer.handOverToSuccessor(headKey)
 	}()
 
 	transferFrameBytes := MessagePoolGet(1)
@@ -169,15 +169,12 @@ func TestReceiveSequenceReplacementTakesItsPackWithoutWaiting(t *testing.T) {
 			&ReceivePack{
 				Source:     source,
 				SequenceId: newSequenceId,
-				// a data frame: main hands a Pack of protocol frames alone
-				// to the sequence's protocol queue instead
 				Pack: &protocol.Pack{
 					MessageId:      NewId().Bytes(),
 					SequenceId:     newSequenceId.Bytes(),
 					SequenceNumber: 0,
 					Head:           true,
 					Nack:           true,
-					Frames:         []*protocol.Frame{{MessageType: protocol.MessageType_TestSimpleMessage}},
 				},
 				ReceiveCallback:    func(TransferPath, []*protocol.Frame, Peer) {},
 				TransferFrameBytes: transferFrameBytes,
@@ -197,7 +194,7 @@ func TestReceiveSequenceReplacementTakesItsPackWithoutWaiting(t *testing.T) {
 	case result := <-replacementResult:
 		if result.err != nil || !result.success {
 			t.Fatalf(
-				"nonblocking replacement = (%t, %v), want the Pack taken",
+				"nonblocking replacement = (%t, %v), want it taken",
 				result.success,
 				result.err,
 			)
@@ -211,24 +208,14 @@ func TestReceiveSequenceReplacementTakesItsPackWithoutWaiting(t *testing.T) {
 	default:
 		t.Fatal("new generation did not retire the old receive sequence")
 	}
-	if stats := client.ReceiveStats(); stats.PackHandoffDropCount != 0 ||
-		stats.PackHandoffDropByteCount != 0 || stats.AckHandoffDropCount != 0 {
-		t.Fatalf("replacement receive stats = %+v", stats)
-	}
-	newId := receiveSequenceId{
-		Source:         source,
-		SequenceId:     newSequenceId,
-		EncryptionRole: sequenceTlsRoleServer,
-	}
 	receiveBuffer.mutex.Lock()
-	replacement := receiveBuffer.receiveSequences[newId]
-	head := receiveBuffer.headReceiveSequenceIds[headKey]
-	started := replacement != nil && replacement.started
+	kept := 0
+	if successor := receiveBuffer.receiveSuccessors[headKey]; successor != nil && successor.sequenceId == newSequenceId {
+		kept = len(successor.packs)
+	}
 	receiveBuffer.mutex.Unlock()
-	if replacement == nil || head != newId || started ||
-		replacement.predecessorExit != (<-chan struct{})(oldSequence.exit) ||
-		replacement.packQueueCount.Load() != 1 {
-		t.Fatal("the replacement is not the lane's head holding the Pack while the old worker runs")
+	if stats := client.ReceiveStats(); kept != 1 || stats.PackHandoffDropCount != 0 || stats.AckHandoffDropCount != 0 {
+		t.Fatalf("%d Packs kept, replacement receive stats = %+v", kept, stats)
 	}
 }
 

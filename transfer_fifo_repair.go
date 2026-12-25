@@ -1,5 +1,8 @@
 // An exact repaired-prefix acknowledgement proves passage of a captured
-// retained cohort. Each later cumulative advance exposes at most one repair.
+// retained cohort. The cohort is repaired in rounds: the first exposes one
+// message, and each round delivered whole allows the next twice as many. A
+// receiver that refused the tail of a flight for want of memory gets it back in
+// a few round trips rather than one message a round trip.
 package connect
 
 import "time"
@@ -14,7 +17,39 @@ type fifoRepairState struct {
 	pending              fifoRepairFence
 	passed               fifoPassedHead
 	admission            fifoRepairAdmission
+	round                fifoRepairRound
+	// A receiver that refused one of two messages is given singlesWanted
+	// single ones before it is given two again. singles were delivered so far.
+	singlesWanted int
+	singles       int
 }
+
+// The messages exposed together. Only the acknowledgement of all of them, and
+// of nothing behind them, lets the next round grow: that is what shows that the
+// receiver takes such a round, and that it did not hold what follows.
+type fifoRepairRound struct {
+	through uint64
+	size    int
+	// how many it exposed, at most size
+	count int
+	// when the first of them was written
+	writtenAt time.Time
+	set       bool
+	// One of its messages had to be written again, so the next round is one
+	// message.
+	again bool
+	// The receiver held an original that no round had written yet. What it
+	// holds is not to be written twice, so the next round is one message.
+	held bool
+}
+
+// sendItem.fifoRepairMarks, worker-owned.
+const (
+	// proven passed and due now, as a member of the current round
+	fifoRepairExposed uint8 = 1 << iota
+	// written as a member of a round, and not acknowledged yet
+	fifoRepairWritten
+)
 
 // Fresh ordinary DATA waits for this fixed pre-existing cohort to retire.
 // A later proof cannot extend it, and no item pointer survives retirement.
@@ -65,7 +100,7 @@ func (self *SendSequence) fifoRepairItems() []*sendItem {
 func (self *SendSequence) resetFifoRepairGeneration(generation uint64) {
 	for _, item := range self.fifoRepairItems() {
 		if item != nil {
-			item.fifoRepairPending, item.fifoRepairAccepted = false, false
+			item.fifoRepairPending, item.fifoRepairAccepted, item.fifoRepairMarks = false, false, 0
 		}
 	}
 	self.fifoRepair = fifoRepairState{generation: generation, maxItems: self.fifoRepair.maxItems}
@@ -152,6 +187,17 @@ func (self *SendSequence) prepareFifoRepair(item *sendItem, original, promoted s
 func (self *SendSequence) observeFifoRepairWrite(item *sendItem, disposition transferWriteDisposition) {
 	state := &self.fifoRepair
 	item.fifoRepairPending, item.fifoRepairAccepted = false, false
+	if item.fifoRepairMarks&fifoRepairExposed != 0 {
+		item.fifoRepairMarks = fifoRepairWritten
+		// An acknowledgement made this copy due. It says nothing about the copy,
+		// so it doesn't postpone the retry once more.
+		item.timeoutDeferAckTime = self.lastCumulativeAckTime
+		if state.round.writtenAt.IsZero() {
+			state.round.writtenAt = time.Now()
+		}
+	} else if item.fifoRepairMarks&fifoRepairWritten != 0 {
+		self.failFifoRepairRound()
+	}
 	if state.passed.set && state.passed.messageId == item.messageId && state.passed.number == item.sequenceNumber {
 		state.passed = fifoPassedHead{route: state.passed.route}
 	}
@@ -185,8 +231,8 @@ func (self *SendSequence) acknowledgedFifoRepair(item *sendItem, tag sequenceTag
 }
 
 // Accept a cohort only from the exact explicitly acknowledged promoted copy.
-// Later cumulative advances create no evidence: they expose at most one owner
-// already marked by that proof. Only the exposed head becomes immediately due;
+// Later cumulative advances create no evidence: they expose the next round of
+// owners already marked by that proof. Only that round becomes immediately due;
 // later owners may still be held at the receiver and keep their existing clocks.
 func (self *SendSequence) applyFifoRepair(proof fifoRepairFence, at time.Time) {
 	if len(self.sendItems) == 0 {
@@ -213,7 +259,7 @@ func (self *SendSequence) applyFifoRepair(proof fifoRepairFence, at time.Time) {
 					continue
 				}
 				if changedRoute {
-					retained.fifoRepairAccepted = false
+					retained.fifoRepairAccepted, retained.fifoRepairMarks = false, 0
 				}
 				if retained.fifoRepairPending && fifoRepairItemOnRoute(retained, proof.route) &&
 					!retained.selectiveAcked && !retained.deliveryObserved && retained.recoveryKind == sendRecoveryNone &&
@@ -242,27 +288,152 @@ func (self *SendSequence) applyFifoRepair(proof fifoRepairFence, at time.Time) {
 	}
 	route := self.fifoRepair.passed.route
 	self.fifoRepair.passed = fifoPassedHead{messageId: item.messageId, number: item.sequenceNumber, route: route, set: true}
-	if at.Before(item.resendTime) && self.setResendTimeIfRetained(item, at) {
-		item.deferralOutstanding = false
+	self.exposeFifoRepairRound(item, route, at)
+}
+
+// The accepted head opens a round, and members of the cohort behind it follow
+// at once while the round has room. The round stays within the window the
+// receiver advertised last, counted from its delivered point as every other
+// write is, so a receiver whose window shrank gets no more than it offers. No
+// frame is built for a follower: the retained original is written again.
+func (self *SendSequence) exposeFifoRepairRound(head *sendItem, route Route, at time.Time) {
+	round := &self.fifoRepair.round
+	if round.set && head.sequenceNumber <= round.through && head.fifoRepairMarks&fifoRepairExposed != 0 {
+		// the pacer has not written all of the round yet
+		return
+	}
+	size := 1
+	if round.set && round.through < head.sequenceNumber {
+		size = self.nextFifoRepairRoundSize()
+	}
+	*round = fifoRepairRound{set: true, size: size, through: head.sequenceNumber}
+	window := ByteCount(0)
+	if 1 < size {
+		window = self.sendWindowSnapshot(at).Window
+	}
+	count := 0
+	byteCount := ByteCount(0)
+	for _, item := range self.fifoRepairItems() {
+		if size <= count {
+			return
+		}
+		if item == nil {
+			continue
+		}
+		byteCount += item.MessageByteCount()
+		if item != head {
+			if window < byteCount {
+				return
+			}
+			if !item.fifoRepairAccepted || !fifoRepairItemOnRoute(item, route) || item.selectiveAcked ||
+				item.deliveryObserved || item.recoveryKind != sendRecoveryNone {
+				continue
+			}
+		}
+		if at.Before(item.resendTime) {
+			if self.setResendTimeIfRetained(item, at) {
+				item.deferralOutstanding = false
+			} else if item != head {
+				continue
+			}
+		}
+		item.fifoRepairMarks = fifoRepairExposed
+		round.through = item.sequenceNumber
+		count++
+		round.count = count
+	}
+}
+
+// A round delivered whole lets the next be twice as large. A receiver that took
+// one message of two has room for one a round trip, and two cost it more time
+// than two single ones. So it is given single ones for a while, and for twice
+// as long after each further failure.
+func (self *SendSequence) nextFifoRepairRoundSize() int {
+	state := &self.fifoRepair
+	round := &state.round
+	switch {
+	case round.again:
+		if round.count == 2 {
+			state.singlesWanted = min(
+				max(self.sendBufferSettings.FifoRepairSinglesAfterFailedPair, 2*state.singlesWanted),
+				self.sendBufferSettings.FifoRepairMaxSinglesAfterFailedPair,
+			)
+			state.singles = 0
+		}
+		return 1
+	case round.held:
+		return 1
+	case round.count == 1:
+		state.singles++
+		if state.singles < state.singlesWanted {
+			return 1
+		}
+	default:
+		state.singlesWanted = 0
+	}
+	state.singles = 0
+	return min(2*round.size, state.maxItems)
+}
+
+// The messages of a round leave together, so their answers arrive together. The
+// one whose answer is missing after another's is due a quarter of a probe
+// interval later, and not a whole one: a receiver that took a part of the round
+// waits for the rest. On a slow or busy connection the answers follow each
+// other at a distance. What the last one took beyond the shortest round trip
+// shows how far, and is added.
+func (self *SendSequence) fifoRepairProbeInterval(head *sendItem, at time.Time) time.Duration {
+	interval := self.rttWindow.probeRtt(at)
+	round := &self.fifoRepair.round
+	if head.fifoRepairMarks&fifoRepairWritten == 0 || round.through < head.sequenceNumber {
+		return interval
+	}
+	late := at.Sub(round.writtenAt) - self.rttWindow.estimate(at).Min
+	return min(interval, interval/4+max(0, late))
+}
+
+// A message of the round was lost or refused again. The members not written yet
+// go back to their ordinary clocks, and the repair starts over with one message.
+func (self *SendSequence) failFifoRepairRound() {
+	self.fifoRepair.round.again = true
+	for _, item := range self.fifoRepairItems() {
+		if item != nil {
+			item.fifoRepairMarks &^= fifoRepairExposed
+		}
+	}
+}
+
+// Called for each item a cumulative acknowledgement retires, before it returns
+// to the pool. An accepted original was acknowledged without another copy.
+func (self *SendSequence) observeFifoRepairDelivery(item *sendItem) {
+	if item.fifoRepairAccepted {
+		self.fifoRepair.round.held = true
 	}
 }
 
 // The item may be detached from the retry heap while ordinary policy decides
-// its next action, but it must remain the exact logical retained head.
+// its next action, but it must remain the exact logical retained head, or a
+// member of the current round behind it.
 func (self *SendSequence) fifoRepairPassed(item *sendItem) bool {
 	passed := self.fifoRepair.passed
-	if !passed.set || item == nil || passed.messageId != item.messageId || passed.number != item.sequenceNumber {
+	if item == nil {
+		return false
+	}
+	head := passed.set && passed.messageId == item.messageId && passed.number == item.sequenceNumber
+	if !head && item.fifoRepairMarks&fifoRepairExposed == 0 {
 		return false
 	}
 	_, eligible := self.fifoRepairPolicy()
-	return eligible && self.fifoRepair.passed.set && len(self.sendItems) > 0 && self.sendItems[0] == item &&
+	if head {
+		head = self.fifoRepair.passed.set && len(self.sendItems) > 0 && self.sendItems[0] == item
+	}
+	return eligible && (head || item.fifoRepairMarks&fifoRepairExposed != 0) &&
 		fifoRepairItemOnRoute(item, passed.route) && !item.selectiveAcked && !item.deliveryObserved && item.recoveryKind == sendRecoveryNone
 }
 
 // Forget identities before delivery or pooling. No pointer outlives its owner.
 func (self *SendSequence) forgetFifoRepairItem(item *sendItem) {
 	state := &self.fifoRepair
-	item.fifoRepairPending, item.fifoRepairAccepted = false, false
+	item.fifoRepairPending, item.fifoRepairAccepted, item.fifoRepairMarks = false, false, 0
 	if state.pending.set && state.pending.prefixMessageId == item.messageId && state.pending.prefixNumber == item.sequenceNumber {
 		state.pending = fifoRepairFence{}
 	}
@@ -275,6 +446,7 @@ func (self *SendSequence) forgetFifoRepairItem(item *sendItem) {
 // ownership. A successful retry and SACK retain this fixed DATA boundary.
 func (self *SendSequence) retireFifoRepairAdmission() {
 	if !self.fifoRepair.admission.set {
+		self.fifoRepair.round = fifoRepairRound{}
 		return
 	}
 	for _, item := range self.fifoRepairItems() {
@@ -283,4 +455,5 @@ func (self *SendSequence) retireFifoRepairAdmission() {
 		}
 	}
 	self.fifoRepair.admission = fifoRepairAdmission{}
+	self.fifoRepair.round = fifoRepairRound{}
 }

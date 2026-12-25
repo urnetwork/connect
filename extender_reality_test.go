@@ -233,6 +233,27 @@ func TestExtenderRealitySessionIdInWindow(t *testing.T) {
 	}
 }
 
+// A clock further behind the sealed time than a duration holds (292 years) is
+// outside the window. The difference saturates there at the least duration,
+// whose negation is itself, so it read as a skew below any window. 1734-06-12
+// 14:26:03 UTC is the latest whole second that far behind the sealed time, and
+// the zero time is further.
+func TestExtenderRealitySessionIdInWindowBeyondADuration(t *testing.T) {
+	plaintext := extenderRealitySessionIdPlaintext(make([]byte, 8), time.Unix(1_790_000_000, 0))
+	for _, now := range []time.Time{
+		{},
+		time.Unix(-7_433_372_037, 0),
+		time.Unix(-7_433_372_036, 0),
+		time.Unix(1_790_000_000+9_223_372_036, 0),
+		time.Unix(1_790_000_000+9_223_372_037, 0),
+		time.Unix(1<<40, 0),
+	} {
+		if ExtenderRealitySessionIdInWindow(plaintext, now, 2*time.Minute) {
+			t.Errorf("a clock at %s (unix %d) is in the window", now.Format(time.RFC3339), now.Unix())
+		}
+	}
+}
+
 // The authorization check ties a tag to this extender's short id and bounds the
 // client version (P1).
 func TestExtenderRealitySessionIdAuthorized(t *testing.T) {

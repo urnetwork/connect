@@ -610,10 +610,10 @@ func TestMonitorListenerEndsOnTheCurrentMatchAfterAStaleDispatch(t *testing.T) {
 	AssertEqual(t, events.last(), WindowLocationMatch{})
 }
 
-// The merged monitor reads the merged match in a window's callback and
-// dispatches it after, and the windows' callbacks run on separate workers. The
-// speed window's callback reads the match while the quality window still holds
-// its region provider and stalls before dispatching it; the quality window
+// The merged monitor relays a window's change on that window's dispatching
+// goroutine, and the windows dispatch from their own goroutines. The speed
+// window's relay starts while the quality window still holds its region
+// provider and stalls before dispatching it; the quality window
 // then drops that provider and its callback delivers the new match. The
 // stalled callback's older match, dispatched last, must not be what the
 // listener ends on.
@@ -651,8 +651,9 @@ func TestMergedMonitorListenerEndsOnTheCurrentMatchAfterInterleavedWindows(t *te
 	}
 	events.waitFor(t, mixedRegion)
 
-	// the speed window's callback reads mixed region, then stalls
-	speed.AddProviderEventWithLocationMatch(stallClientId, ProviderStateAdded, stallClientId, nil, LocationMatchExact, IpFamilyLegacy, nil)
+	// the speed window's callback reads mixed region, then stalls. It relays
+	// on the speed window's dispatching goroutine, so that goroutine stalls
+	go speed.AddProviderEventWithLocationMatch(stallClientId, ProviderStateAdded, stallClientId, nil, LocationMatchExact, IpFamilyLegacy, nil)
 	select {
 	case <-stalled:
 	case <-time.After(10 * time.Second):

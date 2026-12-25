@@ -221,7 +221,7 @@ func newRequiredEvaluationFixture(
 		window:         window,
 		providerClient: providerClient,
 		failedPingCount: func() int {
-			return window.failures.counts(time.Now())[windowFailureProvider]
+			return window.failureCounts(time.Now())[windowFailureProvider]
 		},
 	}
 }

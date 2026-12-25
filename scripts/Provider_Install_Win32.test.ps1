@@ -8,8 +8,12 @@
 # TRY-IT steps in the pull request.
 #
 # Run: pwsh -NoProfile -File scripts/Provider_Install_Win32.test.ps1
+# On Windows also with the PowerShell 5.1 that comes with it:
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\Provider_Install_Win32.test.ps1
 $ErrorActionPreference = "Stop"
 $Failures = 0
+# 5.1 has no $IsWindows.
+$OnWindows = ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows)
 
 function Fail([string]$Message) {
     Write-Host "FAIL: $Message"
@@ -152,7 +156,7 @@ Check "bad digest" (Get-AssetSha256 ([pscustomobject]@{ digest = "sha512:00" }))
 
 # The installed provider checks both signatures ("provider check-release").
 # An older provider that exits 0 for any command is not a checker.
-if (-not $IsWindows) {
+if (-not $OnWindows) {
     . (Get-ScriptFunction "Provider_Install_Win32.ps1" @("Test-IsWindows", "Get-CheckingProvider", "Invoke-ProviderCheck", "Test-SignedFile", "Get-ReleaseSigKey", "Get-SumsSha256", "Get-SigOpenSsl", "Test-ReleaseSignature", "Test-FileSha256"))
     $Dir = Join-Path ([IO.Path]::GetTempPath()) -ChildPath "urnetwork-checker-$PID"
     $null = New-Item -ItemType Directory -Path $Dir -Force
@@ -193,6 +197,101 @@ Check "remove missing entry" (Remove-PathEntry 'C:\a' 'c:\u\p') 'C:\a'
     Check "uninstall removes old layout" (Remove-PathEntry 'C:\a;C:\p\windows\amd64;C:\p' @('C:\p', 'C:\p\windows\amd64')) 'C:\a'
 }
 
+# A new version has to stay running, else the one it replaced comes back.
+# Processes and time are fakes here: the program is a text file that says what
+# it does ("up", "exit", or "up N" for N seconds), and every Start-Sleep is one
+# second.
+function Test-GoingBack {
+    . (Get-ScriptFunction "Provider_Install_Win32.ps1" @("Test-ProviderStaysUp", "Start-NewProvider"))
+    $Folder = Join-Path ([IO.Path]::GetTempPath()) "urnetwork-goback-test-$PID"
+    $Program = Join-Path $Folder "urnetwork.exe"
+    $SkipVersionPath = Join-Path $Folder "skip-version"
+    $World = @{ Process = 0; LastProcess = 100; Left = 0 }
+
+    function Start-Sleep {
+        if ($World.Left -gt 0) {
+            $World.Left--
+            if ($World.Left -eq 0) { $World.Process = 0 }
+        }
+    }
+    function Get-ProviderProcess { if ($World.Process) { $World.Process } }
+    function Stop-Process { $World.Process = 0 }
+    function Invoke-Tools {
+        $Does = (Get-Content -LiteralPath $Program).Split(" ")
+        $World.Left = 0
+        $World.Process = 0
+        if ($Does[0] -eq "up") {
+            $World.LastProcess++
+            $World.Process = $World.LastProcess
+            if ($Does.Count -gt 1) { $World.Left = [int]$Does[1] }
+        }
+        return ($World.Process -ne 0)
+    }
+    # Installs v2, which does $New, over v1, which does $Old, and starts it.
+    # Returns what it failed with, "" when it didn't.
+    function Install-Over([string]$New, [string]$Old) {
+        Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction SilentlyContinue
+        $null = New-Item -ItemType Directory -Force -Path $Folder
+        Set-Content -LiteralPath $Program -Value $New
+        Set-Content -LiteralPath (Join-Path $Folder "version") -Value "v2"
+        Set-Content -LiteralPath (Join-Path $Folder "provider.log") -Value "cannot start"
+        Set-Content -LiteralPath $SkipVersionPath -Value "v0"
+        $Previous = @{ Path = ""; Version = ""; Date = "" }
+        if ($Old) {
+            $Previous = @{ Path = "$Program.old"; Version = "v1"; Date = "2026-10-21T02:44:41Z" }
+            Set-Content -LiteralPath $Previous.Path -Value $Old
+        }
+        try {
+            Start-NewProvider -Folder $Folder -BinaryPath $Program -ToolsPath "" -NewVersion "v2" -Previous $Previous 6> $null
+        }
+        catch {
+            return $_.Exception.Message
+        }
+        return ""
+    }
+
+    try {
+        Check "a version that runs" (Install-Over "up" "up") ""
+        Check "a version that runs stays" (Get-Content -LiteralPath (Join-Path $Folder "version")) "v2"
+        Check "a version that runs ends the skip" (Test-Path -LiteralPath $SkipVersionPath) $false
+
+        foreach ($New in @("exit", "up 8")) {
+            $Message = Install-Over $New "up"
+            if ($Message -notmatch "v2 doesn't stay running" -or $Message -notmatch "v1 is back and running") { Fail "'$New' message: $Message" }
+            Check "'$New' version" (Get-Content -LiteralPath (Join-Path $Folder "version")) "v1"
+            Check "'$New' date" (Get-Content -LiteralPath (Join-Path $Folder "date")) "2026-10-21T02:44:41Z"
+            Check "'$New' program" (Get-Content -LiteralPath $Program) "up"
+            Check "'$New' runs" ($World.Process -ne 0) $true
+            Check "'$New' skipped" (Get-Content -LiteralPath $SkipVersionPath) "v2"
+            $Leftovers = @(Get-ChildItem -LiteralPath $Folder -Filter "urnetwork.exe.old*")
+            Check "'$New' leftovers" $Leftovers.Count 0
+        }
+
+        $Message = Install-Over "exit" "exit"
+        if ($Message -notmatch "v1 is back, but it doesn't stay running either") { Fail "neither runs: $Message" }
+        Check "neither runs, version" (Get-Content -LiteralPath (Join-Path $Folder "version")) "v1"
+        Check "neither runs, v2 isn't blamed" (Get-Content -LiteralPath $SkipVersionPath) "v0"
+
+        $Message = Install-Over "exit" ""
+        if ($Message -notmatch "no other version") { Fail "nothing to go back to: $Message" }
+        Check "nothing to go back to, version" (Get-Content -LiteralPath (Join-Path $Folder "version")) "v2"
+
+        # What "update" makes of skip-version.
+        . (Get-ScriptFunction "urnet-tools.ps1" @("Read-TextFile", "Test-SkippedVersion"))
+        Set-Content -LiteralPath $SkipVersionPath -Value "v2"
+        Check "v2 is skipped" (Test-SkippedVersion "v2") $true
+        Check "v3 isn't skipped" (Test-SkippedVersion "v3") $false
+        (Get-Item -LiteralPath $SkipVersionPath).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-8)
+        Check "v2 isn't skipped after 8 days" (Test-SkippedVersion "v2") $false
+        Remove-Item -LiteralPath $SkipVersionPath -Force
+        Check "nothing is skipped" (Test-SkippedVersion "v2") $false
+    }
+    finally {
+        Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Test-GoingBack
+
 # End to end, on Linux only.
 function Invoke-EndToEnd {
     $Python = Get-Command python3 -ErrorAction SilentlyContinue
@@ -221,6 +320,7 @@ function Invoke-EndToEnd {
 int main(int argc, char **argv) {
     if (argc > 2 && strcmp(argv[2], "--help") == 0) { puts("provide [--allow-client-registration]"); return 0; }
     if (argc > 1 && strcmp(argv[1], "provide") == 0) {
+        if (EXITS) { puts("cannot start"); return 1; }
         /* Like the released miner: a new device needs --allow-client-registration. */
         char path[4096]; snprintf(path, sizeof path, "%s/.provider.jwt", getenv("URNETWORK_STATE_DIR"));
         FILE *f = fopen(path, "r");
@@ -243,10 +343,11 @@ int main(int argc, char **argv) {
 }
 '@
 
-    function New-Release([string]$Tag, [string]$Digest = "") {
+    # With -Exits, the release's "provide" exits at once.
+    function New-Release([string]$Tag, [string]$Digest = "", [switch]$Exits) {
         $Build = Join-Path $Root "build-$Tag"
         $null = New-Item -ItemType Directory -Force -Path (Join-Path $Build "linux/$Arch")
-        & cc "-DVERSION=`"$Tag`"" -o (Join-Path $Build "linux/$Arch/provider") $Source
+        & cc "-DVERSION=`"$Tag`"" "-DEXITS=$([int][bool]$Exits)" -o (Join-Path $Build "linux/$Arch/provider") $Source
         $Archive = "urnetwork-provider-$Tag.tar.gz"
         & tar -czf (Join-Path $Serve $Archive) -C $Build linux
         if (-not $Digest) {
@@ -368,6 +469,21 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
         $Out = & $Pwsh -NoProfile -File $Tools update 2>&1 | Out-String
         if ($Out -notmatch "up to date") { Fail "second update: $Out" }
 
+        # A version that exits at once makes way for the one it replaced, and
+        # the next update skips it.
+        New-Release "v2026.10.22-1" -Exits
+        $Out = & $Pwsh -NoProfile -File $Tools update 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or $Out -notmatch "v2026.10.22-1 doesn't stay running" -or $Out -notmatch "v2026.10.21-1 is back and running") { Fail "update to a version that exits: $Out" }
+        Check "version after going back" (Get-Content (Join-Path $Install "version")) "v2026.10.21-1"
+        Check "program after going back" (& (Join-Path $Install "urnetwork") --version) "v2026.10.21-1"
+        $Back = @(Get-Process -Name urnetwork -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Install/*" }).Id
+        if ($Back.Count -ne 1) { Fail "the version from before isn't running (processes: $Back)" }
+        $Out = & $Pwsh -NoProfile -File $Tools update 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or $Out -notmatch "skip it for 7 days") { Fail "update after going back: $Out" }
+        $Still = @(Get-Process -Name urnetwork -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Install/*" }).Id
+        Check "a skipped update leaves the provider alone" "$Still" "$Back"
+        New-Release "v2026.10.21-1"
+
         # Reinstall keeps the identity.
         $Out = & $Pwsh -NoProfile -File $Tools reinstall 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Fail "reinstall failed: $Out" }
@@ -408,4 +524,4 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
 Invoke-EndToEnd
 
 if ($Failures -gt 0) { Write-Host "Provider_Install_Win32: $Failures failure(s)"; exit 1 }
-Write-Host "Provider_Install_Win32: OK"
+Write-Host "Provider_Install_Win32: OK (PowerShell $($PSVersionTable.PSVersion))"

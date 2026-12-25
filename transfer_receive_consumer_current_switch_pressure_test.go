@@ -20,7 +20,7 @@ func TestReceiveConsumerPublicNonHeadContractSwitchUnderForeignRxPressure(t *tes
 	blocked := false
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes = ByteCount(5120)
+		const foreignBytes = ByteCount(3072)
 		root := NewTransferMemoryBudget(2 * foreignBytes)
 		client := NewTransferMemoryBudgetWithParent(2*foreignBytes, root)
 		rx := NewTransferMemoryBudgetWithParent(foreignBytes, client)

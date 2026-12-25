@@ -1,6 +1,8 @@
 package connect
 
 import (
+	"slices"
+	"sync"
 	"unsafe"
 
 	"google.golang.org/protobuf/proto"
@@ -63,11 +65,16 @@ func retainedMessageCapacity(byteCount ByteCount) ByteCount {
 	return addReceiveQueueByteCount(byteCount, MessagePoolMetaByteCount)
 }
 
+// What a Pack's admission reserves for it: the root of the largest wire it
+// could become (frameByteCount, a head with its full contract), two more such
+// roots for decoding and rewriting a full head/contract (four with the legacy
+// protocol), and a rounded owner envelope for the item, its queue, map and
+// ACK-lookup entries, decoded protobuf frames and allocator rounding. So a
+// full budget can make progress without releasing a still-live retry owner or
+// borrowing memory. Once the Pack's wire is built it keeps only what it holds
+// (settleRetainedSendItem), and the rewrite's part moves to its sequence's
+// rewrite reserve (sendRewriteReserve).
 func (self *sendItem) retainedMemoryByteCount(frameByteCount ByteCount, frameCount int, legacy bool) ByteCount {
-	// A rounded owner envelope covers the item, queue/map/ACK-lookup entries,
-	// decoded protobuf frames and allocator rounding. Scratch roots are reserved
-	// for decoding and rewriting a full head/contract, so a full budget can make
-	// progress without releasing a still-live retry owner or borrowing memory.
 	root := retainedMessageCapacity(frameByteCount)
 	byteCount := addReceiveQueueByteCount(root, root)
 	byteCount = addReceiveQueueByteCount(byteCount, root)
@@ -76,8 +83,13 @@ func (self *sendItem) retainedMemoryByteCount(frameByteCount ByteCount, frameCou
 		// re-marshals Pack before TransferFrame. Both are additional roots.
 		byteCount = addReceiveQueueByteCount(byteCount, addReceiveQueueByteCount(root, root))
 	}
+	return addReceiveQueueByteCount(byteCount, self.admissionOwnerByteCount(frameCount))
+}
+
+// The owner envelope of retainedMemoryByteCount, rounded up to whole KiB.
+func (self *sendItem) admissionOwnerByteCount(frameCount int) ByteCount {
 	ownerBytes := ByteCount(unsafe.Sizeof(sendItem{})) + 128*(ByteCount(frameCount)+4) + 128
-	byteCount = addReceiveQueueByteCount(byteCount, (ownerBytes+1023)/1024*1024)
+	byteCount := (ownerBytes + 1023) / 1024 * 1024
 	if self.acks.overflow != nil {
 		byteCount = addReceiveQueueByteCount(byteCount,
 			(ByteCount(unsafe.Sizeof(sendAckSetOverflow{}))+1023)/1024*1024)
@@ -85,22 +97,139 @@ func (self *sendItem) retainedMemoryByteCount(frameByteCount ByteCount, frameCou
 	return byteCount
 }
 
-// Called before allocating a replacement frame. Usually the initial
-// full-contract envelope already covers it; an unexpected larger rewrite
-// must atomically acquire its growth rather than escape the shared budget.
-func (self *sendItem) reserveFrameRewrite(frameByteCount ByteCount, frameCount int, legacy bool) bool {
+// The heap per retained item for its entries in the resend queue's heap,
+// ordered list and message id and sequence number maps and in the sequence's
+// item list, with room for those tables' growth.
+const sendItemEntryByteCount = ByteCount(128)
+
+// What a retained item whose wire is built holds: its wire root, as the
+// allocator sizes it, and its owner (heldOwnerByteCount). On the host, 1024
+// unacknowledged single-frame Packs of 1400-B ip packets held one 2-KiB-class
+// root each (2060 B, 2304 B allocated) and 653 B of other heap each, the
+// item's 640 B among it (2026-12-18); this charges each 3072 B.
+func (self *sendItem) heldMemoryByteCount() ByteCount {
+	return addReceiveQueueByteCount(
+		retainedAllocationByteCount(retainedMessageCapacity(ByteCount(len(self.transferFrameBytes)))),
+		self.heldOwnerByteCount(),
+	)
+}
+
+// The item (pooled, so its struct is live while it is retained), its
+// acknowledgement overflow when it has one, as the allocator sizes them, and
+// its queue entries (sendItemEntryByteCount). Nothing per frame: the frames'
+// roots return to the pools once the wire is built.
+func (self *sendItem) heldOwnerByteCount() ByteCount {
+	byteCount := addReceiveQueueByteCount(
+		retainedAllocationByteCount(ByteCount(unsafe.Sizeof(sendItem{}))),
+		sendItemEntryByteCount,
+	)
+	if self.acks.overflow != nil {
+		byteCount = addReceiveQueueByteCount(byteCount,
+			retainedAllocationByteCount(ByteCount(unsafe.Sizeof(sendAckSetOverflow{}))))
+	}
+	return byteCount
+}
+
+// The heap the runtime allocates for byteCount bytes, for the sizes a retained
+// send item holds: the message pools' roots (each class with its metadata
+// tail) and the item's own structs, each measured once by an allocation of
+// its size. Any other size, such as an unpooled root past the largest class,
+// is rounded up to whole 8-KiB pages, never less than its size class.
+func retainedAllocationByteCount(byteCount ByteCount) ByteCount {
+	for _, size := range retainedAllocationSizes() {
+		if size.requested == byteCount {
+			return size.allocated
+		}
+	}
+	return (byteCount + 8191) / 8192 * 8192
+}
+
+type retainedAllocationSize struct {
+	requested ByteCount
+	allocated ByteCount
+}
+
+var retainedAllocationSizes = sync.OnceValue(func() []retainedAllocationSize {
+	requested := []ByteCount{
+		ByteCount(unsafe.Sizeof(sendItem{})),
+		ByteCount(unsafe.Sizeof(sendAckSetOverflow{})),
+	}
+	for _, pool := range orderedMessagePools() {
+		requested = append(requested, ByteCount(pool.size)+MessagePoolMetaByteCount)
+	}
+	sizes := make([]retainedAllocationSize, 0, len(requested))
+	for _, byteCount := range requested {
+		// a nil slice grown to n takes the allocator's size class for n
+		allocated := ByteCount(cap(slices.Grow([]byte(nil), int(byteCount))))
+		sizes = append(sizes, retainedAllocationSize{requested: byteCount, allocated: allocated})
+	}
+	return sizes
+})
+
+// Once an admitted item's wire is built (frameCount frames), keeps on it what
+// it holds (heldMemoryByteCount). The rest of its admission is the owner's
+// rounding and a rewrite's scratch and growth: the sequence's rewrite reserve
+// takes the rewrite's part, up to what it keeps, and the rest goes back to the
+// budget. An item whose admission is below what it holds keeps its admission.
+func (self *SendSequence) settleRetainedSendItem(item *sendItem, frameCount int) {
+	budget := item.memoryBudget
+	if budget == nil {
+		return
+	}
+	excess := item.queueByteCount - item.heldMemoryByteCount()
+	if excess <= 0 {
+		return
+	}
+	rewrite := max(0, excess-max(0, item.admissionOwnerByteCount(frameCount)-item.heldOwnerByteCount()))
+	kept := ByteCount(0)
+	if reserve := self.rewriteReserveFor(budget); reserve != nil {
+		kept = reserve.fill(item, rewrite)
+	}
+	item.queueByteCount -= excess
+	if kept < excess {
+		budget.Release(excess - kept)
+	}
+}
+
+// The sequence's rewrite reserve in budget, made on its first settled item. A
+// sequence's retained items all charge its resend queue's budget; an item
+// charged elsewhere gets none.
+func (self *SendSequence) rewriteReserveFor(budget *TransferMemoryBudget) *sendRewriteReserve {
+	reserve := self.rewriteReserve.Load()
+	if reserve == nil {
+		self.rewriteReserve.CompareAndSwap(nil, newSendRewriteReserve(budget))
+		reserve = self.rewriteReserve.Load()
+	}
+	if reserve.budget != budget {
+		return nil
+	}
+	return reserve
+}
+
+// Called before allocating a replacement frame of frameByteCount bytes, which
+// the item will hold in place of its wire: what it would then hold
+// (heldMemoryByteCount) past its charge is growth. The growth comes from the
+// budget, or, when the budget is full, is lent by the sequence's rewrite
+// reserve, which holds a rewrite's growth for this, so a full budget does not
+// stall a head rewrite. Refused only when neither has it. An item still
+// charged its whole admission has its rewrite's growth in its charge.
+func (self *sendItem) reserveFrameRewrite(reserve *sendRewriteReserve, frameByteCount ByteCount) bool {
 	if self.memoryBudget == nil {
 		return true
 	}
-	byteCount := self.retainedMemoryByteCount(frameByteCount, frameCount, legacy)
-	if byteCount <= self.queueByteCount {
+	held := addReceiveQueueByteCount(
+		retainedAllocationByteCount(retainedMessageCapacity(frameByteCount)),
+		self.heldOwnerByteCount(),
+	)
+	growth := held - self.queueByteCount
+	if growth <= 0 {
 		return true
 	}
-	if !self.memoryBudget.TryReserve(byteCount - self.queueByteCount) {
-		return false
+	if self.memoryBudget.TryReserve(growth) {
+		self.queueByteCount += growth
+		return true
 	}
-	self.queueByteCount = byteCount
-	return true
+	return reserve != nil && reserve.budget == self.memoryBudget && reserve.lend(self, growth)
 }
 
 // A promised predecessor draws first on the reservation its committed

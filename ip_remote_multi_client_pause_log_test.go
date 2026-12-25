@@ -350,12 +350,12 @@ func TestSharedSchedulerPauseUplinkLogsDoNotHoldRecoveryLock(t *testing.T) {
 			detector.subscribe(client)
 			detector.subscribe(sibling)
 			now := time.Now()
-			client.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+			client.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 			if state == "cap" {
 				client.uplinkStaleSince = now.Add(-2 * time.Minute)
 			} else if state == "fresh" {
 				client.uplinkStaleSince = now.Add(-20 * time.Second)
-				client.uplinkLastIngressNanos.Store(now.UnixNano())
+				client.uplinkLastIngressTime.Store(now)
 			}
 			gateDone := make(chan bool, 1)
 			go func() {
@@ -405,7 +405,7 @@ func TestSchedulerPauseUplinkHoldCapSettings(t *testing.T) {
 	override.UplinkStalenessMaxHold = 7 * time.Second
 	client.reliability.Store(override)
 	now := time.Now()
-	client.uplinkLastIngressNanos.Store(now.Add(-6 * time.Second).UnixNano())
+	client.uplinkLastIngressTime.Store(now.Add(-6 * time.Second))
 	if stale, _ := client.uplinkGate(now); !stale {
 		t.Fatal("the configured uplink hold did not begin")
 	}

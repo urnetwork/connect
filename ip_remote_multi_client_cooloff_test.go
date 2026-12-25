@@ -54,7 +54,7 @@ func cooloffTestWindowWithProfile(t *testing.T, generator MultiClientGenerator, 
 		settings,
 		func() *ReliabilitySettings { return ReliabilitySettingsFrom(settings) },
 		fresh,
-		time.Now,
+		func() hostTime { return hostTimeOf(time.Now()) },
 		nil,
 		nil,
 		nil,
@@ -96,16 +96,32 @@ func (self *cooloffTestGenerator) NextDestinations(count int, excludeDestination
 	return destinations, err
 }
 
+func (self *cooloffTestGenerator) holdListing(listingHeld <-chan struct{}) {
+	self.listingHeld = listingHeld
+}
+
+// A generator whose every listing waits while it is held.
+type cooloffTestHeldGenerator interface {
+	MultiClientGenerator
+	holdListing(listingHeld <-chan struct{})
+}
+
 // A live cool-off window over generator that holds its exit before any round
 // lists. The constructor starts the enumerator, and a round before the install
 // holds no provider, so the starvation escape rightly skips the exclusions: a
 // second such round evaluated again a provider the first had noted. Only the
 // first round can read the window early, and it has nothing noted to skip.
-func cooloffTestHeldWindow(t *testing.T, generator *cooloffTestGenerator) *multiClientWindow {
+func cooloffTestHeldWindow(t *testing.T, generator cooloffTestHeldGenerator) *multiClientWindow {
+	return cooloffTestHeldWindowWithProfile(t, generator, unfixedTestProfile(WindowTypeQuality))
+}
+
+// cooloffTestHeldWindow with the given performance profile, as
+// cooloffTestWindowWithProfile takes it.
+func cooloffTestHeldWindowWithProfile(t *testing.T, generator cooloffTestHeldGenerator, performanceProfile *PerformanceProfile) *multiClientWindow {
 	t.Helper()
 	listingHeld := make(chan struct{})
-	generator.listingHeld = listingHeld
-	window := cooloffTestWindow(t, generator, nil)
+	generator.holdListing(listingHeld)
+	window := cooloffTestWindowWithProfile(t, generator, nil, performanceProfile)
 	installStickyTestChannel(window, cooloffTestHeldChannel())
 	close(listingHeld)
 	return window
@@ -151,6 +167,9 @@ type cooloffFamilyTestGenerator struct {
 }
 
 func (self *cooloffFamilyTestGenerator) NextDestinationsWithIpFamily(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
+	if self.listingHeld != nil {
+		<-self.listingHeld
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.calls = append(self.calls, recentExitTestCall{kind: "discover"})
@@ -185,8 +204,7 @@ func TestCooloffLeavesAProviderThatFailedDuringAnIpv6ShortfallOutOfEveryRequest(
 		dualstack:      dualstack,
 		familyExcludes: map[IpFamilyFilter][][]MultiHopId{},
 	}
-	window := cooloffTestWindowWithProfile(t, generator, nil, nil)
-	installStickyTestChannel(window, cooloffTestHeldChannel())
+	window := cooloffTestHeldWindowWithProfile(t, generator, nil)
 
 	waitRecentExitTestCalls(t, &generator.recentExitTestGenerator, "evaluate the dual-stack provider and note it", func(calls []recentExitTestCall) bool {
 		return 0 < recentExitTestCount(calls, "evaluate", dualstack) && cooloffTestNoted(window, dualstack)
@@ -208,6 +226,19 @@ func TestCooloffLeavesAProviderThatFailedDuringAnIpv6ShortfallOutOfEveryRequest(
 		if !slices.Contains(excludes, dualstack) {
 			t.Errorf("v4-capable fill %d after the failure did not exclude the dual-stack provider", i+2)
 		}
+	}
+}
+
+// A window whose settings keep no cool-off (EvaluationFailureCooloffMaxCount
+// non-positive) notes no provider that failed, so the next round may offer
+// it again.
+func TestCooloffNonPositiveMaxCountKeepsNoProvider(t *testing.T) {
+	for _, maxCount := range []int{0, -1} {
+		window := recentExitBareWindow(&recentExitTestGenerator{}, unfixedTestProfile(WindowTypeSpeed))
+		window.settings.EvaluationFailureCooloffMaxCount = maxCount
+		destination := RequireMultiHopId(NewId())
+		window.noteFailedDestination(destination, cooloffReasonEvaluation)
+		AssertEqual(t, cooloffTestNoted(window, destination), false)
 	}
 }
 
@@ -315,8 +346,8 @@ func TestCooloffLogsTheExclusionsWhenTheirCountChanges(t *testing.T) {
 	AssertEqual(t, len(log.linesWith("action=exclude count=2")), 1)
 	// both pass their cool-off
 	past := time.Now().Add(-window.cooloffTimeout())
-	window.cooloff.note(first, past, cooloffMaxCount)
-	window.cooloff.note(second, past, cooloffMaxCount)
+	window.cooloff.note(first, past, window.cooloffMaxCount())
+	window.cooloff.note(second, past, window.cooloffMaxCount())
 	rounds()
 	AssertEqual(t, len(log.linesWith("action=exclude count=0")), 1)
 	AssertEqual(t, len(log.linesWith("action=exclude")), 3)
@@ -419,7 +450,7 @@ func TestCooloffRefusesOnlyACandidateListedBeforeItsProviderFailed(t *testing.T)
 	// refused
 	AssertEqual(t, window.cooloffRefuses(RequireMultiHopId(NewId()), excluding), false)
 	expired := RequireMultiHopId(NewId())
-	window.cooloff.note(expired, time.Now().Add(-window.cooloffTimeout()), cooloffMaxCount)
+	window.cooloff.note(expired, time.Now().Add(-window.cooloffTimeout()), window.cooloffMaxCount())
 	AssertEqual(t, window.cooloffRefuses(expired, cooloffListing{}), false)
 
 	AssertEqual(t, len(log.linesWith("action=refuse")), 4)
@@ -575,7 +606,9 @@ func TestCooloffClearedByTheRebuild(t *testing.T) {
 // A network change clears every window's cool-off, as it starts the expansion
 // backoff over: the providers a window found failing failed on the old path,
 // and a phone that lost its uplink must not come back to windows that leave
-// them out for the rest of the cool-off.
+// them out for the rest of the cool-off. Only a verdict whose failure already
+// outlived an earlier change stays
+// (TestCooloffVerdictSpanningANetworkChangeIsHeldWithoutAReceivingSibling).
 func TestCooloffClearedByANetworkChange(t *testing.T) {
 	parent, _, closeParent := groupTestParent(t, DisableSecurityPolicy())
 	defer closeParent()

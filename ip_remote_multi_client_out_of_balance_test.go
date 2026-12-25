@@ -124,7 +124,7 @@ func TestOutOfBalanceWindowAdmitsNoExit(t *testing.T) {
 		}
 
 		// and the failure is the platform's, never the provider's
-		counts := fixture.window.failures.counts(time.Now())
+		counts := fixture.window.failureCounts(time.Now())
 		if got := counts[windowFailureProvider]; got != 0 {
 			t.Errorf("provider failures=%d", got)
 		}

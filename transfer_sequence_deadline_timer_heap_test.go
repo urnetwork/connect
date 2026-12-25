@@ -111,13 +111,8 @@ func BenchmarkSequenceDeadlineTimerEarlierArmAmongManyTimers(b *testing.B) {
 		}
 		self.armedDeadline = deadline
 		if self.timer == nil {
-			wake := self.wake
-			self.timer = time.AfterFunc(time.Until(deadline), func() {
-				select {
-				case wake <- struct{}{}:
-				default:
-				}
-			})
+			self.timer = time.NewTimer(time.Until(deadline))
+			self.wake = self.timer.C
 		} else {
 			self.timer.Reset(time.Until(deadline))
 		}

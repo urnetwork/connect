@@ -27,24 +27,12 @@ func raceCompletionGoroutines() int {
 	}
 	goroutines := 0
 	for _, goroutine := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(goroutine, "(*RemoteUserNatMultiClient).scheduleCompleteRace") {
+		if strings.Contains(goroutine, "(*RemoteUserNatMultiClient).scheduleCompleteRace") ||
+			strings.Contains(goroutine, "(*RemoteUserNatMultiClient).completeRace(") {
 			goroutines += 1
 		}
 	}
 	return goroutines
-}
-
-// A parent that resolves flows by path, as the race completion does.
-func newRaceCompletionTestParent(ctx context.Context) *RemoteUserNatMultiClient {
-	return &RemoteUserNatMultiClient{
-		ctx:                ctx,
-		settings:           DefaultMultiClientSettings(),
-		log:                NewNoopLogger(),
-		ip4PathUpdates:     map[Ip4Path]*multiClientChannelUpdate{},
-		ip6PathUpdates:     map[Ip6Path]*multiClientChannelUpdate{},
-		clientUpdates:      map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
-		reliabilityMetrics: newReliabilityMetrics(),
-	}
 }
 
 // A flow racing two candidates, neither of which has answered.
@@ -85,10 +73,12 @@ func raceCompletionTestCompleted(update *multiClientChannelUpdate, race *multiCl
 // ends, at once when enough candidates answered early, and never for a race
 // that ended first.
 func TestRaceCompletionParksNoGoroutine(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		parent := newRaceCompletionTestParent(ctx)
+		parent := newRaceCustodyTestParent(ctx, nil)
+		defer parent.Close()
 		window := parent.settings.MultiRaceSetOnResponseTimeout
 
 		before := raceCompletionGoroutines()
@@ -145,10 +135,12 @@ func TestRaceCompletionParksNoGoroutine(t *testing.T) {
 // An early completion asked before the race's first send returned, which is
 // when the window starts, completes the race as soon as it is scheduled.
 func TestRaceCompletionHonorsAnEarlyCompletionBeforeScheduling(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		parent := newRaceCompletionTestParent(ctx)
+		parent := newRaceCustodyTestParent(ctx, nil)
+		defer parent.Close()
 		update, race := startRaceCompletionTestRace(ctx, parent, 40000)
 		race.completeEarly()
 		parent.scheduleCompleteRace(update.ipPath, race)

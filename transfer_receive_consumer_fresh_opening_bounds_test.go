@@ -12,7 +12,7 @@ func TestReceiveConsumerFreshOpeningCannotExceedPhysicalRoot(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		root := NewTransferMemoryBudget(cost)
 		client := NewTransferMemoryBudgetWithParent(2*cost, root)
 		rx := NewTransferMemoryBudgetWithParent(cost, client)
@@ -85,7 +85,7 @@ func TestReceiveConsumerFreshOpeningDuplicateKeepsOnePaidOwner(t *testing.T) {
 	blocked := false
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		root := NewTransferMemoryBudget(4 * cost)
 		client := NewTransferMemoryBudgetWithParent(4*cost, root)
 		rx := NewTransferMemoryBudgetWithParent(2*cost, client)

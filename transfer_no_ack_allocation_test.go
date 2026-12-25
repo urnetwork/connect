@@ -115,3 +115,54 @@ func TestNoAckCallerFastPathLegacySerializationStillOwnsItsFrames(t *testing.T) 
 		})
 	}
 }
+
+// Root cause: each fast-path write appended a record of its own for the
+// sequence loop to apply, and no caller write wakes the loop, so the list grew
+// by 16 bytes a write until something else did: 32 bytes a write allocated,
+// with the list's copies. Pinned: writes against one snapshot share a record,
+// which carries every write's bytes and writer lease, and the loop's pass
+// leaves its list for the next writes.
+func TestNoAckFastPathWritesShareOneAccountingRecord(t *testing.T) {
+	const writeCount = 512
+	const frameByteCount = 32
+	sequence, route := newNoAckAllocationSequence(t, TransportTypeH1)
+	sequence.sendBufferSettings.ProtocolVersion = 2
+	contract := sequence.sendContract
+	frame := &protocol.Frame{MessageType: protocol.MessageType_TransferExchangeSignals}
+	pack := &SendPack{TransferOptions: TransferOptions{Ack: false}, Frame: frame, Ctx: sequence.ctx, Destination: sequence.destination}
+	write := func() {
+		frame.MessageBytes = MessagePoolGet(frameByteCount)
+		clear(frame.MessageBytes)
+		snapshot := sequence.readNoAckFastPath(pack)
+		if snapshot == nil || !sequence.writeNoAckFastPath(snapshot, pack) {
+			MessagePoolReturn(frame.MessageBytes)
+			t.Fatal("ready caller write refused")
+		}
+		MessagePoolReturn(<-route)
+	}
+	for pass := range 2 {
+		for range writeCount {
+			write()
+		}
+		if recordCount := len(sequence.pendingNoAckFastPathAccounting); recordCount != 1 {
+			t.Fatalf("pass %d: %d writes left %d accounting records, want 1", pass, writeCount, recordCount)
+		}
+		if state := contract.noAckWriterState.Load(); state != writeCount {
+			t.Fatalf("pass %d: %d writer leases before the loop's pass, want %d", pass, state, writeCount)
+		}
+		sequence.applyNoAckFastPathAccounting()
+		if want := ByteCount((pass + 1) * writeCount * frameByteCount); contract.ackedByteCount != want {
+			t.Fatalf("pass %d: %d bytes charged, want %d", pass, contract.ackedByteCount, want)
+		}
+		if state := contract.noAckWriterState.Load(); state != 0 {
+			t.Fatalf("pass %d: %d writer leases after the loop's pass, want none", pass, state)
+		}
+	}
+	allocations := testing.AllocsPerRun(100, func() {
+		write()
+		sequence.applyNoAckFastPathAccounting()
+	})
+	if allocations != 0 {
+		t.Fatalf("a write and the loop's pass allocated %g objects, want none", allocations)
+	}
+}

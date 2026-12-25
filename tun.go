@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	// "github.com/gopacket/gopacket"
 	// "github.com/gopacket/gopacket/layers"
@@ -181,6 +182,9 @@ type TunSettings struct {
 
 	ChannelSize int
 	Mtu         int
+	// PacketMemoryTarget, when set, counts the packets that wait to be read
+	// from the tun (ChannelSize). It never holds one back.
+	PacketMemoryTarget *MemoryTarget
 
 	// Disables ipv6 addresses, routes, packet injection and dialing without
 	// reducing the link mtu. The zero value allows ipv6 when Mtu meets the
@@ -249,6 +253,10 @@ type TunSettings struct {
 	// amortizing per-segment dispatch, endpoint enqueue, and ack generation.
 	// Tun.Write is unaffected.
 	TcpGro bool
+
+	// The clock of the tun's stack: its tcp timers run on it. nil, as in
+	// production, is the host's clock.
+	testingClock tcpip.Clock
 }
 
 // TcpBufferRange is a gVisor TCP buffer auto-tuning range in bytes.
@@ -267,6 +275,7 @@ func newTunStack(
 	tcpSend TcpBufferRange,
 	tcpMaxRto time.Duration,
 	tcpMinRto time.Duration,
+	clock tcpip.Clock,
 ) *stack.Stack {
 	opts := stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
@@ -287,6 +296,7 @@ func newTunStack(
 		},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		HandleLocal:        true,
+		Clock:              clock,
 	}
 	s := stack.New(opts)
 
@@ -393,9 +403,9 @@ func (self *LocalIpv4AddressAllocator) ReturnAddr(addr netip.Addr) {
 	self.freeList = append(self.freeList, addr)
 }
 
-// defaultLocalIpv4AddressAllocator is created lazily on first use so that merely
-// importing connect does not spin up the generator goroutine (NewAddrGenerator
-// launches one) unless a local address is actually reserved.
+// defaultLocalIpv4AddressAllocator is created lazily on first use, so merely
+// importing connect allocates no pool unless a local address is actually
+// reserved.
 var defaultLocalIpv4AddressAllocator = sync.OnceValue(func() *LocalIpv4AddressAllocator {
 	return NewLocalIpv4AddressAllocator(
 		netip.MustParsePrefix("169.254.0.0/16"),
@@ -491,6 +501,20 @@ func ReturnLocalIpv4Address(addr netip.Addr) {
 // later, and a tunnel address chosen without the table lands on a home lan's
 // /24. When the table cannot be read it returns nil, and the caller falls back
 // to an unchecked address.
+//
+// It leaves out this product's own tunnel address: an address on a tunnel
+// interface (isControlFamilyTunnelInterface) that has the shape TunnelLocalIpv4
+// gives every tunnel (isTunnelLocalIpv4Shape). An app's tun can hold it when
+// a device is built: apple captures before its device exists, on the last
+// start's address, and builds a new device under settings it has applied
+// already (an in-place restart); the windows adapter is made before its
+// device; an android device built while the last one's tun is up. Counted,
+// that /24 pushed the new device onto the next one, so on apple the address
+// alternated between two subnets on every connect, and each switch was a
+// settings apply that could reset the connections made while the start
+// captured (owner 2026-12-18). Every other address on a tunnel interface still
+// counts: another vpn's subnet (utunN on darwin, tunN on android, ipsec, wg)
+// must be avoided like a lan.
 func LocalIpv4Networks() []netip.Prefix {
 	interfaces, err := controlFamilyInterfacesNow()
 	if err != nil {
@@ -498,6 +522,7 @@ func LocalIpv4Networks() []netip.Prefix {
 	}
 	var networks []netip.Prefix
 	for _, iface := range interfaces {
+		tunnel := isControlFamilyTunnelInterface(iface.name)
 		for _, addr := range iface.addrs {
 			ipNet, ok := addr.(*net.IPNet)
 			if !ok {
@@ -512,10 +537,36 @@ func LocalIpv4Networks() []netip.Prefix {
 				continue
 			}
 			prefix := netip.PrefixFrom(netip.AddrFrom4([4]byte{ip4[0], ip4[1], ip4[2], ip4[3]}), ones)
+			if tunnel && isTunnelLocalIpv4Shape(prefix) {
+				continue
+			}
 			networks = append(networks, prefix.Masked())
 		}
 	}
 	return networks
+}
+
+// Whether an interface address (an address with its prefix length, not
+// masked) has the shape of a tunnel address TunnelLocalIpv4 hands out: host
+// tunnelLocalIpv4Host of a 10.a.b.0/24, on that /24 or a narrower prefix. The
+// apps assign it on its /24 (apple, linux urnet0, the windows adapter) or
+// alone, /32 (android, whose escape-mode tun carries it without the IPv6
+// address, so the IPv6 address cannot tell the tun apart). An address with a
+// wider prefix claims more than a tunnel's /24 and is another network's.
+//
+// By shape rather than by the address a device last chose: the address must
+// stay a function of the device's other networks only (the same networks give
+// every device the same address, TunnelLocalIpv4), and the app that applied
+// it may be another process or an earlier start than the device that reads
+// the table. Another vpn that holds exactly host 150 of the first free /24 on
+// a tunnel interface would share the tunnel's /24; its addresses on any other
+// host, and every lan, still move the tunnel.
+func isTunnelLocalIpv4Shape(prefix netip.Prefix) bool {
+	if !prefix.Addr().Is4() {
+		return false
+	}
+	ip4 := prefix.Addr().As4()
+	return ip4[0] == 10 && ip4[3] == tunnelLocalIpv4Host && 24 <= prefix.Bits()
 }
 
 // The host octet of every tunnel address. It is the same on every device.
@@ -752,12 +803,71 @@ type tunLinkEndpoint struct {
 	// unbounded backpressure.
 	waitTimeout time.Duration
 	dropCount   atomic.Uint64
+	queued      tunQueuedPackets
 
 	// dispatcher is the NIC's network dispatcher, captured at Attach so
 	// WriteBatch can deliver GRO-coalesced packets through the same path
 	// InjectInbound uses.
 	dispatcherMu sync.RWMutex
 	dispatcher   stack.NetworkDispatcher
+}
+
+// What the packets waiting in a tun's outbound queue count in the owner's
+// ledger (TunSettings.PacketMemoryTarget). Safe for concurrent use.
+type tunQueuedPackets struct {
+	memoryTarget *MemoryTarget
+	stateLock    sync.Mutex
+	byteCount    ByteCount
+	closed       bool
+}
+
+// A queued packet: its bytes, and the clone the queue holds.
+func tunQueuedPacketByteCount(packet *stack.PacketBuffer) ByteCount {
+	return ByteCount(unsafe.Sizeof(stack.PacketBuffer{})) + ByteCount(packet.Size())
+}
+
+func (self *tunQueuedPackets) add(byteCount ByteCount) {
+	if self.memoryTarget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.byteCount += byteCount
+	self.memoryTarget.Count(byteCount)
+}
+
+func (self *tunQueuedPackets) remove(byteCount ByteCount) {
+	if self.memoryTarget == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.byteCount -= byteCount
+	self.memoryTarget.Release(byteCount)
+}
+
+// Takes what is left out of the ledger: the queue is closed and drained.
+func (self *tunQueuedPackets) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return
+	}
+	self.closed = true
+	self.memoryTarget.Release(self.byteCount)
+	self.byteCount = 0
+}
+
+// Discards the packets still queued. Safe against a writer and a reader.
+func (self *tunLinkEndpoint) Close() {
+	self.Endpoint.Close()
+	self.queued.close()
 }
 
 func (self *tunLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
@@ -801,6 +911,7 @@ func (self *tunLinkEndpoint) notifySpace() {
 func (self *tunLinkEndpoint) Read() *stack.PacketBuffer {
 	packet := self.Endpoint.Read()
 	if packet != nil {
+		self.queued.remove(tunQueuedPacketByteCount(packet))
 		self.notifySpace()
 	}
 	return packet
@@ -809,6 +920,7 @@ func (self *tunLinkEndpoint) Read() *stack.PacketBuffer {
 func (self *tunLinkEndpoint) ReadContext(ctx context.Context) *stack.PacketBuffer {
 	packet := self.Endpoint.ReadContext(ctx)
 	if packet != nil {
+		self.queued.remove(tunQueuedPacketByteCount(packet))
 		self.notifySpace()
 	}
 	return packet
@@ -826,8 +938,15 @@ func (self *tunLinkEndpoint) WritePackets(packets stack.PacketBufferList) (int, 
 		}
 	}()
 	for {
+		// counted before they can be read
+		for _, packet := range packetSlice[written:] {
+			self.queued.add(tunQueuedPacketByteCount(packet))
+		}
 		n, err := self.Endpoint.WritePackets(remaining)
 		written += n
+		for _, packet := range packetSlice[written:] {
+			self.queued.remove(tunQueuedPacketByteCount(packet))
+		}
 		if 0 < n && waitedForSpace {
 			// Batch reads coalesce their space notifications into one token.
 			// Pass it on after making progress so other parked writers can
@@ -918,6 +1037,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		settings.TcpSendBuffer,
 		settings.TcpMaxRto,
 		settings.TcpMinRto,
+		settings.testingClock,
 	)
 
 	// v4 first: consumers that predate dual stack read the tun's address
@@ -936,6 +1056,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		tcpip.LinkAddress(fmt.Sprintf("%x", nicId)),
 		settings.OutboundQueueWaitTimeout,
 	)
+	ep.queued.memoryTarget = settings.PacketMemoryTarget
 
 	releaseOnError := func() {
 		ep.Close()
@@ -1034,6 +1155,13 @@ func (self *Tun) DohCache() *DohCache {
 // buildDohCache constructs a DohCache resolving through this tun (remote paths dial via
 // the tun; local paths use the host), with the given resolver settings (nil = default).
 func (self *Tun) buildDohCache(dnsResolverSettings *DnsResolverSettings, requestTimeout time.Duration) *DohCache {
+	return NewDohCache(self.dohCacheSettings(dnsResolverSettings, requestTimeout))
+}
+
+// The settings of a DohCache resolving through this tun (buildDohCache): an
+// owned copy of the tun's DoH settings, which a caller may change further
+// before it builds the cache.
+func (self *Tun) dohCacheSettings(dnsResolverSettings *DnsResolverSettings, requestTimeout time.Duration) *DohSettings {
 	var dohSettings *DohSettings
 	if self.settings.DohSettings != nil {
 		// copy so the overlays below don't mutate the caller's base
@@ -1071,7 +1199,7 @@ func (self *Tun) buildDohCache(dnsResolverSettings *DnsResolverSettings, request
 		}
 		dohSettings.DnsResolverSettings = &resolverSettings
 	}
-	return NewDohCache(dohSettings)
+	return dohSettings
 }
 
 // SetDnsResolverSettings rebuilds the tun's DohCache with new resolver settings and DoH request
@@ -1527,7 +1655,8 @@ func raceTunDialContext(
 			case results <- tunDialResult{conn: conn, err: err}:
 			case <-raceCtx.Done():
 				if conn != nil {
-					conn.Close()
+					// connected after the race was over: no byte went out on it
+					closeConnWithReset(conn)
 				}
 			}
 		})
@@ -1711,7 +1840,8 @@ func udpDialAddr(addrs []netip.Addr) netip.Addr {
 // without an accessor the gonet adapter does not provide.
 type TunTcpConn struct {
 	*gonet.TCPConn
-	endpoint tcpip.Endpoint
+	endpoint    tcpip.Endpoint
+	waiterQueue *waiter.Queue
 }
 
 // TcpInfo reads the stack's TCP info for this connection.
@@ -1721,6 +1851,65 @@ func (self *TunTcpConn) TcpInfo() (tcpip.TCPInfoOption, error) {
 		return tcpip.TCPInfoOption{}, fmt.Errorf("Could not read tcp info err=%s", tcpipErr)
 	}
 	return info, nil
+}
+
+// CloseWithReset closes the connection with a reset in place of a FIN: the
+// stack lets go of the socket, and of what it has not delivered, now. After a
+// Close it keeps the socket until the other side acknowledges the FIN, or
+// until its retries run out (TunSettings.TcpMaxRto) while the tunnel carries
+// nothing. For a connection whose last bytes no one needs. Safe to call more
+// than once, and beside Close.
+func (self *TunTcpConn) CloseWithReset() error {
+	self.endpoint.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true})
+	return self.TCPConn.Close()
+}
+
+// AfterRelease runs f once, when the stack has let go of the connection's
+// socket: at once after a reset, and after a Close when the other side has
+// answered the FIN and the socket's wait after it is over, when the stack gave
+// up, or when the tun closed. A closed socket holds memory until then, for the
+// owner's count. f runs inside the stack's own notification, so it must not
+// block, nor use the connection.
+func (self *TunTcpConn) AfterRelease(f func()) {
+	var releaseOnce sync.Once
+	releaseWhenGone := func() {
+		// the stack reports a hang-up at the start of TIME-WAIT too, through
+		// which it still holds the socket
+		switch tcp.EndpointState(self.endpoint.State()) {
+		case tcp.StateClose, tcp.StateError:
+			releaseOnce.Do(f)
+		}
+	}
+	entry := waiter.NewFunctionEntry(waiter.EventHUp, func(waiter.EventMask) {
+		releaseWhenGone()
+	})
+	self.waiterQueue.EventRegister(&entry)
+	// it may have gone before the entry was there
+	releaseWhenGone()
+}
+
+// Runs f when the socket of a closed conn holds no memory of this process any
+// more: at once for the host's own sockets, which the kernel keeps.
+func afterConnRelease(conn net.Conn, f func()) {
+	if tcpConn, ok := conn.(interface{ AfterRelease(f func()) }); ok {
+		tcpConn.AfterRelease(f)
+		return
+	}
+	f()
+}
+
+// A connection that can end with a reset (TunTcpConn).
+type connWithReset interface {
+	CloseWithReset() error
+}
+
+// Closes conn with a reset where it can, else as usual. The host's own
+// sockets close as usual: the kernel keeps those, not this process.
+func closeConnWithReset(conn net.Conn) error {
+	if resetConn, ok := conn.(connWithReset); ok {
+		return resetConn.CloseWithReset()
+	}
+	return conn.Close()
 }
 
 // creates a tcp endpoint and connects it. This mirrors
@@ -1766,8 +1955,9 @@ func (self *Tun) dialTcp(
 		}
 	}
 	return &TunTcpConn{
-		TCPConn:  gonet.NewTCPConn(wq, ep),
-		endpoint: ep,
+		TCPConn:     gonet.NewTCPConn(wq, ep),
+		endpoint:    ep,
+		waiterQueue: wq,
 	}, nil
 }
 

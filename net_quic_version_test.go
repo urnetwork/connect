@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -62,6 +63,8 @@ type testQuicVersionPacketConn struct {
 	writtenVersions []uint32
 	readVersions    []uint32
 	closeCount      int
+	// closes with the first close
+	closed chan struct{}
 }
 
 func newTestQuicVersionPacketConn(holdPort bool) (*testQuicVersionPacketConn, error) {
@@ -72,6 +75,7 @@ func newTestQuicVersionPacketConn(holdPort bool) (*testQuicVersionPacketConn, er
 	return &testQuicVersionPacketConn{
 		PacketConn: packetConn,
 		holdPort:   holdPort,
+		closed:     make(chan struct{}),
 	}, nil
 }
 
@@ -105,6 +109,9 @@ func (self *testQuicVersionPacketConn) Close() error {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.closeCount += 1
+		if self.closeCount == 1 {
+			close(self.closed)
+		}
 	}()
 	if self.holdPort {
 		return nil
@@ -179,12 +186,28 @@ func (self *testQuicVersionEndpoints) first(t *testing.T) *testQuicVersionPacket
 	return endpoints[0]
 }
 
+// Reads the extender header a request carries, its whole content length, as
+// an extender does before it answers (readExtenderHeader in
+// extender/extender_handler.go), reporting whether it was all there. The dial
+// writes the header as DATA after the request's HEADERS, and the h3 server
+// stops the client's sending (STOP_SENDING, H3_NO_ERROR) as an in-process
+// handler returns; a handler that answered without reading the header could
+// get that stop to the client before the dial wrote its header, which fails
+// the dial with the request stream's cancellation, "context canceled".
+func readTestExtenderHeader(r *http.Request) bool {
+	if r.ContentLength < 0 || ExtenderMaxHeaderByteCount < r.ContentLength {
+		return false
+	}
+	_, err := io.ReadFull(r.Body, make([]byte, r.ContentLength))
+	return err == nil
+}
+
 // One in-process udp carrier endpoint: a quic listener on loopback whose h3
-// handler answers every extender request with an empty response frame, which
-// is all DialExtender reads before it hands the stream over. It accepts the
-// versions it is given, records the version each accepted connection
-// negotiated, and refuses the Initial of every source address refuse names,
-// the way a filter that poisoned a 4-tuple does.
+// handler reads the header of every extender request and answers it with an
+// empty response frame, which is all DialExtender reads before it hands the
+// stream over. It accepts the versions it is given, records the version each
+// accepted connection negotiated, and refuses the Initial of every source
+// address refuse names, the way a filter that poisoned a 4-tuple does.
 type testQuicCarrierServer struct {
 	port     int
 	versions chan quic.Version
@@ -219,6 +242,10 @@ func newTestQuicCarrierServer(
 	}
 	h3Server := &http3.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !readTestExtenderHeader(r) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			w.Write(responseFrame)
 		}),
 		IdleTimeout: 30 * time.Second,
@@ -502,6 +529,12 @@ func TestExtenderQuicCarrierRetryRotatesTheSourcePort(t *testing.T) {
 	}
 	if !retry.previousReleased {
 		t.Fatal("the failed dial's endpoint was still open when the retry asked for its own")
+	}
+	// a carrier's close returns before the carrier has given up its endpoint
+	select {
+	case <-retry.closed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the closed carrier kept its endpoint")
 	}
 	if failed.closes() != 1 || retry.closes() != 1 {
 		t.Fatalf("endpoint closes = %d, %d, want one each", failed.closes(), retry.closes())

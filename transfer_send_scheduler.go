@@ -49,6 +49,12 @@ type sendPackAdmission struct {
 	byKey    map[sendSchedulingKey]int
 	waiters  []*sendPackAdmissionWaiter
 	closed   bool
+	// Packs that wait for the sequence without a slot (enterBeyond). They keep
+	// none from another sender.
+	beyondCount int
+	// The ledger the admitted Packs count in while they wait for the sequence
+	// (SendPack.countQueued). nil counts nothing.
+	memoryBudget *TransferMemoryBudget
 	// Created only after a retained protocol SYN actually refuses. The same
 	// mutex publishes count vacancy after ordinary waiters receive their slots.
 	protocolReadiness *resendCapacityGate
@@ -70,6 +76,15 @@ func newSendPackAdmission(capacity int) *sendPackAdmission {
 		capacity: capacity,
 		byKey:    map[sendSchedulingKey]int{},
 	}
+}
+
+// newSendPackAdmission, whose admitted Packs count in memoryBudget.
+func newCountedSendPackAdmission(capacity int, memoryBudget *TransferMemoryBudget) *sendPackAdmission {
+	admission := newSendPackAdmission(capacity)
+	if admission != nil {
+		admission.memoryBudget = memoryBudget
+	}
+	return admission
 }
 
 // Takes a slot for key when one fits it.
@@ -141,13 +156,38 @@ func (self *sendPackAdmission) tryAcquire(
 func (self *sendPackAdmission) tryAcquireEmpty(key sendSchedulingKey) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
-	if self.closed || self.count != 0 {
+	if self.closed || self.count != 0 || self.beyondCount != 0 {
 		return false
 	}
 	self.count = 1
 	self.byKey[key] = 1
 	self.publishProtocolReadinessWithLock()
 	return true
+}
+
+// Lets a Pack that found no slot wait for the sequence without one. The caller
+// bounds how many do (tunnelPackBound), and each leaves with leaveBeyond.
+func (self *sendPackAdmission) enterBeyond() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed {
+		return false
+	}
+	self.beyondCount += 1
+	return true
+}
+
+func (self *sendPackAdmission) leaveBeyond() {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.beyondCount -= 1
+}
+
+// Whether no Pack waits for the sequence, in a place or beyond them.
+func (self *sendPackAdmission) empty() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.count == 0 && self.beyondCount == 0
 }
 
 func (self *sendPackAdmission) release(key sendSchedulingKey) {
@@ -237,6 +277,17 @@ func (self *sendPackScheduler) FifoHead() *SendPack {
 		return nil
 	}
 	return self.order[0]
+}
+
+// The oldest Pack that needs bytes of the budget, nil for none. SYNs and bare
+// acknowledgements ahead of it may wait for a turn of their own.
+func (self *sendPackScheduler) fifoBudgetHead() *SendPack {
+	for _, sendPack := range self.order {
+		if !sendPack.NoBudget {
+			return sendPack
+		}
+	}
+	return nil
 }
 
 func (self *sendPackScheduler) Push(sendPack *SendPack) {
@@ -332,10 +383,11 @@ func (self *sendPackScheduler) TakeFifoEligible(
 	return nil
 }
 
-// TakeFifoEligibleAround passes the unordered Packs that held reports:
-// NoAck at a contract boundary (FILLFRACTION.md), or validated pure TCP feedback
-// whose separate immediate custody is full. The first nonheld Pack keeps the
-// FIFO rule and all eligibility gates, preserving order among ordinary DATA.
+// TakeFifoEligibleAround passes the Packs that held reports: NoAck at a
+// contract boundary (FILLFRACTION.md), validated immediate TCP controls whose
+// separate custody is full, and what must stay behind such a control in its own
+// flow. The first nonheld Pack keeps the FIFO rule and all eligibility gates,
+// preserving order among ordinary DATA.
 // With nothing held this is TakeFifoEligible.
 func (self *sendPackScheduler) TakeFifoEligibleAround(
 	held func(*SendPack) bool,

@@ -6,12 +6,17 @@ const (
 	smtpEgressMilestoneNone smtpEgressMilestone = iota
 	smtpEgressMilestoneSecure
 	smtpEgressMilestoneRejected
+	// a new connection refused by the owner's connection limit
+	smtpEgressMilestoneConnectionLimited
 )
 
 // Converts enforcement transitions into the diagnostics vocabulary.
 func smtpEgressMilestoneForInspection(inspection smtpEgressInspection) smtpEgressMilestone {
 	if inspection.becameSecure {
 		return smtpEgressMilestoneSecure
+	}
+	if inspection.connectionLimited {
+		return smtpEgressMilestoneConnectionLimited
 	}
 	if inspection.becameRejected {
 		return smtpEgressMilestoneRejected

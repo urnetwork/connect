@@ -142,7 +142,7 @@ func TestRaceAssignmentSitesBindTheFlow(t *testing.T) {
 
 	for _, site := range []struct{ fn, desc string }{
 		{"func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(", "receive-path race lock-in"},
-		{"func (self *RemoteUserNatMultiClient) scheduleCompleteRace(", "race completion"},
+		{"func (self *RemoteUserNatMultiClient) completeRace(", "race completion"},
 	} {
 		body, ok := functionBody(source, site.fn)
 		if !ok {
@@ -226,7 +226,7 @@ func TestAffinityInheritanceIsStickyPastTheFlowCap(t *testing.T) {
 	}
 	newFlow := newMultiClientChannelUpdate(context.Background(), nil)
 	defer newFlow.Close()
-	parent.inheritAffinityClient4WithLock(newFlow, donorPaths)
+	parent.inheritAffinityClient4WithLock(newFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if newFlow.client.Load() != donor {
 		t.Error("a donor at cap did not donate: the site's next flow changes egress ip")
@@ -237,7 +237,7 @@ func TestAffinityInheritanceIsStickyPastTheFlowCap(t *testing.T) {
 	vetoed := newMultiClientChannelUpdate(context.Background(), nil)
 	defer vetoed.Close()
 	parent.stateLock.Lock()
-	parent.inheritAffinityClient4WithLock(vetoed, donorPaths)
+	parent.inheritAffinityClient4WithLock(vetoed, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if vetoed.client.Load() != nil {
 		t.Error("with the veto restored, a donor at cap still donated")
@@ -270,7 +270,7 @@ func TestAffinityMaxTimeDisablesOrdinaryButKeepsPins(t *testing.T) {
 	fresh := newMultiClientChannelUpdate(context.Background(), affinityPerformanceTestPath(43991))
 	defer fresh.Close()
 	parent.stateLock.Lock()
-	verdict, scattered := parent.inheritAffinityClient4WithLock(fresh, donorPaths)
+	verdict, scattered := parent.inheritAffinityClient4WithLock(fresh, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if verdict != donorRefused || scattered || fresh.client.Load() != nil {
 		t.Fatal("ordinary fresh flow inherited a site/IP donor instead of reaching the provider race")
@@ -283,7 +283,7 @@ func TestAffinityMaxTimeDisablesOrdinaryButKeepsPins(t *testing.T) {
 	defer pinned.Close()
 	pinned.pinned = true
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(pinned, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(pinned, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if verdict == donorRefused || pinned.client.Load() != donor {
 		t.Fatal("explicit pin did not opt back into stable-exit inheritance")
@@ -460,7 +460,7 @@ func TestQuarantinedDonorLosesItsSite(t *testing.T) {
 
 	newFlow := &multiClientChannelUpdate{}
 	parent.stateLock.Lock()
-	verdict, scattered := parent.inheritAffinityClient4WithLock(newFlow, donorPaths)
+	verdict, scattered := parent.inheritAffinityClient4WithLock(newFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if newFlow.client.Load() != nil {
 		t.Error("a freshly benched donor kept its site")
@@ -479,7 +479,7 @@ func TestQuarantinedDonorLosesItsSite(t *testing.T) {
 	parent.settings.QuarantineGroupFollow = false
 	scatteredFlow := &multiClientChannelUpdate{}
 	parent.stateLock.Lock()
-	verdict, scattered = parent.inheritAffinityClient4WithLock(scatteredFlow, donorPaths)
+	verdict, scattered = parent.inheritAffinityClient4WithLock(scatteredFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if scatteredFlow.client.Load() != nil {
 		t.Error("with follow off, a benched donor still donated")
@@ -530,7 +530,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 
 	unpinned := &multiClientChannelUpdate{}
 	parent.stateLock.Lock()
-	verdict, _ := parent.inheritAffinityClient4WithLock(unpinned, donorPaths)
+	verdict, _ := parent.inheritAffinityClient4WithLock(unpinned, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if unpinned.client.Load() != nil || verdict == donorQuarantineFollowed {
 		t.Error("an unpinned flow followed an aged bench: the window no longer governs")
@@ -538,7 +538,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 
 	pinnedFlow := &multiClientChannelUpdate{pinned: true}
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(pinnedFlow, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(pinnedFlow, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if pinnedFlow.client.Load() != nil || verdict == donorQuarantineFollowed {
 		t.Error("a pinned flow followed an aged quarantined donor")
@@ -551,7 +551,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 	donor.stateLock.Unlock()
 	longBenched := &multiClientChannelUpdate{pinned: true}
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(longBenched, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(longBenched, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if longBenched.client.Load() != nil {
 		t.Error("a pinned flow followed a bench past even the pinned window: the exit can never drain")
@@ -567,7 +567,7 @@ func TestPinnedFlowCannotFollowBench(t *testing.T) {
 	donor.setWarning(true, warnUnhealthy)
 	refused := &multiClientChannelUpdate{pinned: true}
 	parent.stateLock.Lock()
-	verdict, _ = parent.inheritAffinityClient4WithLock(refused, donorPaths)
+	verdict, _ = parent.inheritAffinityClient4WithLock(refused, affinityGroupTestOf(donorPaths))
 	parent.stateLock.Unlock()
 	if refused.client.Load() != nil {
 		t.Error("a pinned flow boarded a warned donor")
@@ -604,8 +604,8 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	// the app group REPLACES the domain groups: a pinned flow that also
 	// joined youtube.com would donate its app-chosen exit to unrelated
 	// youtube traffic
-	if strings.Contains(body, "append([]*IpPath{{ServerName: appAffinityName") {
-		t.Error("the app group is prepended to the domain groups instead of replacing them: a pinned flow contaminates every domain group it joins")
+	if got := strings.Count(body, "affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})"); got < 2 {
+		t.Errorf("the app group replaces the domain groups in %d ip version(s), want 2: a pinned flow contaminates every domain group it joins", got)
 	}
 
 	// ORDER: the app donor must be consulted BEFORE the destination bridge,
@@ -614,7 +614,7 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	// stranger's exit -- letting it win both scattered the pinned app and
 	// rewrote the app's canonical exit to the stranger's.
 	donorAt := strings.Index(body, "self.appPinDonorWithLock(")
-	bridgeAt := strings.Index(body, "affinityFallbackIpPathsWithLock(")
+	bridgeAt := strings.Index(body, "self.appendAffinityFallbackIpPathsWithLock(")
 	if donorAt < 0 || bridgeAt < 0 {
 		t.Fatal("could not find both the app donor and the destination bridge in sendUpdate")
 	}
@@ -634,6 +634,63 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	}
 	if !strings.Contains(bindBody, "recordAppPinWithLock(update.pinAppId") {
 		t.Error("bindClientFlow does not record app-pinned placements: a dual-stack pinned app takes one exit per ip version")
+	}
+}
+
+// The order TestAppPinJoinsAppGroup reads in the source, as a flow sees it in
+// each ip version: an ordinary flow to a destination whose server name was
+// learned late takes the exit the destination's established flow is on (the
+// destination bridge); an app-pinned one there does not, and records no
+// placement for its app; once the app has an exit, its flow takes that one.
+func TestAppPinnedFlowSkipsTheDestinationBridge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, version := range []int{4, 6} {
+		sourceIp, destinationIp := "192.0.2.10", "198.51.100.34"
+		if version == 6 {
+			sourceIp, destinationIp = "2001:db8::10", "2001:db8:1::34"
+		}
+		path := func(sourcePort int) *IpPath {
+			return &IpPath{
+				Version:         version,
+				Protocol:        IpProtocolTcp,
+				SourceIp:        net.ParseIP(sourceIp),
+				SourcePort:      sourcePort,
+				DestinationIp:   net.ParseIP(destinationIp),
+				DestinationPort: 443,
+			}
+		}
+		lookup := newTestingLearningServerNameLookup()
+		mc := lateNameClient(ctx, lookup, true)
+		dualstackExit := func() *multiClientChannel {
+			return &multiClientChannel{
+				ctx:     ctx,
+				healthy: true,
+				args:    &multiClientChannelArgs{DestinationStats: DestinationStats{IpFamily: IpFamilyDualstack}},
+			}
+		}
+		strangerExit := dualstackExit()
+		established, _, _ := mc.sendUpdate(path(40000), flowPin{})
+		established.selectAffinityClient(strangerExit)
+		lookup.learn(destinationIp, "stranger.example")
+
+		if _, _, client := mc.sendUpdate(path(40001), flowPin{}); client != strangerExit {
+			t.Fatalf("ipv%d: an ordinary flow was not bridged to its destination's exit, so the app's case shows nothing", version)
+		}
+		pin := flowPin{appId: "app.example"}
+		if _, _, client := mc.sendUpdate(path(40002), pin); client != nil {
+			t.Errorf("ipv%d: a pinned app's flow took its destination's exit", version)
+		}
+		if placed := mc.appPinClients[pin.appId]; placed != nil {
+			t.Errorf("ipv%d: the destination's exit was recorded as the app's", version)
+		}
+		appExit := dualstackExit()
+		mc.stateLock.Lock()
+		mc.recordAppPinWithLock(pin.appId, appExit)
+		mc.stateLock.Unlock()
+		if _, _, client := mc.sendUpdate(path(40003), pin); client != appExit {
+			t.Errorf("ipv%d: a pinned app's flow is not on its app's exit", version)
+		}
 	}
 }
 

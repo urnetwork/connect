@@ -31,6 +31,8 @@ func reliableCustodyPair(t *testing.T, root *TransferMemoryBudget, hook func()) 
 	t.Helper()
 	return newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 		settings.ResendQueueBudget = NewTransferMemoryBudgetWithParent(2*1024*1024, root)
+		// the budgets count queue bytes alone, without sequence envelopes
+		settings.SequenceMemoryByteCount = 0
 		settings.ResendQueueRetainedByteAccounting = true
 		settings.ResendQueueMaxByteCount = 2 * 1024 * 1024
 		settings.ResendQueueMinByteCount = 0
@@ -74,6 +76,13 @@ func reliableCustodyHold(t *testing.T, fixture *windowRoundFixture, root *Transf
 		t.Fatal("sibling lacks real reliable wire and retained ownership")
 	}
 	return wire, cost
+}
+
+// What a sibling's one-frame Pack of size bytes needs free to be admitted on
+// the no-contract fixture (retainedMemoryByteCount); once its wire is built it
+// keeps less, what it holds (settleRetainedSendItem).
+func reliableCustodyAdmission(size int) ByteCount {
+	return (&sendItem{}).retainedMemoryByteCount(addReceiveQueueByteCount(ByteCount(size), 512+32), 1, DefaultProtocolVersion < 2)
 }
 
 // Asserts the complete original census through actual decode and receiver ACKs.
@@ -186,10 +195,15 @@ func reliableCustodySharedRace(t *testing.T, cancelTarget bool) {
 		t.Fatal("first genuine H1 chunk is not three retained MTU originals")
 	}
 	var held []*windowRoundFrame
+	// the first hold also fills its sequence's rewrite reserve; each later
+	// identical hold costs what its Pack holds
+	wire, _ := reliableCustodyHold(t, sibling, root, DefaultMtu)
+	held = append(held, wire)
 	wire, cost := reliableCustodyHold(t, sibling, root, DefaultMtu)
 	held = append(held, wire)
-	for n := 0; root.Available() >= cost; n++ {
-		if n == 512 {
+	// a sibling is admitted while its admission is free
+	for n := 0; root.Available() >= reliableCustodyAdmission(DefaultMtu); n++ {
+		if n == int(root.TotalByteCount()/cost) {
 			t.Fatal("bounded sibling reservations did not reach parent pressure")
 		}
 		wire, nextCost := reliableCustodyHold(t, sibling, root, DefaultMtu)

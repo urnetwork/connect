@@ -220,8 +220,8 @@ func TestTcpCollapseDefaultAdmissionAndResetBoundaries(t *testing.T) {
 						t.Fatal("refused initial SYN could not immediately retry and own data")
 					}
 					admit = false
-					beforeCalls, beforeTime := calls, update.sequenceTime
-					if send(50, tcpFlagSyn, nil) || calls != beforeCalls+1 || !update.sequenceTime.Equal(beforeTime) {
+					beforeCalls, beforeTime := calls, update.sequenceTime.time()
+					if send(50, tcpFlagSyn, nil) || calls != beforeCalls+1 || !update.sequenceTime.time().Equal(beforeTime) {
 						t.Fatal("refused different-ISN SYN did not preserve the committed gate")
 					}
 					admit = true
@@ -336,13 +336,13 @@ func TestTcpCollapseLifetimeSynRecovery(t *testing.T) {
 								wrongProbe := probe
 								wrongProbe.SequenceNumber++
 								update.stateLock.Lock()
-								acceptedClock := update.synWaitStart
+								acceptedClock := update.synWaitStart.time()
 								update.stateLock.Unlock()
 								if update.synWaitExceeded(original, &wrongProbe, inferredDialFailureTimeout) {
 									t.Fatal("different-ISN probe inherited an accepted SYN's stale inference")
 								}
 								update.stateLock.Lock()
-								clockPreserved := update.synWaitStart.Equal(acceptedClock)
+								clockPreserved := update.synWaitStart.time().Equal(acceptedClock)
 								update.stateLock.Unlock()
 								if !clockPreserved {
 									t.Fatal("different-ISN probe changed the admitted SYN's mature clock")
@@ -368,9 +368,9 @@ func TestTcpCollapseLifetimeSynRecovery(t *testing.T) {
 							return
 						}
 						if scenario == "replacement-refused" {
-							beforeTime := update.sequenceTime
+							beforeTime := update.sequenceTime.time()
 							if send() || oldCalls != 1 || newCalls != 1 || update.client.Load() != nil ||
-								!update.sequenceTime.Equal(beforeTime) || update.sequenceClient != original {
+								!update.sequenceTime.time().Equal(beforeTime) || update.sequenceClient != original {
 								t.Fatal("refused replacement claimed admission or changed committed collapse proof")
 							}
 							admitReplacement = true
@@ -460,14 +460,14 @@ func TestTcpCollapseNewGenerationResponseOwnership(t *testing.T) {
 							t.Fatal("original generation was refused")
 						}
 						defaultCollapseReceiveSynAck(t, parent, update)
-						beforeTime := update.sequenceTime
+						beforeTime := update.sequenceTime.time()
 						accepted := send(newISN)
 						if update.synAdmissions != nil {
 							t.Fatal("completed new-generation admission retained a pending observation")
 						}
 						if scenario == "refused" {
 							if accepted || !update.receivedInbound.Load() || update.sequenceSynNumber != 100 ||
-								!update.sequenceTime.Equal(beforeTime) || oldCalls != 2 {
+								!update.sequenceTime.time().Equal(beforeTime) || oldCalls != 2 {
 								t.Fatal("refused new generation changed the established original")
 							}
 							time.Sleep(3 * time.Second)

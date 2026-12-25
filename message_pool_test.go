@@ -38,6 +38,8 @@ func TestMessagePool(t *testing.T) {
 	if messagePoolSnapshotInFreshProcess(t) {
 		return
 	}
+	// the per-tag ratios below need the split
+	setMessagePoolTagStatsForTest(t, true)
 	ResetMessagePoolStats()
 	for n := range 1024 * 8 {
 		if n%32 == 0 {
@@ -66,10 +68,15 @@ func TestMessagePool(t *testing.T) {
 		MessagePoolReturn(bCopy)
 	}
 	stats := MessagePoolStats()
+	tagCount := 0
 	for _, tagRatios := range stats {
 		for _, ratio := range tagRatios {
 			AssertEqual(t, ratio, float32(1.0))
+			tagCount += 1
 		}
+	}
+	if tagCount == 0 {
+		t.Fatal("no tag was counted")
 	}
 }
 

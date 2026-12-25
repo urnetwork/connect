@@ -8,7 +8,10 @@ package connect
 // hosts. The official iOS client also carries one protocol-v12 TCP fallback at
 // 91.108.9.38:595. This file keeps both exceptions explicit and narrow: exact
 // IPv4 endpoints, exact ports and transports. The caller performs the
-// threat-intelligence blocklist check before consulting this exception.
+// threat-intelligence blocklist check before consulting this exception, so
+// the table generator subtracts these endpoints from every feed
+// (CfaaReputationExemptAddrs): feeds have listed single reflectors, which
+// ended calls through them on every provider.
 //
 // Snapshot verified 2026-09-01: 154 IPv4 addresses and 616 address/port pairs.
 // The upstream list currently publishes no IPv6 reflectors.

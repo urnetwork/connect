@@ -550,7 +550,7 @@ func TestOverCapRedialGivesItsStepBackWhenClosed(t *testing.T) {
 	}
 }
 
-// A hold cancels a dial in flight (cancelOnKick shares the kick monitor), and
+// A hold cancels a dial in flight (cancelOnKick, through notifyKick), and
 // that cancellation is the owner's or the family's stop, not a dial failure.
 // It was counted as one: it grew the transport's failure backoff and fed the
 // process-wide degraded-backend gate, which holds contract requests and

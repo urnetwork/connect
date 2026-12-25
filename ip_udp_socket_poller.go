@@ -418,6 +418,26 @@ func drainReadyUdpSocket(fd int, sequence *UdpSequence, buffer []byte) error {
 	return drainReadyUdpSocketWithLimit(fd, sequence, buffer, max(1, sequence.udpBufferSettings.WriteBatchSize))
 }
 
+// One write of a datagram to a socket's descriptor that never waits for room:
+// the descriptor is nonblocking, so a kernel send buffer that cannot take the
+// datagram now fails it with EAGAIN at once. RawConn.Write holds the
+// descriptor for the write, and its callback's true return skips the
+// runtime's wait for writability, the wait net.Conn.Write would make.
+func writeUdpSocketNonblocking(rawConn syscall.RawConn, payload []byte) (n int, err error) {
+	var writeErr error
+	if err := rawConn.Write(func(fd uintptr) bool {
+		for {
+			n, writeErr = syscall.Write(SocketHandle(fd), payload)
+			if !errors.Is(writeErr, syscall.EINTR) {
+				return true
+			}
+		}
+	}); err != nil {
+		return 0, err
+	}
+	return n, writeErr
+}
+
 func drainReadyUdpSocketWithLimit(fd int, sequence *UdpSequence, buffer []byte, maxReads int) error {
 	if sequence == nil || len(buffer) == 0 {
 		return syscall.EINVAL

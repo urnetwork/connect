@@ -155,7 +155,7 @@ func extenderPathWeights(
 // The point of a country (extenderCountryPoints), nil for an empty or malformed
 // code and for a country with none. The point is the caller's.
 func extenderCountryPoint(countryCode string) *LocationCoordinates {
-	point, ok := extenderCountryPoints[NormalizeSpoofCountryCode(countryCode)]
+	point, ok := extenderCountryPoints()[NormalizeSpoofCountryCode(countryCode)]
 	if !ok {
 		return nil
 	}

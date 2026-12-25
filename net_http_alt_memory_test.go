@@ -69,7 +69,7 @@ func newAltMemoryFixtureOptions(t *testing.T, handler http.Handler, bounded bool
 	if !bounded {
 		transport := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, MaxResponseHeaderBytes: altMaxHeaderBytes}
 		transport.Dial = func(ctx context.Context, _ string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
-			return quic.DialAddr(ctx, listener.Addr().String(), tlsConfig, config)
+			return dialLoopbackQuic(ctx, listener.Addr().String(), tlsConfig, config)
 		}
 		t.Cleanup(func() { transport.Close() })
 		return &http.Client{Transport: transport}, hellos
@@ -449,7 +449,7 @@ func (self *altFragmentedRequestStream) Write(b []byte) (int, error) {
 		root := make([]byte, 1452)
 		root[0] = b[i]
 		self.roots = append(self.roots, root)
-		flightSent(self.flight, int64(len(self.roots)), &qlog.StreamFrame{StreamID: 0, Offset: int64(len(self.roots) - 1), Length: 1})
+		flightSent(self.flight, int64(len(self.roots)), flightStream(0, int64(len(self.roots)-1), 1, false))
 	}
 	return len(b), nil
 }

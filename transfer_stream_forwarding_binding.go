@@ -20,7 +20,7 @@ type streamForwardingEnrollment struct {
 
 // A completed key negotiation cannot publish through a retired stream grant.
 func (self *StreamManager) enrollStreamForwarding(ctx context.Context, grant streamForwardingGrant, keys streamForwardingKeys, destination bool) bool {
-	if self == nil || ctx.Err() != nil || grant.expirationTimeUnixMillis <= time.Now().UnixMilli() {
+	if self == nil || ctx.Err() != nil || grant.expiredAt(time.Now()) {
 		return false
 	}
 	enrollment := streamForwardingEnrollment{ctx: ctx, grant: grant, keys: keys, destination: destination}
@@ -150,7 +150,7 @@ func (self *StreamBuffer) bindForwardingPrimary(sequence *StreamSequence, enroll
 
 // This bound applies before ownership passes to the live StreamSequence.
 func (self streamForwardingEnrollment) live() bool {
-	return self.ctx.Err() == nil && self.grant.expirationTimeUnixMillis > time.Now().UnixMilli()
+	return self.ctx.Err() == nil && !self.grant.expiredAt(time.Now())
 }
 
 // Validates logical endpoint identity against the exact local classified
@@ -218,7 +218,7 @@ func (self *StreamSequence) waitForRetirement() {
 		return
 	case <-readiness.installed:
 	}
-	deadline := time.UnixMilli(readiness.keys.expirationTimeUnixMillis)
+	deadline := readiness.keys.platformClock.DeviceTime(time.UnixMilli(readiness.keys.expirationTimeUnixMillis))
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {

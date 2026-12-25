@@ -7,8 +7,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/urnetwork/quic-go/qlog"
 )
 
 // A writer that waits for send-flight credit is woken by every ACK that frees
@@ -72,7 +70,7 @@ func TestQuicSendFlightWaitFollowsAMovedDeadline(t *testing.T) {
 			flight := newQuicSendFlight()
 			writer := flight.newWriter(&flightTestStream{ctx: ctx})
 			for i := range quicSendFlightWriteLimit {
-				flightSent(flight, int64(i), &qlog.StreamFrame{StreamID: 0, Offset: int64(i), Length: 1})
+				flightSent(flight, int64(i), flightStream(0, int64(i), 1, false))
 			}
 			start := time.Now()
 			writer.SetWriteDeadline(start.Add(5 * time.Second))

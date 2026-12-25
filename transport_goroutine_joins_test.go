@@ -55,10 +55,6 @@ const (
 	clientStrategyContextGoroutineFrame = "NewClientStrategy.func1.1"
 	// the same goroutine, in its wrapper or its body
 	clientStrategyContextGoroutineFramePrefix = "NewClientStrategy.func1"
-	// a dial's kick watch, inside its recovery
-	dialKickWatchFrame = "(*PlatformTransport).cancelOnKick.func1.1"
-	// the same goroutine, in its wrapper or its body
-	dialKickWatchFramePrefix = "(*PlatformTransport).cancelOnKick.func1"
 	// an H3 dial attempt's handshake watch
 	h3HandshakeWatchFrame = "(*PlatformTransport).dialH3.func3"
 	// the runner of the H3 mode group, which startModeRunner runs
@@ -245,8 +241,9 @@ func TestClientStrategyCloseJoinsItsContextGoroutine(t *testing.T) {
 	labelValue := goroutineJoinTestLabeled(ctx, func(ctx context.Context) {
 		strategy = NewClientStrategy(ctx, settings)
 	})
-	if n := goroutineJoinTestFramePrefixCount(t, labelValue, clientStrategyContextGoroutineFramePrefix); n != 1 {
-		t.Fatalf("%d context goroutines of the strategy before the close, want 1", n)
+	// it starts only when the context ends (context.AfterFunc)
+	if n := goroutineJoinTestFramePrefixCount(t, labelValue, clientStrategyContextGoroutineFramePrefix); n != 0 {
+		t.Fatalf("%d context goroutines of the strategy before the close, want 0", n)
 	}
 
 	strategy.Close()
@@ -323,81 +320,17 @@ func TestClientStrategyNotBuiltByItsConstructorCloseWaitsForNothing(t *testing.T
 	}
 }
 
-// A held transport, which dials nothing, with its kick watch hooks.
-func newDialKickWatchTestTransport(t *testing.T, ctx context.Context, hold *goroutineJoinHold) *PlatformTransport {
-	t.Helper()
-	settings := testingPlatformTransportSettings()
-	settings.StartDisabled = true
-	settings.dialKickWatchExitForTest = hold.exit
-	settings.dialKickWatchJoinForTest = hold.join
-	return testingPlatformTransport(t, ctx, "ws://127.0.0.1:1", settings)
-}
-
-// A dial's kick watch stop returns only once the watch has returned, without
-// canceling the dial. The watch, woken by the stop, is held right before it
-// returns until the stop waits for it. A second stop waits for nothing more.
-func TestDialKickWatchStopJoinsTheWatch(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	hold := newGoroutineJoinHold(t)
-	transport := newDialKickWatchTestTransport(t, ctx, hold)
-	dialCtx, cancelDial := context.WithCancel(ctx)
-	defer cancelDial()
-	var stop func()
-	labelValue := goroutineJoinTestLabeled(ctx, func(context.Context) {
-		stop = transport.cancelOnKick(dialCtx, transport.kickGeneration.Load(), cancelDial)
-	})
-	if n := goroutineJoinTestFramePrefixCount(t, labelValue, dialKickWatchFramePrefix); n != 1 {
-		t.Fatalf("%d kick watches before the stop, want 1", n)
+// The kick watches a transport's dials have registered (cancelOnKick), which
+// start no goroutine: TestDialKickWatchStartsNoGoroutine and
+// TestDialKickWatchCancelsForEachNotifyAfterIt cover a watch of its own.
+func dialKickWatchCount(transport *PlatformTransport) int {
+	transport.kickWatchLock.Lock()
+	defer transport.kickWatchLock.Unlock()
+	count := 0
+	for watch := transport.kickWatchHead; watch != nil; watch = watch.next {
+		count += 1
 	}
-
-	stop()
-	if n := goroutineJoinTestFrameCount(t, labelValue, dialKickWatchFrame); n != 0 {
-		t.Fatalf("%d kick watches left once the stop returned, want 0", n)
-	}
-	hold.requireJoinedOnce(t, "the kick watch")
-	if dialCtx.Err() != nil {
-		t.Fatal("the stop canceled the dial")
-	}
-	stop()
-	if n := hold.joinCount.Load(); n != 1 {
-		t.Fatalf("a second stop waited for the watch again (%d waits)", n)
-	}
-}
-
-// A kick during the dial cancels it, and the stop that follows joins the watch,
-// which is held right before it returns, having canceled the dial, until the
-// stop waits for it.
-func TestDialKickWatchKickCancelsTheDialAndStopJoins(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	hold := newGoroutineJoinHold(t)
-	transport := newDialKickWatchTestTransport(t, ctx, hold)
-	dialCtx, cancelDial := context.WithCancel(ctx)
-	defer cancelDial()
-	var stop func()
-	labelValue := goroutineJoinTestLabeled(ctx, func(context.Context) {
-		stop = transport.cancelOnKick(dialCtx, transport.kickGeneration.Load(), cancelDial)
-	})
-
-	transport.Kick()
-	select {
-	case <-dialCtx.Done():
-	case <-time.After(goroutineJoinTestWait):
-		t.Fatal("the kick did not cancel the dial")
-	}
-	hold.waitExiting(t, "the kick watch")
-	if n := goroutineJoinTestFrameCount(t, labelValue, dialKickWatchFrame); n != 1 {
-		t.Fatalf("%d kick watches held after the kick, want 1", n)
-	}
-
-	stop()
-	if n := goroutineJoinTestFrameCount(t, labelValue, dialKickWatchFrame); n != 0 {
-		t.Fatalf("%d kick watches left once the stop returned, want 0", n)
-	}
-	hold.requireJoinedOnce(t, "the kick watch")
+	return count
 }
 
 // A platform that accepts connections and never answers them, so an H1 dial
@@ -440,29 +373,20 @@ func newGoroutineJoinSilentPlatform(t *testing.T) (string, <-chan net.Conn) {
 	return fmt.Sprintf("ws://127.0.0.1:%d", listener.Addr().(*net.TCPAddr).Port), accepted
 }
 
-// CloseAndWait on a transport whose H1 dial is in flight returns only once
-// the dial's kick watch has returned. The watch, woken by the close, is held
-// right before it returns until the runner's stop waits for it. Before the
-// stop joined it, CloseAndWait returned with the watch still held.
-func TestPlatformTransportCloseAndWaitJoinsAnInFlightDialsKickWatch(t *testing.T) {
+// CloseAndWait on a transport whose H1 dial is in flight returns only once the
+// dial's kick watch has ended.
+func TestPlatformTransportCloseAndWaitEndsAnInFlightDialsKickWatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	platformUrl, accepted := newGoroutineJoinSilentPlatform(t)
-	hold := newGoroutineJoinHold(t)
-	settings := testingPlatformTransportSettings()
-	settings.dialKickWatchExitForTest = hold.exit
-	settings.dialKickWatchJoinForTest = hold.join
-	var transport *PlatformTransport
-	labelValue := goroutineJoinTestLabeled(ctx, func(ctx context.Context) {
-		transport = testingPlatformTransport(t, ctx, platformUrl, settings)
-	})
+	transport := testingPlatformTransport(t, ctx, platformUrl, testingPlatformTransportSettings())
 	select {
 	case <-accepted:
 	case <-time.After(goroutineJoinTestWait):
 		t.Fatal("the transport never dialed")
 	}
-	if n := goroutineJoinTestFramePrefixCount(t, labelValue, dialKickWatchFramePrefix); n != 1 {
+	if n := dialKickWatchCount(transport); n != 1 {
 		t.Fatalf("%d kick watches while the dial is in flight, want 1", n)
 	}
 
@@ -471,46 +395,44 @@ func TestPlatformTransportCloseAndWaitJoinsAnInFlightDialsKickWatch(t *testing.T
 	if err := transport.CloseAndWait(closeCtx); err != nil {
 		t.Fatalf("CloseAndWait = %v", err)
 	}
-	if n := goroutineJoinTestFrameCount(t, labelValue, dialKickWatchFrame); n != 0 {
+	if n := dialKickWatchCount(transport); n != 0 {
 		t.Fatalf("%d kick watches left once CloseAndWait returned, want 0", n)
-	}
-	if n := hold.joinCount.Load(); n < 1 || !hold.exitingAtJoin.Load() {
-		t.Fatalf("the runner's stop waited for the held kick watch %d times, want at least 1", n)
 	}
 }
 
-// A dial that panics still joins its kick watch: the stop is deferred, so the
-// runner waits for the watch before the panic's recovery closes the
-// transport, and none is left once the transport is done. The dial panics in
-// its auth frame observer, after the platform's upgrade.
-func TestPlatformTransportDialPanicJoinsItsKickWatch(t *testing.T) {
+// A dial that panics still ends its kick watch: the stop is deferred, so none is
+// left once the transport is done. The dial panics in its auth frame observer,
+// after the platform's upgrade.
+func TestPlatformTransportDialPanicEndsItsKickWatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	platform := newTestingFamilyPlatformServer(t, 4, false)
-	hold := newGoroutineJoinHold(t)
 	settings := testingPlatformTransportSettings()
-	settings.dialKickWatchExitForTest = hold.exit
-	settings.dialKickWatchJoinForTest = hold.join
 	// the auth frame, which the observer sees, rides only v1 auth
 	settings.V2H1Auth = false
+	var watching atomic.Int64
+	var transport atomic.Pointer[PlatformTransport]
+	built := make(chan struct{})
 	settings.AuthFrameObserver = func([]byte) {
+		<-built
+		watching.Store(int64(dialKickWatchCount(transport.Load())))
 		panic("goroutine join test: the dial panics")
 	}
-	var transport *PlatformTransport
-	labelValue := goroutineJoinTestLabeled(ctx, func(ctx context.Context) {
-		transport = testingPlatformTransport(t, ctx, fmt.Sprintf("ws://127.0.0.1:%d", platform.port), settings)
-	})
+	transport.Store(testingPlatformTransport(t, ctx, fmt.Sprintf("ws://127.0.0.1:%d", platform.port), settings))
+	close(built)
 
 	select {
-	case <-transport.Done():
+	case <-transport.Load().Done():
 	case <-time.After(goroutineJoinTestWait):
 		t.Fatal("the transport did not end after its dial panicked")
 	}
-	if n := goroutineJoinTestFrameCount(t, labelValue, dialKickWatchFrame); n != 0 {
+	if n := watching.Load(); n != 1 {
+		t.Fatalf("%d kick watches while the dial ran, want 1", n)
+	}
+	if n := dialKickWatchCount(transport.Load()); n != 0 {
 		t.Fatalf("%d kick watches left once the transport was done, want 0", n)
 	}
-	hold.requireJoinedOnce(t, "the kick watch")
 }
 
 // Runs one H3 mode of the mode group in place of its carrier: it reports its

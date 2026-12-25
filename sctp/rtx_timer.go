@@ -242,7 +242,8 @@ func (t *rtxTimer) stop() {
 }
 
 // closes the timer. this is similar to stop() but subsequent start() call
-// will fail (the timer is no longer usable).
+// will fail (the timer is no longer usable). It lets go of the observer, since
+// the runtime can keep a stopped timer, and all its function reaches.
 func (t *rtxTimer) close() {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
@@ -251,6 +252,7 @@ func (t *rtxTimer) close() {
 		t.pending--
 	}
 	t.state = rtxTimerClosed
+	t.observer = nil
 }
 
 // isRunning tests if the timer is running.

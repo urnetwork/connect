@@ -60,11 +60,13 @@ var extenderTierCountedPools = []extenderTierPool{
 	extenderTierPoolRest,
 }
 
-// Marks an identity whose record MaxActiveRecordCount never evicts: the
-// extender's own, which its peers judge its pings by, its feed serves first
-// and its pinger waits for (GEOMAP §2.1, D4). The record still leaves the
-// directory when it is revoked or expires. A key the directory holds no
-// record for is kept for when one arrives.
+// Marks an identity whose record the directory never lets go for room: the
+// extender's own, which its peers judge its pings by, its feed serves first,
+// its pinger waits for and its activation reads (GEOMAP §2.1, D4, G3).
+// MaxActiveRecordCount never evicts it, nor the address cap nor the removal
+// policy its addresses, and an identity with no address left is not pruned.
+// The record still leaves the directory when it is revoked or expires. A key
+// the directory holds no record for is kept for when one arrives.
 func (self *ExtenderDirectory) KeepPublicKey(publicKey []byte) {
 	if len(publicKey) == 0 {
 		return
@@ -80,6 +82,7 @@ func (self *ExtenderDirectory) KeepPublicKey(publicKey []byte) {
 	}
 	self.keptKeyHexes[keyHex] = true
 	self.tierUpdateWithLock(keyHex, now)
+	self.settleHeldWithLock()
 }
 
 // Replaces MaxActiveRecordCount for the life of the directory, and evicts
@@ -224,7 +227,7 @@ func (self *ExtenderDirectory) tierUpdateWithLock(keyHex string, now time.Time) 
 		if pool != extenderTierPoolNone {
 			keyRecord.tierPool = pool
 			keyRecord.tierIndex = len(self.tierPoolKeyHexes[pool])
-			self.tierPoolKeyHexes[pool] = append(self.tierPoolKeyHexes[pool], keyHex)
+			self.tierPoolKeyHexes[pool] = append(self.tierPoolKeyHexes[pool], keyRecord.keyHex)
 			if pool == extenderTierPoolNear {
 				self.tierNearVersion += 1
 			}
@@ -293,6 +296,7 @@ func (self *ExtenderDirectory) tierRebuildWithLock(now time.Time) {
 func (self *ExtenderDirectory) tierSweepIfDueWithLock(now time.Time) {
 	if !self.tierSweepTime.IsZero() && !extenderBefore(now, self.tierSweepTime) {
 		self.tierRebuildWithLock(now)
+		self.settleHeldWithLock()
 	}
 }
 
@@ -303,7 +307,9 @@ func (self *ExtenderDirectory) tierSweepIfDueWithLock(now time.Time) {
 // simply holds more than the cap. An evicted record takes its addresses with
 // it; a revocation the key carried is kept, so a replayed older record cannot
 // bring the key back, and a record that arrives again later is applied as a
-// new one.
+// new one. The key of an evicted record stays vouched for until the record
+// would have expired or been revoked (vouchKeyRecordWithLock), since it left
+// for room, not for trust.
 func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (changed bool) {
 	if self.maxActiveRecordCount <= 0 {
 		return false
@@ -335,10 +341,11 @@ func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (ch
 			break
 		}
 		keyRecord := self.keyHexRecords[keyHex]
+		self.vouchKeyRecordWithLock(keyRecord, now)
 		for _, ip := range keyRecord.ips {
 			if address := self.ipAddresses[ip]; address != nil && address.publicKeyHex == keyHex {
 				// never a manual address: a record with one is kept
-				delete(self.ipAddresses, ip)
+				self.deleteAddressWithLock(address)
 			}
 		}
 		if self.log.V(2).Enabled() {
@@ -349,19 +356,23 @@ func (self *ExtenderDirectory) enforceActiveRecordCapWithLock(now time.Time) (ch
 			keyRecord.record = nil
 			keyRecord.recordBody = nil
 			keyRecord.ips = nil
+			self.countKeyRecordWithLock(keyRecord)
 		} else {
-			delete(self.keyHexRecords, keyHex)
+			self.deleteKeyRecordWithLock(keyHex)
 		}
 		changed = true
 	}
 	return changed
 }
 
-// Drops one identity from the directory, taking it out of the index first so
-// no pool keeps a key the map no longer holds.
+// Drops one identity from the directory with what it counts, taking it out of
+// the index first so no pool keeps a key the map no longer holds.
 func (self *ExtenderDirectory) deleteKeyRecordWithLock(keyHex string) {
 	if keyRecord := self.keyHexRecords[keyHex]; keyRecord != nil {
 		self.tierRemoveWithLock(keyHex, keyRecord)
+		self.feedPartitionRemoveWithLock(keyRecord)
+		self.held.keyRecordsByteCount -= keyRecord.heldByteCount
+		keyRecord.heldByteCount = 0
 	}
 	delete(self.keyHexRecords, keyHex)
 }

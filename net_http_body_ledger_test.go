@@ -37,6 +37,7 @@ type bodyLedgerTestBody struct {
 	reading    *atomic.Int64
 	maxReading *atomic.Int64
 	maxUsed    ByteCount
+	maxCounted ByteCount
 	started    bool
 	// the read reached the body's end
 	ended bool
@@ -44,6 +45,7 @@ type bodyLedgerTestBody struct {
 
 func (self *bodyLedgerTestBody) Read(p []byte) (int, error) {
 	self.maxUsed = max(self.maxUsed, self.budget.UsedByteCount())
+	self.maxCounted = max(self.maxCounted, self.budget.CountedByteCount())
 	if !self.started {
 		self.started = true
 		if self.gate != nil {
@@ -76,8 +78,10 @@ func bodyLedgerTestResponse(body *bodyLedgerTestBody, contentLength int64) *http
 // One share's ledger, with its own overflow turn: the reads of one share use
 // one ledger.
 func bodyLedgerTestLedger(budget *TransferMemoryBudget, overflow *atomic.Int64) *responseBodyLedger {
+	ledger := &apiLedger{}
+	ledger.handOver(newResponseBodyLedgerShare(budget, budget, math.MaxInt64), 1, nil)
 	return &responseBodyLedger{
-		budget:            budget,
+		ledger:            ledger,
 		estimateByteCount: DefaultClientStrategySettings().ResponseBodyReserveByteCount,
 		overflowByteCount: overflow,
 		overflowTurn:      make(chan struct{}, 1),
@@ -278,7 +282,7 @@ func TestClientStrategyResponseBodyBudgetFollowsItsOwner(t *testing.T) {
 		t.Fatal("an earlier owner leaving removed the current owner's ledger")
 	}
 	strategy.ReleaseResponseBodyBudget(second)
-	if strategy.responseBodyLedger() != nil {
+	if strategy.ResponseBodyBudget() != nil || strategy.responseBodyBudget.Load().owned() {
 		t.Fatal("the owner left and its ledger stayed")
 	}
 }
@@ -318,9 +322,11 @@ func newBodyLedgerTestStrategy(ctx context.Context, answer func(request *http.Re
 
 // The strategy's own requests, a GET (HttpParallel) and a POST
 // (httpSerial, after its hello), read their answers into the owner's ledger:
-// each holds exactly its Content-Length while it is read and gives it back.
-// Without the owner's ledger the strategy reads as before, holding nothing.
-// Before the ledger the strategy's reads held nothing.
+// each holds exactly its Content-Length while it is read and gives it back,
+// beside its request's memory, which the ledger counts
+// (ApiRequestMemoryByteCount, net_http_api_memory.go). Without the owner's
+// ledger the strategy reads as before, holding nothing. Before the ledger the
+// strategy's reads held nothing.
 func TestClientStrategyReadsItsAnswersIntoItsOwnersLedger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const kib = 1024
@@ -370,12 +376,14 @@ func TestClientStrategyReadsItsAnswersIntoItsOwnersLedger(t *testing.T) {
 		if len(answered()) != 2 {
 			t.Fatalf("the far side answered %d requests, want the GET and the POST", len(answered()))
 		}
+		settings := strategy.settings
 		for i, body := range answered() {
-			if body.maxUsed != ByteCount(len(payload)) {
-				t.Fatalf("answer %d held %d in the owner's ledger while it was read, want its Content-Length %d", i, body.maxUsed, len(payload))
+			if body.maxUsed != ByteCount(len(payload)) || body.maxCounted != settings.ApiRequestMemoryByteCount {
+				t.Fatalf("answer %d held %d in the owner's ledger while it was read, with %d counted, want its Content-Length %d and its request's %d",
+					i, body.maxUsed, body.maxCounted, len(payload), settings.ApiRequestMemoryByteCount)
 			}
 		}
-		if got := budget.UsedByteCount(); got != 0 {
+		if got := budget.HeldByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
 
@@ -441,8 +449,9 @@ func TestResponseBodyReadIntoALedgerKeepsTheBodyLimits(t *testing.T) {
 // An answer whose Content-Length is the whole 1-MiB connect ledger reserves
 // only the strategy's share of it, half (ResponseBodyLedgerFraction, the iOS
 // default), and the rest of its body is counted. While it is read the owner's
-// carrier dials still reserve from the same ledger, two h1 dials of 256 KiB,
-// and a second answer waits for the share instead of taking the dials' half.
+// carrier dials still reserve from the same ledger, as many h1 dials as the
+// other half holds (one of 400 KiB), and a second answer waits for the share
+// instead of taking the dials' half.
 // Before the share the answer took the whole ledger, and every dial waited
 // for the read.
 func TestResponseBodyLargerThanTheBodyShareLeavesTheDialsRoom(t *testing.T) {
@@ -500,10 +509,14 @@ func TestResponseBodyLargerThanTheBodyShareLeavesTheDialsRoom(t *testing.T) {
 		if got := reading.Load(); got != 1 {
 			t.Fatalf("%d answers are being read, want the first alone while the second waits for the share", got)
 		}
-		if !ledger.TryReserve(dialByteCount) {
-			t.Fatalf("a second dial could not reserve its %d beside the answer and the waiting one", dialByteCount)
+		// the dials the other half holds, beside the answer and the waiting one
+		dialCount := (ledger.TotalByteCount() - 512*kib) / dialByteCount
+		for i := ByteCount(1); i < dialCount; i++ {
+			if !ledger.TryReserve(dialByteCount) {
+				t.Fatalf("dial %d could not reserve its %d beside the answer and the waiting one", i+1, dialByteCount)
+			}
 		}
-		ledger.Release(2 * dialByteCount)
+		ledger.Release(max(1, dialCount) * dialByteCount)
 
 		openGate.Do(func() { close(gate) })
 		wait.Wait()
@@ -742,7 +755,7 @@ func TestResponseBodyWaitingForTheOverflowTurnEndsWithItsRequest(t *testing.T) {
 		ledger := NewTransferMemoryBudget(1024 * kib)
 		strategy := &ClientStrategy{settings: settings}
 		strategy.SetResponseBodyBudget(ledger)
-		share := strategy.responseBodyLedger().budget
+		share := strategy.responseBodyBudget.Load().share
 		maxBytes := settings.MaxHttpResponseBodyBytes
 		estimate := settings.ResponseBodyReserveByteCount
 		// other reads hold all of the share but two estimates
@@ -837,7 +850,7 @@ func TestResponseBodyWaitingForTheOverflowTurnEndsWithItsRequest(t *testing.T) {
 		if got := ledger.UsedByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
-		if got := len(strategy.responseBodyBudget.Load().overflowTurn); got != 0 {
+		if got := len(strategy.responseBodyBudget.overflowTurn); got != 0 {
 			t.Fatal("the overflow turn is still held after its holder returned")
 		}
 	})
@@ -854,7 +867,7 @@ func TestResponseBodyWithAContentLengthNeverWaitsForTheOverflowTurn(t *testing.T
 		ledger := NewTransferMemoryBudget(1024 * kib)
 		strategy := &ClientStrategy{settings: settings}
 		strategy.SetResponseBodyBudget(ledger)
-		share := strategy.responseBodyLedger().budget
+		share := strategy.responseBodyBudget.Load().share
 		maxBytes := settings.MaxHttpResponseBodyBytes
 		estimate := settings.ResponseBodyReserveByteCount
 		// other reads hold all of the share but one estimate
@@ -1069,8 +1082,10 @@ func bodyLedgerTestCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
 // request's 5-s deadline and RequestTimeout. Before the bound the seven
 // stopped streams held the whole connection window and the holder stalled
 // until its request ended.
+// The same once the ledger's owner left, when the reads still wait for their
+// turn in a share of the same size.
 func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	check := func(t *testing.T, ownerLeft bool) {
 		const kib = 1024
 		const readCount = 8
 		settings := DefaultClientStrategySettings()
@@ -1116,7 +1131,11 @@ func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *
 		}()
 
 		strategy := &ClientStrategy{settings: settings}
-		strategy.SetResponseBodyBudget(NewTransferMemoryBudget(1024 * kib))
+		ledger := NewTransferMemoryBudget(1024 * kib)
+		strategy.SetResponseBodyBudget(ledger)
+		if ownerLeft {
+			strategy.ReleaseResponseBodyBudget(ledger)
+		}
 		var dialCount atomic.Int64
 		dialer := &clientDialer{
 			description:   "answering",
@@ -1223,10 +1242,15 @@ func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *
 		if got, want := httpClient.Transport.(*http.Transport).HTTP2.MaxReceiveBufferPerStream, 448*kib/(readCount+1); got != want {
 			t.Fatalf("the api client opens a stream window of %d, want the connection's over the share's %d waiting reads and one more, %d", got, readCount, want)
 		}
-		if got := strategy.ResponseBodyBudget().UsedByteCount(); got != 0 {
+		if got := strategy.responseBodyBudget.Load().share.UsedByteCount(); got != 0 {
 			t.Fatalf("after the reads the ledger holds %d", got)
 		}
-	})
+	}
+	for _, ownerLeft := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			check(t, ownerLeft)
+		})
+	}
 }
 
 // Each api transport of a strategy follows its body share. Every dialer the
@@ -1236,7 +1260,8 @@ func TestResponseBodiesWaitingForTheOverflowTurnLeaveItsHolderTheHttp2Window(t *
 // over the share's waiting reads and one more (448 KiB over 9 on iOS). The
 // alt HTTP/3 client bounds quic-go's initial and max stream windows by its
 // initial connection window the same way (768 KiB over 9). The owner leaving
-// gives the settings' windows back.
+// drops the clients, and those built after it open the same windows, since the
+// answers still wait in a share as large.
 func TestClientStrategyApiTransportsBoundTheirStreamWindowsByTheBodyShare(t *testing.T) {
 	const kib = 1024
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1283,16 +1308,25 @@ func TestClientStrategyApiTransportsBoundTheirStreamWindowsByTheBodyShare(t *tes
 	if got, want := streamWindow(), 448*kib/9; got != want {
 		t.Fatalf("with the iOS body share the api client opens a stream window of %d, want %d", got, want)
 	}
-	quicConfig := alt.HttpClient().Transport.(*altQuicBoundedTransport).transport.QUICConfig
-	if quicConfig.InitialConnectionReceiveWindow != 768*kib || quicConfig.InitialStreamReceiveWindow != 768*kib/9 || quicConfig.MaxStreamReceiveWindow != 768*kib/9 {
-		t.Fatalf(
-			"the alt client opens a connection window of %d and stream windows of %d growing to %d, want %d and %d",
-			quicConfig.InitialConnectionReceiveWindow, quicConfig.InitialStreamReceiveWindow, quicConfig.MaxStreamReceiveWindow, 768*kib, 768*kib/9,
-		)
+	checkQuicWindows := func() {
+		t.Helper()
+		quicConfig := alt.HttpClient().Transport.(*altQuicBoundedTransport).transport.QUICConfig
+		if quicConfig.InitialConnectionReceiveWindow != 768*kib || quicConfig.InitialStreamReceiveWindow != 768*kib/9 || quicConfig.MaxStreamReceiveWindow != 768*kib/9 {
+			t.Fatalf(
+				"the alt client opens a connection window of %d and stream windows of %d growing to %d, want %d and %d",
+				quicConfig.InitialConnectionReceiveWindow, quicConfig.InitialStreamReceiveWindow, quicConfig.MaxStreamReceiveWindow, 768*kib, 768*kib/9,
+			)
+		}
 	}
+	checkQuicWindows()
 
+	bounded := normal.HttpClient()
 	strategy.ReleaseResponseBodyBudget(ledger)
-	if got := streamWindow(); got != 224*kib {
-		t.Fatalf("after the owner left the api client opens a stream window of %d, want the settings' %d", got, 224*kib)
+	if normal.HttpClient() == bounded {
+		t.Fatal("the owner left and its api client was kept")
 	}
+	if got, want := streamWindow(), 448*kib/9; got != want {
+		t.Fatalf("after the owner left the api client opens a stream window of %d, want its share's %d", got, want)
+	}
+	checkQuicWindows()
 }

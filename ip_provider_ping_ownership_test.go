@@ -202,6 +202,18 @@ func TestReceiptOnlyPingRequiresSignedTransferAck(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(provider.Close)
+		// The provider's echo and its diagnostics are sent without waiting, and
+		// the fixture's send buffers hold nothing, so either left only when its
+		// new sequence was already waiting for it. With room for one, an echo
+		// always leaves, and the count below sees it.
+		fixture.receiver.settings.SendBufferSettings.SequenceBufferSize = 1
+		// The provider's identity is already published to this source, so the
+		// ping publishes no diagnostics, which the count would take for an echo.
+		identity := provider.providerDiagnosticsMessage(fixture.sender.ClientId())
+		if identity == nil {
+			t.Fatal("the provider has no identity to publish to a new source")
+		}
+		provider.markProviderDiagnosticsPublished(fixture.sender.ClientId(), identity.Sequence)
 
 		marker := []byte{0x08, 0x01}
 		received := 0

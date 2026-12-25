@@ -5,6 +5,7 @@ package connect
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -224,4 +225,67 @@ func TestProviderShareLimiterRateChangeForgivesDebt(t *testing.T) {
 		t.Fatal("new bucket refused")
 	}
 	requireProviderShareLimiterNoWait(t, clock)
+}
+
+// Credit released by canceling a flow belongs to the oldest surviving
+// reservation. The next arrival cannot spend it first.
+func TestProviderShareLimiterRefundInQueueOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewProviderShareLimiter(DefaultProviderShareLimiterSettings())
+		limiter.SetByteRate(1000 * 1000)
+		if !limiter.Wait(t.Context(), 200*1000) {
+			t.Fatal("burst refused")
+		}
+		start := time.Now()
+		type result struct {
+			id      int
+			sent    bool
+			elapsed time.Duration
+		}
+		results := make(chan result, 3)
+		enqueue := func(ctx context.Context, id int, size ByteCount) {
+			go func() {
+				sent := limiter.Wait(ctx, size)
+				results <- result{id: id, sent: sent, elapsed: time.Since(start)}
+			}()
+			synctest.Wait()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		enqueue(ctx, 0, 50000)
+		enqueue(t.Context(), 1, 10000)
+		cancel()
+		if got := <-results; got.id != 0 || got.sent || got.elapsed != 0 {
+			t.Fatalf("cancel result %+v", got)
+		}
+		enqueue(t.Context(), 2, 10000)
+		for _, want := range []result{{id: 1, sent: true, elapsed: 10 * time.Millisecond}, {id: 2, sent: true, elapsed: 20 * time.Millisecond}} {
+			if got := <-results; got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		}
+	})
+}
+
+// Changing the rate releases the timer owner and every queued successor.
+// Canceling a middle waiter neither steals credit nor strands a successor.
+func TestProviderShareLimiterQueuedRateChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewProviderShareLimiter(DefaultProviderShareLimiterSettings())
+		limiter.SetByteRate(1000 * 1000)
+		start := time.Now()
+		results := make(chan bool, 3)
+		ctx, cancel := context.WithCancel(t.Context())
+		for _, waitCtx := range []context.Context{t.Context(), ctx, t.Context()} {
+			go func() { results <- limiter.Wait(waitCtx, 1000*1000) }()
+			synctest.Wait()
+		}
+		cancel()
+		if <-results {
+			t.Fatal("canceled reservation sent")
+		}
+		limiter.SetByteRate(2 * 1000 * 1000)
+		if !<-results || !<-results || !limiter.Wait(t.Context(), 400*1000) || time.Since(start) != 0 {
+			t.Fatal("rate change retained old reservations")
+		}
+	})
 }

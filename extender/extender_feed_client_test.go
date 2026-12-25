@@ -654,7 +654,8 @@ func testLoopbackDial(ctx context.Context, network string, address string) (net.
 // testLoopbackPacketConn is the udp endpoint of a quic or dns carrier dial,
 // which sends to loopback only.
 func testLoopbackPacketConn(ctx context.Context) (net.PacketConn, error) {
-	packetConn, err := net.ListenUDP("udp", nil)
+	// a socket of 127.0.0.1's own (dialLoopbackQuic)
+	packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}

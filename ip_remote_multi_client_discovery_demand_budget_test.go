@@ -794,14 +794,14 @@ func TestDiscoveryDemandSourceClockAndAba(t *testing.T) {
 		// refusal, strike, service-cache entry or successful receive.
 		path.SequenceNumber++
 		u.noteConnectAttempt(&path)
-		start, stamp := u.discoveryAttemptStarted, u.discoveryAttemptStamp.Load()
+		start, stamp := u.discoveryAttemptStarted.time(), u.discoveryAttemptStamp.Load()
 		candidates := []*multiClientChannel{f.client}
 		if _, eligible := u.observeDiscoveryAttempt(candidates, time.Now(), &path); eligible {
 			t.Fatal("new SYN inherited the old attempt's silence age")
 		}
 		time.Sleep(time.Second)
 		u.noteConnectAttempt(&path)
-		if u.discoveryAttemptStarted != start || u.discoveryAttemptStamp.Load() != stamp {
+		if u.discoveryAttemptStarted.time() != start || u.discoveryAttemptStamp.Load() != stamp {
 			t.Fatal("same-ISN retransmit restarted the source clock")
 		}
 		time.Sleep(2 * time.Second)
@@ -812,14 +812,14 @@ func TestDiscoveryDemandSourceClockAndAba(t *testing.T) {
 		u.stateLock.Lock()
 		u.resetSynGenerationWithLock(path.SequenceNumber)
 		u.stateLock.Unlock()
-		if u.discoveryAttemptStamp.Load() != observation.stamp || u.discoveryAttemptStarted != start {
+		if u.discoveryAttemptStamp.Load() != observation.stamp || u.discoveryAttemptStarted.time() != start {
 			t.Fatal("delayed source completion revoked the actual attempt clock")
 		}
 		other := path
 		other.SequenceNumber++
 		u.noteConnectAttempt(&other)
 		u.noteConnectAttempt(&path)
-		if u.discoveryAttemptStamp.Load() == observation.stamp || !u.discoveryAttemptStarted.After(start) {
+		if u.discoveryAttemptStamp.Load() == observation.stamp || !u.discoveryAttemptStarted.time().After(start) {
 			t.Fatal("observed ABA reused the prior attempt's identity/age")
 		}
 		if _, eligible := u.observeDiscoveryAttempt(candidates, time.Now(), &path); eligible {

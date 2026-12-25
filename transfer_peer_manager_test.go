@@ -121,6 +121,36 @@ func TestPeerManagerPeers(t *testing.T) {
 	AssertEqual(t, disconnectedCount, 0)
 }
 
+// The peers are a set the manager keeps in a map. Each reading lists them in
+// client id order, so a set that did not change reads the same.
+func TestPeerManagerNetworkPeersInIdOrder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	peerManager := NewPeerManager(ctx, nil, DefaultPeerManagerSettings())
+	update := &protocol.NetworkPeersUpdate{}
+	for range 100 {
+		update.Peers = append(update.Peers, &protocol.NetworkPeer{
+			ClientId:     NewId().Bytes(),
+			ProvideModes: []protocol.ProvideMode{protocol.ProvideMode_Network},
+		})
+	}
+	peerManager.Receive(
+		SourceId(ControlId),
+		[]*protocol.Frame{RequireToFrameWithDefaultProtocolVersion(update)},
+		Peer{ProvideMode: protocol.ProvideMode_Network},
+	)
+	for range 20 {
+		connected, _ := peerManager.NetworkPeers()
+		AssertEqual(t, len(connected), 100)
+		if !slices.IsSortedFunc(connected, func(a *NetworkPeer, b *NetworkPeer) int {
+			return a.ClientId.Cmp(b.ClientId)
+		}) {
+			t.Fatal("the peers are not listed in client id order")
+		}
+	}
+}
+
 func TestPeerManagerDisconnectedPeerWindow(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -358,6 +358,9 @@ const (
 	// its device had no user activity for the idle trim time, and the window
 	// kept another exit (ip_remote_multi_client_idle_trim.go)
 	windowRemovalIdleTrim
+	// a hole in its return stream outlived the gap timeout: a verdict to every
+	// other reader (windowRemovalCauseOf), counted apart
+	windowRemovalReceiveGap
 	windowRemovalCauseCount
 )
 
@@ -379,6 +382,8 @@ func (self windowRemovalCause) String() string {
 		return "closed"
 	case windowRemovalIdleTrim:
 		return "idle_trim"
+	case windowRemovalReceiveGap:
+		return "receive_gap"
 	default:
 		return "unknown"
 	}
@@ -425,7 +430,8 @@ func (self windowState) String() string {
 
 // Classifies the end of a resize pass from the window's
 // selectable (live, unwarned) and installed client counts and the pass's
-// sizes, with the same minimum the monitor's readiness reads. A fixed
+// sizes, with the configured minimum. The monitor's readiness also counts a
+// window that holds all there is (ip_remote_multi_client_search.go). A fixed
 // destination offers its warned peers when it has nothing else
 // (orderedClients), so every installed peer of a fixed window is selectable.
 func windowStateOf(

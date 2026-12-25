@@ -404,7 +404,7 @@ func TestProberLoopSourceAnchors(t *testing.T) {
 	for _, required := range []string{
 		"proberPlan(",
 		"self.probeProviderPass(",
-		"proberConcurrency",
+		"self.probePasses()",
 		"self.clientFlowCount(",
 		"self.qualificationSnapshot(",
 	} {

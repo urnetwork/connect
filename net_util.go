@@ -1,11 +1,10 @@
 package connect
 
 import (
-	"context"
 	"iter"
 	"net"
 	"net/netip"
-	// "sync"
+	"sync"
 )
 
 func IpsInNet(ipNet *net.IPNet) iter.Seq[net.IP] {
@@ -36,69 +35,80 @@ func IpsInNet(ipNet *net.IPNet) iter.Seq[net.IP] {
 
 func AddrsInPrefix(prefix netip.Prefix) iter.Seq[netip.Addr] {
 	return func(yield func(netip.Addr) bool) {
-		a := prefix.Masked().Addr()
-		ip := a.AsSlice()
-		n := 0x01 << (a.BitLen() - prefix.Bits())
-
-		// big endian counting from lowest bit
-		for k := 0; k < n; k += 1 {
-			j := len(ip) - 1
-			ip[j] += 1
-			// propagate the overflow bit up
-			for ip[j] == 0 && 0 <= j-1 {
-				j -= 1
-				ip[j] += 1
-			}
-
-			addr, _ := netip.AddrFromSlice(ip)
-			if !yield(addr) {
+		counter := newAddrCounter(prefix)
+		for {
+			addr, ok := counter.next()
+			if !ok || !yield(addr) {
 				return
 			}
 		}
 	}
 }
 
-// this is safe to share across goroutines
+// addrCounter is the state of one walk of AddrsInPrefix: the prefix's masked
+// address counted up from its lowest bit, one address per step, for 2^(host
+// bits) steps. Not safe for concurrent use.
+type addrCounter struct {
+	ip        []byte
+	remaining int
+}
+
+func newAddrCounter(prefix netip.Prefix) *addrCounter {
+	a := prefix.Masked().Addr()
+	return &addrCounter{
+		ip:        a.AsSlice(),
+		remaining: 0x01 << (a.BitLen() - prefix.Bits()),
+	}
+}
+
+// The next address, false once the walk has taken every step.
+func (self *addrCounter) next() (netip.Addr, bool) {
+	if self.remaining <= 0 {
+		return netip.Addr{}, false
+	}
+	self.remaining -= 1
+	// big endian counting from lowest bit
+	j := len(self.ip) - 1
+	self.ip[j] += 1
+	// propagate the overflow bit up
+	for self.ip[j] == 0 && 0 <= j-1 {
+		j -= 1
+		self.ip[j] += 1
+	}
+	addr, _ := netip.AddrFromSlice(self.ip)
+	return addr, true
+}
+
+// AddrGenerator hands out the addresses of AddrsInPrefix in order, each once.
+// Next returns false once the prefix is exhausted or the generator is closed.
+// It is a counter under a lock, with no goroutine of its own, so a generator
+// that is never closed (the process-wide tun allocators) retains no stack.
+// Safe for concurrent use.
 type AddrGenerator struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	prefix netip.Prefix
-	next   chan netip.Addr
-	done   chan struct{}
+	stateLock sync.Mutex
+	counter   *addrCounter
+	closed    bool
 }
 
 func NewAddrGenerator(prefix netip.Prefix) *AddrGenerator {
-	ctx, cancel := context.WithCancel(context.Background())
-	ag := &AddrGenerator{
-		ctx:    ctx,
-		cancel: cancel,
-		prefix: prefix,
-		next:   make(chan netip.Addr),
-		done:   make(chan struct{}),
-	}
-	go HandleError(ag.run)
-	return ag
-}
-
-func (self *AddrGenerator) run() {
-	defer self.cancel()
-	defer close(self.next)
-	defer close(self.done)
-	for addr := range AddrsInPrefix(self.prefix) {
-		select {
-		case self.next <- addr:
-		case <-self.ctx.Done():
-			return
-		}
+	return &AddrGenerator{
+		counter: newAddrCounter(prefix),
 	}
 }
 
 func (self *AddrGenerator) Next() (netip.Addr, bool) {
-	addr, ok := <-self.next
-	return addr, ok
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.closed {
+		return netip.Addr{}, false
+	}
+	return self.counter.next()
 }
 
+// Close ends the generator: every later Next returns false. Repeated calls are
+// safe.
 func (self *AddrGenerator) Close() {
-	self.cancel()
-	<-self.done
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.closed = true
 }

@@ -86,7 +86,7 @@ func TestTransferPayloadOwnerSnapshotFencesAndConcurrency(t *testing.T) {
 	}
 	// Payload instrumentation adds no fields; immediate policy flags retain
 	// their explicitly priced aligned word.
-	if unsafe.Sizeof(sendItem{}) != 592+immediateSendItemPolicyStateByteCount || unsafe.Sizeof(ForwardPack{}) != 88 {
+	if unsafe.Sizeof(sendItem{}) != 592+immediateSendItemPolicyStateByteCount-queuePositionSavedByteCount || unsafe.Sizeof(ForwardPack{}) != 88 {
 		t.Fatalf("packet objects grew: send=%d forward=%d", unsafe.Sizeof(sendItem{}), unsafe.Sizeof(ForwardPack{}))
 	}
 }

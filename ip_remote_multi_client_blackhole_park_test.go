@@ -301,8 +301,9 @@ func TestDetectBlackholeJudgesSendsInItsWindow(t *testing.T) {
 		}
 		sendTime := time.Now()
 		for i := range 3 {
-			path := healthParkTestPath(byte(1+i%2), false)
-			packet := &parsedPacket{packet: reraceSegment(path, 0, []byte("acknowledged")), ipPath: path}
+			path, payload := healthParkTestPath(byte(1+i%2), false), []byte("acknowledged")
+			path.TcpPayloadByteCount = len(payload)
+			packet := &parsedPacket{packet: reraceSegment(path, 0, payload), ipPath: path}
 			if admitted, err := channel.SendDetailedWithAck(packet, 0, true); !admitted || err != nil {
 				t.Fatalf("health test transfer admission=%t err=%v", admitted, err)
 			}

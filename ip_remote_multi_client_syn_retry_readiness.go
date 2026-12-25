@@ -80,7 +80,15 @@ func newSynRetryReadiness(parent *RemoteUserNatMultiClient, update *multiClientC
 		return nil
 	}
 	bytes := addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(unsafe.Sizeof(tcpSynRetryReadiness{}))), retainedMessageCapacity(ByteCount(capacity*slotBytes)))
-	credit, ok := source.reserveRetainedControlMemory(bytes, noBudget...)
+	var credit *transferRetainedControlCredit
+	var ok bool
+	if len(noBudget) != 0 && noBudget[0] {
+		// a pure control's readiness is the flow's, charged to the flows'
+		// ledger (ip_remote_multi_client_flow_memory.go)
+		credit, ok = parent.reserveFlowControlMemory(source, bytes)
+	} else {
+		credit, ok = source.reserveRetainedControlMemory(bytes)
+	}
 	if !ok {
 		return nil
 	}

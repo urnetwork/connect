@@ -334,6 +334,8 @@ func TestSendPackLifecycleObserverCoversRawAckTarget(t *testing.T) {
 	observer, events := sendPackLifecycleTestObserver(destinationId)
 	settings := DefaultClientSettings()
 	settings.EncryptionSettings.Mode = EncryptionModeOff
+	// the client's sends are the test's own
+	settings.SkipClientKeyPublication = true
 	settings.SendBufferSettings.SendPackLifecycleObserver = observer
 	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	defer client.Cancel()

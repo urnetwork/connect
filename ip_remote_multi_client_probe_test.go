@@ -38,8 +38,8 @@ func probeTestParent(t *testing.T) (
 		packetStatsCounters: &packetStatsCounters{},
 		ip4PathUpdates:      map[Ip4Path]*multiClientChannelUpdate{},
 		ip6PathUpdates:      map[Ip6Path]*multiClientChannelUpdate{},
-		affinityIp4Paths:    map[Ip4Path]map[Ip4Path]time.Time{},
-		affinityIp6Paths:    map[Ip6Path]map[Ip6Path]time.Time{},
+		affinityIp4Paths:    affinityIndex[Ip4Path]{},
+		affinityIp6Paths:    affinityIndex[Ip6Path]{},
 		clientUpdates:       map[*multiClientChannel]map[*multiClientChannelUpdate]bool{},
 		qualification:       map[MultiHopId]*providerQualification{},
 		reliabilityMetrics:  newReliabilityMetrics(),
@@ -68,8 +68,8 @@ func probeTestChannel(settings *MultiClientSettings) *multiClientChannel {
 		args:                      &multiClientChannelArgs{},
 		settings:                  settings,
 		packetStats:               &clientWindowStats{log: DefaultLogger()},
-		ip4DestinationSourceCount: map[Ip4Path]map[Ip4Path]int{},
-		ip6DestinationSourceCount: map[Ip6Path]map[Ip6Path]int{},
+		ip4DestinationSourceCount: map[Ip4Path]int{},
+		ip6DestinationSourceCount: map[Ip6Path]int{},
 	}
 	client.stalled.Store(true)
 	return client

@@ -142,3 +142,44 @@ func TestDohCacheByteBoundsFollowTheDnsTarget(t *testing.T) {
 		t.Errorf("the default cache has no byte bound (%d)", got)
 	}
 }
+
+// The failover resolver's cache was built from the tunnel cache's settings
+// and took the same half of the dns memory target, so a mux with a failover
+// and a fallback bounded its cached answers at nine eighths of the target,
+// more than the whole target before any request's reservation. The
+// failover's cache now takes an eighth, as the fallback's does, so the three
+// caches' byte bounds stay inside the three quarters of the target that the
+// requests' quarter leaves, and the tunnel's cache keeps its half.
+func TestUpgradeMuxDohCachesFitInsideTheDnsTarget(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		servers := newDnsFailoverServers(t)
+		target := NewMemoryTarget(memoryBoundIosDnsPathShareByteCount)
+		harness := newDnsFailoverMux(t, servers, []string{dnsFailoverServerA}, nil, func(settings *UpgradeMuxSettings) {
+			settings.Dns.MemoryTarget = target
+			settings.Dns.Failover = &DnsResolverSettings{EnableRemoteDoh: true, RemoteDohUrlsIpv4: []string{dnsFailoverServerB}}
+			settings.Dns.Fallback = &DnsResolverSettings{EnableLocalDoh: true, LocalDohUrlsIpv4: []string{dnsFailoverServerC}}
+		})
+		defer harness.close()
+		settings := harness.mux.settings.Load()
+		failover := buildFailoverDohCache(harness.mux.mux.Tun(), settings)
+		defer failover.Close()
+		fallback := buildFallbackDohCache(dnsUpgradeSettings(settings), nil)
+		defer fallback.Close()
+
+		capacity := target.Capacity()
+		if got := harness.cache.settings.CacheMaxByteCount; got != capacity/2 {
+			t.Errorf("the tunnel cache holds %d bytes, want half the %d-byte target", got, capacity)
+		}
+		byteCount := ByteCount(0)
+		for _, cache := range []*DohCache{harness.cache, failover, fallback} {
+			if cache.settings.MemoryTarget != target {
+				t.Fatal("a cache of the mux does not charge the mux's dns target")
+			}
+			byteCount += cache.settings.CacheMaxByteCount
+		}
+		if capacity-capacity/4 < byteCount {
+			t.Errorf("the tunnel, failover and fallback caches hold %d bytes together (tunnel %d, failover %d, fallback %d), past three quarters of the %d-byte target",
+				byteCount, harness.cache.settings.CacheMaxByteCount, failover.settings.CacheMaxByteCount, fallback.settings.CacheMaxByteCount, capacity)
+		}
+	})
+}

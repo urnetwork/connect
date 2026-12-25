@@ -180,7 +180,7 @@ func TestInitialPingObservationCausalDependencies(t *testing.T) {
 						} else if test.cancel {
 							wantPlatform = 0
 						}
-						failures := fixture.window.failures.counts(time.Now())
+						failures := fixture.window.failureCounts(time.Now())
 						if failures[windowFailureProvider] != wantProvider || failures[windowFailurePlatform] != wantPlatform {
 							t.Fatalf("diagnostic changed failure authority: counts=%v want provider=%d platform=%d", failures, wantProvider, wantPlatform)
 						}

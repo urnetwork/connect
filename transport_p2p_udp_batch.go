@@ -29,6 +29,9 @@ type p2pUdpBatchNet struct {
 	// The default ~200 KB Linux buffer overflows under fast-path bursts and
 	// drops the peer's ACKs, which times out the sender's whole window.
 	socketBufferByteCount int
+	// counts what a socket retains of a datagram the system had no room for, nil
+	// for none
+	memoryBudget *TransferMemoryBudget
 }
 
 // newP2pUdpBatchNet creates a route-neutral socket wrapper. A zero or negative
@@ -38,6 +41,7 @@ func newP2pUdpBatchNet(
 	queueSize int,
 	batchSize int,
 	socketBufferByteCount int,
+	memoryBudget *TransferMemoryBudget,
 ) transport.Net {
 	if selectedNet == nil || queueSize <= 0 || batchSize <= 0 {
 		return selectedNet
@@ -47,6 +51,7 @@ func newP2pUdpBatchNet(
 		queueSize:             queueSize,
 		batchSize:             min(queueSize, batchSize),
 		socketBufferByteCount: socketBufferByteCount,
+		memoryBudget:          memoryBudget,
 	}
 }
 
@@ -75,7 +80,7 @@ func (self *p2pUdpBatchNet) ListenUDP(
 		return nil, err
 	}
 	applyP2pUdpSocketBuffers(connection, self.socketBufferByteCount)
-	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize), nil
+	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize, self.memoryBudget), nil
 }
 
 // ListenPacket covers Pion call sites that request the net.PacketConn shape.
@@ -97,6 +102,7 @@ func (self *p2pUdpBatchNet) ListenPacket(
 		network,
 		self.queueSize,
 		self.batchSize,
+		self.memoryBudget,
 	), nil
 }
 
@@ -111,7 +117,7 @@ func (self *p2pUdpBatchNet) DialUDP(
 	if err != nil {
 		return nil, err
 	}
-	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize), nil
+	return newP2pUdpBatchConn(connection, network, self.queueSize, self.batchSize, self.memoryBudget), nil
 }
 
 // One queued write owns a pooled copy and a value-form destination.
@@ -120,9 +126,26 @@ type p2pUdpQueuedWrite struct {
 	address netip.AddrPort
 }
 
-// p2pUdpBatchWriter hides the platform-specific sendmmsg implementation.
+// p2pUdpBatchWriter hides the platform-specific sendmmsg implementation. It
+// returns how many writes went out before the one the error is about.
 type p2pUdpBatchWriter interface {
 	writeBatch(writes []p2pUdpQueuedWrite) (int, error)
+}
+
+// writeP2pUdpBatch writes a batch of writeCount datagrams with as many sendmmsg
+// calls as it takes. send makes one, from the datagram at writtenCount on, and
+// gives the count of the call. That is -1 with the error for a call whose first
+// datagram is refused, whatever the calls before it wrote.
+func writeP2pUdpBatch(writeCount int, send func(writtenCount int) (int, error)) (int, error) {
+	writtenCount := 0
+	for writtenCount < writeCount {
+		count, err := send(writtenCount)
+		writtenCount += max(0, count)
+		if err != nil || count <= 0 {
+			return writtenCount, err
+		}
+	}
+	return writtenCount, nil
 }
 
 // p2pUdpBatchWriterFallback is used when a platform has no sendmmsg or a
@@ -170,6 +193,7 @@ type p2pUdpBatchConn struct {
 	writes            chan p2pUdpQueuedWrite
 	batchSize         int
 	writer            p2pUdpBatchWriter
+	writerLock        sync.Mutex
 	workerWaitGroup   sync.WaitGroup
 	closeOnce         sync.Once
 	stateLock         sync.Mutex
@@ -178,6 +202,7 @@ type p2pUdpBatchConn struct {
 	spaceMonitor      *Monitor
 	writeDeadlineLock sync.Mutex
 	writeDeadline     time.Time
+	memoryBudget      *TransferMemoryBudget
 }
 
 // newP2pUdpBatchConn starts one writer that preserves socket write order.
@@ -186,6 +211,7 @@ func newP2pUdpBatchConn(
 	network string,
 	queueSize int,
 	batchSize int,
+	memoryBudget *TransferMemoryBudget,
 ) *p2pUdpBatchConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	batchConnection := &p2pUdpBatchConn{
@@ -196,6 +222,7 @@ func newP2pUdpBatchConn(
 		batchSize:    batchSize,
 		writer:       newP2pUdpBatchWriter(connection, network, batchSize),
 		spaceMonitor: NewMonitor(),
+		memoryBudget: memoryBudget,
 	}
 	batchConnection.workerWaitGroup.Add(1)
 	go HandleError(batchConnection.run)
@@ -216,6 +243,18 @@ func (self *p2pUdpBatchConn) run() {
 			}
 		}
 	}()
+
+	room := NewDatagramRoomLimit(
+		func(datagram []byte, destination netip.AddrPort) error {
+			_, err := self.writeBatch([]p2pUdpQueuedWrite{{packet: datagram, address: destination}})
+			return err
+		},
+		func(err error) {
+			self.stop(err)
+		},
+	)
+	room.memoryBudget = self.memoryBudget
+	defer room.Close()
 
 	writes := make([]p2pUdpQueuedWrite, self.batchSize)
 	for {
@@ -240,19 +279,49 @@ func (self *p2pUdpBatchConn) run() {
 		}
 		self.spaceMonitor.NotifyAll()
 
-		writtenCount, err := self.writer.writeBatch(writes[:writeCount])
+		err := self.writeAll(writes[:writeCount], room)
 		for writeIndex := range writeCount {
 			MessagePoolReturn(writes[writeIndex].packet)
 			writes[writeIndex] = p2pUdpQueuedWrite{}
-		}
-		if err == nil && writtenCount != writeCount {
-			err = errors.New("p2p UDP batch made partial progress")
 		}
 		if err != nil {
 			self.stop(err)
 			return
 		}
 	}
+}
+
+// writeAll writes the batch in order. A datagram the system has no room for at
+// that moment is lost, as in any full queue on its path, and the ones after it
+// are written: macOS and iOS refuse it while the interface's queue is full. room
+// ends the socket if it stays full. Every other error ends it here.
+func (self *p2pUdpBatchConn) writeAll(writes []p2pUdpQueuedWrite, room *DatagramRoomLimit) error {
+	for 0 < len(writes) {
+		writtenCount, err := self.writeBatch(writes)
+		if 0 < writtenCount {
+			room.Passed()
+		}
+		if err != nil {
+			if len(writes) <= writtenCount || !room.Refused(err, writes[writtenCount].packet, writes[writtenCount].address) {
+				return err
+			}
+			writes = writes[writtenCount+1:]
+			continue
+		}
+		if writtenCount != len(writes) {
+			return errors.New("p2p UDP batch made partial progress")
+		}
+		return nil
+	}
+	return nil
+}
+
+// writeBatch gives the writer one batch at a time: the room limit's last try
+// comes from beside the worker.
+func (self *p2pUdpBatchConn) writeBatch(writes []p2pUdpQueuedWrite) (int, error) {
+	self.writerLock.Lock()
+	defer self.writerLock.Unlock()
+	return self.writer.writeBatch(writes)
 }
 
 // stop atomically rejects future enqueues before closing the kernel socket.
