@@ -697,13 +697,19 @@ func TestMultiClientBlockActionOverrides(t *testing.T) {
 		success = multiClient.SendPacket(source, protocol.ProvideMode_Network, packet, 0)
 		AssertEqual(t, true, success)
 
-		select {
-		case packetStats = <-packetStatsChannel:
-			AssertEqual(t, int64(2), packetStats.LocalEgressPacketCount)
-			AssertEqual(t, int64(2), packetStats.BlockEgressPacketCount)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timeout waiting for packet stats")
+		// an epoch can end between adding the listener and the packet above, and
+		// then reports the counts from before that packet
+		packetStatsTimeout := time.After(5 * time.Second)
+		for reported := false; !reported; {
+			select {
+			case packetStats = <-packetStatsChannel:
+				reported = 2 <= packetStats.LocalEgressPacketCount
+			case <-packetStatsTimeout:
+				t.Fatal("timeout waiting for packet stats")
+			}
 		}
+		AssertEqual(t, int64(2), packetStats.LocalEgressPacketCount)
+		AssertEqual(t, int64(2), packetStats.BlockEgressPacketCount)
 	})
 }
 
