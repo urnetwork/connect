@@ -312,6 +312,7 @@ The hard question is when an operation has failed. After that point, a user who 
 - **Resend keyed requests; don't block resends.** Don't add client logic that refuses to resend a written request to protect a route that isn't idempotent: make the route idempotent instead. Once the server deduplicates a route, clients may resend its keyed requests, or hedge them on another route.
 - **Header.**
   - Clients send the key in `X-UR-Idempotency-Key`.
+  - A server that runs each key once says so in every answer, with `X-UR-Idempotency: 1`. The client sends a second copy of a keyed request that waits on a silent route only to a server whose last answer said it (`net_http_idempotency.go`), so a server that ignores keys runs a request once, as before.
   - Servers also accept the standard `Idempotency-Key`.
   - Go's net/http replays a request that carries `Idempotency-Key` after an ambiguous write. That is only safe against a server that deduplicates.
 - **Test the repeat.**
