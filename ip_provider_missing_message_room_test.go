@@ -351,6 +351,20 @@ func TestProviderKeepsRoomForTheMissingPacket(t *testing.T) {
 	}
 }
 
+// What a provider holds and hasn't acknowledged gives way to the missing packet
+// when the packet lacks a part of its room, also in a sequence that started over.
+func TestProviderMakesRoomForTheMissingPacket(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		for _, lacking := range []ByteCount{1, 512, 1024} {
+			t.Run(fmt.Sprintf("started over %t and lacking %d", startOver, lacking), func(t *testing.T) {
+				if testProviderTakesTheMissingPacket(t, startOver, func(f *missingRoomFixture) ByteCount { return f.behindRoom - lacking }) {
+					t.Error("premise: the message behind the packet was acknowledged first")
+				}
+			})
+		}
+	}
+}
+
 // The message that everything held waits for passes a lowered limit, whether what
 // is held was acknowledged or not: there it takes no room of the missing one, and it
 // goes on once that came. The same holds for a sequence that started over, which
@@ -669,4 +683,75 @@ func TestProviderKeepsRoomForOneOfTwoMissingMessages(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The memory's limit falls only after what was held gave way to the missing message.
+// Nothing is held then, and both have to come: the message, and what gave way, which
+// can be the connection's next packet. That holds as well when others go on using
+// more than the limit.
+func TestProviderTakesTheMissingMessageWhenTheLimitFallsLater(t *testing.T) {
+	// with more packets missing, there is enough free to acknowledge the message behind
+	for _, packetCount := range []int{1, 3} {
+		for _, packetBehind := range []bool{false, true} {
+			for _, othersStay := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%d packets, a packet behind %t, others stay %t", packetCount, packetBehind, othersStay), func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						f := openMissingRoomFixture(t, packetCount, NewTransferMemoryBudget(mib(4)))
+						last := []byte("the next packet")
+						if packetBehind {
+							f.loseBefore(packetCount, f.packet(101+uint32(packetCount*1240), last))
+						} else {
+							f.lose(packetCount)
+						}
+						f.withHeadRecovery()
+						giveBack := f.leave(f.frontRoom + f.behindRoom - 512)
+						f.forward(f.behind, f.receiverIn)
+						f.again(f.front)
+						if f.arrived() || f.receiveSequence().receiveQueue.Len() != 0 {
+							t.Fatal("the message behind didn't give way for the missing one's room")
+						}
+						if !othersStay {
+							giveBack()
+						}
+						f.lower(-f.root.UsedByteCount() / 2)
+						f.complete(1)
+						if packetBehind {
+							if f.payloads = [][]byte{last}; !f.arrived() {
+								t.Error("the packet behind the message is missing")
+							}
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// The room that is kept for a missing message goes back after as long as a gap may
+// last, also with nothing held behind it.
+func TestProviderReturnsTheRoomOfAMissingMessage(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newMissingRoomFixture(t, 1)
+		receive := f.receiver.settings.ReceiveBufferSettings
+		used := receive.ReceiveQueueBudget.UsedByteCount()
+		f.leave(f.frontRoom + f.behindRoom - 512)
+		f.forward(f.behind, f.receiverIn)
+		since := time.Now()
+		f.again(f.front)
+		if f.arrived() || f.receiveSequence().receiveQueue.Len() != 0 || receive.ReceiveQueueBudget.UsedByteCount() <= used {
+			t.Fatal("the message behind didn't give way for the missing one's room")
+		}
+		time.Sleep(time.Until(since.Add(receive.GapTimeout - time.Millisecond)))
+		synctest.Wait()
+		if receive.ReceiveQueueBudget.UsedByteCount() <= used {
+			t.Error("the room went back before the gap's time was over")
+		}
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		if kept := receive.ReceiveQueueBudget.UsedByteCount() - used; kept != 0 {
+			t.Errorf("%d bytes are kept past the gap's time", kept)
+		}
+	})
 }

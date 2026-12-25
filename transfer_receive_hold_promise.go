@@ -166,14 +166,20 @@ func (self *ReceiveSequence) tryReserveRepeatedContractWithLock(byteCount ByteCo
 // receive budget of its own can be smaller than that, so each is asked only for those
 // in it.
 func (self *ReceiveSequence) leavesRoomBesideOthersWithLock(byteCount ByteCount) bool {
-	left := self.packetsByteCount(receiveFullMessagePacketCount) + max(0, self.receiveBufferSettings.ReceiveHeadContractRepairByteCount)
 	for budget := self.receiveQueue.budget; budget != nil; budget = budget.parent {
-		free := budget.liveTotalByteCount() - budget.usedByteCount.Load() - budget.quotaByteCount.Load()
-		if self.othersKeepRoomWithLock(budget) && free-left < byteCount {
+		if self.othersKeepRoomWithLock(budget) && !self.leavesFullMessageRoomWithLock(budget, byteCount) {
 			return false
 		}
 	}
 	return true
+}
+
+// Root admission lock held. Whether the room of a full message and a repeated contract
+// is left in budget with byteCount more in use.
+func (self *ReceiveSequence) leavesFullMessageRoomWithLock(budget *TransferMemoryBudget, byteCount ByteCount) bool {
+	left := self.packetsByteCount(receiveFullMessagePacketCount) + max(0, self.receiveBufferSettings.ReceiveHeadContractRepairByteCount)
+	free := budget.liveTotalByteCount() - budget.usedByteCount.Load() - budget.quotaByteCount.Load()
+	return byteCount <= free-left
 }
 
 // Root admission lock held, after a change of what is promised or kept in part.

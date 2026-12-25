@@ -19094,6 +19094,14 @@ type ReceiveSequence struct {
 	receiveIngress receiveIngress
 	// Bounded scalar pressure handoff; the RX root lock guards reservations.
 	memoryPressure receiveMemoryPressure
+	// The message that memoryPressure keeps room for, and since when the stream
+	// stands still behind it. Owned by Run (expireReceiveMemoryPressure).
+	pressureMessageId Id
+	pressureSince     time.Time
+	// Past the last held message that gave way to a missing one, zero with none.
+	// The sequence goes on only through those before it (receiveWaitsForWithLock).
+	// The RX root lock guards it.
+	gaveWayEnd uint64
 	// One paid repair copy can restore authority for already-owned originals.
 	// The RX root admission lock guards the escrow and eligible-owner count.
 	heldHeadRepair receiveHeldHeadRepair
@@ -21032,6 +21040,9 @@ func (self *ReceiveSequence) Run() {
 		wakeDeadline := now.Add(timeout)
 		if idle {
 			wakeDeadline = idleSince.Add(timeout)
+			if deadline := self.expireReceiveMemoryPressure(now); !deadline.IsZero() && deadline.Before(wakeDeadline) {
+				wakeDeadline = deadline
+			}
 		} else if !gapDeadline.IsZero() && gapDeadline.Before(wakeDeadline) {
 			wakeDeadline = gapDeadline
 		}

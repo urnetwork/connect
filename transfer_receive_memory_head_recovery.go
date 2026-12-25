@@ -85,7 +85,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber < promise.ingressFloor &&
 		receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
-	allowed := establishedPast || provider && sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
+	allowed := establishedPast || provider && sequence.receiveWaitsForWithLock(scan.sequenceNumber) ||
 		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
 	next := scan.sequenceNumber == promise.ingressFloor || (consumer || provider) && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
@@ -217,6 +217,13 @@ func (self *ReceiveSequence) receiveHoldsBeyondWithLock(number uint64) bool {
 		}
 	}
 	return false
+}
+
+// Root admission lock held. Whether this sequence goes on only with the message
+// number: later ones are held behind it, acknowledged or not, or were held and gave
+// way to a missing one (applyReceiveMemoryPressure).
+func (self *ReceiveSequence) receiveWaitsForWithLock(number uint64) bool {
+	return number < self.gaveWayEnd || self.receiveHoldsBeyondWithLock(number)
 }
 
 // The root admission lock keeps paid ingress identities stable through return.
@@ -371,7 +378,7 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	state := &self.memoryPressure
 	loan := pack.ingressLoanByteCount
 	if promise.closed || self.ctx.Err() != nil || !self.receivesNextWithLock(item.sequenceNumber, item.head) ||
-		!self.receiveHoldsBeyondWithLock(item.sequenceNumber) || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
+		!self.receiveWaitsForWithLock(item.sequenceNumber) || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
 		state.reclaimOwner == owner || loan < 0 || loan > item.QueueByteCount() ||
 		loan > promise.ingressLoanByteCount || full > budget.totalByteCount.Load() {
 		return false
