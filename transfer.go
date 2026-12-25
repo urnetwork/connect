@@ -20845,6 +20845,7 @@ func (self *ReceiveSequence) Run() {
 		// this hole (transfer_receive_gap.go); stored only when it changes
 		self.publishReceiveGap(gapSince)
 		self.publishHeldTail(gapSince)
+		self.countHeldRoom()
 
 		processPack := func(receivePack *ReceivePack, ok bool) bool {
 			if !ok {
@@ -21560,6 +21561,14 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			self.adoptReceiveMemoryOwner(item)
 			if self.receiveBufferSettings.ReceiveHoldPolicy == ReceiveHoldCommittedPrefix {
 				self.commitHeldPrefix()
+				if self.receiveQueue.GetByMessageId(messageId) == item && !item.committed && !self.heldStaysTentative(item) && !self.heldLeavesRoom(item) {
+					self.receiveQueue.RemoveByMessageId(messageId)
+					self.client.receiveQueueTentativeEvictionCount.Add(1)
+					self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+					self.noteRefusedItem(item)
+					item.messagePoolReturn()
+					return false, nil
+				}
 			} else {
 				item.committed = true
 				self.sendAckAt(

@@ -685,6 +685,131 @@ func TestProviderKeepsRoomForOneOfTwoMissingMessages(t *testing.T) {
 	}
 }
 
+// A provider that started over holds what comes behind a missing message without
+// acknowledging it. With many connections that do so all get their messages, with room
+// for one of them beside a held one.
+func TestProviderHoldsOnlyWhatLeavesRoomForAMissingMessage(t *testing.T) {
+	// The connections of each client. Their copies all come at the same time and each
+	// round serves at least one, so more than these can take longer than a gap may last.
+	for _, laneCounts := range [][]int{{1, 1, 1}, {3}, slices.Repeat([]int{1}, 6), {6}, {3, 3}} {
+		for _, packetCount := range []int{1, 3} {
+			connectionCount := 0
+			for _, laneCount := range laneCounts {
+				connectionCount += laneCount
+			}
+			for heldCount := 1; heldCount < connectionCount-1; heldCount++ {
+				t.Run(fmt.Sprintf("%v connections, %d packets with room for one and %d held ones", laneCounts, packetCount, heldCount), func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						root := NewTransferMemoryBudget(mib(4) * ByteCount(len(laneCounts)))
+						fixtures, connections := []*missingRoomFixture{}, []missingRoomConnection{}
+						for _, laneCount := range laneCounts {
+							f := newMissingRoomFixtureUnder(t, packetCount, root)
+							for lane := range laneCount {
+								if 0 < lane {
+									f.connect(uint32(lane))
+									f.lose(packetCount)
+								}
+								fixtures, connections = append(fixtures, f), append(connections, f.missingRoomConnection)
+							}
+							for range laneCount {
+								f.receiveSequence().Cancel()
+								synctest.Wait()
+							}
+						}
+						// the sender's next copy also has a contract
+						first := fixtures[0]
+						first.leave(first.frontRoom + 1024 + ByteCount(heldCount)*first.behindRoom)
+						for i, f := range fixtures {
+							f.forward(connections[i].behind, f.receiverIn)
+							f.answer()
+						}
+						passMissingMessages(t, fixtures, connections)
+					})
+				})
+			}
+		}
+	}
+}
+
+// A connection that holds something counts as one that waits for room, but not once its
+// messages were delivered or it closed. The next one then holds what it likes again.
+func TestProviderCountsOnlyWhatIsHeld(t *testing.T) {
+	for _, closes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closes %t", closes), func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				root := NewTransferMemoryBudget(mib(8))
+				first, second := newMissingRoomFixtureUnder(t, 1, root), newMissingRoomFixtureUnder(t, 1, root)
+				for i, f := range []*missingRoomFixture{first, second} {
+					giveBack := f.leave(f.behindRoom)
+					f.forward(f.behind, f.receiverIn)
+					f.answer()
+					if f.receiveSequence().receiveQueue.Len() != 1 || f.acknowledged() {
+						t.Fatalf("connection %d doesn't hold the message, or it was acknowledged", i)
+					}
+					giveBack()
+					if closes {
+						f.receiveSequence().Cancel()
+						synctest.Wait()
+					} else {
+						f.complete(1)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The second connection that holds something behind a missing message keeps it for as
+// long as a full message still fits beside it, although it can't acknowledge it. With
+// one byte less it goes, and comes again. The first one keeps its own in any case. A
+// limit that falls then refuses none of their messages.
+func TestProviderHoldsWhatLeavesRoomForAFullMessage(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		for row := range 4 {
+			lacking, falls := ByteCount(row%2), 2 <= row
+			t.Run(fmt.Sprintf("started over %t and lacking %d, the limit falls %t", startOver, lacking, falls), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					root := NewTransferMemoryBudget(mib(8))
+					first, second := newMissingRoomFixtureUnder(t, 1, root), newMissingRoomFixtureUnder(t, 1, root)
+					first.withHeadRecovery()
+					second.withHeadRecovery()
+					fixtures := []*missingRoomFixture{first, second}
+					full := first.receiveSequence().packetsByteCount(receiveFullMessagePacketCount) +
+						first.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
+					for i, f := range fixtures {
+						if startOver {
+							f.receiveSequence().Cancel()
+							synctest.Wait()
+						}
+						room := f.behindRoom
+						if 0 < i {
+							room += full - lacking
+						}
+						giveBack := f.leave(room)
+						f.forward(f.behind, f.receiverIn)
+						f.answer()
+						giveBack()
+						if f.acknowledged() {
+							t.Fatalf("premise: the message of connection %d was acknowledged", i)
+						}
+						stays, goes := f.receiveSequence().receiveQueue.Len(), f.receiver.receiveQueueTentativeEvictionCount.Load()
+						if want := i == 0 || lacking == 0; (stays == 1) != want || (goes == 0) != want {
+							t.Errorf("connection %d holds %d messages, and %d gave way", i, stays, goes)
+						}
+					}
+					if falls {
+						second.lower(-root.UsedByteCount() / 2)
+					}
+					passMissingMessages(t, fixtures, []missingRoomConnection{first.missingRoomConnection, second.missingRoomConnection})
+				})
+			})
+		}
+	}
+}
+
 // The memory's limit falls only after what was held gave way to the missing message.
 // Nothing is held then, and both have to come: the message, and what gave way, which
 // can be the connection's next packet. That holds as well when others go on using
