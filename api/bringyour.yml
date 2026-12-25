@@ -52567,7 +52567,7 @@ components:
           type: string
           enum: [devices, hosted]
         log_client_id:
-          description: The device that holds the log, once it reserved its move and told of it.
+          description: The device that holds the log while log is devices. Absent where our servers do not know which.
           type: string
           format: uuid
         log_device_name:
