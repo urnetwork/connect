@@ -10376,6 +10376,10 @@ func (self *SendSequence) processLogicalGroupChunk(
 		// Disposal ends this group only, as the taking serializer's refusal
 		// did. A canceled sequence still finishes this iteration, so its next
 		// drain cleanup-receives the groups queued behind this one.
+		// As above, only a group with no earlier chunk is wholly unsent.
+		if start == 0 && sendPack.groupCompletion == nil {
+			prepareErr = newUnwrittenSendPackError(prepareErr)
+		}
 		sendPack.disposeUnsentGroup(prepareErr)
 		return true, true, false
 	}
@@ -12554,6 +12558,9 @@ sendSequenceLoop:
 							// Disposal ends these Packs only, as the taking serializer's
 							// refusal did. A canceled sequence still finishes this
 							// iteration, so its next drain cleanup-receives what is queued.
+							// None has a message number yet: each error says that its
+							// message never left, so its sender may send it again.
+							prepareErr = newUnwrittenSendPackError(prepareErr)
 							for packIndex := range sendPackCount {
 								sendPacks[packIndex].disposeUnsentGroup(prepareErr)
 								processingPacks[packIndex] = nil
