@@ -937,6 +937,10 @@ func (self *parsedPacketGroup) sendGroupDisposition(start, end int, materialized
 		}
 	}
 	if self.completionFlags.Load()&groupCompletionTracked == 0 {
+		// Chunks report in order: after the last one no packet of it waits.
+		if end == len(self.packets) && self.completionFlags.Or(groupCompletionDisposed)&groupCompletionReturned != 0 {
+			self.forgetPacketBytes(0, end)
+		}
 		return
 	}
 	update := self.collapseAdmission.update
@@ -976,6 +980,9 @@ func (self *parsedPacketGroup) sendGroupDisposition(start, end int, materialized
 			*disposed |= bit
 		}
 		owner.remaining--
+	}
+	if self.completionFlags.Load()&groupCompletionReturned != 0 {
+		self.forgetPacketBytes(start, end)
 	}
 	if !materialized {
 		self.releaseDisposedTcpRecoveryWithLock()
@@ -1059,6 +1066,12 @@ func (self *parsedPacketGroup) finishGroupOffer() {
 		if self.completionFlags.Load()&groupCompletionAdmitted == 0 {
 			// A refused descriptor has no source reader and may be retried.
 			self.completionSelection = nil
+		} else if owner := self.collapseOwner; owner != nil {
+			for index := range self.packets {
+				if written, disposed, bit := owner.stateWithLock(index); (*written|*disposed)&bit != 0 {
+					self.forgetPacketBytes(index, index+1)
+				}
+			}
 		}
 		self.affinitySourceState |= affinitySourceReturned
 		self.settleAffinitySourceWithLock()
@@ -1067,11 +1080,28 @@ func (self *parsedPacketGroup) finishGroupOffer() {
 		// Untracked callbacks do not read the selection receipt. Their
 		// producer keeps its own exact local receipt through public return.
 		self.completionSelection = nil
+		const written = groupCompletionAdmitted | groupCompletionDisposed
+		if flags&written == written {
+			self.forgetPacketBytes(0, len(self.packets))
+		}
 		if flags&groupCompletionTerminal != 0 {
 			self.uncountHeld()
 		}
 	}
 	self.releaseCollapseMemory()
+}
+
+// Drops the references to the bytes of packets that were written or given up,
+// once the offer has returned: the last of the two does it. Their buffers are
+// back in the pools by then, while the group lasts until the acknowledgement,
+// and a buffer that full pools drop would stay on the heap with it. What is
+// still read of the packets is parsed (IpPath). A tracked group's caller holds
+// its flow's lock.
+func (self *parsedPacketGroup) forgetPacketBytes(start, end int) {
+	for index := start; index < end; index++ {
+		self.packets[index].packet = nil
+		self.packets[index].payload = nil
+	}
 }
 
 // The extra charge survives both the complete callback and the public offer.

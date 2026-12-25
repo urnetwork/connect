@@ -4,10 +4,15 @@ package connect
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"runtime"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
+	"weak"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -67,7 +72,7 @@ func (self *writtenPacketsTest) acknowledge() {
 // Sends an app's packets, groupCount at a time, at a lane that runs and has had
 // one acknowledged, and returns what they take on the heap and what they count
 // once they are written.
-func newWrittenPacketsTest(t *testing.T, groupCount int) (written *writtenPacketsTest, heap ByteCount, counted ByteCount) {
+func newWrittenPacketsTest(t *testing.T, groupCount int, configures ...func(*SendBufferSettings)) (written *writtenPacketsTest, heap ByteCount, counted ByteCount) {
 	t.Helper()
 	budget := NewTransferMemoryBudget(mib(4))
 	written = &writtenPacketsTest{
@@ -76,6 +81,9 @@ func newWrittenPacketsTest(t *testing.T, groupCount int) (written *writtenPacket
 			settings.SequenceBufferSize = 2 * waitingPackTestCount
 			settings.ChunkSettings.SharedMaxFrames = groupCount
 			settings.ChunkSettings.SharedMaxMessageByteCount = kib(2)
+			for _, configure := range configures {
+				configure(settings)
+			}
 		}),
 		budget: budget,
 		acks:   make([]protocol.Ack, 0, waitingPackTestCount),
@@ -273,4 +281,136 @@ func TestWrittenPacketOfARaceCountsOnce(t *testing.T) {
 		}
 		written.requireNothingHeld("once they are acknowledged")
 	})
+}
+
+// Root cause: the client kept the bytes of a written packet until the peer
+// acknowledged it, although it had given the buffer back and never read it
+// again. Full pools drop such a buffer, and it has to be free then, whether the
+// app's send returns before the write or after it. The message is still sent
+// again whole.
+func TestWrittenAppPacketsFreeTheirBuffersBeforeTheyAreAcknowledged(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	keepMessagePoolSizesForTest(t)
+	// the pools are full at once
+	for _, pool := range orderedMessagePools() {
+		pool.Clear()
+		pool.Resize(0)
+	}
+	for _, udp := range []bool{false, true} {
+		for _, writeFirst := range []bool{false, true} {
+			for _, counts := range [][2]int{{1, 1}, {16, 16}, {16, 8}} {
+				label := fmt.Sprintf("udp=%t write first=%t, %d packets in messages of %d", udp, writeFirst, counts[0], counts[1])
+				synctest.Test(t, func(t *testing.T) {
+					checkWrittenAppPacketsFreeTheirBuffers(t, label, udp, writeFirst, counts[0], counts[1])
+				})
+			}
+		}
+	}
+}
+
+func checkWrittenAppPacketsFreeTheirBuffers(t *testing.T, label string, udp bool, writeFirst bool, groupCount int, messagePacketCount int) {
+	t.Helper()
+	var returnFirst atomic.Bool
+	var admitted atomic.Pointer[parsedPacketGroup]
+	var holdReturn atomic.Pointer[chan struct{}]
+	written, _, _ := newWrittenPacketsTest(t, groupCount, func(settings *SendBufferSettings) {
+		settings.ChunkSettings.SharedMaxFrames = messagePacketCount
+		settings.beforeGroupRetainForTest = func() {
+			// Only the return itself is waited for: what the sender still
+			// does afterwards runs beside the write.
+			for returnFirst.Load() {
+				if group := admitted.Load(); group != nil && group.completionFlags.Load()&groupCompletionReturned != 0 {
+					return
+				}
+				runtime.Gosched()
+			}
+		}
+		settings.afterGroupDispositionForTest = func(*SendSequence, sendGroupDisposition, []*protocol.Frame) {
+			if hold := holdReturn.Swap(nil); hold != nil {
+				close(*hold)
+			}
+		}
+		settings.afterGroupAdmissionForTest = func(target sendGroupAdmissionTarget) {
+			admitted.Store(target.(*parsedPacketGroup))
+			if hold := holdReturn.Load(); hold != nil {
+				<-*hold
+			}
+		}
+	})
+	written.acknowledge()
+	written.selected.settings.UdpCollapsePrevention = false
+	written.selected.settings.UdpTransferNoAck = false
+	path := &IpPath{Version: 4, Protocol: IpProtocolUdp, SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 92),
+		SourcePort: 44000, DestinationPort: 443}
+	packets := [][]byte{}
+	for index := range groupCount {
+		payload := bytes.Repeat([]byte{byte(index)}, 1000/groupCount)
+		packet := groupRecoveryPacket(written.nextSequence+uint32(index*len(payload)), 500, 64, tcpFlagAck, payload)
+		if udp {
+			packet = ipOosUdpPacket(path, payload)
+		}
+		packets = append(packets, packet)
+	}
+	if writeFirst {
+		hold := make(chan struct{})
+		holdReturn.Store(&hold)
+	} else {
+		admitted.Store(nil)
+		returnFirst.Store(true)
+	}
+	first := len(written.witnesses)
+	if written.offer(packets...) != groupCount {
+		t.Fatalf("premise: %s: the lane refused a packet", label)
+	}
+	if count := written.takeWritten(); count != groupCount {
+		t.Fatalf("premise: %s: %d packets were written, want %d", label, count, groupCount)
+	}
+	buffers := make([]weak.Pointer[byte], 0, groupCount)
+	for index, witness := range written.witnesses[first:] {
+		buffers = append(buffers, weak.Make(&witness[0]))
+		written.witnesses[first+index] = nil
+		if !MessagePoolReturn(witness) {
+			t.Errorf("%s: the client still holds packet %d after its write", label, index)
+		}
+	}
+	runtime.GC()
+	keptCount := 0
+	for _, buffer := range buffers {
+		if buffer.Value() != nil {
+			keptCount++
+		}
+	}
+	if written.heldByteCount() <= written.heldBefore {
+		t.Fatalf("premise: %s: the packets are no longer under way", label)
+	}
+	if keptCount != 0 {
+		t.Errorf("%s: %d written packets keep their buffer on the heap until they are acknowledged", label, keptCount)
+	}
+	// the peer stays silent until every message comes again
+	again := make([]bool, groupCount)
+	for range 20 {
+		if !slices.Contains(again, false) {
+			break
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		for len(written.route) != 0 {
+			wire := <-written.route
+			for _, frame := range decodeSendPackLifecycleWirePack(t, wire).Frames {
+				index := slices.IndexFunc(packets, func(packet []byte) bool { return bytes.Equal(packet, frame.MessageBytes) })
+				if index < 0 {
+					t.Fatalf("%s: a packet came again with other bytes", label)
+				}
+				again[index] = true
+			}
+			MessagePoolReturn(wire)
+		}
+	}
+	if slices.Contains(again, false) {
+		t.Errorf("%s: not every packet came again: %v", label, again)
+	}
+	written.acknowledge()
+	written.requireNothingHeld("once they are acknowledged")
 }
