@@ -144,7 +144,7 @@ func TestP2pSizeAwareAdmissionBoundsFastPathFrames(t *testing.T) {
 		t.Fatal("a growing flight wrote a mid-size frame reliable-only")
 	}
 	controller.reduceForLoss()
-	if !controller.atFloor() {
+	if controller.byteLimit != controller.activeMinimumByteCount {
 		t.Fatal("one loss from the initial limit did not pin the flight to its floor")
 	}
 	if !sequence.reliableOnlyWrite(policy, ByteCount(3*p2pFastPathFragmentPayloadByteCount)) {

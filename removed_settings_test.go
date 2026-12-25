@@ -52,6 +52,9 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		{settings: SendBufferSettings{}, names: []string{"WindowLatencyBudget"}},
 		// a fixed cut of a resend budget; the budget follows its owner's limit
 		{settings: SendBufferSettings{}, names: []string{"ResendQueueBudgetFraction"}},
+		// one message in flight on an unreliable carrier at its floor; only a
+		// full flight sends what follows to the reliable one
+		{settings: SendBufferSettings{}, names: []string{"UnreliableFloorSingleFlight"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {

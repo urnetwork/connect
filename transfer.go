@@ -1048,7 +1048,6 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// one fully acknowledged window adds about this much capacity.
 		UnreliableFlightIncreaseByteCount:         1150,
 		UnreliableFlightIncreaseMessageCount:      1,
-		UnreliableFloorSingleFlight:               false,
 		DeferTimeoutResendWhileCumulativeProgress: true,
 		TimeoutResendDeferLimit:                   2,
 		// Bound proof work independently of NoBudget retained cardinality.
@@ -6388,12 +6387,6 @@ type SendBufferSettings struct {
 	// Zero tries two again after the next one.
 	FifoRepairSinglesAfterFailedPair    int
 	FifoRepairMaxSinglesAfterFailedPair int
-	// UnreliableFloorSingleFlight keeps at most one message in flight on an
-	// unreliable carrier whose flight limit has collapsed to its floor after
-	// repeated loss, while a reliable carrier takes everything else. The lossy
-	// lane still proves itself with that one message (an ACK reopens growth)
-	// but no longer stripes an ordered stream with a carrier that drops it.
-	UnreliableFloorSingleFlight bool
 
 	SequenceBufferSize int
 	AckBufferSize      int
@@ -16232,7 +16225,7 @@ func (self *SendSequence) unreliableFlightGates(
 func (self *SendSequence) reliableOnlyWrite(
 	policy transferFlightPolicySnapshot,
 ) bool {
-	return reliableOnlyFlightWrite(policy, self.flightController, self.sendBufferSettings.UnreliableFloorSingleFlight)
+	return reliableOnlyFlightWrite(policy, self.flightController)
 }
 
 // Project scalar admission only. The authoritative generation must remain for
@@ -16241,7 +16234,7 @@ func (self *SendSequence) reliableOnlyWrite(
 func (self *SendSequence) projectedReliableOnlyWrite(policy transferFlightPolicySnapshot) bool {
 	controller := *self.flightController
 	controller.applyPolicy(policy)
-	return reliableOnlyFlightWrite(policy, &controller, self.sendBufferSettings.UnreliableFloorSingleFlight)
+	return reliableOnlyFlightWrite(policy, &controller)
 }
 
 // Pacing and dispatch project the same fresh flight decision without consuming
@@ -16253,16 +16246,10 @@ func (self *SendSequence) h1PacingWrite(policy transferFlightPolicySnapshot, rel
 	return policy.h1WriteOnly
 }
 
-// A floor-limited carrier proves one outstanding message while an available
-// reliable route carries overflow. Reads never spend flight admission.
-func reliableOnlyFlightWrite(policy transferFlightPolicySnapshot, controller *sendFlightController, floorSingleFlight bool) bool {
-	if !policy.reliableRouteAvailable || !controller.limited {
-		return false
-	}
-	if !controller.canSend() {
-		return true
-	}
-	return floorSingleFlight && controller.atFloor() && 0 < controller.messageCount
+// An available reliable route carries what a full unreliable flight cannot.
+// Reads never spend flight admission.
+func reliableOnlyFlightWrite(policy transferFlightPolicySnapshot, controller *sendFlightController) bool {
+	return policy.reliableRouteAvailable && controller.limited && !controller.canSend()
 }
 
 // observeUnreliableResendTimeout applies the RTO of an unreliable-tracked item.
