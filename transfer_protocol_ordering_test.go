@@ -27,7 +27,7 @@ func TestProtocolSchedulingLifecycleKeepsSameFlowPredecessor(t *testing.T) {
 			if !control.tcpOrderBarrier || scheduler.canPassTcpLifecycle(control) || scheduler.canPassTcpLifecycle(laterAck) {
 				t.Fatalf("lifecycle or later ACK crossed same-flow DATA: flags=%x payload=%d", flags, len(payload))
 			}
-			if scheduler.TakeFifoEligible(func(*SendPack) bool { return true }) != data ||
+			if scheduler.TakeInTurn(func(*SendPack) bool { return false }, func(*SendPack) bool { return true }) != data ||
 				!scheduler.canPassTcpLifecycle(control) || scheduler.canPassTcpLifecycle(laterAck) {
 				t.Fatal("removing DATA failed to preserve the next lifecycle boundary")
 			}

@@ -186,13 +186,18 @@ func (self *tunnelFullLane) fill() [][]byte {
 	return apps
 }
 
-// What the sequences' resend queues keep for their index until they close.
-func (self *tunnelFullLane) resendIndexByteCount() ByteCount {
-	self.client.sendBuffer.mutex.Lock()
-	defer self.client.sendBuffer.mutex.Unlock()
+// What the sequences keep until they close for the index of their resend queues
+// and of the Packs that wait.
+func (self *tunnelFullLane) indexByteCount() ByteCount {
+	return sendIndexByteCount(self.client)
+}
+
+func sendIndexByteCount(client *Client) ByteCount {
+	client.sendBuffer.mutex.Lock()
+	defer client.sendBuffer.mutex.Unlock()
 	byteCount := ByteCount(0)
-	for _, sequence := range self.client.sendBuffer.sendSequences {
-		byteCount += sequence.resendQueue.indexByteCount
+	for _, sequence := range client.sendBuffer.sendSequences {
+		byteCount += sequence.resendQueue.indexByteCount + sequence.packScheduler.indexByteCount
 	}
 	return byteCount
 }
@@ -246,7 +251,7 @@ func (self *tunnelFullLane) checkQuestionLeaves() {
 		self.t.FailNow()
 	}
 	self.unpark()
-	self.acknowledgeAll(apps[0], apps[1], question, questions)
+	self.acknowledgeConnections(apps, [][]byte{question, questions})
 }
 
 // A bare acknowledgement of the tunnel keeps to the places, which a row of them
@@ -271,7 +276,8 @@ func TestTunnelAcknowledgementsKeepToTheLanesPlaces(t *testing.T) {
 }
 
 // The tunnel's packets leave in the order they came, also one that finds a
-// place while an earlier one waits beyond the places.
+// place while an earlier one waits beyond the places. They and the app's take
+// turns.
 func TestTunnelPacketsKeepTheirOrderAtAFullLane(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -291,7 +297,7 @@ func TestTunnelPacketsKeepTheirOrderAtAFullLane(t *testing.T) {
 			sent = append(sent, packet)
 		}
 		lane.unpark()
-		lane.acknowledgeAll(sent...)
+		lane.acknowledgeConnections(lane.packetsByConnection(sent)...)
 	})
 }
 
@@ -328,12 +334,12 @@ func TestTunnelPacketsAtAFullLaneAreBoundedAndCounted(t *testing.T) {
 			t.Errorf("%d waiting questions count %d bytes", tunnelPackMaxCount, counted)
 		}
 		lane.unpark()
-		lane.acknowledgeAll(sent...)
+		lane.acknowledgeConnections(lane.packetsByConnection(sent)...)
 		if waiting := lane.parent.tunnelPackBound.count.Load(); waiting != 0 {
 			t.Errorf("%d of the tunnel's packets still count as waiting", waiting)
 		}
 		// the lane keeps the index of its resend queue, which grew with them
-		if counted, index := budget.CountedByteCount(), lane.resendIndexByteCount(); counted != index {
+		if counted, index := budget.CountedByteCount(), lane.indexByteCount(); counted != index {
 			t.Errorf("the lane's ledger still counts %d bytes, want the %d of the resend queue's index", counted, index)
 		}
 	})
@@ -457,22 +463,28 @@ func TestTunnelPacketBeyondThePlacesHoldsBackTheFastWay(t *testing.T) {
 		defer release()
 		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) {
 			settings.forceContractFailureForTest = func(sendSequenceId) bool {
-				// the question's turn, after the app's two packets
-				if written.Add(1) == 3 {
+				// the second question's turn, after the first and the app's two
+				// packets
+				if written.Add(1) == 4 {
 					<-released
 				}
 				return false
 			}
 		})
 		apps := lane.fill()
-		question := lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))
-		if !lane.pump(question) {
-			t.Fatal("the full lane refused the tunnel's question")
+		questions := [][]byte{
+			lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108)),
+			lane.packet(7108, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108)),
+		}
+		for index, question := range questions {
+			if !lane.pump(question) {
+				t.Fatalf("the full lane refused the tunnel's question %d", index)
+			}
 		}
 		lane.unpark()
 		synctest.Wait()
 		admission := lane.sequence().packAdmission
-		if len(lane.route) != 2 || admission.count != 0 {
+		if len(lane.route) != 3 || admission.count != 0 {
 			t.Fatalf("premise: %d packets left and %d hold a place", len(lane.route), admission.count)
 		}
 		passed := admission.tryAcquireEmpty(sendSchedulingKey{})
@@ -480,7 +492,7 @@ func TestTunnelPacketBeyondThePlacesHoldsBackTheFastWay(t *testing.T) {
 		if passed {
 			t.Fatal("the fast way was open while the tunnel's question waited")
 		}
-		lane.acknowledgeAll(apps[0], apps[1], question)
+		lane.acknowledgeConnections(apps, questions)
 		if !admission.tryAcquireEmpty(sendSchedulingKey{}) {
 			t.Fatal("the fast way stays closed after the tunnel's question has left")
 		}

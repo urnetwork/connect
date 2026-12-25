@@ -81,7 +81,7 @@ func testReceiveAckResetBucketExpiry(t *testing.T, sameTuple bool) {
 		fixture.requireParked()
 		fixture.unpark()
 		if sameTuple {
-			fixture.acknowledgeAll(reset, second, third)
+			fixture.acknowledgeConnections([][]byte{reset}, [][]byte{second}, [][]byte{third})
 		} else {
 			fixture.acknowledgeAll(reset, second)
 		}
