@@ -153,6 +153,21 @@ func (self *tcpReaderResetFixture) assertCanceledBeforeReadExit(t *testing.T) {
 	}
 }
 
+// The writer has closed the socket, while the reader is still held before it can
+// tell the source, so the flow is still live.
+func (self *tcpReaderResetFixture) assertClosedBeforeReadExit(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-self.socket.closed:
+	default:
+		t.Fatal("TCP writer did not close its socket after the FIN")
+	}
+	if self.flow.ctx.Err() != nil {
+		t.Fatal("the flow was canceled before its reader could tell the source")
+	}
+}
+
 // Joins every sequence child before checking provider counters. Queued owners
 // are inspected/released separately; retirement is not a claim of delivery.
 func (self *tcpReaderResetFixture) assertRetired(t *testing.T) {
@@ -214,10 +229,10 @@ func (self *tcpReaderResetFixture) assertSiblingProgress(t *testing.T) {
 }
 
 // Normal peer FIN closes the real writer queue. This socket cannot half-close,
-// so its drained worker cancels the exact flow before the held reader exits; no
-// explicit test cancellation does. The send loop acknowledges the FIN first,
-// and the canceled reader publishes nothing after it.
-func TestProviderTcpReaderExitAfterFinDoesNotSynthesizeReset(t *testing.T) {
+// so its drained worker closes it and leaves the flow to the held reader; no
+// explicit test cancellation ends it. The send loop acknowledges the FIN first,
+// and the reader then resets the source once, for the answer may be cut short.
+func TestProviderTcpReaderExitAfterFinResetsTheSourceOnce(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	MessagePoolReturn(MessagePoolGet(1))
 	for _, version := range []int{4, 6} {
@@ -227,15 +242,21 @@ func TestProviderTcpReaderExitAfterFinDoesNotSynthesizeReset(t *testing.T) {
 			ack := fixture.flow.receiveSeq
 			fixture.flow.mutex.Unlock()
 			tcpReaderResetSend(t, fixture.base, fixture.base.path, tcpFlagFin|tcpFlagAck, 1001, ack, nil)
-			fixture.assertCanceledBeforeReadExit(t)
+			fixture.assertClosedBeforeReadExit(t)
 			fixture.socket.release()
 			fixture.assertRetired(t)
 			if drops := fixture.base.provider.CongestionDropStats(); drops != (ProviderCongestionDrops{}) {
-				t.Errorf("IPv%d closed TCP reader synthesized a new reset after normal FIN: %+v", version, drops)
+				t.Errorf("IPv%d the end of a flow after normal FIN was counted as refused: %+v", version, drops)
 			}
-			if controls := fixture.base.takeControls(); len(controls) != 1 || controls[0].syn || !controls[0].ack ||
-				controls[0].fin || controls[0].rst || controls[0].payloadByteCount != 0 || controls[0].ackNumber != 1002 {
-				t.Errorf("IPv%d FIN published %+v, want only its acknowledgement", version, controls)
+			controls := fixture.base.takeControls()
+			if len(controls) != 2 {
+				t.Fatalf("IPv%d FIN published %+v, want its acknowledgement and a reset", version, controls)
+			}
+			for index, control := range controls {
+				if control.syn || !control.ack || control.fin || control.rst != (index == 1) ||
+					control.payloadByteCount != 0 || control.sequenceNumber != ack || control.ackNumber != 1002 {
+					t.Errorf("IPv%d FIN published %+v, want its acknowledgement and a reset", version, controls)
+				}
 			}
 			fixture.assertSiblingProgress(t)
 		})
