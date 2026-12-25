@@ -1376,8 +1376,13 @@ func (self *streamConn) finish(ctx context.Context) bool {
 		self.stream.Close()
 	}()
 
-	self.readLock.Lock()
-	defer self.readLock.Unlock()
+	// The read that the close interrupted has returned then, and a later one finds the
+	// stream closed. The lock is not held beyond that, so that a dial which is given up
+	// returns at once.
+	func() {
+		self.readLock.Lock()
+		defer self.readLock.Unlock()
+	}()
 	self.stream.SetReadDeadline(time.Time{})
 	stop := context.AfterFunc(ctx, func() {
 		self.stream.SetReadDeadline(time.Now())
