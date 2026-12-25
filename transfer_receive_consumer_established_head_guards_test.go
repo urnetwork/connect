@@ -119,7 +119,7 @@ func (self *establishedHeadGuardFixture) allocate(t *testing.T, budget *Transfer
 	settings := DefaultReceiveBufferSettings()
 	settings.ReceiveQueueBudget = budget
 	allocator := &ReceiveBuffer{receiveBufferSettings: settings}
-	owner := allocator.takeReceiveMemoryOwner(nil, self.scan.messageId, self.scan.sequenceNumber, self.scan.retainedByteCount)
+	owner := allocator.takeReceiveMemoryOwner(nil, self.scan.messageId, self.scan.sequenceNumber, self.scan.retainedByteCount, false)
 	if owner == nil {
 		t.Fatal("pressure owner could not fund actual pooled decoder roots")
 	}

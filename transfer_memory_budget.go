@@ -71,6 +71,9 @@ type TransferMemoryBudget struct {
 	// The total at construction, immutable. A root's live total below it is
 	// a limit its children's promises follow.
 	nominalByteCount ByteCount
+	// How many receive sequences keep room in it for a missing message, guarded by
+	// the admission root's lock (tryReserveKeptRoomWithLock).
+	keptRoomCount int
 	// Whether the budget's total follows its admission root's live limit
 	// (NewTransferMemoryBudgetFollowingRootWithParent), immutable.
 	followsRootLimit bool
