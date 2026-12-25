@@ -56,7 +56,7 @@ const (
 	// the same goroutine, in its wrapper or its body
 	clientStrategyContextGoroutineFramePrefix = "NewClientStrategy.func1"
 	// an H3 dial attempt's handshake watch
-	h3HandshakeWatchFrame = "(*PlatformTransport).dialH3.func3"
+	h3HandshakeWatchFrame = "(*PlatformTransport).dialH3.func4"
 	// the runner of the H3 mode group, which startModeRunner runs
 	h3ModeGroupRunnerFrame = "(*PlatformTransport).startH3ModeGroup.func1"
 	// every goroutine of the H3 mode group: its runner, its passes' mode
