@@ -1,0 +1,286 @@
+package connect
+
+import (
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+)
+
+// # Uploads that keep going
+//
+// An exit takes as much of an upload as its own memory has room for, and says so
+// in the window of its acknowledgements. The device keeps every packet until the
+// exit has confirmed it, and has less room: its lane's window, the memory all lanes
+// share, and the packets it lets the apps have out at once. The places for messages
+// that wait for a lane are no room, because a full lane refuses whatever is free
+// there. An app that sends all the exit allows fills the room within its first
+// second. What is refused then the app's tcp sends again, one packet per round trip,
+// and the upload stands almost still.
+//
+// So an app is told the smaller of the two rooms. The limit is written into the
+// receive window of the packets the exit sends anyway, as limitDownloadStart does
+// for the other direction.
+//
+// The active uploads divide a room evenly, less uploadReservePacketCount for
+// requests and for what has no window. That is an upload's part, the most it has on
+// the way. Beyond what it has sent it is promised no more than its part of what is
+// free in the room now, because the exit confirms a packet some milliseconds after
+// it acknowledged it to the app: the faster the line and the shorter the round
+// trip, the more of the room such packets take. It keeps at least half its part, so
+// that another sender without a window, such as a QUIC upload, can't take all of it.
+//
+// What was said once holds: the edge an app was told never moves back. So the edge
+// stays close to what the app has sent: a quarter of its part ahead, which is enough
+// for it to answer each acknowledgement, and for an upload alone as much ahead as it
+// has on the way, which is how fast a tcp's own start grows. A connection that
+// pauses keeps no more than that, so uploads that go on together don't promise the
+// same room as often as there are of them. A smaller part comes into force as the
+// acknowledgements reach the old edge.
+//
+// A connection counts as an upload for one to two seconds after it had more on the
+// way than every connection may have. One that sends small requests or nothing
+// takes no part from the others.
+
+const (
+	// The most a window without a scale can say, as that of every SYN-ACK.
+	uploadStartWindowByteCount = 64 * 1024
+	// A connection that has sent less has no uploadWindow. It has no more on the
+	// way than a tcp begins with, so all it can lose is that it sends a packet
+	// twice when the exit says several windows for one number.
+	uploadStateByteCount = 16 * 1024
+	// The most a window with the largest scale can say.
+	uploadMaxWindowByteCount = 1 << 30
+	// What a connection may have on the way however many share the room, never
+	// less than uploadStateByteCount, and what the uploads leave of the room.
+	uploadMinPacketCount     = 16
+	uploadReservePacketCount = 32
+	// How long an upload counts at least.
+	uploadActiveTime = time.Second
+	// What a lane counts for a packet beside its own bytes, and what the memory
+	// for unconfirmed messages does.
+	uploadPacketLaneByteCount     = 80
+	uploadPacketRetainedByteCount = 1024
+)
+
+// How many uploads use one room. An upload counts itself once in each period in
+// which it sends, so that this needs no list of them. The zero value is ready.
+// Safe for concurrent use.
+type uploadCount struct {
+	mutex  sync.Mutex
+	period int64
+	// in this period, and in the one before
+	current  int
+	previous int
+}
+
+func (self *uploadCount) advanceWithLock(now time.Time) {
+	period := now.UnixNano()/int64(uploadActiveTime) + 1
+	switch {
+	case period <= self.period:
+	case period == self.period+1:
+		self.period, self.previous, self.current = period, self.current, 0
+	default:
+		self.period, self.previous, self.current = period, 0, 0
+	}
+}
+
+// Counts an upload that sends now. counted is the period it was counted in last,
+// and becomes this one.
+func (self *uploadCount) add(counted *int64, now time.Time) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.advanceWithLock(now)
+	if *counted != self.period {
+		*counted = self.period
+		self.current++
+	}
+}
+
+// The uploads that sent within the last one to two periods, at least one.
+func (self *uploadCount) active(now time.Time) int {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.advanceWithLock(now)
+	return max(1, self.current, self.previous)
+}
+
+// The room of one lane that its uploads share. A flow keeps a pointer to it, not
+// to the lane, which it may outlive.
+type uploadLaneRoom struct {
+	// what the lane may hold unconfirmed and what it holds, as its loop read it
+	// last, and what waits for that loop
+	windowByteCount  atomic.Int64
+	usedByteCount    atomic.Int64
+	waitingByteCount atomic.Int64
+	// the memory for unconfirmed messages that the lane shares with the others
+	budget  *TransferMemoryBudget
+	uploads uploadCount
+}
+
+func newUploadLaneRoom(windowByteCount ByteCount, budget *TransferMemoryBudget) *uploadLaneRoom {
+	room := &uploadLaneRoom{budget: budget}
+	room.windowByteCount.Store(windowByteCount)
+	return room
+}
+
+// What a connection that uploads was told, and where it sends. Guarded by its
+// generation's stateLock.
+type uploadWindow struct {
+	// the sequence number the app may send up to, the newest one acknowledged, and
+	// the end of what it has sent
+	edge uint32
+	ack  uint32
+	sent uint32
+	// the window the exit said last, and the one that left in its place
+	said uint16
+	left uint16
+	// the largest packet, and what of it is the app's
+	packetByteCount  uint16
+	payloadByteCount uint16
+	// the lane that took its last packet, and when each room counted it last
+	room        *uploadLaneRoom
+	laneCounted int64
+	allCounted  int64
+}
+
+var uploadWindowMemoryByteCount = HeapObjectByteCount(int(unsafe.Sizeof(uploadWindow{})))
+
+// Notes what a lane took of the connection. Called with stateLock.
+func (self *multiClientChannelUpdate) noteUploadWithLock(room *uploadLaneRoom, sendPacketGroup *parsedPacketGroup, now time.Time) {
+	recovery := &self.sequenceRecovery
+	if room == nil || sendPacketGroup.ipPath.Protocol != IpProtocolTcp || !self.synGenerationSeen || !recovery.seen {
+		return
+	}
+	var largest, last *parsedPacket
+	for index := range sendPacketGroup.packets {
+		sendPacket := &sendPacketGroup.packets[index]
+		if 0 < len(sendPacket.payload) {
+			if last = sendPacket; largest == nil || len(largest.payload) < len(sendPacket.payload) {
+				largest = sendPacket
+			}
+		}
+	}
+	if largest == nil {
+		return
+	}
+	sent := last.ipPath.SequenceNumber + uint32(len(last.payload))
+	upload := self.upload
+	if upload == nil || upload.room == nil {
+		if sent-(self.synGenerationNumber+1) < uploadStateByteCount {
+			return
+		}
+		if upload == nil {
+			self.addFlowMemory(uploadWindowMemoryByteCount)
+			upload = &uploadWindow{}
+			self.upload = upload
+		}
+		*upload = uploadWindow{edge: recovery.ack + uploadStartWindowByteCount, ack: recovery.ack, sent: recovery.ack}
+	}
+	if 0 < int32(sent-upload.sent) {
+		upload.sent = sent
+	}
+	if int(upload.payloadByteCount) < len(largest.payload) {
+		upload.packetByteCount = uint16(min(0xffff, len(largest.packet)))
+		upload.payloadByteCount = uint16(min(0xffff, len(largest.payload)))
+	}
+	if upload.room != room {
+		upload.room, upload.laneCounted = room, 0
+	}
+	if int32(upload.sent-upload.ack) < uploadMinPacketCount*int32(upload.payloadByteCount) {
+		return
+	}
+	room.uploads.add(&upload.laneCounted, now)
+	if self.sequenceParent != nil {
+		self.sequenceParent.uploads.add(&upload.allCounted, now)
+	}
+}
+
+// What the connection may have on the way after ack.
+func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, now time.Time) uint32 {
+	most := int64(math.MaxInt64)
+	// what it has on the way
+	sent := int64(max(0, int32(self.sent-ack))) / int64(self.payloadByteCount)
+	// One room of total bytes with free of them unused, which the packets of
+	// uploads connections take.
+	fit := func(total int64, free int64, packetByteCount int64, uploads int) {
+		part := max(uploadMinPacketCount, (total/packetByteCount-uploadReservePacketCount)/int64(uploads))
+		free = max(0, (free/packetByteCount-uploadReservePacketCount)/int64(uploads))
+		ahead := max(uploadMinPacketCount, part/4)
+		if uploads == 1 {
+			// as fast as a tcp's own start
+			ahead = max(ahead, sent)
+		}
+		most = min(most, part, sent+ahead, max(part/2, sent+free))
+	}
+	lane := self.room
+	packetByteCount := int64(self.packetByteCount) + uploadPacketLaneByteCount
+	total := lane.windowByteCount.Load()
+	fit(total, total-lane.usedByteCount.Load()-lane.waitingByteCount.Load(), packetByteCount, lane.uploads.active(now))
+	if parent != nil {
+		uploads := parent.uploads.active(now)
+		if total := parent.settings.EgressMaxOutstandingByteCount; 0 < total {
+			fit(total, total-MessagePoolDeviceTunEgressOutstandingByteCount(), packetPoolSize, uploads)
+		}
+		if lane.budget != nil {
+			fit(lane.budget.TotalByteCount(), lane.budget.Available(), int64(self.packetByteCount)+uploadPacketRetainedByteCount, uploads)
+		}
+	}
+	return uint32(min(uploadMaxWindowByteCount, max(uploadStateByteCount, max(uploadMinPacketCount, most)*int64(self.payloadByteCount))))
+}
+
+// Lowers the window of a packet from the exit that is about to reach the app.
+// control keeps what the exit said.
+func (self *multiClientChannelUpdate) limitUpload(client *multiClientChannel, control tcpControlObservation, packet []byte) {
+	if !control.valid || !control.ack || control.syn || control.rst {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	recovery := &self.sequenceRecovery
+	if !recovery.peerSeen || !recovery.windowScaleEnabled || recovery.client != client {
+		return
+	}
+	ack, said, scale := control.ackSequenceNumber, control.windowSize, recovery.peerWindowScale
+	unit := int64(1) << scale
+	upload := self.upload
+	if upload == nil || upload.room == nil {
+		// the same for every number, so the edge only moves on
+		if window := uint16(min(0xffff, (uploadStartWindowByteCount+unit-1)/unit)); window < said {
+			setTcpWindow(packet, window)
+		}
+		return
+	}
+	advanced := int32(ack - upload.ack)
+	if 0 < advanced {
+		upload.ack = ack
+		if edge := ack + upload.allowed(self.sequenceParent, ack, time.Now()); 0 < int32(edge-upload.edge) {
+			upload.edge = edge
+		}
+	}
+	// up to the next whole unit; the edge stands where the app reads it
+	window := uint16(min(0xffff, (max(0, int64(int32(upload.edge-ack)))+unit-1)/unit))
+	if advanced == 0 && window <= upload.left && said != upload.said && window < said && control.payloadByteCount == 0 {
+		// The app's tcp takes the same number with the same window for a loss
+		// after three. The exit said a new window, so a new one leaves.
+		window = min(0xffff-1, upload.left) + 1
+	}
+	if said <= window {
+		window = said
+	} else {
+		setTcpWindow(packet, window)
+	}
+	if 0 <= advanced {
+		upload.said, upload.left = said, window
+	}
+	if edge := ack + uint32(window)<<scale; 0 < int32(edge-upload.edge) {
+		upload.edge = edge
+	}
+}
+
+// How much of the apps' packets the device lets out at once
+// (MultiClientSettings.EgressMaxOutstandingByteCount).
+func (self *RemoteUserNatMultiClient) EgressMaxOutstandingByteCount() ByteCount {
+	return self.settings.EgressMaxOutstandingByteCount
+}

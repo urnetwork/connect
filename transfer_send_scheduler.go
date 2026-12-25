@@ -56,6 +56,9 @@ type sendPackAdmission struct {
 	// The ledger the admitted Packs count in while they wait for the sequence
 	// (SendPack.countQueued). nil counts nothing.
 	memoryBudget *TransferMemoryBudget
+	// Where the messages of the admitted Packs count while they wait for the
+	// sequence (ip_remote_multi_client_upload_window.go). nil counts nothing.
+	uploadRoom *uploadLaneRoom
 	// Created only after a retained protocol SYN actually refuses. The same
 	// mutex publishes count vacancy after ordinary waiters receive their slots.
 	protocolReadiness *resendCapacityGate

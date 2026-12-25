@@ -532,6 +532,9 @@ func (self *parsedPacketGroup) observeCollapseAdmissionWithLock(sourceOrdered bo
 	if admittedAt := self.admissionTime; update.sequenceTime.time().Before(admittedAt) {
 		update.sequenceTime = monotonicTimeOf(admittedAt)
 	}
+	if self.collapseSource != nil {
+		update.noteUploadWithLock(self.collapseSource.uploadRoom, self, self.admissionTime)
+	}
 }
 
 // The sole source consumer supplies FIFO, including an unbuffered handoff.

@@ -1453,6 +1453,8 @@ type SendPack struct {
 	// what the Pack holds while it waits, counted in its admission's ledger
 	// while it holds the slot (countQueued)
 	queuedByteCount ByteCount
+	// the bytes of its messages, while they count in the lane's uploadRoom
+	waitingByteCount int32
 	// set while a packet of the tunnel waits at admission without a slot
 	// of it (enterBeyondPlaces): the bound it counts in
 	tunnelPackBound *tunnelPackBound
@@ -1531,6 +1533,10 @@ func (self *SendPack) releaseAdmission() {
 	self.admissionKey = sendSchedulingKey{}
 	admission.memoryBudget.Uncount(self.queuedByteCount)
 	self.queuedByteCount = 0
+	if room := admission.uploadRoom; room != nil {
+		room.waitingByteCount.Add(-int64(self.waitingByteCount))
+		self.waitingByteCount = 0
+	}
 	self.nextMessageClaim.release()
 	if bound := self.tunnelPackBound; bound != nil {
 		self.tunnelPackBound = nil
@@ -1562,6 +1568,10 @@ func (self *SendPack) countQueued() {
 	}
 	if self.admission != nil {
 		self.admission.memoryBudget.Count(self.queuedByteCount)
+		if room := self.admission.uploadRoom; room != nil {
+			self.waitingByteCount = int32(self.serializedMessageByteCount())
+			room.waitingByteCount.Add(int64(self.waitingByteCount))
+		}
 	}
 }
 
@@ -8705,6 +8715,8 @@ type SendSequence struct {
 	// packAdmission counts both channel-resident and scheduler-resident Packs,
 	// so flow isolation cannot expand the configured memory bound.
 	packAdmission *sendPackAdmission
+	// what the uploads of the lane share (ip_remote_multi_client_upload_window.go)
+	uploadRoom *uploadLaneRoom
 	// Orders the Packs that Run took from the channels. Only Run uses it.
 	packScheduler *sendPackScheduler
 	// Protocol retains an independent count-only raw handoff, released when
@@ -9102,6 +9114,11 @@ func newSendSequenceWithLogicalLane(
 		deliveredBytes = make([]deliveredBytesSample, deliveredBytesRingSize)
 	}
 
+	uploadRoom := newUploadLaneRoom(sendBufferSettings.ResendQueueMaxByteCount, resendQueueBudget)
+	packAdmission := newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget)
+	if packAdmission != nil {
+		packAdmission.uploadRoom = uploadRoom
+	}
 	seq := &SendSequence{
 		sequenceStartTime:              time.Now(),
 		deliveredBytes:                 deliveredBytes,
@@ -9131,9 +9148,10 @@ func newSendSequenceWithLogicalLane(
 		packs:                          packs,
 		protocolPacks:                  protocolPacks,
 		preparedHandoffWake:            make(chan struct{}, 1),
-		packAdmission:                  newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget),
+		packAdmission:                  packAdmission,
 		packScheduler:                  newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget),
 		immediateSendLimit:             max(1, sequenceBufferSize),
+		uploadRoom:                     uploadRoom,
 		fifoRepair:                     fifoRepairState{maxItems: max(2, sendBufferSettings.FifoRepairMaxItems)},
 		// A zero-buffer protocol handoff has one active raw owner and no
 		// queued owner; a blocked lifecycle Pack cannot grow a hidden queue.
@@ -12150,10 +12168,16 @@ sendSequenceLoop:
 			minimumRetainedByteCount = (&sendItem{}).retainedMemoryByteCount(
 				self.retainedSendFrameByteCount(0, 0), 0, self.sendBufferSettings.ProtocolVersion < 2)
 		}
+		sendWindowByteCount := self.sendWindowEstimate(sendTime).Window
+		if self.uploadRoom != nil {
+			self.uploadRoom.windowByteCount.Store(sendWindowByteCount)
+			_, usedByteCount := self.resendQueue.QueueSize()
+			self.uploadRoom.usedByteCount.Store(usedByteCount)
+		}
 		resendCapacity, resendWindowAdmits := self.resendQueue.canAddOutcome(
 			0,
 			minimumRetainedByteCount,
-			self.sendWindowEstimate(sendTime).Window,
+			sendWindowByteCount,
 			0,
 		)
 		// the window admits what the shared pool has no room for
