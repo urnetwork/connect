@@ -8459,7 +8459,6 @@ func DefaultRemoteUserNatProviderSettingsWithMemoryTarget(targetByteCount ByteCo
 		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 		EventEpoch:              1 * time.Second,
 		MaxSourceCount:          maxSourceCount,
-		IngressDispatchTimeout:  0,
 
 		// twice Transfer's own acknowledgement bound (`SendBufferSettings
 		// .AckTimeout`), and above every acknowledgement gap the shipped tree
@@ -8550,11 +8549,6 @@ type RemoteUserNatProviderSettings struct {
 	// the maximum number of sources tracked for return provide modes.
 	// 0 is no limit.
 	MaxSourceCount int
-
-	// IngressDispatchTimeout is retained for settings compatibility. Provider
-	// ClientReceive always uses a zero-timeout NAT handoff because receive
-	// callbacks may not block.
-	IngressDispatchTimeout time.Duration
 
 	// ReturnSendObserver is a nil-by-default integration seam that publishes one
 	// Started/Completed pair for every provider return item. Completed follows
