@@ -259,9 +259,14 @@ func TestContractDelegationOffChangesNothing(t *testing.T) {
 		ForceStream:       &forceStream,
 		StreamVersion:     &streamVersion,
 		SenderRole:        &senderRole,
+		// every request names itself (request_id), delegation or none
+		RequestId: oob.requests[0].RequestId,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(oob.requests[0].RequestId) != 16 {
+		t.Errorf("request id %x, want an id", oob.requests[0].RequestId)
 	}
 	got, err := proto.MarshalOptions{Deterministic: true}.Marshal(oob.requests[0])
 	if err != nil {
