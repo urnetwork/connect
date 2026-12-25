@@ -295,7 +295,7 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 					budget.totalByteCount.Load() <= sequence.receiveQueue.budget.totalByteCount.Load() &&
 					receiveProviderHeadRecoveryFrames(self.frames) && (budget.tryReserveWithLock(byteCount) ||
 					// the exact head of a held sequence prepays past a root cut, as it decoded
-					self.sequenceNumber == sequence.holdPromise.ingressFloor &&
+					sequence.receivesNextWithLock(self.sequenceNumber, self.head) &&
 						sequence.receiveHoldsBeyondWithLock(self.sequenceNumber) &&
 						budget.tryReserveHeadRecoveryWithLock(byteCount)) {
 					self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)
