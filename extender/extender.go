@@ -420,10 +420,10 @@ type ExtenderSettings struct {
 	ExtenderCamouflageSpliceMaxDuration         time.Duration
 	// The borrowed names this extender has verified and will splice to (P5),
 	// the verified subset of the bundled borrow list. Empty leaves the splice
-	// with no target, so an unauthenticated hello in splice mode degrades to
-	// the A5 reverse proxy. Copied at construction. A role leaves this empty
-	// and its ExtenderCamouflageRole feeds the running server instead, at start
-	// and every revalidation interval.
+	// with no target, so an unauthenticated hello in splice mode ends without an
+	// answer. Copied at construction. A role leaves this empty and its
+	// ExtenderCamouflageRole feeds the running server instead, at start and every
+	// revalidation interval.
 	CamouflageBorrowNames []string
 	// CamouflageSpliceDialContext, when set, opens the tcp connection to a
 	// borrowed site for the splice (P3), its address the borrowed name and port
@@ -560,9 +560,9 @@ type ExtenderServer struct {
 	camouflageSpliceDialFailedCount atomic.Int64
 	camouflageBorrowVerifyFailCount atomic.Int64
 	// the degraded-state tell of §3.3: splice is on but no borrowed target was
-	// reachable, so the hello was terminated and shown the old self-signed
-	// probe response. Counted apart from the Phase-A terminate above, since
-	// that one is the intended posture and this one is exposure.
+	// reachable, so the connection ended without an answer. Counted apart from
+	// the Phase-A terminate above, since that one is the intended posture and
+	// this one shows a prober no site.
 	camouflageSpliceFallbackTerminatedCount atomic.Int64
 	// how much of those counts the camouflage report has taken
 	// (extender_camouflage_report.go)
@@ -1619,10 +1619,9 @@ func (self *ExtenderServer) Stats() ExtenderStats {
 
 // The classifications the camouflage gives a peeked ClientHello (P3).
 // SpliceFallbackTerminated is the degraded tell of §3.3: splice was on but no
-// borrowed target was reachable, so the hello was terminated and shown the old
-// probe response. It is kept apart from Terminated, the Phase-A intended
-// terminate, so a deployment in the degraded state is visible and never counted
-// as camouflage coverage.
+// borrowed target was reachable, so the connection ended without an answer. It
+// is kept apart from Terminated, the Phase-A intended terminate, so a deployment
+// in the degraded state is visible and never counted as camouflage coverage.
 const (
 	ExtenderCamouflageOutcomeAuthenticated            = "authenticated"
 	ExtenderCamouflageOutcomeSpliced                  = "spliced"
@@ -1652,8 +1651,8 @@ type ExtenderCamouflageStats struct {
 	TimeWindowFailedCount int64
 	SpliceDialFailedCount int64
 	BorrowVerifyFailCount int64
-	// splice on, no borrowed target reachable: the degraded fallback terminate
-	// of §3.3, the one state that exposes the old probe response
+	// splice on, no borrowed target reachable: the degraded state of §3.3, in
+	// which a hello ends without an answer
 	SpliceFallbackTerminatedCount int64
 	// the per-borrowed-name splice load (§3.3): begins and relayed bytes since
 	// the server started, so a fleet telemetry can sum one target's load across
@@ -1771,7 +1770,7 @@ type ExtenderCamouflageStatus struct {
 	SpliceGateOpen bool
 	// borrowed names verified and available to splice to
 	VerifiedTargetCount int
-	// splice was on but a hello found no reachable target and was terminated
+	// splice was on but a hello found no reachable target and was ended
 	SpliceFallbackTerminatedCount int64
 	// splice-target dial failures
 	SpliceDialFailedCount int64
@@ -1800,8 +1799,8 @@ const (
 )
 
 // CamouflageStatus reports whether this extender provides camouflage coverage
-// now (§3.3). A deployment that has fallen back to legacy termination — splice
-// on but no reachable target — is reported degraded, never as coverage. An
+// now (§3.3). A deployment with splice on but no reachable target, which ends
+// its hellos without an answer, is reported degraded, never as coverage. An
 // enabled extender with no verified name says so in every posture: that is what
 // stands between it and coverage whatever the posture and the gate say, and a
 // role's gate is closed because of it (it publishes no key without a name).
@@ -1880,8 +1879,9 @@ func (self *ExtenderServer) HandleExtenderConnection(ctx context.Context, conn n
 	// the camouflage peek classifies the raw ClientHello in front of tls.Server
 	// (P3): an authenticated hello is terminated with http/1.1 alone (P4), an
 	// unauthenticated hello is spliced to the real borrowed site in splice mode
-	// (and the connection is then already handled) or terminated as today. With
-	// camouflage off it returns the connection unchanged.
+	// (and the connection is then already handled, also when no site took it) or
+	// terminated as today. With camouflage off it returns the connection
+	// unchanged.
 	termConn, authenticated, handled := self.camouflageDemultiplex(handleCtx, conn)
 	if handled {
 		return

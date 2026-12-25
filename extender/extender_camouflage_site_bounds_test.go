@@ -50,6 +50,28 @@ func runSpliceVisitor(t *testing.T, fixture *extenderFixture, serverName string,
 	io.Copy(io.Discard, conn)
 }
 
+// Sends one hello for serverName and requires that the extender ends the
+// connection without a byte of answer.
+func requireNoAnswer(t *testing.T, fixture *extenderFixture, serverName string) {
+	t.Helper()
+	conn, err := net.Dial("tcp", fixture.authority(fixture.tcpPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if _, err := conn.Write(rawUnauthenticatedHelloRecord(t, serverName)); err != nil {
+		t.Fatal(err)
+	}
+	answerByteCount, err := io.Copy(io.Discard, conn)
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("the connection was left open")
+	}
+	if answerByteCount != 0 {
+		t.Fatalf("the hello was answered with %d bytes", answerByteCount)
+	}
+}
+
 // Records the names the splice dials and refuses every one.
 type spliceDialRecorder struct {
 	stateLock sync.Mutex
@@ -192,24 +214,33 @@ func TestExtenderCamouflageSpliceOverABoundEndsWithoutAnAnswer(t *testing.T) {
 				t.Fatal("the first splice was refused")
 			}
 			defer fixture.server.camouflage.endSplice("only.example")
-			conn, err := net.Dial("tcp", fixture.authority(fixture.tcpPort))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(30 * time.Second))
-			if _, err := conn.Write(rawUnauthenticatedHelloRecord(t, "only.example")); err != nil {
-				t.Fatal(err)
-			}
-			answerByteCount, err := io.Copy(io.Discard, conn)
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				t.Fatal("the connection was left open")
-			}
-			if answerByteCount != 0 {
-				t.Fatalf("the hello was answered with %d bytes", answerByteCount)
-			}
+			requireNoAnswer(t, fixture, "only.example")
 			if dialed := recorder.dialedNames(); len(dialed) != 0 {
 				t.Fatalf("dialed %v over a bound", dialed)
+			}
+		})
+	}
+}
+
+// A hello that no site can take is ended without an answer while the splice is
+// on, so it never meets the extender's own certificate, and it counts as the
+// degraded state.
+func TestExtenderCamouflageSpliceWithNoSiteEndsWithoutAnAnswer(t *testing.T) {
+	cases := map[string][]string{
+		"none reachable": {"first.example", "second.example"},
+		"none verified":  nil,
+	}
+	for label, names := range cases {
+		t.Run(label, func(t *testing.T) {
+			recorder := &spliceDialRecorder{}
+			fixture := newExtenderFixture(t, "127.0.0.1", spliceBoundsSettings(mustSeed(t), names, recorder.dial, nil))
+			requireNoAnswer(t, fixture, "first.example")
+			if dialed := recorder.dialedNames(); len(dialed) != len(names) {
+				t.Fatalf("dialed %v, expected each of %v", dialed, names)
+			}
+			stats := fixture.server.CamouflageStats()
+			if stats.SpliceFallbackTerminatedCount != 1 || stats.TerminatedCount != 0 {
+				t.Fatalf("stats = %+v, expected one hello in the degraded state alone", stats)
 			}
 		})
 	}

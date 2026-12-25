@@ -195,7 +195,8 @@ per-client/address labels):
 - `AuthenticatedCount`, `SplicedCount`, `TerminatedCount` — the outcome
   partition of tcp connections;
 - `SpliceFallbackTerminatedCount` — splice on but no reachable target; the
-  degraded exposure of §3.3, counted apart from the Phase-A `TerminatedCount`;
+  degraded state of §3.3, in which a hello ends without an answer, counted
+  apart from the Phase-A `TerminatedCount`;
 - `ReplayRefusedCount`, `TimeWindowFailedCount` — replay and skew refusals;
 - `SpliceDialFailedCount`, `BorrowVerifyFailCount` — target failures;
 - `TargetLoads[name] = {SpliceCount, RelayedByteCount}` — per-borrowed-name

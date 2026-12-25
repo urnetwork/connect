@@ -659,6 +659,14 @@ TCP-only change.
 > Not done, since no cohort exists: the co-hosted carrier inventory, and fleet load on
 > borrowed sites, which can be read per site only once the api build carries the list.
 >
+> **Status, 2026-12-25: the fallback above is gone.** With the splice on, a hello that no
+> borrowed site can take ends without an answer, as one over a limit does, and no longer
+> meets the old probe response. It still counts in `SpliceFallbackTerminatedCount` and
+> still means "not covered". A legacy client that dials such an extender fails, as it does
+> while the sites are reachable; the capability requirement keeps it off these records.
+> With the splice off or its gate closed, nothing changes. Bytes that do not parse as a
+> hello still go to the extender's own tls server.
+>
 > **Owner decision open:** rollback on operator hosts. `connectctl` has no run-time lever,
 > so a rollback is a restart without `--camouflage_splice`, which drops that host's working
 > sessions and falls short of this section. Recommended: add a live rollback before Phase

@@ -258,32 +258,31 @@ func (self *ExtenderServer) camouflageDemultiplex(ctx context.Context, conn net.
 	}
 
 	// unauthenticated: splice to the real borrowed site when the runtime splice
-	// posture and the record gate allow it and a target is reachable (P3,
-	// EXTENDER-UPDATE2 §3.2, §3.3), else terminate as today. splice counts the
-	// connection when it begins, since the relay then blocks until it ends.
+	// posture and the record gate allow it (P3, EXTENDER-UPDATE2 §3.2, §3.3),
+	// else terminate as today. splice counts the connection when it begins,
+	// since the relay then blocks until it ends. A hello it does not take ends
+	// here without an answer: the extender's own certificate would tell a prober
+	// what this is.
 	if self.camouflageSpliceEnabled() {
 		switch camouflage.splice(ctx, conn, readBytes, parsed.ServerName) {
 		case extenderCamouflageSpliced:
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeSpliced)
-			return nil, false, true
 		case extenderCamouflageSpliceNoTarget:
-			// splice on but no borrowed target was reachable (none configured,
-			// or every candidate dial failed): the hello is terminated and
-			// shown the old self-signed probe response. This is the degraded
-			// fallback of §3.3, counted apart from the Phase-A terminate so a
-			// deployment in it is visible and not reported as coverage.
+			// no borrowed target was reachable (none verified, or every candidate
+			// dial failed): the degraded state of §3.3, counted apart from the
+			// Phase-A terminate so a deployment in it is visible and not reported
+			// as coverage
 			self.camouflageSpliceFallbackTerminatedCount.Add(1)
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeSpliceFallbackTerminated)
-			return newConnWithInitialBytes(conn, readBytes, ""), false, false
+			conn.Close()
 		default:
 			// a bound refused this hello (P3): a working bound, not a coverage
-			// failure. The connection ends here without an answer, and counts
-			// with the terminated ones.
-			conn.Close()
+			// failure, so it counts with the terminated ones
 			self.camouflageTerminatedCount.Add(1)
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeTerminated)
-			return nil, false, true
+			conn.Close()
 		}
+		return nil, false, true
 	}
 	self.camouflageTerminatedCount.Add(1)
 	camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeTerminated)
@@ -377,9 +376,8 @@ func (self *extenderCamouflage) preferredEphemeral(parsed *utls.PubClientHelloMs
 
 // splice relays an unauthenticated hello to the real borrowed site (P3). It
 // owns the connection only when it was spliced. When none of the candidate
-// borrowed sites was reachable the caller terminates the connection instead, and
-// when a cap refused the splice the caller ends it. A spliced byte is never added
-// to the O1 relay counters (P10).
+// borrowed sites was reachable, or a cap refused the splice, the caller ends the
+// connection. A spliced byte is never added to the O1 relay counters (P10).
 func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn, initialBytes []byte, serverName string) extenderCamouflageSpliceResult {
 	targets := self.spliceTargets(serverName)
 	if len(targets) == 0 {
@@ -414,7 +412,7 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 		self.endSplice(target)
 		return extenderCamouflageSpliced
 	}
-	// every target was tried and none was reachable: the degraded fallback of §3.3
+	// every target was tried and none was reachable: the degraded state of §3.3
 	return extenderCamouflageSpliceNoTarget
 }
 
