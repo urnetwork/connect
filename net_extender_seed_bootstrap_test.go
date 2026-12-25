@@ -275,6 +275,17 @@ func TestExtenderSeedBootstrapColdStartWithoutDns(t *testing.T) {
 		&ExtenderSeedMirror{Url: "https://seed-dns.example/seed"},
 		&ExtenderSeedMirror{Url: "https://seed-a.example/seed", Address: server.Listener.Addr().String()},
 	)
+	// The name-only mirror's attempts after its first last until they are given up. With
+	// the short backoffs here they would otherwise spend the attempts the mirrors share
+	// while the addressed mirror still answers.
+	var nameDialCount atomic.Int64
+	settings.DialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+		conn, err := bootstrap.dialer.DialContext(ctx, network, address)
+		if address == "seed-dns.example:443" && 1 < nameDialCount.Add(1) {
+			<-ctx.Done()
+		}
+		return conn, err
+	}
 	result, err, _ := bootstrap.run(t, t.Context(), settings)
 	if err != nil {
 		t.Fatal(err)
