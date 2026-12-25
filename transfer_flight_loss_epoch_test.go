@@ -101,10 +101,11 @@ func TestSendSequenceUnreliableGapAndTimeoutShareLossFlight(t *testing.T) {
 		sequence.flightController = newSendFlightController(settings)
 		policy := transferFlightPolicySnapshot{generation: 1, limited: true}
 		sequence.flightController.applyPolicy(policy)
-		for index, item := range items {
-			lost := index%4 == 0
-			sequence.observeCarrierWrite(item, transferWriteDisposition{unreliable: lost})
-			item.selectiveAcked = !lost
+		for _, index := range []int{0, 4, 8} {
+			sequence.observeCarrierWrite(items[index], transferWriteDisposition{unreliable: true})
+		}
+		for _, index := range []int{1, 2, 3, 5, 6, 7, 9, 10, 11} {
+			items[index].selectiveAcked = true
 		}
 		if timeoutFirst {
 			sequence.observeUnreliableResendTimeout(items[0], policy)

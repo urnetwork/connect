@@ -8689,9 +8689,6 @@ type SendSequence struct {
 	pendingRecovery *sendRecoverySelection
 	// Exact physical FIFO evidence belongs to the sequence, not every item.
 	fifoRepair fifoRepairState
-	// Counts the writes of all items, first and repeated ones. An item keeps
-	// the number of its last one.
-	carrierWriteNumber uint32
 	// THROUGHPUTFIX §38.12's first stage. The loop publishes an immutable
 	// snapshot of what an immediate no-acknowledgement write needs — the
 	// writer handle and the contract it may charge — and a caller reads the
@@ -10436,7 +10433,6 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 	}
 
 	selectiveAckCount := 0
-	newestAnsweredWrite := uint32(0)
 	// §26.2: acknowledgements counted per carrier route, so a hole the
 	// reliable lane carried is proven only by later acknowledgements from
 	// its own route. A reliable carrier retransmits below Transfer, so an
@@ -10447,7 +10443,6 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 	for _, item := range self.sendItems {
 		if item != nil && item.selectiveAcked {
 			selectiveAckCount += 1
-			newestAnsweredWrite = max(newestAnsweredWrite, item.carrierWriteNumber)
 			if laneRuleActive && !item.carrierChanged {
 				if slot := self.laneSlotFor(item.carrierRoute); 0 <= slot {
 					laneAckCounts[slot] += 1
@@ -10527,7 +10522,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 				threshold <= remainingSelectiveAckCount &&
 				self.laneLoneTail(item)
 		}
-		if laneLoneTail && int(item.ackTailProbeCount) < self.sendBufferSettings.AckTailProbeLimit {
+		if laneLoneTail && item.ackTailProbeCount < self.sendBufferSettings.AckTailProbeLimit {
 			probeTime := item.sendTime.Add(self.rttWindow.probeRtt(currentTime))
 			if probeTime.Before(currentTime) {
 				probeTime = currentTime
@@ -10564,10 +10559,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 			item.deferralOutstanding && currentTime.Before(item.resendTime) {
 			lateNotLost = true
 		}
-		// Answers to messages that left before the hole's last copy say nothing
-		// about that copy. At least one has to be for a later write.
 		if 0 < threshold && gapRecoveryCount < burstSize && !lateNotLost &&
-			item.carrierWriteNumber <= newestAnsweredWrite &&
 			!item.selectiveGapRecovered &&
 			(item.ackTailProbeCount == 0 || item.recoveryKind != sendRecoveryNone) &&
 			self.selectiveAckGapThresholdFor(item, threshold) <= provingAckCount {
@@ -10593,7 +10585,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 
 	if firstItem == nil || !firstItem.selectiveAcked {
 		if !self.selectiveGapRecoveryActive || gapItem == nil ||
-			self.sendBufferSettings.AckTailProbeLimit <= int(gapItem.ackTailProbeCount) {
+			self.sendBufferSettings.AckTailProbeLimit <= gapItem.ackTailProbeCount {
 			return false
 		}
 		probeTime := currentTime.Add(self.rttWindow.probeRtt(currentTime))
@@ -10698,7 +10690,7 @@ func (self *SendSequence) scheduleGapRecoveryProbe(
 	ackDeadline time.Time,
 ) bool {
 	if item.gapFollowupScheduled ||
-		self.sendBufferSettings.AckTailProbeLimit <= int(item.ackTailProbeCount) ||
+		self.sendBufferSettings.AckTailProbeLimit <= item.ackTailProbeCount ||
 		!currentTime.Before(ackDeadline) {
 		return false
 	}
@@ -15121,8 +15113,6 @@ func (self *SendSequence) observeCarrierWrite(
 	disposition transferWriteDisposition,
 ) {
 	defer self.observeFifoRepairWrite(item, disposition)
-	self.carrierWriteNumber += 1
-	item.carrierWriteNumber = self.carrierWriteNumber
 	// A written item awaits an answer; silence runs until any acknowledgement.
 	if self.retainedSilenceStart.IsZero() {
 		self.retainedSilenceStart = time.Now()
@@ -17536,8 +17526,7 @@ type sendItem struct {
 	// (FLIGHTGATEFIX §23.2).
 	deferralOutstanding  bool
 	gapFollowupScheduled bool
-	ackTailProbeCount    int32
-	carrierWriteNumber   uint32
+	ackTailProbeCount    int
 	recoveryKind         sendRecoveryKind
 	promotedHead         bool
 	head                 bool
