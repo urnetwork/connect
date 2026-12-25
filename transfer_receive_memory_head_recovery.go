@@ -1,7 +1,7 @@
 // A current consumer head may exceed its prefix estimate, or have no promise
 // while paid tentative tails occupy RX. A shared child pays the whole owner
 // without spending those tails or their credit. Provider TCP heads also prepay
-// downstream owners; a promised UDP head must not strand those TCP tails.
+// downstream owners; a UDP head with later data held must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
 // does not refuse the exact next message of a sequence, its first one included,
@@ -84,7 +84,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber < promise.ingressFloor &&
 		receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
-	allowed := establishedPast || provider && promised ||
+	allowed := establishedPast || provider && sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
 		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
 	if promise.closed || sequence.ctx.Err() != nil ||
@@ -315,8 +315,8 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	promise := &self.holdPromise
 	state := &self.memoryPressure
 	loan := pack.ingressLoanByteCount
-	if promise.closed || self.ctx.Err() != nil || !promise.set || item.sequenceNumber != promise.ingressFloor ||
-		promise.boundary <= item.sequenceNumber || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
+	if promise.closed || self.ctx.Err() != nil || item.sequenceNumber != promise.ingressFloor ||
+		!self.receiveHoldsBeyondWithLock(item.sequenceNumber) || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
 		state.reclaimOwner == owner || loan < 0 || loan > item.QueueByteCount() ||
 		loan > promise.ingressLoanByteCount || full > budget.totalByteCount.Load() {
 		return false
@@ -357,8 +357,8 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// their common ancestors admit only the net growth. Validate every target
 	// counter first so neither a release/reacquire gap nor transient double
 	// payment can reject a final footprint that fits the unchanged hard caps.
-	// This exact promised head drains its hold, so a root cut does not refuse
-	// it: the root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
+	// This exact head drains its hold, so a root cut does not refuse it: the
+	// root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
 		if current == budget {
