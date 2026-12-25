@@ -15,6 +15,8 @@ const (
 	sendItemRttWritePending
 	sendItemRttWriteConfirmed
 	sendItemRttObserved
+	// not observed: the receiver repeated a lost answer for an extra copy
+	sendItemRttAnsweredAgain
 )
 
 // One sender worker has at most one physical write in progress. Keep the
@@ -137,7 +139,7 @@ func feedbackClockTime(base, at time.Time) time.Time {
 // Starts an exact initial-write record after local pacing and wrapping. The
 // existing pacing timestamp is shared with service accounting, not duplicated.
 func (self *SendSequence) beginReceiverRttWrite(item *sendItem, resend bool) {
-	if item == nil || !item.expectsAck || self.resendQueue == nil {
+	if item == nil || !item.expectsAck || self.resendQueue == nil || self.earlyResend.writing {
 		return
 	}
 	self.resendQueue.stateLock.Lock()
@@ -158,7 +160,7 @@ func (self *SendSequence) beginReceiverRttWrite(item *sendItem, resend bool) {
 // becoming a new exact sample. An already consumed observation stays consumed
 // so a later reply without metadata cannot reopen its legacy tag sampler.
 func (self *SendSequence) invalidateReceiverRttWrite(item *sendItem) {
-	if item == nil || self.resendQueue == nil {
+	if item == nil || self.resendQueue == nil || self.earlyResend.writing {
 		return
 	}
 	self.resendQueue.stateLock.Lock()
@@ -228,6 +230,10 @@ func (self *SendSequence) observeReceiverAckRtt(ack receiveAckMessage) windowSer
 		}
 		raw := time.Duration(ack.receivedAtNanos - item.pacingSentAtNanos)
 		if raw < time.Duration(ack.receiverAckDelayMicros)*time.Microsecond {
+			return
+		}
+		if self.answersEarlyResendAgain(item, time.Duration(ack.receiverAckDelayMicros)*time.Microsecond) {
+			item.rttState = sendItemRttAnsweredAgain
 			return
 		}
 		compressionMicros := uint32(defaultAckCompressTimeout.Microseconds())

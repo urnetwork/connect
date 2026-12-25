@@ -994,10 +994,12 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// (10ms) without variance tracking. 1.2 was tight enough that the
 		// floor always governed; 2.0 makes the rtt-scaled value meaningful
 		// on paths slower than the floor.
-		RttScale:         2.0,
-		RttWindowSize:    128,
-		RttWindowTimeout: 60 * time.Second,
-		AckTimeout:       60 * time.Second,
+		RttScale: 2.0,
+		// as much room as RttScale leaves for an answer that takes longer
+		EarlyResendRttScale: 2.0,
+		RttWindowSize:       128,
+		RttWindowTimeout:    60 * time.Second,
+		AckTimeout:          60 * time.Second,
 		// A live lossy datagram carrier can need longer than MultiClient's
 		// ordinary 30-second provider-failure bar to recover one Pack. The
 		// liveness watchdog owns early dead-exit conviction; this is only the
@@ -6240,9 +6242,13 @@ type SendBufferSettings struct {
 	UnreliableMaxResendInterval time.Duration
 	// ResendBackoffScale float32
 
-	RttScale         float32
-	RttWindowSize    int
-	RttWindowTimeout time.Duration
+	RttScale float32
+	// A lane that has no round trip yet writes its oldest message once more after this
+	// many times the last answer from its destination took (startEarlyResend), at least
+	// RttMinResendInterval. Nonpositive: no extra copy.
+	EarlyResendRttScale float32
+	RttWindowSize       int
+	RttWindowTimeout    time.Duration
 
 	// on ack timeout, no longer attempt to retransmit and notify of ack failure
 	AckTimeout time.Duration
@@ -8796,7 +8802,8 @@ type SendSequence struct {
 	// when it has not, or has been active since.
 	reclaimDeclinedModId atomic.Uint64
 
-	rttWindow *RttWindow
+	rttWindow   *RttWindow
+	earlyResend earlyResendState
 	// At most one physical write per send worker; protected by resendQueue.stateLock.
 	pendingReceiverRtt pendingReceiverRtt
 	pacingReadyWrite   windowPacingReadyWrite
@@ -11932,7 +11939,11 @@ sendSequenceLoop:
 		if idle {
 			timeout = idleTimeout
 		} else {
-			timeout = self.sendBufferSettings.AckTimeout
+			var written bool
+			timeout, written = self.startEarlyResend(sendTime, self.sendBufferSettings.AckTimeout)
+			if written {
+				continue sendSequenceLoop
+			}
 
 			for {
 				item := self.resendQueue.PeekFirst()
@@ -14809,6 +14820,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 				recoveryStart = self.firstPhysicalRecoveryTime(item)
 			}
 			self.setResendTime(item, recoveryStart.Add(self.resendIntervalForItem(item, 1)))
+			self.observeEarlyResendWrite(item)
 		}
 		if self.sendBuffer != nil && self.sendBuffer.afterInitialWriteQueuedForTest != nil {
 			self.sendBuffer.afterInitialWriteQueuedForTest(self.id(), sequenceNumber)
@@ -14835,10 +14847,38 @@ func (self *SendSequence) setHead(
 		self.log.Infof("[s]set head %s->%s...%s s(%s)\n", self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
 	}
 
-	var transferFrame protocol.TransferFrame
-	err := ProtoUnmarshal(item.transferFrameBytes, &transferFrame)
+	// Only the head borrows the rewrite reserve: what a Pack behind it
+	// borrowed would be out until that Pack is acknowledged, after the head.
+	// Both callers rewrite only the head (receiveContractMissing ignores a
+	// Pack behind it); the check keeps the reserve the head's regardless.
+	var reserve *sendRewriteReserve
+	if 0 < len(self.sendItems) && self.sendItems[0] == item {
+		reserve = self.rewriteReserve.Load()
+	}
+	head, err := self.headFrame(item, forceFullContract, func(byteCount ByteCount) bool {
+		return item.reserveFrameRewrite(reserve, byteCount)
+	})
 	if err != nil {
 		return nil, false, err
+	}
+	self.prepareFifoRepair(item, head.originalTag, head.tag, forceFullContract)
+	return head.transferFrameBytes, head.hasContractFrame, nil
+}
+
+type sendHeadFrame struct {
+	transferFrameBytes []byte
+	hasContractFrame   bool
+	originalTag        sequenceTag
+	tag                sequenceTag
+}
+
+// The item's Pack as the head of the sequence, with a tag of its own. The item stays as
+// it is.
+func (self *SendSequence) headFrame(item *sendItem, forceFullContract bool, reserve func(ByteCount) bool) (head sendHeadFrame, err error) {
+	var transferFrame protocol.TransferFrame
+	err = ProtoUnmarshal(item.transferFrameBytes, &transferFrame)
+	if err != nil {
+		return head, err
 	}
 
 	var pack *protocol.Pack
@@ -14848,11 +14888,11 @@ func (self *SendSequence) setHead(
 		pack = &protocol.Pack{}
 		err = ProtoUnmarshal(transferFrame.Frame.MessageBytes, pack)
 		if err != nil {
-			return nil, false, err
+			return head, err
 		}
 	}
 
-	originalTag := sequenceTagFromProtocol(pack.Tag)
+	head.originalTag = sequenceTagFromProtocol(pack.Tag)
 	pack.Head = true
 	pack.Tag = self.rttWindow.OpenTag()
 	// A non-head promoted after cumulative progress references the contract the
@@ -14862,7 +14902,7 @@ func (self *SendSequence) setHead(
 	if item.contractId != nil && !item.hasContractFrame {
 		sendContract, ok := self.openSendContracts[*item.contractId]
 		if !ok {
-			return nil, false, errors.New("Missing send contract")
+			return head, errors.New("Missing send contract")
 		}
 		if !forceFullContract && self.sendBufferSettings.CompactContractHead &&
 			sendContract.compactContractRecoverySupported {
@@ -14870,7 +14910,7 @@ func (self *SendSequence) setHead(
 		} else {
 			contractMessageBytes, marshalErr := ProtoMarshal(sendContract.contract)
 			if marshalErr != nil {
-				return nil, false, marshalErr
+				return head, marshalErr
 			}
 			pack.ContractFrame = &protocol.Frame{
 				MessageType:  protocol.MessageType_TransferContract,
@@ -14885,30 +14925,22 @@ func (self *SendSequence) setHead(
 	} else {
 		packBytes, err := ProtoMarshal(pack)
 		if err != nil {
-			return nil, false, err
+			return head, err
 		}
 		defer MessagePoolReturn(packBytes)
 		transferFrame.Frame.MessageBytes = packBytes
 	}
 
-	// Only the head borrows the rewrite reserve: what a Pack behind it
-	// borrowed would be out until that Pack is acknowledged, after the head.
-	// Both callers rewrite only the head (receiveContractMissing ignores a
-	// Pack behind it); the check keeps the reserve the head's regardless.
-	var reserve *sendRewriteReserve
-	if 0 < len(self.sendItems) && self.sendItems[0] == item {
-		reserve = self.rewriteReserve.Load()
+	if !reserve(ByteCount(proto.Size(&transferFrame))) {
+		return head, ErrSendPackNotAdmitted
 	}
-	if !item.reserveFrameRewrite(reserve, ByteCount(proto.Size(&transferFrame))) {
-		return nil, false, ErrSendPackNotAdmitted
-	}
-	transferFrameBytesWithHead, err := ProtoMarshal(&transferFrame)
+	head.transferFrameBytes, err = ProtoMarshal(&transferFrame)
 	if err != nil {
-		return nil, false, err
+		return head, err
 	}
-
-	self.prepareFifoRepair(item, originalTag, sequenceTagFromProtocol(pack.Tag), forceFullContract)
-	return transferFrameBytesWithHead, pack.ContractFrame != nil, nil
+	head.hasContractFrame = pack.ContractFrame != nil
+	head.tag = sequenceTagFromProtocol(pack.Tag)
+	return head, nil
 }
 
 // Rebuilds the still-pending compact head after the receiver explicitly says
@@ -16307,6 +16339,8 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	// Any acknowledgement of an outstanding item proves the destination live.
 	self.retainedSilenceStart = time.Time{}
 
+	// the answer to an extra copy
+	earlyAnswer := !selective && self.takeEarlyResendAnswer(item, tag)
 	if item != nil && !receiverTiming {
 		self.observeAckRtt(item, tag)
 		// Legacy service residence starts at the physical write and excludes
@@ -16347,6 +16381,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		laneHeadAcked := self.laneOldestOutstanding(item.carrierRoute) == item
 		self.observeLaneAck(item, ackTime)
 		self.observeReliableLaneAck(item, ackTime)
+		self.keepEarlyResendOwnTime(item)
 		// refresh sendTime so the ack-timeout deadline includes the selective-ack window
 		item.sendTime = time.Now()
 		item.resendTime = item.sendTime.Add(self.sendBufferSettings.SelectiveAckTimeout)
@@ -16369,12 +16404,16 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	if item != nil {
 		ackSequenceNumber = item.sequenceNumber
 		fifoRepair = self.acknowledgedFifoRepair(item, tag)
+		self.observeLastAnswer(item, tag, earlyAnswer, receiverTiming, deliveryTime)
 	}
 	if self.log.V(1).Enabled() {
 		self.log.Infof("[s]ack %d %s->%s...%s s(%s)\n", ackSequenceNumber, self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
 	}
 
-	self.lastCumulativeAckTime = time.Now()
+	ackTime := time.Now()
+	if !earlyAnswer {
+		self.lastCumulativeAckTime = ackTime
+	}
 	// FLIGHTGATEFIX §22: what this lane delivered, the measure the reliable
 	// admission bound reads.
 	cumulativeByteCount := ByteCount(0)
@@ -16449,8 +16488,8 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			serviceCredit.add(self.takePacingServiceCredit(implicitItem))
 			implicitItem.deliveryObserved = true
 		}
-		self.observeLaneAck(implicitItem, self.lastCumulativeAckTime)
-		self.observeReliableLaneAck(implicitItem, self.lastCumulativeAckTime)
+		self.observeLaneAck(implicitItem, ackTime)
+		self.observeReliableLaneAck(implicitItem, ackTime)
 		self.observeFifoRepairDelivery(implicitItem)
 		if 1 < implicitItem.sendCount && implicitItem.carrierRoute != nil && !implicitItem.carrierChanged {
 			// Any recovered item in the prefix advances its lane. An earlier
@@ -16494,16 +16533,16 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	}
 	self.retireImmediateTerminalsThrough(ackSequenceNumber)
 	self.retireFifoRepairAdmission()
-	self.applyFifoRepair(fifoRepair, self.lastCumulativeAckTime)
+	self.applyFifoRepair(fifoRepair, ackTime)
 	if len(self.sendItems) > 0 && self.sendItems[0].sequenceNumber > ackSequenceNumber+1 {
 		// An expired interior control becomes a skippable prefix only after
 		// every older live owner has actually been acknowledged.
-		self.scheduleAckTimeoutHead(self.lastCumulativeAckTime)
+		self.scheduleAckTimeoutHead(ackTime)
 	}
 	if promoteLanes != 0 {
-		self.promoteLaneHeads(promoteLanes, self.lastCumulativeAckTime)
+		self.promoteLaneHeads(promoteLanes, ackTime)
 	}
-	if i > 0 && len(self.sendItems) > 0 && !self.sendBufferSettings.ReliableLaneProvenRecovery {
+	if i > 0 && len(self.sendItems) > 0 && !earlyAnswer && !self.sendBufferSettings.ReliableLaneProvenRecovery {
 		head := self.sendItems[0]
 		if head.sequenceNumber == ackSequenceNumber+1 && !head.selectiveAcked &&
 			(head.deferralOutstanding || head.sendCount > 1) && head.recoveryKind == sendRecoveryNone &&
@@ -16512,7 +16551,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			// An initial write gets one fresh probe interval to finish draining.
 			// A retried owner instead caps its inherited backoff at that interval,
 			// preserving an already earlier firing.
-			at := self.lastCumulativeAckTime
+			at := ackTime
 			probeAt := at.Add(self.fifoRepairProbeInterval(head, at))
 			if head.sendCount > 1 && head.resendTime.Before(probeAt) {
 				probeAt = head.resendTime
