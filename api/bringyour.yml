@@ -4345,7 +4345,6 @@ paths:
 
   /compute/charges:
     get:
-      x-status: planned
       tags: [Other]
       summary: The network's per-request compute charges
       description: |
@@ -4394,7 +4393,6 @@ paths:
 
   /compute/overruns:
     get:
-      x-status: planned
       tags: [Other]
       summary: Direct provider questions and calls charged past a reservation
       description: |
@@ -4495,7 +4493,6 @@ paths:
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
     post:
-      x-status: planned
       tags: [Other]
       summary: Keep, stop or resume a direct provider
       description: |
@@ -4553,7 +4550,6 @@ paths:
 
   /compute/statement:
     get:
-      x-status: planned
       tags: [Other]
       summary: A month's compute statement
       description: |
@@ -4601,7 +4597,6 @@ paths:
 
   /compute/spend:
     get:
-      x-status: planned
       tags: [Other]
       summary: The compute spend view
       description: |
@@ -4654,7 +4649,6 @@ paths:
 
   /compute/refund:
     post:
-      x-status: planned
       tags: [Other]
       summary: Refund a compute lot
       description: |
@@ -4704,7 +4698,6 @@ paths:
 
   /compute/promo/redeem:
     post:
-      x-status: planned
       tags: [Other]
       summary: Redeem a promotion code
       description: |
@@ -4893,7 +4886,6 @@ paths:
 
   /compute/terms:
     get:
-      x-status: planned
       tags: [Other]
       summary: The compute terms the network accepted
       description: |
@@ -4931,7 +4923,6 @@ paths:
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
     post:
-      x-status: planned
       tags: [Other]
       summary: Accept a compute terms clause
       description: |
@@ -29738,7 +29729,6 @@ paths:
   /abuse/report:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: Report abuse of a URnetwork name
       description: |
@@ -29794,7 +29784,6 @@ paths:
   /abuse/cases:
     get:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: The network's abuse cases
       description: |
@@ -29820,7 +29809,6 @@ paths:
   /abuse/appeal:
     post:
       x-internal: true
-      x-status: planned
       tags: [Other]
       summary: Appeal an abuse action
       description: |
@@ -29860,7 +29848,6 @@ paths:
 
   /abuse/status:
     get:
-      x-status: planned
       x-internal: true
       tags: [Other]
       summary: The caller's network's abuse standing
