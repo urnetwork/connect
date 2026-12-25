@@ -72,7 +72,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		QuicUnansweredProbeTimeout:    2 * time.Minute,
 		QuicUnansweredProbeMaxTimeout: 30 * time.Minute,
 
-		DnsTldSilenceTimeout:    2 * time.Second,
+		DnsTldSilenceTimeout:    1500 * time.Millisecond,
 		DnsTldUnansweredTimeout: 10 * time.Minute,
 
 		HelloRetryTimeout:     5 * time.Second,
@@ -354,10 +354,13 @@ type ClientStrategySettings struct {
 	QuicUnansweredProbeMaxTimeout time.Duration
 
 	// How long a connection of a dns carrier hears nothing before its close
-	// counts its tld as unanswered (transport_dns_tld.go). Two seconds, as the
-	// carriers' races take an attempt for stalled (H3DnsRaceStallTimeout,
-	// AltWhodisRaceStallTimeout, ExtenderDnsRaceStallTimeout): a peer's first
-	// packets take about a round trip.
+	// counts its tld as unanswered (transport_dns_tld.go). A second and a half:
+	// a peer's first packets take about a round trip, and the carriers' races
+	// end an attempt that hears nothing two seconds after its launch
+	// (H3DnsRaceStallTimeout, AltWhodisRaceStallTimeout,
+	// ExtenderDnsRaceStallTimeout), which is before its connection, opened a
+	// little later, is that old. A tld set back by a slower answer costs
+	// nothing where the next one is decoded too.
 	DnsTldSilenceTimeout time.Duration
 	// How long a tld that went unanswered waits behind the others before a
 	// dial takes it first again. Ten minutes: on a network that drops a tld's

@@ -150,6 +150,21 @@ func TestDnsTldOrderStartsOverOnANetworkChange(t *testing.T) {
 	})
 }
 
+// An attempt that a race ends for its silence counts: its connection is
+// younger than the race's stall timeout by what the attempt took to open it.
+func TestDnsTldSilenceIsShorterThanTheRacesStall(t *testing.T) {
+	settings := DefaultClientStrategySettings()
+	for name, stallTimeout := range map[string]time.Duration{
+		"h3dns":    DefaultPlatformTransportSettings().H3DnsRaceStallTimeout,
+		"whodis":   settings.AltWhodisRaceStallTimeout,
+		"extender": settings.ExtenderDnsRaceStallTimeout,
+	} {
+		if stallTimeout-250*time.Millisecond < settings.DnsTldSilenceTimeout {
+			t.Errorf("%s: an attempt ends after %s, and a silence counts after %s", name, stallTimeout, settings.DnsTldSilenceTimeout)
+		}
+	}
+}
+
 // One tld, and a dial outside a strategy, take the first and watch nothing.
 func TestDnsTldWithoutAChoiceIsNotWatched(t *testing.T) {
 	packetConn := &dnsTldTestPacketConn{}
