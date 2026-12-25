@@ -5868,7 +5868,8 @@ paths:
       summary: Revoke other tracked sign-ins
       operationId: networkRevokeOtherSessions
       description: |
-        Requires a tagged network JWT; the kept ID comes only from that JWT.
+        Requires a tagged network JWT, whose session is kept, and beside it the
+        one that device_session_id names.
         Untagged credentials must refresh first (session_upgrade_required).
         API keys and unsigned OAuth identities have no current sign-in
         (current_session_required). One atomic cutoff revokes every other
@@ -29883,6 +29884,12 @@ components:
         operation_id:
           type: string
           format: uuid
+        device_session_id:
+          type: string
+          format: uuid
+          description: |
+            The session of the caller's own device, where its client is of an
+            earlier sign-in than this credential. It is kept beside the caller's.
     SessionOperationResult:
       type: object
       required: [operation_id, status]
