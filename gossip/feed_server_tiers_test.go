@@ -352,8 +352,10 @@ func TestGossipFeedStreamIsBoundToTheClientVantage(t *testing.T) {
 }
 
 // A subscriber that reads late is asked about most records only once there are
-// more partitions, which are parts of the ones before. It may be streamed fewer
-// than a prompt one of its prefix, and none that the prompt one wasn't.
+// more partitions, which are parts of the ones before. While the prefix's
+// partition isn't empty, it may be streamed fewer than a prompt one, and none
+// that the prompt one wasn't. An empty one hands it the next partition's, as it
+// would hand a poll at that moment.
 func TestGossipFeedLateSubscriberLearnsNoMoreThanItsSibling(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := newFeedVantageFixture(t)
