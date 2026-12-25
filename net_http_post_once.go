@@ -211,6 +211,15 @@ func (self *ClientStrategy) httpPostOnceAttempt(
 		if transport.Proxy != nil {
 			return &evalResult{err: errHttpPostOnceTransport}
 		}
+		if 0 < transport.MaxConnsPerHost {
+			// net/http counts only its pool's dials toward the cap, but takes
+			// every connection off the count as it closes: a client connection
+			// of a capped transport gives back a place that it never took, and
+			// with no pooled connection open its close panics. So this one is
+			// opened on a copy without the cap, over the same dials.
+			transport = transport.Clone()
+			transport.MaxConnsPerHost = 0
+		}
 		address := net.JoinHostPort(request.URL.Hostname(), request.URL.Port())
 		connection, dialErr := transport.NewClientConn(ctx, request.URL.Scheme, address)
 		if dialErr != nil {
