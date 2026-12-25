@@ -3067,7 +3067,8 @@ type MultiClientMemorySnapshot struct {
 
 	// Aggregate existing per-Client Transfer counters without installing a
 	// packet observer. These distinguish a full receive/ACK handoff from
-	// upstream route variance in physical low-memory measurements.
+	// upstream route variance in physical low-memory measurements. DepthGrow,
+	// Deepened and AdaptiveMax are always 0 (ClientReceiveStatsSnapshot).
 	PackHandoffDropCount            uint64
 	PackHandoffDropByteCount        uint64
 	PackHandoffWaitCount            uint64
@@ -3130,16 +3131,6 @@ func addMultiClientTransferMemorySnapshot(
 			receive.PackHandoffMaxByteCount,
 		)
 		snapshot.PackHandoffSaturationCount += receive.PackHandoffSaturationCount
-		snapshot.PackHandoffDepthGrowCount += receive.PackHandoffDepthGrowCount
-		snapshot.PackHandoffDeepenedFlows += receive.PackHandoffDeepenedFlows
-		snapshot.PackHandoffAdaptiveMaxDepth = max(
-			snapshot.PackHandoffAdaptiveMaxDepth,
-			receive.PackHandoffAdaptiveMaxDepth,
-		)
-		snapshot.PackHandoffAdaptiveMaxByteCount = max(
-			snapshot.PackHandoffAdaptiveMaxByteCount,
-			receive.PackHandoffAdaptiveMaxByteCount,
-		)
 		snapshot.AckHandoffDropCount += receive.AckHandoffDropCount
 		snapshot.AckHandoffQueueFullCount += receive.AckHandoffQueueFullCount
 		snapshot.AckHandoffMissCount += receive.AckHandoffMissCount

@@ -102,7 +102,6 @@ func newPaidPackByteGuardFixture(t *testing.T, geometry paidPackByteGuardSetting
 		settings.H1SequenceBufferByteCount = 0
 	}
 	settings.H1SequenceBufferSize = geometry.count
-	settings.H1SequenceBufferAdaptiveMaxSize = 0
 	f.buffer = &ReceiveBuffer{receiveBufferSettings: settings}
 	ctx, cancel := context.WithCancel(t.Context())
 	f.sequence = newReceiveSequence(ctx, &Client{log: NewNoopLogger()},
@@ -258,9 +257,8 @@ func TestReceivePaidPackBytesKeepsCountBound(t *testing.T) {
 	before := f.pack.Stats()
 	if accepted, err := f.offer(third); accepted || err != nil || f.pack.Stats() != before ||
 		f.sequence.packQueueCount.Load() != 2 || f.sequence.packQueueByteCount.Load() != 2*f.encoded ||
-		f.root.UsedByteCount() != 3*f.physical || f.root.Available() < f.physical ||
-		f.sequence.client.ReceiveStats().PackHandoffDepthGrowCount != 0 {
-		t.Fatal("paid byte permission bypassed count, changed quota, or grew the queue")
+		f.root.UsedByteCount() != 3*f.physical || f.root.Available() < f.physical {
+		t.Fatal("paid byte permission bypassed count or changed quota")
 	}
 	assertH1PackRefusalCounts(t, f.sequence.client, 1, 0)
 }

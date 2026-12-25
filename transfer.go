@@ -2093,7 +2093,8 @@ func (self *ClientSettings) MinimumMessageLenLimit() ByteCount {
 
 // An immutable, lock-free view of receive-pump admission loss. Pack bytes are
 // application message bytes, not encoded carrier bytes. Counters are monotonic
-// for the lifetime of one Client.
+// for the lifetime of one Client. An H1 queue does not grow, so the DepthGrow,
+// Deepened and AdaptiveMax fields are always 0; they stay for their readers.
 type ClientReceiveStatsSnapshot struct {
 	ReceiveDecodeReservedByteCount ByteCount
 	ReceiveDecodePressureDropCount uint64
@@ -2118,7 +2119,7 @@ type ClientReceiveStatsSnapshot struct {
 	PackHandoffDecodeOwnerRefusalCount uint64
 	PackHandoffFinalRefusalCount       uint64
 	// Zero-wait H1 DATA offers that ended at the count or local byte limit.
-	// The count check runs first. Successful adaptive growth has no refusal.
+	// The count check runs first.
 	H1PackCountLimitRefusalCount     uint64
 	H1PackLocalByteLimitRefusalCount uint64
 	// ReceiveQueueDropCount and ReceiveQueueDropByteCount are arrivals the
@@ -2560,10 +2561,6 @@ type Client struct {
 	receivePackHandoffMaxCount             atomic.Uint64
 	receivePackHandoffMaxByteCount         atomic.Uint64
 	receivePackHandoffSaturationCount      atomic.Uint64
-	receivePackHandoffDepthGrowCount       atomic.Uint64
-	receivePackHandoffDeepenedFlowCount    atomic.Uint64
-	receivePackHandoffAdaptiveMaxDepth     atomic.Uint64
-	receivePackHandoffAdaptiveMaxByteCount atomic.Uint64
 	h1PackCountLimitRefusalCount           atomic.Uint64
 	h1PackLocalByteLimitRefusalCount       atomic.Uint64
 	receiveQueueDropCount                  atomic.Uint64
@@ -3038,10 +3035,6 @@ func (self *Client) ReceiveStats() ClientReceiveStatsSnapshot {
 		PackHandoffSaturationCount:             self.receivePackHandoffSaturationCount.Load(),
 		H1PackCountLimitRefusalCount:           self.h1PackCountLimitRefusalCount.Load(),
 		H1PackLocalByteLimitRefusalCount:       self.h1PackLocalByteLimitRefusalCount.Load(),
-		PackHandoffDepthGrowCount:              self.receivePackHandoffDepthGrowCount.Load(),
-		PackHandoffDeepenedFlows:               self.receivePackHandoffDeepenedFlowCount.Load(),
-		PackHandoffAdaptiveMaxDepth:            self.receivePackHandoffAdaptiveMaxDepth.Load(),
-		PackHandoffAdaptiveMaxByteCount:        self.receivePackHandoffAdaptiveMaxByteCount.Load(),
 		ReceiveQueueDropCount:                  self.receiveQueueDropCount.Load(),
 		ReceiveQueueDropByteCount:              self.receiveQueueDropByteCount.Load(),
 		ReceiveQueueEvictionCount:              self.receiveQueueEvictionCount.Load(),
@@ -17857,30 +17850,6 @@ type ReceiveBufferSettings struct {
 	// Pack enforces the carrier-specific limit so H3 cannot consume H1's memory
 	// spend. Encoded bytes remain independently bounded below.
 	H1SequenceBufferSize int
-	// H1SequenceBufferAdaptiveMaxSize optionally lets a continuously saturated
-	// reliable H1 flow deepen beyond H1SequenceBufferSize. The channel reserves
-	// pointer slots up to this hard maximum, while Pack ownership is admitted
-	// incrementally and remains subject to the unchanged byte limits and shared
-	// PackQueueBudget. Nonpositive or <= H1SequenceBufferSize disables growth.
-	H1SequenceBufferAdaptiveMaxSize int
-	// H1SequenceBufferAdaptiveStepSize is the number of slots granted per
-	// qualifying saturation epoch. Nonpositive disables growth.
-	H1SequenceBufferAdaptiveStepSize int
-	// H1SequenceBufferAdaptiveSaturationThreshold is the number of distinct
-	// full-queue Pack calls required before one step is granted.
-	H1SequenceBufferAdaptiveSaturationThreshold int
-	// H1SequenceBufferAdaptiveSaturationWindow bounds the elapsed time between
-	// qualifying full-queue calls. A later episode starts a new streak.
-	// Nonpositive disables growth.
-	H1SequenceBufferAdaptiveSaturationWindow time.Duration
-	// H1SequenceBufferAdaptiveMaxByteCount is the maximum logical encoded-byte
-	// allowance earned alongside adaptive H1 count depth. The shared exact
-	// retained-allocation budget remains the hard device-wide memory bound.
-	// Nonpositive or <= H1SequenceBufferByteCount keeps the byte limit fixed.
-	H1SequenceBufferAdaptiveMaxByteCount ByteCount
-	// H1SequenceBufferAdaptiveStepByteCount is the logical byte allowance
-	// granted with each qualifying count step. Nonpositive keeps bytes fixed.
-	H1SequenceBufferAdaptiveStepByteCount ByteCount
 	// SequenceBufferByteCount bounds encoded TransferFrame bytes waiting in
 	// one ReceiveSequence handoff channel. Nonpositive values retain legacy
 	// count-only behavior for explicitly constructed settings. H1 arrivals
@@ -18093,7 +18062,6 @@ type ReceiveBufferSettings struct {
 	afterRunReceiveSequenceForTest     func(receiveSequenceId)
 	beforeAckCompressWaitForTest       func(receiveSequenceId)
 	afterAckWriteForTest               func(receiveSequenceId)
-	h1SaturationNowForTest             func() time.Time
 	beforeAckWorkerStopForTest         func(receiveSequenceId)
 	afterAckWriterOpenForTest          func(receiveSequenceId, MultiRouteWriter)
 	afterAckWritesCanceledForTest      func(receiveSequenceId)
@@ -19127,18 +19095,9 @@ type ReceiveSequence struct {
 	// H1 may use a larger reliable-carrier burst allowance than H3/unknown
 	// without widening every mobile sequence queue. Producers are serialized by
 	// packMutex; the worker decrements the atomic count as soon as it dequeues.
-	packQueueCount                  atomic.Int64
-	packQueueBaseLimit              int64
-	packQueueH1Limit                int64
-	packQueueH1AdaptiveMaxLimit     int64
-	packQueueH1AdaptiveStep         int64
-	packQueueH1SaturationThreshold  int
-	packQueueH1SaturationWindow     time.Duration
-	packQueueH1AdaptiveMaxByteLimit ByteCount
-	packQueueH1AdaptiveByteStep     ByteCount
-	packQueueH1SaturationStreak     int
-	packQueueH1LastSaturationTime   time.Time
-	packQueueH1Deepened             bool
+	packQueueCount     atomic.Int64
+	packQueueBaseLimit int64
+	packQueueH1Limit   int64
 	// Producers are serialized by packMutex, while the worker releases bytes
 	// after a channel receive. The atomic keeps this byte budget independent of
 	// the zero-wait channel admission operation.
@@ -19300,46 +19259,11 @@ func newReceiveSequenceWithLogicalLaneBudget(
 		h1SequenceBufferSize,
 		transferKey.LogicalLane,
 	)
-	h1SequenceBufferAdaptiveMaxSize := h1SequenceBufferSize
-	h1SequenceBufferAdaptiveStepSize := 0
-	h1SequenceBufferAdaptiveSaturationThreshold := 0
-	h1SequenceBufferAdaptiveSaturationWindow := time.Duration(0)
-	if h1SequenceBufferSize > 0 &&
-		receiveBufferSettings.H1SequenceBufferAdaptiveMaxSize > 0 &&
-		receiveBufferSettings.H1SequenceBufferAdaptiveStepSize > 0 &&
-		receiveBufferSettings.H1SequenceBufferAdaptiveSaturationThreshold > 0 &&
-		receiveBufferSettings.H1SequenceBufferAdaptiveSaturationWindow > 0 {
-		configuredMax := logicalLaneSequenceBufferSize(
-			receiveBufferSettings.H1SequenceBufferAdaptiveMaxSize,
-			transferKey.LogicalLane,
-		)
-		if h1SequenceBufferSize < configuredMax {
-			h1SequenceBufferAdaptiveMaxSize = configuredMax
-			h1SequenceBufferAdaptiveStepSize = logicalLaneSequenceBufferSize(
-				receiveBufferSettings.H1SequenceBufferAdaptiveStepSize,
-				transferKey.LogicalLane,
-			)
-			h1SequenceBufferAdaptiveSaturationThreshold =
-				receiveBufferSettings.H1SequenceBufferAdaptiveSaturationThreshold
-			h1SequenceBufferAdaptiveSaturationWindow =
-				receiveBufferSettings.H1SequenceBufferAdaptiveSaturationWindow
-		}
-	}
 	h1SequenceBufferByteCount := receiveBufferSettings.H1SequenceBufferByteCount
 	if h1SequenceBufferByteCount <= 0 {
 		h1SequenceBufferByteCount = receiveBufferSettings.SequenceBufferByteCount
 	}
-	h1SequenceBufferAdaptiveMaxByteCount := h1SequenceBufferByteCount
-	h1SequenceBufferAdaptiveStepByteCount := ByteCount(0)
-	if h1SequenceBufferAdaptiveMaxSize > h1SequenceBufferSize &&
-		receiveBufferSettings.H1SequenceBufferAdaptiveMaxByteCount > h1SequenceBufferByteCount &&
-		receiveBufferSettings.H1SequenceBufferAdaptiveStepByteCount > 0 {
-		h1SequenceBufferAdaptiveMaxByteCount =
-			receiveBufferSettings.H1SequenceBufferAdaptiveMaxByteCount
-		h1SequenceBufferAdaptiveStepByteCount =
-			receiveBufferSettings.H1SequenceBufferAdaptiveStepByteCount
-	}
-	channelBufferSize := max(sequenceBufferSize, h1SequenceBufferAdaptiveMaxSize)
+	channelBufferSize := max(sequenceBufferSize, h1SequenceBufferSize)
 	receiveQueueBudget := receiveBufferSettings.ReceiveQueueBudget
 	receiveQueueMinByteCount := receiveBufferSettings.ReceiveQueueMinByteCount
 	if transferKey.LogicalLane != 0 {
@@ -19355,38 +19279,32 @@ func newReceiveSequenceWithLogicalLaneBudget(
 	}
 	source = source.LocalMask()
 	seq := &ReceiveSequence{
-		ctx:                             cancelCtx,
-		cancel:                          cancel,
-		done:                            make(chan struct{}),
-		client:                          client,
-		log:                             client.log,
-		source:                          source,
-		sequenceId:                      sequenceId,
-		transferKey:                     transferKey,
-		encryptionRole:                  encryptionRole,
-		encryptionCompanion:             transferKey.EncryptionCompanion,
-		receiveBufferSettings:           receiveBufferSettings,
-		openReceiveContracts:            map[Id]*sequenceContract{},
-		receiveContract:                 nil,
-		closeNotify:                     make(chan struct{}, 1),
-		packs:                           make(chan *ReceivePack, channelBufferSize),
-		protocolPacks:                   make(chan *ReceivePack, channelBufferSize),
-		packQueueBaseLimit:              int64(sequenceBufferSize),
-		packQueueH1Limit:                int64(h1SequenceBufferSize),
-		packQueueH1AdaptiveMaxLimit:     int64(h1SequenceBufferAdaptiveMaxSize),
-		packQueueH1AdaptiveStep:         int64(h1SequenceBufferAdaptiveStepSize),
-		packQueueH1SaturationThreshold:  h1SequenceBufferAdaptiveSaturationThreshold,
-		packQueueH1SaturationWindow:     h1SequenceBufferAdaptiveSaturationWindow,
-		packQueueH1AdaptiveMaxByteLimit: h1SequenceBufferAdaptiveMaxByteCount,
-		packQueueH1AdaptiveByteStep:     h1SequenceBufferAdaptiveStepByteCount,
-		packQueueBaseByteLimit:          receiveBufferSettings.SequenceBufferByteCount,
-		packQueueH1ByteLimit:            h1SequenceBufferByteCount,
-		packQueueSpace:                  make(chan struct{}, 1),
-		receiveQueue:                    newReceiveQueue(receiveQueueBudget, receiveQueueMinByteCount),
-		nextSequenceNumber:              0,
-		idleCondition:                   NewIdleCondition(),
-		ackWindow:                       newSequenceAckWindowWithGapWake(receiveBufferSettings.AckGapWakeSelectiveCount),
-		exit:                            make(chan struct{}),
+		ctx:                    cancelCtx,
+		cancel:                 cancel,
+		done:                   make(chan struct{}),
+		client:                 client,
+		log:                    client.log,
+		source:                 source,
+		sequenceId:             sequenceId,
+		transferKey:            transferKey,
+		encryptionRole:         encryptionRole,
+		encryptionCompanion:    transferKey.EncryptionCompanion,
+		receiveBufferSettings:  receiveBufferSettings,
+		openReceiveContracts:   map[Id]*sequenceContract{},
+		receiveContract:        nil,
+		closeNotify:            make(chan struct{}, 1),
+		packs:                  make(chan *ReceivePack, channelBufferSize),
+		protocolPacks:          make(chan *ReceivePack, channelBufferSize),
+		packQueueBaseLimit:     int64(sequenceBufferSize),
+		packQueueH1Limit:       int64(h1SequenceBufferSize),
+		packQueueBaseByteLimit: receiveBufferSettings.SequenceBufferByteCount,
+		packQueueH1ByteLimit:   h1SequenceBufferByteCount,
+		packQueueSpace:         make(chan struct{}, 1),
+		receiveQueue:           newReceiveQueue(receiveQueueBudget, receiveQueueMinByteCount),
+		nextSequenceNumber:     0,
+		idleCondition:          NewIdleCondition(),
+		ackWindow:              newSequenceAckWindowWithGapWake(receiveBufferSettings.AckGapWakeSelectiveCount),
+		exit:                   make(chan struct{}),
 	}
 	seq.ackWindow.memoryBudget = receiveQueueBudget
 	if receiveBufferSettings.ReceiveQueueRetainedByteAccounting {
@@ -19435,105 +19353,6 @@ func (self *ReceiveSequence) ReceiveQueueSizeAndMessageTypes() (int, ByteCount, 
 		messageTypes = append(messageTypes, summaryMessageTypes.([]protocol.MessageType)...)
 	}
 	return count, byteSize, messageTypes
-}
-
-// tryDeepenH1PackQueue grants one bounded count and/or logical-byte step only
-// after distinct Pack calls repeatedly observe a full H1 queue without a
-// substantial drain. It does not reserve message memory: the resulting
-// per-flow limits and exact shared Pack budget still decide the subsequent
-// admission.
-func (self *ReceiveSequence) tryDeepenH1PackQueue(
-	currentCount int64,
-	currentByteCount ByteCount,
-	byteCount ByteCount,
-	budgetByteCount ByteCount,
-	physicalBytePermission bool,
-	saturationRecorded *bool,
-	quotaStops ...*TransferMemoryBudget,
-) bool {
-	if *saturationRecorded {
-		return false
-	}
-	*saturationRecorded = true
-	self.client.receivePackHandoffSaturationCount.Add(1)
-
-	threshold := self.packQueueH1SaturationThreshold
-	if threshold <= 0 ||
-		(self.packQueueH1AdaptiveMaxLimit <= self.packQueueH1Limit &&
-			self.packQueueH1AdaptiveMaxByteLimit <= self.packQueueH1ByteLimit) {
-		return false
-	}
-	now := time.Now()
-	if nowForTest := self.receiveBufferSettings.h1SaturationNowForTest; nowForTest != nil {
-		now = nowForTest()
-	}
-	if elapsed := now.Sub(self.packQueueH1LastSaturationTime); self.packQueueH1LastSaturationTime.IsZero() ||
-		elapsed < 0 || self.packQueueH1SaturationWindow < elapsed {
-		self.packQueueH1SaturationStreak = 0
-	}
-	self.packQueueH1LastSaturationTime = now
-	if self.packQueueH1SaturationStreak < threshold {
-		self.packQueueH1SaturationStreak++
-	}
-	if self.packQueueH1SaturationStreak < threshold {
-		return false
-	}
-
-	previousLimit := self.packQueueH1Limit
-	nextLimit := min(
-		self.packQueueH1AdaptiveMaxLimit,
-		previousLimit+self.packQueueH1AdaptiveStep,
-	)
-	previousByteLimit := self.packQueueH1ByteLimit
-	nextByteLimit := previousByteLimit
-	if 0 < self.packQueueH1AdaptiveByteStep &&
-		previousByteLimit < self.packQueueH1AdaptiveMaxByteLimit {
-		nextByteLimit = min(
-			self.packQueueH1AdaptiveMaxByteLimit,
-			previousByteLimit+self.packQueueH1AdaptiveByteStep,
-		)
-	}
-	if nextLimit <= previousLimit && nextByteLimit <= previousByteLimit {
-		return false
-	}
-	// Earning a limit allocates no Pack ownership, but require the next step to
-	// admit the packet that demonstrated saturation. This avoids recording a
-	// useless count increase when a fixed logical byte cap is the real bound.
-	if 0 < nextLimit && nextLimit <= currentCount {
-		return false
-	}
-	// Count growth shares Pack's exact already-paid H1 byte permission.
-	// Its finite count ceiling and shared quota admission still apply.
-	if !physicalBytePermission && 0 < nextByteLimit && currentByteCount != 0 &&
-		(currentByteCount > nextByteLimit || nextByteLimit-currentByteCount < byteCount) {
-		return false
-	}
-	if budget := self.receiveBufferSettings.PackQueueBudget; budget != nil {
-		available := budget.Available()
-		if len(quotaStops) != 0 && quotaStops[0] != nil {
-			available = budget.receiveQuotaAvailable(quotaStops[0])
-		}
-		if available < budgetByteCount {
-			return false
-		}
-	}
-	self.packQueueH1Limit = nextLimit
-	self.packQueueH1ByteLimit = nextByteLimit
-	self.packQueueH1SaturationStreak = 0
-	self.client.receivePackHandoffDepthGrowCount.Add(1)
-	if !self.packQueueH1Deepened {
-		self.packQueueH1Deepened = true
-		self.client.receivePackHandoffDeepenedFlowCount.Add(1)
-	}
-	updateAtomicMaximum(
-		&self.client.receivePackHandoffAdaptiveMaxDepth,
-		uint64(nextLimit),
-	)
-	updateAtomicMaximum(
-		&self.client.receivePackHandoffAdaptiveMaxByteCount,
-		uint64(nextByteLimit),
-	)
-	return true
 }
 
 // success, error
@@ -19635,6 +19454,13 @@ func (self *ReceiveSequence) Pack(receivePack *ReceivePack, timeout time.Duratio
 			panic("negative receive sequence handoff count")
 		}
 	}
+	// a full H1 queue, counted once per Pack call
+	noteH1Saturation := func() {
+		if receivePack.TransportType == TransportTypeH1 && !h1SaturationRecorded {
+			h1SaturationRecorded = true
+			self.client.receivePackHandoffSaturationCount.Add(1)
+		}
+	}
 	reserve := func(wait bool) bool {
 		countLimit := self.packQueueBaseLimit
 		if receivePack.TransportType == TransportTypeH1 {
@@ -19646,19 +19472,7 @@ func (self *ReceiveSequence) Pack(receivePack *ReceivePack, timeout time.Duratio
 			// A nonpositive count retains the legacy unbuffered/synchronous
 			// behavior: channel readiness, rather than this reservation, decides.
 			if 0 < countLimit && countLimit <= current {
-				if receivePack.TransportType == TransportTypeH1 &&
-					self.tryDeepenH1PackQueue(
-						current,
-						self.packQueueByteCount.Load(),
-						byteCount,
-						budgetByteCount,
-						physicalBytePermission,
-						&h1SaturationRecorded,
-						quotaStop,
-					) {
-					countLimit = self.packQueueH1Limit
-					continue
-				}
+				noteH1Saturation()
 				if timeout == 0 && receivePack.TransportType == TransportTypeH1 {
 					self.client.h1PackCountLimitRefusalCount.Add(1)
 				}
@@ -19678,19 +19492,7 @@ func (self *ReceiveSequence) Pack(receivePack *ReceivePack, timeout time.Duratio
 			// One oversized message may enter an empty queue so a configured
 			// byte limit cannot deadlock progress.
 			if !physicalBytePermission && 0 < byteLimit && current != 0 && byteLimit-current < byteCount {
-				if receivePack.TransportType == TransportTypeH1 &&
-					self.tryDeepenH1PackQueue(
-						self.packQueueCount.Load(),
-						current,
-						byteCount,
-						budgetByteCount,
-						physicalBytePermission,
-						&h1SaturationRecorded,
-						quotaStop,
-					) {
-					byteLimit = self.packQueueH1ByteLimit
-					continue
-				}
+				noteH1Saturation()
 				self.packQueueCount.Add(-1)
 				if timeout == 0 && receivePack.TransportType == TransportTypeH1 {
 					self.client.h1PackLocalByteLimitRefusalCount.Add(1)

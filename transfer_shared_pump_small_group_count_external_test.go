@@ -52,22 +52,12 @@ func TestSharedPumpSmallH1Groups32FixedCountRefusesAndRecovers(t *testing.T) {
 	connect.RunSmallGroupFixedCountFixture(t, installSmallGroupCountReceiver, sendSmallGroupReverseTcpAck)
 }
 
-// A paused 32 MiB consumer uses its one configured finite growth step.
-func TestSharedPumpSmallH1Groups32ConfiguredAdaptiveGrowth(t *testing.T) {
-	connect.RunSmallGroupAdaptiveCountFixture(t, 32, true, installSmallGroupCountReceiver)
-}
-
-// A paused 64 MiB consumer keeps the same paid-owner admission boundary.
-func TestSharedPumpSmallH1Groups64ConfiguredAdaptiveGrowth(t *testing.T) {
-	connect.RunSmallGroupAdaptiveCountFixture(t, 64, true, installSmallGroupCountReceiver)
-}
-
-// An unpaused 32 MiB consumer drains without using optional growth.
-func TestSharedPumpSmallH1Groups32AdaptiveUnpausedControl(t *testing.T) {
-	connect.RunSmallGroupAdaptiveCountFixture(t, 32, false, installSmallGroupCountReceiver)
+// An unpaused 32 MiB consumer drains without filling the queue.
+func TestSharedPumpSmallH1Groups32UnpausedControl(t *testing.T) {
+	connect.RunSmallGroupUnpausedCountFixture(t, 32, installSmallGroupCountReceiver)
 }
 
 // An unpaused 64 MiB consumer preserves exact receipt and packet ownership.
-func TestSharedPumpSmallH1Groups64AdaptiveUnpausedControl(t *testing.T) {
-	connect.RunSmallGroupAdaptiveCountFixture(t, 64, false, installSmallGroupCountReceiver)
+func TestSharedPumpSmallH1Groups64UnpausedControl(t *testing.T) {
+	connect.RunSmallGroupUnpausedCountFixture(t, 64, installSmallGroupCountReceiver)
 }
