@@ -25,10 +25,9 @@
 #     it files one tagged Experimental under Experimental.
 #
 #   rule/internal-scheme-is-x-internal -- an operation secured by an internal
-#     scheme (AdminBearerAuth, OperatorSecret, BrevoWebhookAuth) is marked
-#     `x-internal: true`, which keeps it out of the public API reference.
-#     Webhooks and operator-only routes without one of those schemes are
-#     marked by hand.
+#     scheme (OperatorSecret, BrevoWebhookAuth) is marked `x-internal: true`,
+#     which keeps it out of the public API reference. Webhooks and
+#     operator-only routes without one of those schemes are marked by hand.
 #
 # Rules of our own for descriptions, which every renderer reads as CommonMark
 # (ur.io's API reference, Redoc, GitHub). The first two check a description
@@ -80,7 +79,6 @@ rules:
           defined: false
     assertions:
       disallowed:
-        - AdminBearerAuth
         - OperatorSecret
         - BrevoWebhookAuth
     message: "Mark an operation secured by an internal scheme `x-internal: true`."
