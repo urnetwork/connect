@@ -771,7 +771,10 @@ func RecordFramedUpgradeFailure(address, protocol string, err error) {
 
 // limitH1UpgradeBackoff bounds recovery while this socket exchanges the HTTP
 // upgrade. Leave the first RTT-based timer and established-carrier policy in
-// place. Only the local userspace TCP stack exposes this socket option.
+// place. Only the local userspace TCP stack exposes this socket option, and of
+// its versions only our gvisor (../gvisor). The public one, which a module that
+// requires a published connect gets, refuses to read it, and the socket keeps
+// the stack's own limit.
 func limitH1UpgradeBackoff(conn net.Conn) func() {
 	for depth := 0; depth < 4; depth++ {
 		switch socket := conn.(type) {

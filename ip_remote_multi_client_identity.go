@@ -50,8 +50,9 @@ type MultiClientIdentityStore interface {
 
 // MultiClientIdentityStoreContext is the cancellation-aware load capability.
 // Remote stores should implement it so abandoning optional restoration also
-// terminates the underlying Redis/database request. Legacy stores remain
-// supported and are isolated to one load worker per identity state.
+// terminates the underlying Redis/database request. The load must return once
+// ctx is done: closing the window waits for it. Legacy stores remain supported
+// and are isolated to one load worker per identity state.
 type MultiClientIdentityStoreContext interface {
 	LoadWindowClientIdentitiesContext(ctx context.Context) []*WindowClientIdentity
 }
@@ -179,13 +180,23 @@ func newWindowIdentityState(ctx context.Context, store MultiClientIdentityStore)
 }
 
 // CloseAndWait joins the persistence writer after its owning context has been
-// canceled. Context-aware loads receive that same cancellation separately;
-// a legacy store's unbounded Load remains isolated to its documented single
-// worker and cannot be joined by an interface that has no cancellation seam.
+// canceled, and a context-aware load, which that cancellation ends: a load may
+// write too (the sdk's store clears an earlier destination's snapshot there),
+// and nothing may reach the store once its owner is closed. A legacy store's
+// unbounded Load remains isolated to its documented single worker and cannot
+// be joined by an interface that has no cancellation seam.
 func (self *windowIdentityState) CloseAndWait(ctx context.Context) error {
 	self.cancelLoad()
 	select {
 	case <-self.storeDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if _, ok := self.store.(MultiClientIdentityStoreContext); !ok {
+		return nil
+	}
+	select {
+	case <-self.loadDone:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

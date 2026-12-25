@@ -158,3 +158,41 @@ func (self *ReceiveSequence) publishReceiveGap(since time.Time) {
 	}
 	self.client.receiveGaps.set(self, self.source, since)
 }
+
+// Publishes the last message held behind the open gap, for the admission of
+// what arrives next: since is when the stream began to stand behind the gap,
+// zero when none is open. Called only by the sequence worker.
+func (self *ReceiveSequence) publishHeldTail(since time.Time) {
+	number := uint64(0)
+	if !since.IsZero() {
+		if item := self.receiveQueue.PeekLast(); item != nil {
+			number = item.sequenceNumber
+		}
+	}
+	self.heldTailNumber.Store(number)
+}
+
+// What a message leaves free for the other sequences (ReceiveGapFreeDivisor):
+// nothing where the sequence has no gap, and nothing for a message before the
+// last one held, which fills the gap or a later hole.
+// Caller holds the lock of root, the admission root.
+func (self *ReceiveSequence) gapFreeByteCountWithLock(root *TransferMemoryBudget, sequenceNumber uint64) ByteCount {
+	heldTailNumber := self.heldTailNumber.Load()
+	divisor := self.receiveBufferSettings.ReceiveGapFreeDivisor
+	if heldTailNumber == 0 || sequenceNumber <= heldTailNumber || divisor <= 0 {
+		return 0
+	}
+	freeByteCount := min(root.nominalByteCount/ByteCount(divisor), root.liveTotalByteCount()/16)
+	if freeByteCount < self.receiveBufferSettings.ReceiveGapFreeMinByteCount {
+		return 0
+	}
+	return freeByteCount
+}
+
+// Whether byteCount more for a message leaves the other sequences their room.
+// Caller holds the lock of root, the admission root.
+func (self *ReceiveSequence) leavesGapFreeRoomWithLock(root *TransferMemoryBudget, sequenceNumber uint64, byteCount ByteCount) bool {
+	freeByteCount := self.gapFreeByteCountWithLock(root, sequenceNumber)
+	usedByteCount := root.usedByteCount.Load() + root.quotaByteCount.Load()
+	return freeByteCount == 0 || usedByteCount+byteCount <= root.liveTotalByteCount()-freeByteCount
+}

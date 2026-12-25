@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -495,10 +496,10 @@ func TestAnnouncedContractOfAPeerRemovedDuringTheReportsGetsAFinal(t *testing.T)
 		current, next := self.ids[0], self.keep(self.newFrame())
 		self.run()
 		self.admit(self.announcement(1, next), self.pack(3, next, true, false))
-		reports := 0
+		// each report has its own worker
+		reports := atomic.Int64{}
 		self.client.ContractManager().beforeOriginalCloseFrameForTest = func(*protocol.CloseContract) {
-			reports++
-			if reports != 1 {
+			if reports.Add(1) != 1 {
 				return
 			}
 			taken := func() bool {

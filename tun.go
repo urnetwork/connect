@@ -247,6 +247,10 @@ type TunSettings struct {
 	// held longer than a sender's floor is a spurious retransmission
 	// (THROUGHPUTFIX §22). Zero leaves the stack default.
 	TcpMinRto time.Duration
+	// TcpCongestionControl, when set, names the gVisor TCP congestion control
+	// of the tun's connections, such as "cubic". Creating a tun with a name
+	// that the stack does not know fails. Empty leaves the stack default.
+	TcpCongestionControl string
 
 	// TcpGro enables generic receive offload for Tun.WriteBatch: the tcp
 	// packets of one batch coalesce into super-segments before delivery,
@@ -1071,6 +1075,15 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 		cancel()
 	}
 
+	if settings.TcpCongestionControl != "" {
+		opt := tcpip.CongestionControlOption(settings.TcpCongestionControl)
+		if tcpipErr := tunStackInstance.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); tcpipErr != nil {
+			tunStackInstance.Close()
+			releaseOnError()
+			return nil, fmt.Errorf("Could not set tcp congestion control %q err=%s", settings.TcpCongestionControl, tcpipErr)
+		}
+	}
+
 	tun := &Tun{
 		ctx:                       cancelCtx,
 		cancel:                    cancel,
@@ -1543,6 +1556,16 @@ func (self *Tun) dialUdp(laddr *tcpip.FullAddress, raddr *tcpip.FullAddress, pro
 	return conn, nil
 }
 
+// A TCP endpoint that can space its new writes by the round trip and window it
+// measures, which only our gvisor can (../gvisor). It is asked for rather than
+// called on the endpoint's type, because go ignores a dependency's replace
+// lines: a module that requires a published connect builds it with the public
+// gvisor, whose connections send unpaced. That our own builds have it is what
+// TestFramedTunDialIsPaced holds.
+type carrierPacingEndpoint interface {
+	EnableCarrierPacing()
+}
+
 // safe to call from multiple goroutines
 func (self *Tun) DialContext(ctx context.Context, network string, address string) (net.Conn, error) {
 	stagger := self.settings.DialRaceTimeout
@@ -1567,7 +1590,9 @@ func (self *Tun) DialContext(ctx context.Context, network string, address string
 		self.dialContext,
 	)
 	if tcpConn, ok := conn.(*TunTcpConn); framed && ok {
-		tcpConn.endpoint.(*tcp.Endpoint).EnableCarrierPacing()
+		if endpoint, ok := tcpConn.endpoint.(carrierPacingEndpoint); ok {
+			endpoint.EnableCarrierPacing()
+		}
 	}
 	return conn, err
 }

@@ -116,6 +116,30 @@ func TestResendCapacityDirectedTurnRespectsOrdinaryFifoAndReclose(t *testing.T) 
 	testingCapacityEmpty(t, gate)
 }
 
+// One that yields has its turn when one joins that doesn't. The turn goes to the
+// newcomer and comes back once that has passed.
+func TestResendCapacityYieldedTurnGoesToTheNewcomer(t *testing.T) {
+	gate := new(resendCapacityGate)
+	gate.Store(true)
+	wake := make(chan struct{}, 1)
+	yielding, newcomer := &resendCapacityWaiter{yields: true}, new(resendCapacityWaiter)
+	yieldingEpoch := gate.watch(yielding, wake)
+	defer gate.abandonWatch(yielding, yieldingEpoch)
+	gate.Store(false)
+	if !gate.watchGranted(yielding, yieldingEpoch) {
+		t.Fatal("the first one has no turn although there is room")
+	}
+	newcomerEpoch := gate.watch(newcomer, wake)
+	defer gate.abandonWatch(newcomer, newcomerEpoch)
+	if gate.watchGranted(yielding, yieldingEpoch) || !gate.watchGranted(newcomer, newcomerEpoch) {
+		t.Fatal("the turn didn't go to the newcomer")
+	}
+	if !gate.passWatch(newcomer, newcomerEpoch) || !gate.watchGranted(yielding, yieldingEpoch) || !gate.passWatch(yielding, yieldingEpoch) {
+		t.Fatal("the turn didn't come back")
+	}
+	testingCapacityEmpty(t, gate)
+}
+
 // Ordinary APIs cannot consume a prepaid directed slot, and an API invoked on
 // the wrong gate cannot touch the intrusive links under a foreign lock.
 func TestResendCapacityDirectedRejectsWrongGateAndOrdinaryApi(t *testing.T) {

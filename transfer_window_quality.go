@@ -126,6 +126,7 @@ func (self *windowPacingService) networkQualityChangedOnPath(at time.Time, pathG
 	}
 	self.qualityChangedAt = at
 	self.qualityRoundTripPending = true
+	self.lastAnswerTime = 0
 	self.qualityServiceMeasured = false
 	self.serviceEpochAt = at
 	self.serviceEpochByteBase = self.total

@@ -27,6 +27,10 @@ import (
 //     source's queue does not charge, counted at their computed backing-class
 //     size when the retry is kept and given back with its credit
 //     (reserveFlowControlMemory);
+//   - a flow's newest acknowledgement that its exit's full lane refused
+//     (nativeAckRetryByteCount), counted when it is kept and given back with
+//     its credit when it has left, was replaced, or its flow ended
+//     (reserveFlowControlMemory);
 //   - a losing exit's reset that the exit refused (loserResetByteCount), counted
 //     when it is held and given back when it is given up, or when the group of
 //     the exit that took it ends (loserReset.release);
@@ -125,7 +129,8 @@ func (self *RemoteUserNatMultiClient) countFlowProbeWithLock(questionCount int) 
 }
 
 // Reserves the retained control credit of a pure TCP control a flow keeps:
-// its SYN retry, with the SYN's copy, and the retry's readiness. The source's
+// its SYN retry, with the SYN's copy, the retry's readiness, and its kept
+// acknowledgement. The source's
 // queue charges such a control nothing (a detached token,
 // SendSequence.reserveRetainedControlMemory), since each flow keeps at most
 // one; with a flows ledger the credit counts requiredBytes of it there, the

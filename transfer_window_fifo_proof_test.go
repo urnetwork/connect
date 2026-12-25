@@ -38,6 +38,8 @@ func TestWindowPacingFifoProofDefeatsProgressDeferral(t *testing.T) {
 				settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 				settings.SendBufferSettings.WindowSizing = WindowSizingFromDelivery
 				settings.SendBufferSettings.ApplyWindowSizing()
+				// the message is watched at its own time
+				settings.SendBufferSettings.EarlyResendRttScale = 0
 				if settings.SendBufferSettings.ReliableLaneProvenRecovery ||
 					settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard ||
 					settings.SendBufferSettings.SelectiveAckGapThreshold != 3 {

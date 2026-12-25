@@ -38,8 +38,10 @@ import (
 // serve. A large waiter that must not be passed at all, by smaller work that
 // takes its room as fast as it frees, queues in turn (tryReserveOrQueueInTurn):
 // while it waits, later requests that can wait queue behind it, and a grant
-// stops at it. CapacityNotify keeps its wake-all for owners that retry other
-// state.
+// stops at it. Work of several kinds that must not keep each other from the
+// memory waits in even shares (newTransferMemoryBudgetEvenShareWithParent): what
+// frees goes to the share that holds the least. CapacityNotify keeps its
+// wake-all for owners that retry other state.
 //
 // A root's total is also its live limit. An owner that bounds the root's memory
 // (the sdk's memory brake, a measured reserve) lowers it below the total it was
@@ -132,6 +134,12 @@ type TransferMemoryBudget struct {
 	// dropped goes. Only the admission root keeps them, under its
 	// admissionLock.
 	turnShares []weak.Pointer[TransferMemoryBudget]
+	// The budget is an even share (newTransferMemoryBudgetEvenShareWithParent).
+	// Immutable.
+	evenShare bool
+	// The shares of the dials that reserve from this budget, by what carries
+	// them (transport_dial_memory.go). Nil before the first dial.
+	dialShares atomic.Pointer[dialMemoryShares]
 
 	// Admission waiters are intrusive and own reusable one-item channels.
 	// Releasing one receive-window reservation wakes only the number of
@@ -167,6 +175,9 @@ type transferMemoryReserveWaiter struct {
 	// later waiters and requests wait behind it, though they would fit
 	// (tryReserveOrQueueInTurn)
 	inTurn bool
+	// what the running grant did with it (grantReserveWaitersWithLock)
+	asked   bool
+	granted bool
 }
 
 // transferMemoryBudgetWaiter is one reusable admission subscription. The
@@ -256,6 +267,18 @@ func newTransferMemoryBudgetTurnShareWithParent(totalByteCount ByteCount, parent
 		defer root.admissionLock.Unlock()
 		root.turnShares = append(root.turnShares, weak.Make(budget))
 	}
+	return budget
+}
+
+// An exact-admission child, as NewTransferMemoryBudgetWithParent makes, for one
+// of several kinds of work that wait for the same memory and must not keep each
+// other from it, such as the dials over tcp and those over udp of a dial ledger.
+// Its total is its parents': it sets no memory aside, so a kind that waits alone
+// is given all that frees. While several wait, what frees goes to the longest
+// waiting one of the share that holds the least (grantReserveWaitersWithLock).
+func newTransferMemoryBudgetEvenShareWithParent(parent *TransferMemoryBudget) *TransferMemoryBudget {
+	budget := NewTransferMemoryBudgetWithParent(math.MaxInt64, parent)
+	budget.evenShare = true
 	return budget
 }
 
@@ -406,6 +429,15 @@ func (self *TransferMemoryBudget) removeFloor(byteCount ByteCount) {
 func (self *TransferMemoryBudget) LendableByteCount(ownFloorByteCount ByteCount) ByteCount {
 	otherFloors := max(0, ByteCount(self.floorByteCount.Load())-max(0, ownFloorByteCount))
 	return max(0, self.liveTotalByteCount()-otherFloors)
+}
+
+// The most the budget can hold: the least total of it and its ancestors.
+func (self *TransferMemoryBudget) largestReservationByteCount() ByteCount {
+	largest := ByteCount(math.MaxInt64)
+	for budget := self; budget != nil; budget = budget.parent {
+		largest = min(largest, budget.liveTotalByteCount())
+	}
+	return largest
 }
 
 // Available is the unreserved remainder of the budget
@@ -808,19 +840,19 @@ func (self *transferMemoryReserveWaiter) abandon() {
 }
 
 // Reserves for queued waiters, oldest first, each one that fits, up to a
-// waiter in turn that does not. Called on the admission root, with its
+// waiter in turn that does not. The waiters of even shares keep the places in
+// line that they hold together, and each place goes to the one of them that is
+// next (nextEvenShareWaiterWithLock). Called on the admission root, with its
 // admissionLock held, after capacity grew.
 func (self *TransferMemoryBudget) grantReserveWaitersWithLock() {
 	if len(self.reserveWaiters) == 0 {
 		return
 	}
-	waiters := self.reserveWaiters[:0]
-	passedTurn := false
 	for _, waiter := range self.reserveWaiters {
-		if passedTurn {
-			waiters = append(waiters, waiter)
-			continue
+		if waiter.takesEvenShare() {
+			waiter = self.nextEvenShareWaiterWithLock()
 		}
+		waiter.asked = true
 		reserved := false
 		if waiter.quotaStop != nil {
 			reserved = waiter.budget.tryReserveQuotaWithLock(waiter.byteCount, waiter.quotaStop)
@@ -828,17 +860,46 @@ func (self *TransferMemoryBudget) grantReserveWaitersWithLock() {
 			reserved = waiter.budget.tryReserveWithLock(waiter.byteCount)
 		}
 		if reserved {
+			waiter.granted = true
 			close(waiter.ready)
 			if waiter.inTurn {
 				self.inTurnWaiterCount -= 1
 			}
-		} else {
-			waiters = append(waiters, waiter)
-			passedTurn = waiter.inTurn
+		} else if waiter.inTurn {
+			break
 		}
 	}
-	clear(self.reserveWaiters[len(waiters):])
-	self.reserveWaiters = waiters
+	self.reserveWaiters = slices.DeleteFunc(self.reserveWaiters, func(waiter *transferMemoryReserveWaiter) bool {
+		waiter.asked = false
+		return waiter.granted
+	})
+}
+
+// Whether the waiter waits in an even share, and not in turn: a waiter in turn
+// keeps its own place in line.
+func (self *transferMemoryReserveWaiter) takesEvenShare() bool {
+	return self.budget.evenShare && !self.inTurn
+}
+
+// The waiter of an even share that the running grant asks next: of those it has
+// not asked, up to the next waiter in turn, the longest waiting one of the share
+// that holds the least, and with a tie the longest waiting of all. Called on
+// the admission root, with its admissionLock held, at the place of such a
+// waiter, so there is one.
+func (self *TransferMemoryBudget) nextEvenShareWaiterWithLock() *transferMemoryReserveWaiter {
+	var next *transferMemoryReserveWaiter
+	for _, waiter := range self.reserveWaiters {
+		if waiter.asked {
+			continue
+		}
+		if waiter.inTurn {
+			break
+		}
+		if waiter.takesEvenShare() && (next == nil || waiter.budget.UsedByteCount() < next.budget.UsedByteCount()) {
+			next = waiter
+		}
+	}
+	return next
 }
 
 // tryMoveReservation transfers an already-owned claim inside one immutable

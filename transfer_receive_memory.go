@@ -117,7 +117,8 @@ func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, mes
 	if sequence != nil && sequence.receiveQueue.budget == budget {
 		loan, pressureLoan = sequence.receiveMemoryLoansWithLock(messageId, number, byteCount)
 	}
-	if remainder := byteCount - loan - pressureLoan; remainder > 0 && !budget.tryReserveWithLock(remainder) {
+	if remainder := byteCount - loan - pressureLoan; remainder > 0 &&
+		(sequence != nil && !sequence.leavesGapFreeRoomWithLock(root, number, remainder) || !budget.tryReserveWithLock(remainder)) {
 		root.admissionLock.Unlock()
 		return nil
 	}
