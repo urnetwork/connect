@@ -1645,6 +1645,9 @@ type PlatformTransport struct {
 	// lastKickNanos is when the last kick landed (unix nanos, zero if never),
 	// for the lower Auto modes' post-kick hold (holdAfterKick).
 	lastKickNanos atomic.Int64
+	// sleepEndTakenTime is when a re-dial last skipped its spread because the
+	// host had slept (takeSleepEnd), zero if never.
+	sleepEndTakenTime atomicHostTime
 	// unsubNetworkChange removes this transport from the process
 	// network-change listeners when the run loop exits.
 	unsubNetworkChange func()
@@ -3810,7 +3813,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			}
 			// a dial the platform refused waits out the platform, not the
 			// network (transport_refusal_hold.go)
-			if rateLimited || platformDialRefused(err) || refusal != 0 {
+			refused := rateLimited || platformDialRefused(err) || refusal != 0
+			if refused {
 				runner.set(platformRunnerRefused)
 			}
 			self.yieldH1CarrierRoom(carrierWait)
@@ -3818,7 +3822,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if rateLimited {
 				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
 			}
-			switch self.waitDial(ctx, afterDelay(retryDelay), kickGeneration) {
+			switch self.waitDialRetry(ctx, afterDelay(retryDelay), refused, kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:
@@ -5178,10 +5182,11 @@ func (self *PlatformTransport) runH3(
 			}
 			// a dial the platform refused waits out the platform, not the
 			// network (transport_refusal_hold.go)
-			if platformDialRefused(err) || refusal != 0 {
+			refused := platformDialRefused(err) || refusal != 0
+			if refused {
 				runner.set(platformRunnerRefused)
 			}
-			switch self.waitDial(ctx, self.dialRetryAfter(ptMode, reconnect, err), kickGeneration) {
+			switch self.waitDialRetry(ctx, self.dialRetryAfter(ptMode, reconnect, err), refused || platformRateLimited(err), kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:

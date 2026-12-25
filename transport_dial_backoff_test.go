@@ -233,10 +233,11 @@ func TestDialRetryAfterSourceAnchor(t *testing.T) {
 		if !ok {
 			t.Fatalf("could not find %s", signature)
 		}
-		// the wait also ends on a kick or a hold (waitDial)
-		waitsRetryAfter := strings.Contains(body, "self.waitDial(ctx, self.dialRetryAfter(ptMode, reconnect, err), kickGeneration)")
+		// the wait also ends on a kick, a hold, or the first packet of an app
+		// after a sleep (waitDialRetry)
+		waitsRetryAfter := strings.Contains(body, "self.waitDialRetry(ctx, self.dialRetryAfter(ptMode, reconnect, err), refused || platformRateLimited(err), kickGeneration)")
 		waitsRetryDelay := strings.Contains(body, "retryDelay := self.dialRetryDelay(TransportModeH1, reconnect, err)") &&
-			strings.Contains(body, "self.waitDial(ctx, afterDelay(retryDelay), kickGeneration)")
+			strings.Contains(body, "self.waitDialRetry(ctx, afterDelay(retryDelay), refused, kickGeneration)")
 		if !waitsRetryAfter && !waitsRetryDelay {
 			t.Errorf("%s does not back off after a failed dial", signature)
 		}

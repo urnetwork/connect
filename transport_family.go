@@ -898,6 +898,8 @@ const (
 	dialWaitHeld
 	// the runner's context ended
 	dialWaitClosed
+	// an app sent something (waitDialUntil alone)
+	dialWaitAppSent
 )
 
 // waitDial waits for `after` unless the runner's context ends, a kick lands
@@ -906,6 +908,11 @@ const (
 // (updateHold), so a wake without a kick is a hold. The subscription comes
 // before the reads, so a kick or a hold that lands as the wait begins is seen.
 func (self *PlatformTransport) waitDial(ctx context.Context, after <-chan time.Time, kickGeneration uint64) dialWait {
+	return self.waitDialUntil(ctx, after, nil, kickGeneration)
+}
+
+// waitDial, which appSend ends too, with dialWaitAppSent. Nil for none.
+func (self *PlatformTransport) waitDialUntil(ctx context.Context, after <-chan time.Time, appSend <-chan struct{}, kickGeneration uint64) dialWait {
 	kick := self.kickedSince(kickGeneration)
 	if self.kicked(kickGeneration) {
 		return dialWaitKicked
@@ -923,6 +930,8 @@ func (self *PlatformTransport) waitDial(ctx context.Context, after <-chan time.T
 		return dialWaitHeld
 	case <-after:
 		return dialWaitElapsed
+	case <-appSend:
+		return dialWaitAppSent
 	}
 }
 
@@ -934,14 +943,86 @@ func (self *PlatformTransport) pacingAfter(delay time.Duration) <-chan time.Time
 	return time.After(delay)
 }
 
+// Whether the lost connection ended because the host slept: the host slept past
+// the read timeout, which is the platform's too, since the connection last read,
+// or just before what it read last. The platform ended that connection alone and
+// no other client's with it, so its re-dial needs no spread once an app waits for it.
+// True once for each sleep: a connection that comes up after it and is lost again
+// spreads its re-dial.
+func (self *PlatformTransport) takeSleepEnd() bool {
+	return self.takeSleepEndAt(time.Now())
+}
+
+func (self *PlatformTransport) takeSleepEndAt(now time.Time) bool {
+	if self.settings == nil || self.settings.ReadTimeout <= 0 {
+		return false
+	}
+	if self.routeManager.carrierSlept(now, self.settings.ReadTimeout) < self.settings.ReadTimeout {
+		return false
+	}
+	if takenAt := self.sleepEndTakenTime.Load(); !takenAt.IsZero() && takenAt.slept(now) < self.settings.ReadTimeout {
+		return false
+	}
+	self.sleepEndTakenTime.Store(now)
+	return true
+}
+
+// waitDial after a failed dial, before the next one. The first thing that an app
+// sends after a sleep of the host past the read timeout ends it: the network may have
+// changed in the sleep, and the wait may last for a minute. A shorter sleep does not,
+// or a host that dozes for seconds at a time beside a busy app would dial at every
+// one. The failures still count, so another failed dial is followed by the wait that
+// is its due. A wait that the platform asked for (refused) lasts as long as it asked.
+func (self *PlatformTransport) waitDialRetry(ctx context.Context, after <-chan time.Time, refused bool, kickGeneration uint64) dialWait {
+	if refused {
+		return self.waitDial(ctx, after, kickGeneration)
+	}
+	for {
+		appSend := self.routeManager.awaitAppSend()
+		wait := self.waitDialUntil(ctx, after, appSend.notify, kickGeneration)
+		if wait != dialWaitAppSent {
+			return wait
+		}
+		if self.settings.ReadTimeout <= appSend.sleep {
+			return dialWaitElapsed
+		}
+	}
+}
+
+// Waits out the spread of a re-dial, a draw over [0, ReconnectJitter). After a sleep
+// that ended the connection an app that sends something ends the wait, and one that
+// has done so since the sleep leaves none.
+func (self *PlatformTransport) waitSpread(ctx context.Context, kickGeneration uint64) dialWait {
+	var appSend <-chan struct{}
+	if self.takeSleepEnd() {
+		// before the look back, so that no packet is missed between the two
+		appSend = self.routeManager.awaitAppSend().notify
+		if self.routeManager.appSentAwake(time.Now()) {
+			return dialWaitElapsed
+		}
+	}
+	reconnectJitter := self.reconnectJitter()
+	if reconnectJitter <= 0 {
+		return dialWaitElapsed
+	}
+	wait := self.waitDialUntil(ctx, self.pacingAfter(reconnectJitter), appSend, kickGeneration)
+	if wait == dialWaitAppSent {
+		return dialWaitElapsed
+	}
+	return wait
+}
+
 // waitDialPacing waits out the pacing before a dial. A connection that ran
 // and died without a kick may have died with every other client's in a
 // platform restart, so its re-dial first waits a draw over
 // [0, ReconnectJitter), pinned or not. Before the spread, the fast path's
 // 250 ms jitter, or a pinned transport's zero backoff after a success,
-// re-dialed the whole fleet in the same instant. The spread comes before the
-// strategy's pacing (nextDialTime), so no fast-path slot or staircase step is
-// held through it, and a staircase lead is never stacked on it.
+// re-dialed the whole fleet in the same instant. A connection that ended because
+// this host slept waits so only until an app sends something (waitSpread). With no
+// app the spread stays, so a host that wakes for a moment at a time dials no more
+// often for it. The spread comes before the strategy's pacing (nextDialTime), so no
+// fast-path slot or staircase step is held through it, and a staircase lead is never
+// stacked on it.
 //
 // A kick during the spread re-dials at once on the kick's path. A kick during
 // the strategy's pacing dials at once, without the pacing the old path
@@ -961,16 +1042,14 @@ func (self *PlatformTransport) waitDialPacing(
 ) (wait dialWait, releaseReconnect func(), cancelConnect func()) {
 	noop := func() {}
 	if hadConnection && !afterKick {
-		if reconnectJitter := self.reconnectJitter(); 0 < reconnectJitter {
-			switch spreadWait := self.waitDial(ctx, self.pacingAfter(reconnectJitter), *kickGeneration); spreadWait {
-			case dialWaitHeld, dialWaitClosed:
-				return spreadWait, noop, noop
-			case dialWaitKicked:
-				// the network changed: re-dial over the new path now
-				self.noteKick()
-				*kickGeneration = self.kickGeneration.Load()
-				afterKick = true
-			}
+		switch spreadWait := self.waitSpread(ctx, *kickGeneration); spreadWait {
+		case dialWaitHeld, dialWaitClosed:
+			return spreadWait, noop, noop
+		case dialWaitKicked:
+			// the network changed: re-dial over the new path now
+			self.noteKick()
+			*kickGeneration = self.kickGeneration.Load()
+			afterKick = true
 		}
 	}
 	connectTime, releaseReconnect, cancelConnect := self.nextDialTime(hadConnection, afterKick)
