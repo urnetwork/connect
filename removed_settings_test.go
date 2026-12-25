@@ -50,6 +50,8 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		}},
 		// a bound on the window from a path round trip kept by time
 		{settings: SendBufferSettings{}, names: []string{"WindowLatencyBudget"}},
+		// a fixed cut of a resend budget; the budget follows its owner's limit
+		{settings: SendBufferSettings{}, names: []string{"ResendQueueBudgetFraction"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {
