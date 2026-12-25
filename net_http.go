@@ -99,8 +99,6 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		SilentRouteTimeout:        2 * time.Second,
 		SilentRouteCopyHoldoff:    15 * time.Second,
 		SilentRouteCopyMaxHoldoff: 4 * time.Minute,
-		// on once every api server deduplicates by the key
-		HedgeKeyedPosts: false,
 
 		HttpRateLimitSettings: DefaultHttpRateLimitSettings(),
 
@@ -553,8 +551,8 @@ type ClientStrategySettings struct {
 	// the api's GET endpoints are idempotent (the parallel dialer racing
 	// already re-issues them). A POST's status is its answer and is not
 	// retried here; the strategy sends a POST again only on another route
-	// after an attempt failed, or, with HedgeKeyedPosts, as a silent-route
-	// copy of a keyed POST, which a deduplicating server runs once.
+	// after an attempt failed, or as a silent-route copy of a keyed POST to a
+	// server that says it runs each key once (idempotentApiServers).
 	GetRetryCount       int
 	GetRetryStatusCodes []int
 	// the jittered pause before a retry, uniform in
@@ -574,11 +572,11 @@ type ClientStrategySettings struct {
 	GetPreferredRouteHedgeDelay time.Duration
 
 	// The head start of the silent-route hedge (net_http_silent_route.go). A
-	// request that is safe to repeat -- a GET, or with HedgeKeyedPosts a POST
-	// that carries an idempotency key -- goes out at once on its preferred
-	// route. When that route has been silent (SilentRouteTimeout) and the
-	// request has no answer after this head start, one copy goes out on the
-	// next route, unless the socket the request went to has received anything
+	// request that is safe to repeat -- a GET, or a POST that carries an
+	// idempotency key to a server that says it runs each key once
+	// (idempotentApiServers) -- goes out at once on its preferred route. When
+	// that route has been silent (SilentRouteTimeout) and the request has no
+	// answer after this head start, one copy goes out on the next route, unless the socket the request went to has received anything
 	// since; the first answer wins and the other attempt is canceled. A route
 	// that answers within the head start is sent no copy. A deduplicating
 	// server's in-progress 409 (idempotency_in_progress) to either attempt is
@@ -654,16 +652,6 @@ type ClientStrategySettings struct {
 	// hedge. Non-positive, or less than SilentRouteCopyHoldoff, keeps every
 	// holdoff at SilentRouteCopyHoldoff.
 	SilentRouteCopyMaxHoldoff time.Duration
-	// Whether the silent-route hedge copies a POST that carries an
-	// idempotency key (X-UR-Idempotency-Key or Idempotency-Key). A copy is
-	// safe only where the api servers deduplicate by the key: both copies of
-	// one key run once and are answered with what it did. The servers deploy
-	// their deduplication first, so this stays off until every api server
-	// has it; then turn it on in DefaultClientStrategySettings, or in the
-	// settings an embedder passes for a deployment it knows deduplicates. Off,
-	// a keyed POST goes out as before, with no copy. A POST without a key is
-	// never copied, and a GET is hedged whatever this is.
-	HedgeKeyedPosts bool
 
 	MinNextConnectDelay time.Duration
 	MaxNextConnectDelay time.Duration
@@ -746,6 +734,9 @@ type ClientStrategy struct {
 	// (net_http_body_ledger.go)
 	responseBodyBudget            apiLedger
 	responseBodyOverflowByteCount atomic.Int64
+	// which api servers say they run a request once for each idempotency key
+	// (net_http_idempotency.go)
+	idempotentApiServers idempotentApiServers
 	// the owner's measured memory backstop, nil for none
 	// (SetMemoryBackstop, memory_backstop.go)
 	memoryBackstop atomic.Pointer[MemoryBackstop]
@@ -3853,6 +3844,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
+		self.observeIdempotentApiServer(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -3975,9 +3967,9 @@ func (self *ClientStrategy) httpSerial(
 	//    This is a basic ping to the server, which is run in parallel.
 	// 3. continue from 1 until timeout: the first time at once, and after
 	//    that paced (SerialRetryMinTimeout)
-	// A request that is safe to send again (a GET, or a keyed POST with
-	// HedgeKeyedPosts) that 1 writes to a route gone silent gets a copy on
-	// the next route once its head start passes unanswered
+	// A request that is safe to send again (a GET, or a keyed POST to a
+	// server that runs each key once) that 1 writes to a route gone silent
+	// gets a copy on the next route once its head start passes unanswered
 	// (net_http_silent_route.go).
 	serialTimeout := self.settings.RequestTimeout
 	responseHeaderTimeout := self.settings.ConnectTimeout
@@ -4075,6 +4067,7 @@ func (self *ClientStrategy) httpSerial(
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
+		self.observeIdempotentApiServer(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		authProgress.responseHeaders(response, err)
 		if self.log.V(2).Enabled() {
@@ -4123,6 +4116,7 @@ func (self *ClientStrategy) httpSerial(
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
+		self.observeIdempotentApiServer(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -4170,7 +4164,7 @@ func (self *ClientStrategy) httpSerial(
 	// runs under the silent-route hedge (net_http_silent_route.go). A client
 	// of its own dials a socket for each attempt, so none can have gone
 	// silent.
-	hedge := !oneRequestClient && httpRequestHedgeable(request, self.settings.HedgeKeyedPosts)
+	hedge := !oneRequestClient && httpRequestHedgeable(request, self.idempotentApiServers.stated(request))
 	result := self.serialEvalWithAttemptContext(request.Context(), eval, helloEval, preferredHttpAttemptContext, serialTimeout, tryVerifiedOrigin, hedge)
 	if result == nil {
 		observeAuthStrategyEnd(request.Context(), self.ctx)

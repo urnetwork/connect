@@ -27,6 +27,8 @@ import (
 // copy of a key runs, and later copies are answered with what it did.
 type silentRouteDarkApi struct {
 	server *httptest.Server
+	// the api's answers say that it runs each idempotency key once
+	statesIdempotency atomic.Bool
 
 	stateLock     sync.Mutex
 	remoteSockets map[string]*silentRouteDarkSocket
@@ -102,6 +104,9 @@ func newSilentRouteDarkApi(t *testing.T) *silentRouteDarkApi {
 // the socket it came over; POST /keyed runs once per key.
 func (self *silentRouteDarkApi) serveHttp(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.ReadAll(r.Body)
+	if self.statesIdempotency.Load() {
+		w.Header().Set("X-UR-Idempotency", "1")
+	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/setup":
 		self.stateLock.Lock()
@@ -162,14 +167,14 @@ func (self *silentRouteDarkApi) runs() int {
 // test need not wait out the default silence. The HTTP/2 health check is
 // off, so the dark socket stays pooled as it does through the 10 to 15 s
 // before the check closes it, and no transport bound ends a wait on it.
-func newSilentRouteDarkStrategy(t *testing.T, api *silentRouteDarkApi, keyedPosts bool) *ClientStrategy {
+func newSilentRouteDarkStrategy(t *testing.T, api *silentRouteDarkApi) *ClientStrategy {
 	t.Helper()
 	settings := DefaultClientStrategySettings()
 	settings.TlsConfig = api.server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	settings.Http2SendPingTimeout = 0
 	settings.RequestTimeout = time.Hour
 	settings.ConnectTimeout = time.Hour
-	setSilentRouteTestSettings(settings, time.Second, 0, keyedPosts)
+	setSilentRouteTestSettings(settings, time.Second, 0)
 	strategy := NewClientStrategy(t.Context(), settings)
 	t.Cleanup(strategy.Close)
 	// a fixed draw, so the routes' order is the same in every run
@@ -214,7 +219,7 @@ func TestSilentRouteDarkPooledSocketGetIsAnsweredThroughTheHedge(t *testing.T) {
 	for _, readsLost := range []bool{false, true} {
 		func() {
 			api := newSilentRouteDarkApi(t)
-			strategy := newSilentRouteDarkStrategy(t, api, false)
+			strategy := newSilentRouteDarkStrategy(t, api)
 			dark := api.darkenSetupSocket(t, readsLost)
 			ctx, cancel := context.WithTimeout(t.Context(), silentRouteDarkTestTimeout)
 			defer cancel()
@@ -237,15 +242,17 @@ func TestSilentRouteDarkPooledSocketGetIsAnsweredThroughTheHedge(t *testing.T) {
 
 // A POST that carries an idempotency key, written to the dark pooled socket
 // of the route with delivery evidence, is answered through one copy on the
-// next route after the head start, and runs once: when the server answered
-// into the dark socket, the copy gets what the first copy did; when the
-// server never saw the first copy, the copy runs. Before, the POST waited on
-// the dark socket.
+// next route after the head start, and runs once. The api said in the setup
+// POST's answer, over the production transport, that it runs each key once.
+// When the server answered into the dark socket, the copy gets what the first
+// copy did; when the server never saw the first copy, the copy runs. Before,
+// the POST waited on the dark socket.
 func TestSilentRouteDarkPooledSocketKeyedPostRunsOnce(t *testing.T) {
 	for _, readsLost := range []bool{false, true} {
 		func() {
 			api := newSilentRouteDarkApi(t)
-			strategy := newSilentRouteDarkStrategy(t, api, true)
+			api.statesIdempotency.Store(true)
+			strategy := newSilentRouteDarkStrategy(t, api)
 			dark := api.darkenSetupSocket(t, readsLost)
 			ctx, cancel := context.WithTimeout(t.Context(), silentRouteDarkTestTimeout)
 			defer cancel()
@@ -278,7 +285,7 @@ func TestSilentRouteDarkPooledSocketKeyedPostRunsOnce(t *testing.T) {
 // setup POST pooled, which the request reuses.
 func TestSilentRouteWatchLearnsTheProductionTransportsPooledSocket(t *testing.T) {
 	api := newSilentRouteDarkApi(t)
-	strategy := newSilentRouteDarkStrategy(t, api, false)
+	strategy := newSilentRouteDarkStrategy(t, api)
 	var delivered *clientDialer
 	for dialer := range strategy.dialerWeights(false) {
 		if dialer.description == "normal" {
@@ -325,7 +332,7 @@ func TestSilentRouteWatchLearnsTheProductionTransportsHttp1PooledSocket(t *testi
 		api.server.CloseClientConnections()
 		api.server.Close()
 	})
-	strategy := newSilentRouteDarkStrategy(t, api, false)
+	strategy := newSilentRouteDarkStrategy(t, api)
 	var delivered *clientDialer
 	for dialer := range strategy.dialerWeights(false) {
 		if dialer.description == "normal" {
@@ -354,5 +361,45 @@ func TestSilentRouteWatchLearnsTheProductionTransportsHttp1PooledSocket(t *testi
 	if response.ProtoMajor != 1 || watch.conn.Load() == nil || watch.conn.Load() != watch.silentConnStamps[0].conn {
 		t.Fatalf("over HTTP/%d the watch learned %p, want the pooled socket %p",
 			response.ProtoMajor, watch.conn.Load(), watch.silentConnStamps[0].conn)
+	}
+}
+
+// The same keyed POST to an api whose answers do not say that it runs each
+// key once: no copy goes out, so an api that ignores the key runs it once. The
+// POST waits on the dark socket until its caller's deadline, well past the
+// head start. The same holds once the api's last answer stopped saying it.
+func TestSilentRouteDarkPooledSocketKeyedPostIsNotCopiedToAnApiThatDoesNotSayItRunsAKeyOnce(t *testing.T) {
+	for _, withdrawn := range []bool{false, true} {
+		func() {
+			api := newSilentRouteDarkApi(t)
+			api.statesIdempotency.Store(withdrawn)
+			strategy := newSilentRouteDarkStrategy(t, api)
+			if withdrawn {
+				api.statesIdempotency.Store(false)
+				resource, err := http.NewRequestWithContext(t.Context(), http.MethodGet, api.server.URL+"/resource", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := strategy.HttpParallel(resource); err != nil {
+					t.Fatal(err)
+				}
+			}
+			api.darkenSetupSocket(t, false)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, api.server.URL+"/keyed", strings.NewReader(`{"description":"synthetic"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("X-UR-Idempotency-Key", "synthetic-key-0003")
+			hello, err := HelloRequestFromUrl(ctx, api.server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := strategy.HttpSerial(request, hello)
+			if err == nil || result != nil || api.runs() != 1 {
+				t.Fatalf("withdrawn=%t: result=%v err=%v after %d runs, want the one POST to wait on the dark socket", withdrawn, result, err, api.runs())
+			}
+		}()
 	}
 }
