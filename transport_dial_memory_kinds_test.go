@@ -83,6 +83,9 @@ func TestTransportsConnectOverH3SoonAfterASilenceWhereTcpIsBlocked(t *testing.T)
 type dialMemoryTestLine struct {
 	t        *testing.T
 	settings *PlatformTransportSettings
+	// how long a dial may wait after a network change before it asks for memory
+	strategySettings *ClientStrategySettings
+	transports       []*PlatformTransport
 	// the dials that were given their memory, in that order
 	admitted []string
 	ends     map[string]func()
@@ -91,13 +94,16 @@ type dialMemoryTestLine struct {
 func newDialMemoryTestLine(t *testing.T, ledgerByteCount ByteCount) *dialMemoryTestLine {
 	settings := DefaultPlatformTransportSettings()
 	settings.DialMemoryBudget = NewTransferMemoryBudget(ledgerByteCount)
-	return &dialMemoryTestLine{t: t, settings: settings, ends: map[string]func(){}}
+	return &dialMemoryTestLine{t: t, settings: settings, strategySettings: DefaultClientStrategySettings(), ends: map[string]func(){}}
 }
 
 // The dial joins behind those that wait, and has its memory from when it is given it
 // until end, or until the test is over.
 func (self *dialMemoryTestLine) join(name string, mode TransportMode) {
 	transport, ended := dialMemoryTestTransport(self.settings), make(chan struct{})
+	transport.targetMode, transport.kickMonitor = TransportModeAuto, NewMonitor()
+	transport.clientStrategy = &ClientStrategy{settings: self.strategySettings}
+	self.transports = append(self.transports, transport)
 	self.ends[name] = func() { close(ended) }
 	go func() {
 		release, wait := transport.waitDialMemory(self.t.Context(), mode)
@@ -110,6 +116,14 @@ func (self *dialMemoryTestLine) join(name string, mode TransportMode) {
 		}
 		release()
 	}()
+	synctest.Wait()
+}
+
+// The network changes for the transports of all these dials.
+func (self *dialMemoryTestLine) changeNetwork() {
+	for _, transport := range self.transports {
+		transport.networkChanged()
+	}
 	synctest.Wait()
 }
 
@@ -181,6 +195,89 @@ func TestDialsOfBothKindsGoInOrderWhereNeitherHoldsMemory(t *testing.T) {
 			line.wantAdmitted("one dial at a time", names[:i+1]...)
 			line.end(name)
 		}
+	})
+}
+
+// Memory for two dials. In a silence two h1 dials hold it and two h3 dials wait. The
+// network changes, which ends the h1 dials, and an h1 dial of another transport asks a
+// moment later. It has its memory at once, since the h3 dials left it room. Both h3
+// dials used to be given theirs before the h1 dial asked, and where the new network
+// carried no h3, no transport was connected until they had failed.
+func TestAnH1DialHasMemoryAtOnceAfterANetworkChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := newDialMemoryTestLine(t, mib(1))
+		line.join("old h1 a", TransportModeH1)
+		line.join("old h1 b", TransportModeH1)
+		line.join("h3 a", TransportModeH3)
+		line.join("h3 b", TransportModeH3)
+		admitted := []string{"old h1 a", "old h1 b"}
+		line.wantAdmitted("in the silence", admitted...)
+		line.changeNetwork()
+		line.end("old h1 a")
+		line.end("old h1 b")
+		admitted = append(admitted, "h3 a")
+		line.wantAdmitted("the network changed", admitted...)
+		time.Sleep(line.strategySettings.ReconnectFastPathMaxDelay / 2)
+		line.join("h1", TransportModeH1)
+		admitted = append(admitted, "h1")
+		line.wantAdmitted("the h1 dial asked", admitted...)
+	})
+}
+
+// The same change on a network that carries h3. The first h3 dial is connected and
+// gives its memory back, and the next h3 dial has it at once: h3 dials that leave room
+// keep their places in line, and h1 dials that ask meanwhile do not take all of it.
+func TestH3DialsThatLeaveRoomGoOnOneAfterAnother(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := newDialMemoryTestLine(t, mib(1))
+		line.join("h3 a", TransportModeH3)
+		line.changeNetwork()
+		line.join("h3 b", TransportModeH3)
+		line.join("h3 c", TransportModeH3)
+		line.join("h1 a", TransportModeH1)
+		line.join("h1 b", TransportModeH1)
+		admitted := []string{"h3 a", "h1 a"}
+		line.wantAdmitted("the h1 dials asked", admitted...)
+		for _, step := range []struct{ ended, next string }{{ended: "h3 a", next: "h3 b"}, {ended: "h3 b", next: "h3 c"}} {
+			line.end(step.ended)
+			admitted = append(admitted, step.next)
+			line.wantAdmitted(step.ended+" is connected", admitted...)
+		}
+	})
+}
+
+// No h1 dial asks after a network change. The first h3 dial has its memory at once and
+// the second once the h1 dials had their time, and from then on h3 dials have all that
+// is free at once.
+func TestH3DialsHaveAllTheMemoryWhenNoH1DialAsksAfterANetworkChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := newDialMemoryTestLine(t, mib(1))
+		line.join("old h3", TransportModeH3)
+		line.changeNetwork()
+		line.end("old h3")
+		line.join("h3 a", TransportModeH3)
+		line.join("h3 b", TransportModeH3)
+		line.wantAdmitted("right after the change", "old h3", "h3 a")
+		time.Sleep(line.strategySettings.ReconnectFastPathMaxDelay)
+		synctest.Wait()
+		line.wantAdmitted("the h1 dials had their time", "old h3", "h3 a", "h3 b")
+		line.end("h3 b")
+		line.join("h3 c", TransportModeH3)
+		line.wantAdmitted("later", "old h3", "h3 a", "h3 b", "h3 c")
+	})
+}
+
+// Memory for four dials. The h3 dials leave room until the first h1 dial has its
+// memory, and then they are given what is left at once.
+func TestH3DialsLeaveRoomOnlyUntilAnH1DialHasMemory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := newDialMemoryTestLine(t, mib(2))
+		line.join("h3 a", TransportModeH3)
+		line.changeNetwork()
+		line.join("h3 b", TransportModeH3)
+		line.wantAdmitted("right after the change", "h3 a")
+		line.join("h1", TransportModeH1)
+		line.wantAdmitted("the h1 dial asked", "h3 a", "h1", "h3 b")
 	})
 }
 

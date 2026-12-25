@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 	"weak"
 )
 
@@ -137,6 +138,13 @@ type TransferMemoryBudget struct {
 	// The budget is an even share (newTransferMemoryBudgetEvenShareWithParent).
 	// Immutable.
 	evenShare bool
+	// Until roomEndTime this even share is given no more than it holds while
+	// roomShare holds nothing (leaveRoomFor), and then roomTimer asks for its
+	// waiters again. Nil for a share that never left room. Guarded by the
+	// admission root's admissionLock.
+	roomShare   *TransferMemoryBudget
+	roomEndTime time.Time
+	roomTimer   *time.Timer
 	// The shares of the dials that reserve from this budget, by what carries
 	// them (transport_dial_memory.go). Nil before the first dial.
 	dialShares atomic.Pointer[dialMemoryShares]
@@ -280,6 +288,37 @@ func newTransferMemoryBudgetEvenShareWithParent(parent *TransferMemoryBudget) *T
 	budget := NewTransferMemoryBudgetWithParent(math.MaxInt64, parent)
 	budget.evenShare = true
 	return budget
+}
+
+// For the duration from now on, the even share is given memory only while it holds
+// none or the other even share of the same parent holds some. So work of the other
+// share that is about to ask still finds room, though this share asked first. What
+// waits keeps its place in line, and nothing is taken from what the share holds.
+func (self *TransferMemoryBudget) leaveRoomFor(share *TransferMemoryBudget, duration time.Duration) {
+	if duration <= 0 {
+		return
+	}
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	self.roomShare = share
+	self.roomEndTime = time.Now().Add(duration)
+	if self.roomTimer == nil {
+		self.roomTimer = time.AfterFunc(duration, func() {
+			root.admissionLock.Lock()
+			defer root.admissionLock.Unlock()
+			root.grantReserveWaitersWithLock()
+		})
+	} else {
+		self.roomTimer.Reset(duration)
+	}
+}
+
+// Whether the share is given no more for now (leaveRoomFor). Called with the
+// admission root's admissionLock held.
+func (self *TransferMemoryBudget) leavesRoomWithLock() bool {
+	return self.roomShare != nil && 0 < self.UsedByteCount() && self.roomShare.UsedByteCount() == 0 &&
+		time.Now().Before(self.roomEndTime)
 }
 
 // NewTransferMemoryBudgetFollowingRootWithParent creates an exact-admission
@@ -755,7 +794,11 @@ func (self *TransferMemoryBudget) tryReserveOrQueueTurn(byteCount ByteCount, inT
 		return false, nil
 	}
 	// no one passes a waiter in turn
-	if root.inTurnWaiterCount == 0 && self.tryReserveWithLock(byteCount) {
+	if root.inTurnWaiterCount == 0 && !self.leavesRoomWithLock() && self.tryReserveWithLock(byteCount) {
+		if self.evenShare {
+			// the other share may have left room for this one
+			root.grantReserveWaitersWithLock()
+		}
 		return true, nil
 	}
 	return false, self.queueWithLock(byteCount, inTurn)
@@ -858,7 +901,7 @@ func (self *TransferMemoryBudget) grantReserveWaitersWithLock() {
 		reserved := false
 		if waiter.quotaStop != nil {
 			reserved = waiter.budget.tryReserveQuotaWithLock(waiter.byteCount, waiter.quotaStop)
-		} else {
+		} else if !waiter.budget.leavesRoomWithLock() {
 			reserved = waiter.budget.tryReserveWithLock(waiter.byteCount)
 		}
 		if reserved {

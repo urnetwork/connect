@@ -33,7 +33,9 @@ package connect
 // A network that carries only one of the two leaves every dial of the other to
 // its timeout, and in one line those held the whole ledger while the dials that
 // would have connected waited behind them. Nothing is set aside: a share that
-// waits alone is given all that comes free.
+// waits alone is given all that comes free. Only for a moment after a network change
+// do the dials over udp leave room for the first one over tcp
+// (leaveDialMemoryForH1Dials).
 //
 // The reservation is taken after the runner's pacing and, for the h3 family,
 // after its gate (platform_h3_gate.go), right before the dial, and is held
@@ -83,6 +85,20 @@ func (self *TransferMemoryBudget) dialShare(mode TransportMode) *TransferMemoryB
 		return shares.udp
 	}
 	return shares.tcp
+}
+
+// A network change ends the dials under way, and each transport dials again after a
+// short random delay (ReconnectFastPathMaxDelay), while a dial that waited in line is
+// given its memory at once. So h3 dials could take all of the ledger before the first
+// h1 dial asked, and on a network that carries no h3 the h1 dials then waited until
+// those had failed. For as long as that delay can last, the h3 dials have the memory
+// of one and leave the rest to the first h1 dial. An h1 dial is never held back.
+func (self *PlatformTransport) leaveDialMemoryForH1Dials() {
+	if self.settings == nil || self.settings.DialMemoryBudget == nil || self.clientStrategy == nil || self.targetMode != TransportModeAuto {
+		return
+	}
+	budget := self.settings.DialMemoryBudget
+	budget.dialShare(TransportModeH3).leaveRoomFor(budget.dialShare(TransportModeH1), self.clientStrategy.settings.ReconnectFastPathMaxDelay)
 }
 
 // The bytes a dial of the mode reserves from the owner's dial ledger.

@@ -1801,6 +1801,8 @@ func (self *PlatformTransport) Kick() {
 // the device learned of tcp on the old one says nothing of the new one, while the
 // redial of a single transport leaves that to the others as it is.
 func (self *PlatformTransport) networkChanged() {
+	// before the kick, which ends the dials that hold the memory
+	self.leaveDialMemoryForH1Dials()
 	self.kick((*platformTransportBudgetReservation).startOnNewNetwork)
 }
 
