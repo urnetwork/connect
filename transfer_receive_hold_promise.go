@@ -325,6 +325,7 @@ func (self *ReceiveSequence) reclaimHeldTail(tail []*receiveItem, item *receiveI
 		self.receiveQueue.RemoveByMessageId(held.messageId)
 		self.client.receiveQueueTentativeEvictionCount.Add(1)
 		self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(held.MessageByteCount(), 0)))
+		self.noteRefusedItem(held)
 		root.admissionLock.Lock()
 		if !reclaimable(held) {
 			root.admissionLock.Unlock()

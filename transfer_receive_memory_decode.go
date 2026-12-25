@@ -117,6 +117,7 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 			return false, true
 		}
 		if sequence != nil {
+			sequence.noteRefusedPack(scan, decrypted)
 			sequence.requestReceiveMemoryPressure(scan, decrypted)
 		}
 		self.receivePackDecodeOwnerRefusalCount.Add(1)

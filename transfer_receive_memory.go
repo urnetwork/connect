@@ -82,6 +82,25 @@ func (self *ReceiveSequence) registerReceiveIngressWithLock(pack *ReceivePack) {
 	self.holdPromise.ingressHead = pack
 }
 
+// Root lock held. How much of a message's byteCount this sequence has already
+// paid for: in the promise of its missing prefix, and in the room made for this
+// very message after it was refused.
+func (self *ReceiveSequence) receiveMemoryLoansWithLock(messageId Id, number uint64, byteCount ByteCount) (loan ByteCount, pressureLoan ByteCount) {
+	promise, state := &self.holdPromise, &self.memoryPressure
+	if promise.closed || self.ctx.Err() != nil || number < promise.ingressFloor ||
+		self.receiveIngressDuplicateWithLock(messageId, number) {
+		return 0, 0
+	}
+	if state.activeSet && state.ready && state.owner == nil &&
+		state.active.messageId == messageId && state.active.sequenceNumber == number {
+		pressureLoan = min(byteCount, state.reservedByteCount)
+	}
+	if promise.set && number < promise.boundary {
+		loan = min(byteCount-pressureLoan, self.receiveMemoryIngressPrefixCreditWithLock(messageId, number))
+	}
+	return loan, pressureLoan
+}
+
 // Allocates the owner only after the complete decode envelope is paid. Credit
 // cannot be borrowed twice by pending duplicates, or from a closed generation.
 func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, messageId Id, number uint64, byteCount ByteCount) *decodedPackOwner {
@@ -93,18 +112,7 @@ func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, mes
 	root.admissionLock.Lock()
 	loan, pressureLoan := ByteCount(0), ByteCount(0)
 	if sequence != nil && sequence.receiveQueue.budget == budget {
-		promise := &sequence.holdPromise
-		state := &sequence.memoryPressure
-		if !promise.closed && sequence.ctx.Err() == nil && promise.ingressFloor <= number &&
-			!sequence.receiveIngressDuplicateWithLock(messageId, number) {
-			if state.activeSet && state.ready && state.owner == nil &&
-				state.active.messageId == messageId && state.active.sequenceNumber == number {
-				pressureLoan = min(byteCount, state.reservedByteCount)
-			}
-			if promise.set && number < promise.boundary {
-				loan = min(byteCount-pressureLoan, sequence.receiveMemoryIngressPrefixCreditWithLock(messageId, number))
-			}
-		}
+		loan, pressureLoan = sequence.receiveMemoryLoansWithLock(messageId, number, byteCount)
 	}
 	if remainder := byteCount - loan - pressureLoan; remainder > 0 && !budget.tryReserveWithLock(remainder) {
 		root.admissionLock.Unlock()
