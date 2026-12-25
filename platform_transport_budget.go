@@ -114,6 +114,11 @@ type PlatformTransportBudget struct {
 	movesStopped     bool
 	moveStopTimer    *time.Timer
 	moveStopDelay    time.Duration
+	// numbers the h1 dials and the connections without an extender in their order. The
+	// connections up to pastDirectSequence prove nothing: the direct dial of a move
+	// failed that began after them (failMove).
+	directSequence     uint64
+	pastDirectSequence uint64
 	// the platform answered an h1 dial that it had too many, and has taken none since
 	rateLimited bool
 	// the connection that proves it when no transport has the memory for one, and

@@ -693,6 +693,88 @@ func TestAMoveWhoseDirectDialFailsGoesBackToTheExtender(t *testing.T) {
 	})
 }
 
+// The phone of a network on which tcp worked for a while: an extender carries 3 of 9
+// transports, 2 left it or never had it and are connected without one, and the others
+// wait for memory.
+func runOldDirectConnectionsDevice(t *testing.T, test func(t *testing.T, device *leaseTestDevice, lostCount func() int)) {
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2}, func(t *testing.T, device *leaseTestDevice) {
+		device.h3Blocked.Store(true)
+		device.extenderWorks.Store(true)
+		time.Sleep(3 * time.Minute)
+		device.tcpWorks.Store(true)
+		device.wait(t, "two direct connections", 2*time.Minute, func() bool {
+			return device.extenderCarrierCount() == 3 && device.h1Count() == 5
+		})
+		_, startCounts := device.connections()
+		test(t, device, func() (count int) {
+			_, lostCounts := device.connections()
+			for i := range lostCounts {
+				count += lostCounts[i] - startCounts[i]
+			}
+			return
+		})
+	})
+}
+
+// The network lets the direct connections live that it has, and blocks new ones. A
+// transport leaves its extender for one that waits, finds no direct connection and is
+// back. What the old connections proved counts no more then, so for the rest of the
+// hour nobody leaves an extender. They used to go on leaving, each time the stop of the
+// moves was over, for as long as the old connections lived. Then tcp works again, and
+// nothing tells the phone. The transports that the extender carries look for that, and
+// every one is connected within minutes. It used to be seen only when a stop was over,
+// and those had grown to 10 minutes.
+func TestTransportsStayWithTheirExtendersWhileOnlyOldDirectConnectionsLive(t *testing.T) {
+	runOldDirectConnectionsDevice(t, func(t *testing.T, device *leaseTestDevice, lostCount func() int) {
+		device.tcpWorks.Store(false)
+		time.Sleep(time.Hour)
+		if count := lostCount(); 1 < count {
+			t.Errorf("%d connections ended in an hour, want at most 1: %+v", count, device.budget.Stats())
+		}
+		if count := device.h1Count(); count != 5 {
+			t.Errorf("%d transports are connected after an hour, want 5: %+v", count, device.budget.Stats())
+		}
+		device.tcpWorks.Store(true)
+		device.checkAllConnect(t, "tcp works again", 3*time.Minute)
+	})
+}
+
+// The network lets a direct connection open, and h1 gets no answer on it. A connection
+// that carries nothing proves tcp there each time, and each transport that leaves its
+// extender by such a proof finds no direct connection. The stops of the moves grow all
+// the same, so that happens a few times in an hour, with old direct connections and
+// without. Then h1 gets its answers again, and every transport connects.
+func TestTransportsRarelyLeaveTheirExtendersForConnectionsWithoutAnAnswer(t *testing.T) {
+	check := func(t *testing.T, what string, device *leaseTestDevice, lostCount func() int) {
+		time.Sleep(time.Hour)
+		most := 1 + maxMoveStopCount(device.transports[0].settings, time.Hour)
+		if count := lostCount(); count < 2 || most < count {
+			t.Errorf("%s: %d connections ended in an hour, want 2 to %d: %+v", what, count, most, device.budget.Stats())
+		}
+		device.directUnanswered.Store(false)
+		device.checkAllConnect(t, what+": h1 gets its answers again", device.transports[0].settings.H1MoveStopMaxTimeout+2*time.Minute)
+	}
+	runOldDirectConnectionsDevice(t, func(t *testing.T, device *leaseTestDevice, lostCount func() int) {
+		device.directUnanswered.Store(true)
+		check(t, "with old direct connections", device, lostCount)
+	})
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 2}, func(t *testing.T, device *leaseTestDevice) {
+		device.h3Blocked.Store(true)
+		device.extenderWorks.Store(true)
+		time.Sleep(3 * time.Minute)
+		_, startCounts := device.connections()
+		device.directUnanswered.Store(true)
+		device.tcpWorks.Store(true)
+		check(t, "without a direct connection", device, func() (count int) {
+			_, lostCounts := device.connections()
+			for i := range lostCounts {
+				count += lostCounts[i] - startCounts[i]
+			}
+			return
+		})
+	})
+}
+
 // How many transports are connected within the duration, looked at every second: the
 // fewest, and the seconds for which each of wantCount was not.
 func (self *leaseTestDevice) connectedDuring(duration time.Duration, wantCount int) (fewestCount int, missing time.Duration) {

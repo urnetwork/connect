@@ -130,7 +130,7 @@ func (self *PlatformTransport) failH1Move(wait *h1CarrierWait, canceled bool, ra
 		return false
 	}
 	self.log.Infof("[t]no direct connection in place of the extender's: back to the extender\n")
-	wait.claim.stopMoves(self.settings.H1MoveStopTimeout, self.settings.H1MoveStopMaxTimeout)
+	wait.claim.failMove(self.settings.H1MoveStopTimeout, self.settings.H1MoveStopMaxTimeout, rateLimited)
 	wait.returns = true
 	return !rateLimited
 }
