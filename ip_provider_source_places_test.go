@@ -99,12 +99,14 @@ func TestProviderRemembersABlockedClientInABusyMoment(t *testing.T) {
 	})
 }
 
-// Blocked clients take no place from the others, a busy moment beside them is
-// no reason to replace the exit, and it is never to be replaced twice.
+// Blocked clients take no place from the others, and a busy moment beside them
+// is no reason to replace the exit. It is to be replaced, once and for good,
+// when one more is blocked and nothing of the earlier ones is cleaned up yet.
 func TestProviderIsReplacedAtMostOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		provider, replaced := newSourcePlaceProvider(t, NewTransferMemoryBudget(mib(2)))
-		for range natProviderSourceLimit - 1 {
+		goOn := holdSourceCleanUp(t, provider)
+		for range natProviderSourceLimit {
 			provider.contractStatus(providerSourceReliabilityStatus(NewId()))
 		}
 		synctest.Wait()
@@ -119,7 +121,7 @@ func TestProviderIsReplacedAtMostOnce(t *testing.T) {
 		if replaced.Load() != 0 {
 			t.Fatal("the exit is to be replaced for a busy moment")
 		}
-		// the last one is blocked at work, and gives its place back after
+		// one more is blocked at work, and gives its place back after
 		provider.contractStatus(providerSourceReliabilityStatus(sourceIds[0]))
 		synctest.Wait()
 		if count := replaced.Load(); count != 1 {
@@ -133,16 +135,19 @@ func TestProviderIsReplacedAtMostOnce(t *testing.T) {
 				t.Fatal("an exit that is to be replaced takes another client")
 			}
 			provider.contractStatus(providerSourceReliabilityStatus(NewId()))
+			// a clean-up that ends now is too late
+			goOn()
+			synctest.Wait()
 		}
-		synctest.Wait()
 		if count := replaced.Load(); count != 1 {
 			t.Errorf("the exit was to be replaced %d times, want once", count)
 		}
 		provider.stateLock.Lock()
 		count := len(provider.sourceLifecycles)
 		provider.stateLock.Unlock()
-		if count != natProviderSourceLimit {
-			t.Errorf("the exit keeps %d blocked clients, want %d", count, natProviderSourceLimit)
+		if count != natProviderSourceLimit+1 || provider.ForgottenSourceCount() != 0 {
+			t.Errorf("the exit keeps %d blocked clients and forgot %d, want %d and none",
+				count, provider.ForgottenSourceCount(), natProviderSourceLimit+1)
 		}
 	})
 }
@@ -379,7 +384,8 @@ func TestPacketStopsWaitingOnceTheExitIsReplaced(t *testing.T) {
 		if err := sequence.ctx.Err(); err != nil {
 			t.Fatalf("a busy moment ended the client's lane: %v", err)
 		}
-		for range natProviderSourceLimit {
+		defer holdSourceCleanUp(t, f.provider)()
+		for range natProviderSourceLimit + 1 {
 			f.provider.contractStatus(providerSourceReliabilityStatus(NewId()))
 		}
 		synctest.Wait()

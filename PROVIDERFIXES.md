@@ -223,9 +223,10 @@ degraded, `releaseUnreachableSource`:
    `LocalUserNat` owner, then the receive and send sequences;
 3. releases the owner and unmaps the generation, which **readmits** the source:
    a reconnecting client keeps its id, and a terminal tombstone would refuse it
-   until restart;
+   for as long as the provider keeps it;
 4. if a `Reliability` status lands during the release, the source stays
-   terminal and the owner claim is handed to `Close`;
+   terminal: the provider's own owner claims it before the transient one is
+   released;
 5. `Close` joins in-flight releases.
 
 The backend gate exists because during a control-plane outage no destination can

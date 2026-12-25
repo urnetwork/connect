@@ -1003,17 +1003,21 @@ from retaining its larger borrowed Transfer backing root. Additional stats regis
 claim 1 KiB each and remain charged through a captured callback after
 unsubscribe.
 
-Healthy idle source gates are reclaimed. Terminal tombstones and generations
-with an unreachable-source retirement worker are not. Active sources and
-tombstones are bounded apart, each as before: a tombstone takes no place from a
-source that goes on, and a verdict always finds room. The prepaid source rows
+Healthy idle source gates are reclaimed. Generations with an unreachable-source
+retirement worker are not. Active sources and terminal tombstones are bounded
+apart: a tombstone takes no place from a source that goes on, and a verdict
+finds room beside a full set of active ones. The prepaid source rows
 cover both kinds. A full set of active sources is a moment and never noted for
 good: a further source's reliable packets wait for a place on the ingress
 workspaces' edges, its datagram returns stay in their sockets, and its other
 packets are refused until a place is free. A socket-owned TCP return takes its
 place with its callback workspace, so those in line for a workspace hold none.
-Saturation fails closed and triggers the existing SDK rotation;
-it never evicts an authoritative tombstone to admit an unknown sender. The
+A tombstone stays until one more source is gone than there are tombstones. Then
+the source whose cleanup finished first is forgotten: the NAT releases its
+claim, then the provider its row, and if the source still sends, its next return
+asks the platform once and is noted again. An unknown sender never evicts a
+tombstone. If no cleanup has finished, saturation fails closed and triggers the
+existing SDK rotation. The
 fixed claim survives all workers, retirement owners and an outstanding
 one-shot saturation handoff, including callback-initiated close. Packet-stats
 callbacks use `RequestClose` for callback-safe shutdown; blocking `Close`
