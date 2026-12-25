@@ -297,6 +297,7 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		MaxFlowCount: 16 * 1024,
 		// the provider's TCP idle reaper (DefaultTcpBufferSettings IdleTimeout)
 		MaxFlowCountLiveTimeout: 300 * time.Second,
+		DnsExitHintMaxCount:     dnsExitHintCountForMemoryTarget(MemoryBudget()),
 		// measured (see the fields); counted only with a FlowMemoryBudget
 		FlowGenerationByteCount:            3712,
 		FlowAffinityGroupByteCount:         640,
@@ -871,6 +872,11 @@ type MultiClientSettings struct {
 	// connections: one idle past it is gone at its provider. Non-positive keeps
 	// every answered flow live until its idle timeout.
 	MaxFlowCountLiveTimeout time.Duration
+	// The most site names whose exit the DNS answers' placement remembers, and
+	// the most addresses (ip_remote_multi_client_dns_affinity.go). By the memory
+	// target alone: 1,024 at 32 MiB, in proportion up to 4,096 at 128 MiB and
+	// above. Non-positive is 4,096.
+	DnsExitHintMaxCount int
 	// The ledger the remote route's flow state is counted in
 	// (ip_remote_multi_client_flow_memory.go): on a device, its flows' ledger
 	// (sdk deviceLocalTransferMemory.flowBudget). Each flow generation counts
@@ -2781,6 +2787,11 @@ type RemoteUserNatMultiClient struct {
 	// ip_remote_multi_client_dns_affinity.go.
 	dnsExitHints        map[string]dnsExitHint
 	dnsAddressExitHints map[netip.Addr]dnsExitHint
+	// what the hints count in the flows' ledger, and the most each map has
+	// held (settleDnsExitHintsWithLock)
+	dnsExitHintMemory           windowRecordMemory
+	dnsExitHintPeakCount        int
+	dnsAddressExitHintPeakCount int
 	// demotionStates is scoredPlacementReorder's owned N-of-M demotion
 	// bookkeeping (routing_score.go's demotionState), keyed per (exit,
 	// class) by demotionKey. Guarded by stateLock, created lazily like
@@ -3783,6 +3794,7 @@ func NewRemoteUserNatMultiClient(
 	localUserNat := NewLocalUserNat(cancelCtx, "multi local", localUserNatSettings)
 
 	multiClient := &RemoteUserNatMultiClient{
+		dnsExitHintMemory:            windowRecordMemory{budget: settings.FlowMemoryBudget},
 		ctx:                          cancelCtx,
 		cancel:                       cancel,
 		log:                          log,
@@ -5039,6 +5051,7 @@ func (self *RemoteUserNatMultiClient) SetReliabilitySettings(reliabilitySettings
 		if !enabled {
 			clear(self.dnsExitHints)
 			clear(self.dnsAddressExitHints)
+			self.settleDnsExitHintsWithLock()
 		}
 		self.rebuildAffinityDonorIndexesWithLock(enabled)
 		self.stateLock.Unlock()
@@ -12983,6 +12996,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 		clear(self.destinationServiceFailures)
 		clear(self.dnsExitHints)
 		clear(self.dnsAddressExitHints)
+		self.dnsExitHintMemory.endWithLock()
 	}()
 
 	if len(removedUpdates) != 0 {

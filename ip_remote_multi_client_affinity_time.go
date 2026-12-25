@@ -144,6 +144,21 @@ func (self *multiClientChannel) positiveAffinityHealth() bool {
 	return self.healthy && self.endErr == nil
 }
 
+// Whether the exit's stats window was read and was not healthy when last read.
+// False on a new exit too: a read leaves the two newest buckets out as partial,
+// so the first one that judges comes two to three seconds after the first
+// traffic, and until then healthy is unset for want of a verdict.
+func (self *multiClientChannel) judgedUnhealthy() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return !self.healthy && self.judgedWithLock()
+}
+
+// called with stateLock
+func (self *multiClientChannel) judgedWithLock() bool {
+	return !self.lastHealthyTime.IsZero() || !self.lastUnhealthyTime.IsZero()
+}
+
 // The parent routing lock is held. Carrier availability is a separate fresh
 // snapshot, taken before the channel lock to preserve RouteManager lock order.
 // Warning, health and terminal-error state serialize with the actual store;
