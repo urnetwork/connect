@@ -101,6 +101,7 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	if dialBudget := transportSettings.DialMemoryBudget; dialBudget != nil {
 		dialByteCount := min(transportSettings.dialMemoryByteCount(TransportModeH1), dialBudget.TotalByteCount())
 		if 0 < dialByteCount {
+			dialBudget = dialBudget.dialShare(TransportModeH1)
 			tryReserve := dialBudget.tryReserveBehindTurn
 			if transportSettings.MemoryBackstop.Over() {
 				tryReserve = dialBudget.tryReserveAlone
