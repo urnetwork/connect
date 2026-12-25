@@ -305,3 +305,54 @@ func TestReceiveIngressTableIsCountedAndGivenBack(t *testing.T) {
 	f.sequence.releaseHoldPromise()
 	require(false)
 }
+
+// The boundary of a promise falls, or the promise ends, while messages that borrowed
+// from it are on their way. Those past it give their loans back and the others keep
+// theirs, with a few messages held and with many.
+func TestReceiveLoansEndWithTheirPromise(t *testing.T) {
+	for _, others := range []int{0, 100, 400} {
+		f := newReceiveIngressFixture(t)
+		sequence, promise := f.sequence, &f.sequence.holdPromise
+		held := []*decodedPackOwner{}
+		for index := range others {
+			held = append(held, f.take(uint64(1000+index)))
+		}
+		const cost = receiveIngressTestByteCount
+		sequence.settleHoldPromise(true, 300, 8*cost)
+		// 276 is on the same list of the table as 20
+		owners := []*decodedPackOwner{}
+		for _, number := range []uint64{0, 20, 60, 276} {
+			owners = append(owners, f.take(number))
+		}
+		require := func(what string, want ...ByteCount) {
+			t.Helper()
+			sum := ByteCount(0)
+			for index, owner := range owners {
+				if loan := owner.receivePack.ingressLoanByteCount; loan != want[index] {
+					t.Fatalf("%d others, %s: message %d has a loan of %d, want %d", others, what, owner.receiveItem.sequenceNumber, loan, want[index])
+				}
+				sum += want[index]
+			}
+			if promise.ingressLoanByteCount != sum {
+				t.Fatalf("%d others, %s: loans of %d in all, want %d", others, what, promise.ingressLoanByteCount, sum)
+			}
+		}
+		require("lent", cost, cost, cost, cost)
+		sequence.settleHoldPromise(true, 300, 8*cost)
+		require("the same boundary", cost, cost, cost, cost)
+		sequence.settleHoldPromise(true, 60, 8*cost)
+		require("a lower boundary", cost, cost, 0, 0)
+		sequence.nextSequenceNumber = 5
+		sequence.publishReceiveMemoryFloor()
+		require("delivery goes on", 0, cost, 0, 0)
+		sequence.settleHoldPromise(false, 0, 0)
+		require("no promise", 0, 0, 0, 0)
+		for _, owner := range slices.Concat(owners, held) {
+			owner.releaseReceiveMemory()
+		}
+		sequence.releaseHoldPromise()
+		if used, counted := f.root.UsedByteCount(), f.root.CountedByteCount(); used != 0 || counted != 0 {
+			t.Fatalf("%d others: %d bytes used and %d counted at the end", others, used, counted)
+		}
+	}
+}
