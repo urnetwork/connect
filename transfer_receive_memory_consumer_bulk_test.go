@@ -288,7 +288,7 @@ func (self *receiveConsumerBulkFixture) census() receiveConsumerBulkCensus {
 	result.escrow, result.escrowBorrowed, result.pressureNumber = pressure.reservedByteCount, pressure.borrowedByteCount, pressure.active.sequenceNumber
 	result.repair, result.repairEligible = repair.reservedByteCount, repair.eligibleCount
 	eligible := 0
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range sequence.receiveIngressFromWithLock(0) {
 		owner := pack.decodedOwner
 		result.owners++
 		if owner == nil || owner.receiveItem.memoryBudget != self.rx && owner.receiveItem.memoryBudget != self.recovery {
@@ -399,7 +399,7 @@ func (self *receiveConsumerBulkFixture) close() {
 			self.t.Errorf("consumer bulk cleanup retained a physical claim: %+v", state)
 		}
 	}
-	if self.sequence != nil && (self.sequence.holdPromise.ingressHead != nil || self.sequence.holdPromise.reservedByteCount != 0 ||
+	if self.sequence != nil && (self.sequence.hasReceiveIngress() || self.sequence.holdPromise.reservedByteCount != 0 ||
 		self.sequence.memoryPressure.activeSet || self.sequence.memoryPressure.pendingSet || self.sequence.memoryPressure.reservedByteCount != 0 ||
 		self.sequence.heldHeadRepair != (receiveHeldHeadRepair{})) {
 		self.t.Error("consumer bulk cleanup retained a sequence credit or owner")

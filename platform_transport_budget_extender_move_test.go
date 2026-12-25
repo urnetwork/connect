@@ -914,6 +914,120 @@ func TestAMoveThatIsCalledOffWakesTheOthers(t *testing.T) {
 	}
 }
 
+// The direct dial of a transport that left its extender fails, and it is back.
+func (self *moveTestBudget) failMove(t *testing.T, rateLimited bool) {
+	t.Helper()
+	moving := self.startMoves()
+	if len(moving) != 1 {
+		t.Fatalf("%d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+	}
+	moving[0].leaveExtender()
+	moving[0].claim.noteDial(true)
+	moving[0].claim.failMove(time.Minute, 10*time.Minute, rateLimited)
+	moving[0].connect(t)
+}
+
+// Two transports are connected without an extender. By the proof of the first one a
+// transport leaves its extender for one that waits, and its dial fails. The two
+// connections live on, and say nothing about tcp now, also the second one, which is up for
+// long enough only then. When the stop of the moves is over nobody leaves an extender. One
+// that has an extender looks for tcp. That search is not over because of the old
+// connections, and does not go on because of them when nobody waits any more. By what it
+// finds the next one leaves. When the platform had answered the
+// dial that it takes no more connections, the old proofs still count, and the next one
+// leaves by them.
+func TestAMoveThatFailsEndsWhatOlderConnectionsProved(t *testing.T) {
+	for _, rateLimited := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			self := newMoveTestBudget(t, 3, 2, 1)
+			self.direct[0].claim.proveDirect()
+			self.failMove(t, rateLimited)
+			self.direct[1].claim.proveDirect()
+			if moving := self.startMoves(); 0 < len(moving) {
+				t.Fatalf("limit %t: a transport leaves its extender right after a move had failed", rateLimited)
+			}
+			time.Sleep(time.Minute + time.Second)
+			synctest.Wait()
+			moving := self.startMoves()
+			if rateLimited {
+				if len(moving) != 1 {
+					t.Errorf("tcp works, and %d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+				}
+				return
+			}
+			if 0 < len(moving) {
+				t.Errorf("a transport leaves its extender by a proof from before the last dial: %+v", self.budget.Stats())
+				moving[0].claim.endMove()
+			}
+			probe, delay := self.extended[0].claim.startProbe(time.Second, time.Minute)
+			if probe == nil {
+				t.Fatalf("nobody looks for tcp, and asks again after %s: %+v", delay, self.budget.Stats())
+			}
+			if over, _ := self.budget.isProbeOver(probe); over {
+				t.Error("the search for tcp is over because of the old connections")
+			}
+			self.waiting[0].claim.stopWaiting()
+			if over, _ := self.budget.isProbeOver(probe); !over {
+				t.Error("nobody waits, and the search goes on because of the old connections")
+			}
+			self.ask()
+			self.budget.proveByProbe(probe)
+			if moving := self.startMoves(); len(moving) != 1 {
+				t.Errorf("tcp is proven again, and %d transports leave their extenders, want 1: %+v", len(moving), self.budget.Stats())
+			}
+		})
+	}
+}
+
+// A direct connection is older than the dial of a move that failed. That it lasts does
+// not end the stop of the moves, in which the budget keeps the memory for the transport
+// that moved to return to its extender. That a newer one lasts does.
+func TestAnOldDirectConnectionThatLastsDoesNotEndTheStop(t *testing.T) {
+	self := newMoveTestBudget(t, 3, 2, 1)
+	self.direct[0].claim.proveDirect()
+	self.failMove(t, false)
+	self.direct[0].claim.noteDirectLasted()
+	if !self.direct[0].claim.areMovesStopped() {
+		t.Error("the stop is over because a connection from before it lasts")
+	}
+	self.direct[1].claim.setDisconnected()
+	self.direct[1].claim.noteDial(true)
+	self.direct[1].claim.setConnected(false)
+	self.direct[1].claim.proveDirect()
+	self.direct[1].claim.noteDirectLasted()
+	if self.direct[1].claim.areMovesStopped() {
+		t.Error("a direct connection from after the stop lasts, and the stop goes on")
+	}
+}
+
+// Nobody waits when the stop of the moves after a failed one is over. A transport that had
+// a connection before begins to wait later. The ones with an extender are woken, to look
+// for tcp for it.
+func TestATransportThatWaitsAfterAFailedMoveWakesTheOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		self := newMoveTestBudget(t, 3, 2, 1)
+		waiting := self.waiting[0]
+		self.direct[0].claim.proveDirect()
+		self.failMove(t, false)
+		waiting.claim.stopWaiting()
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		if probe, _ := self.extended[0].claim.startProbe(time.Second, time.Minute); probe != nil {
+			t.Fatal("a transport looks for tcp, and nobody waits")
+		}
+		notify := self.budget.CapacityNotify()
+		if waiting.ask() {
+			t.Fatalf("memory for every transport: %+v", self.budget.Stats())
+		}
+		if !isWoken(notify) {
+			t.Error("a transport waits, and those that could look for tcp are not woken")
+		}
+		if probe, delay := self.extended[0].claim.startProbe(time.Second, time.Minute); probe == nil {
+			t.Errorf("nobody looks for tcp, and asks again after %s: %+v", delay, self.budget.Stats())
+		}
+	})
+}
+
 // Moves that failed go on once the network changed and tcp is proven on the new
 // one, and not before it is.
 func TestMovesOffAnExtenderGoOnAfterANetworkChange(t *testing.T) {

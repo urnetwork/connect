@@ -62,11 +62,11 @@ func TestMultiClientLocalNatStatsCountFlowsAndLedgerRefusals(t *testing.T) {
 		t.Fatalf("a new nat reads %+v", stats)
 	}
 
-	// room for one udp and one tcp flow beside the fixed claim, and less than
-	// half a flow more for their packets
+	// room for one udp and one tcp flow beside the fixed claim and the room
+	// flows leave for data, and less than half a flow more for their packets
 	udpClaim := natUdpFlowMemoryByteCount(nat.settings.UdpBufferSettings)
 	tcpClaim := natTcpFlowMemoryByteCount(nat.settings.TcpBufferSettings)
-	total := natMemoryFixedBytes + udpClaim + tcpClaim + min(udpClaim, tcpClaim)/2
+	total := natMemoryFixedBytes + natFlowDataRoomBytes + udpClaim + tcpClaim + min(udpClaim, tcpClaim)/2
 	budget.SetTotalByteCount(total)
 	for i, c := range []struct {
 		ipProtocol IpProtocol

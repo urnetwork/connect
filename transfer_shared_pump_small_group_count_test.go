@@ -416,7 +416,7 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 			wantDrops = 1
 		}
 		if targetCumulative.Load() == 0 || targetSelective.Load() != 0 || len(sender.sendItems) != 0 || sequence.packQueueCount.Load() != 0 ||
-			sequence.packQueueByteCount.Load() != 0 || len(sequence.packs) != 0 || sequence.receiveQueue.Len() != 0 || sequence.holdPromise.ingressHead != nil ||
+			sequence.packQueueByteCount.Load() != 0 || len(sequence.packs) != 0 || sequence.receiveQueue.Len() != 0 || sequence.hasReceiveIngress() ||
 			root.UsedByteCount() != 0 || pack.Stats().QuotaByteCount != 0 || stats.PackHandoffDropCount-initialStats.PackHandoffDropCount != wantDrops ||
 			stats.ReceiveDecodePressureDropCount != initialStats.ReceiveDecodePressureDropCount || stats.ReceiveQueueDropCount != initialStats.ReceiveQueueDropCount ||
 			stats.ReceiveQueueEvictionCount != initialStats.ReceiveQueueEvictionCount || stats.ReceiveQueueTentativeEvictionCount != initialStats.ReceiveQueueTentativeEvictionCount || len(log.messages()) != 0 {

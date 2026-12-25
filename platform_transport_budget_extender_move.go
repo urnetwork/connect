@@ -43,6 +43,11 @@ import (
 // once the new connection has proven tcp too. The only connected transport of a
 // device never moves.
 //
+// Networks also let connections live that were made before, and block new ones. So
+// when the direct dial of a move fails, no connection from before it proves tcp any more
+// (failMove). The transports that extenders carry then look for tcp for those that wait
+// without any connection (startProbe), and the next one moves by a newer proof.
+//
 // A move that fails, or a proof whose connection is lost soon, may show that tcp
 // does not do for this device what the extender does. No transport moves, and no
 // proof counts, for a delay that grows from one such loss to the next (stopMoves),
@@ -61,6 +66,8 @@ type platformTransportBudgetExtenderMove struct {
 	canDialDirect bool
 	// it is connected without one, and has been for long enough to prove tcp
 	provable, proven bool
+	// the number of its last dial, and once connected of that connection
+	sequence uint64
 	// the count of the budget's proofs when it last dialed or went by one
 	seenProofCount uint64
 	// it waits for h1 alone because of a proof, and before that for a carrier of
@@ -88,6 +95,8 @@ func (self *platformTransportBudgetReservation) noteDial(canDialDirect bool) {
 	defer self.budget.root.mutex.Unlock()
 	self.move.canDialDirect = canDialDirect
 	self.move.seenProofCount = self.budget.directProofCount
+	self.budget.directSequence += 1
+	self.move.sequence = self.budget.directSequence
 	self.setDialingLocked(true)
 }
 
@@ -138,8 +147,28 @@ func (self *platformTransportBudgetReservation) endDirectProof() {
 	self.move.provable, self.move.proven, self.move.unproven = false, false, false
 }
 
+// Whether the transport's connection proves tcp now.
+func (self *platformTransportBudgetReservation) provesDirectLocked() bool {
+	return self.move.proven && !self.isPastDirectLocked()
+}
+
+// Whether the transport is still connected without an extender from before the direct
+// dial of a move that failed.
+func (self *platformTransportBudgetReservation) isPastDirectLocked() bool {
+	return self.move.provable && self.move.sequence <= self.budget.pastDirectSequence
+}
+
+func (self *PlatformTransportBudget) hasPastDirectLocked() bool {
+	for candidate := range self.reservations {
+		if candidate.isPastDirectLocked() {
+			return true
+		}
+	}
+	return false
+}
+
 // Whether a transport of this budget is connected without an extender, and has
-// been for long enough.
+// been for long enough, and no move has failed since.
 func (self *PlatformTransportBudget) isDirectProvenLocked() bool {
 	if self.movesStopped {
 		return false
@@ -148,7 +177,7 @@ func (self *PlatformTransportBudget) isDirectProvenLocked() bool {
 		return true
 	}
 	for candidate := range self.reservations {
-		if candidate.move.proven {
+		if candidate.provesDirectLocked() {
 			return true
 		}
 	}
@@ -259,9 +288,11 @@ func (self *platformTransportBudgetReservation) startMove() bool {
 // waits already wakes nobody when it asks again, or those that wait would wake each
 // other in turn. Transports leave their extenders only for one that waits, so those
 // that extenders carry are to look again when tcp is proven by now. Later the proof
-// wakes them, and one of them looks for it when that one cannot (isFirstWaitLocked).
+// wakes them, and one of them looks for it when that one cannot (isFirstWaitLocked), or
+// when the direct connections are from before a move that failed (failMove).
 func (self *platformTransportBudgetReservation) wakeMovesLocked() {
-	if self.class == platformTransportBudgetH1 && (self.budget.isDirectProvenLocked() || self.isFirstWaitLocked()) {
+	if self.class == platformTransportBudgetH1 &&
+		(self.budget.isDirectProvenLocked() || self.isFirstWaitLocked() || self.budget.hasPastDirectLocked()) {
 		self.budget.notifyCarrierRulesLocked()
 	}
 }
@@ -328,17 +359,18 @@ type platformTransportBudgetProbe struct {
 
 // Whether the transport of this h1 claim is to probe tcp now. It waits for h1 alone
 // and has no connection, or an extender carries it and another transport waits for
-// its first claim. A transport could leave its extender for the one that waits if
-// tcp were proven, and none dials h1 without an extender, which would show the
-// same. One that is held has its claim too, and does not dial. One probe at a
-// time; the next after a delay that doubles from minDelay to maxDelay until the
-// network changes. Without a probe, returns how long to wait before asking again,
-// zero for until the budget changes.
+// its first claim, or without any connection beside direct ones that prove nothing. A
+// transport could leave its extender for the one that waits if tcp were proven, and
+// none dials h1 without an extender, which would show the same. One that is held has
+// its claim too, and does not dial. One probe at a time; the next after a delay that
+// doubles from minDelay to maxDelay until the network changes. Without a probe, returns
+// how long to wait before asking again, zero for until the budget changes.
 func (self *platformTransportBudgetReservation) startProbe(minDelay time.Duration, maxDelay time.Duration) (*platformTransportBudgetProbe, time.Duration) {
 	budget := self.budget
 	budget.root.mutex.Lock()
 	defer budget.root.mutex.Unlock()
-	forOthers := self.canMoveLocked() && budget.hasFirstWaitLocked()
+	forOthers := self.canMoveLocked() &&
+		(budget.hasFirstWaitLocked() || budget.hasPastDirectLocked() && budget.waitsWithoutConnectionLocked())
 	if self.closed || !forOthers && (!self.waiting || 0 < self.carrierByteCount || !self.move.canDialDirect || self.isCarriedByH3Locked()) ||
 		budget.movesStopped || budget.probe != nil || budget.isDirectProvenLocked() {
 		return nil, 0
@@ -399,8 +431,8 @@ func (self *PlatformTransportBudget) isProbeProven(probe *platformTransportBudge
 
 // Whether nothing depends on the probe any more: a transport's own connection
 // proves tcp, or the moves were stopped, or the network changed, or it was made for
-// one that waits, and none does and none dials any more. Until then, returns when to
-// ask again.
+// one that waits, and none does and none dials or is about to prove tcp any more. Until
+// then, returns when to ask again.
 func (self *PlatformTransportBudget) isProbeOver(probe *platformTransportBudgetProbe) (over bool, notify <-chan struct{}) {
 	self.root.mutex.Lock()
 	defer self.root.mutex.Unlock()
@@ -409,10 +441,10 @@ func (self *PlatformTransportBudget) isProbeOver(probe *platformTransportBudgetP
 	}
 	dials := false
 	for candidate := range self.reservations {
-		if candidate.move.proven {
+		if candidate.provesDirectLocked() {
 			return true, nil
 		}
-		dials = dials || candidate.move.moving || candidate.move.provable ||
+		dials = dials || candidate.move.moving || candidate.move.provable && !candidate.isPastDirectLocked() ||
 			candidate.class == platformTransportBudgetH1 && candidate.acquired && !candidate.connected && candidate.dialing
 	}
 	if probe.forOthers && !dials && !self.waitsWithoutConnectionLocked() {
@@ -540,7 +572,8 @@ func (self *platformTransportBudgetReservation) endMove() {
 
 // A direct connection has lasted for H1MoveTrialTimeout: tcp works for good. A
 // transport that had moved needs no way back, and the moves go on if they were
-// stopped. Nothing when that connection is over.
+// stopped. A connection from before the direct dial of a move failed says nothing about
+// that. Nothing when the connection is over.
 func (self *platformTransportBudgetReservation) noteDirectLasted() {
 	budget := self.budget
 	budget.root.mutex.Lock()
@@ -552,12 +585,30 @@ func (self *platformTransportBudgetReservation) noteDirectLasted() {
 		self.move.trial = false
 		budget.notifyChangedLocked()
 	}
+	if self.isPastDirectLocked() {
+		return
+	}
 	budget.moveStopDelay = 0
 	budget.endMoveStopLocked()
 }
 
-// tcp did not hold: the direct dial of a move failed, or a connection that had
-// proven it was lost soon. No transport of the budget moves for a delay, which
+// The direct dial of a move failed, which stops the moves (stopMoves). It also says
+// more about tcp than a connection that was made before it and lives on: those prove
+// nothing any more, and nobody moves until a newer one has. When it was the platform
+// that takes no more connections for now, tcp works.
+func (self *platformTransportBudgetReservation) failMove(minDelay time.Duration, maxDelay time.Duration, rateLimited bool) {
+	budget := self.budget
+	budget.root.mutex.Lock()
+	defer budget.root.mutex.Unlock()
+	self.move.moving = false
+	if !rateLimited {
+		budget.pastDirectSequence = max(budget.pastDirectSequence, self.move.sequence)
+	}
+	budget.stopMovesLocked(minDelay, maxDelay)
+}
+
+// tcp did not hold: the direct dial of a move failed (failMove), or a connection that
+// had proven it was lost soon. No transport of the budget moves for a delay, which
 // doubles from minDelay to maxDelay from stop to stop, and the claims that wait for
 // h1 alone because of a proof wait for the carriers they were given back for. The
 // stop also ends with the network (startOnNewNetwork), or once a direct connection has

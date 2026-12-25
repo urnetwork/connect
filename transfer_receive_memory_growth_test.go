@@ -118,7 +118,7 @@ func providerGrowthEscrow(t *testing.T, fixture *receiveProviderPressureFixture)
 	if !state.activeSet || !state.ready || state.pendingSet || state.owner != nil || state.reclaimOwner != nil ||
 		state.borrowedByteCount != 0 || state.reservedByteCount != fixture.deliveryBytes || state.active.queueByteCount != fixture.deliveryBytes ||
 		state.active.messageId != RequireIdFromBytes(fixture.originals[1].pack.MessageId) ||
-		fixture.sequence.holdPromise.ingressHead != nil || fixture.sequence.receiveQueue.Len() != 0 ||
+		fixture.sequence.hasReceiveIngress() || fixture.sequence.receiveQueue.Len() != 0 ||
 		fixture.rx.UsedByteCount() != fixture.deliveryBytes || fixture.ackedCount != 1 || len(fixture.receiverOut) != 0 ||
 		fixture.receiver.ReceiveStats().ReceiveQueueDropCount != before.ReceiveQueueDropCount+1 ||
 		fixture.receiver.ReceiveStats().ReceiveQueueTentativeEvictionCount != before.ReceiveQueueTentativeEvictionCount+1 ||
@@ -163,8 +163,8 @@ func TestReceiveMemoryProviderGrowthCancellationReturnsBothOwners(t *testing.T) 
 		target := RequireIdFromBytes(fixture.originals[1].pack.MessageId)
 		fixture.close()
 		if fixture.ackedCount != 1 || fixture.ackCounts[1] != 0 || fixture.dials.Load() != 0 ||
-			fixture.sequence.memoryPressure != (receiveMemoryPressure{}) || fixture.sequence.holdPromise.ingressHead != nil {
-			t.Fatalf("provider cancellation ACKed or retained pending original: acked=%d head_acks=%d dials=%d pressure=%+v ingress_present=%t", fixture.ackedCount, fixture.ackCounts[1], fixture.dials.Load(), fixture.sequence.memoryPressure, fixture.sequence.holdPromise.ingressHead != nil)
+			fixture.sequence.memoryPressure != (receiveMemoryPressure{}) || fixture.sequence.hasReceiveIngress() {
+			t.Fatalf("provider cancellation ACKed or retained pending original: acked=%d head_acks=%d dials=%d pressure=%+v ingress_present=%t", fixture.ackedCount, fixture.ackCounts[1], fixture.dials.Load(), fixture.sequence.memoryPressure, fixture.sequence.hasReceiveIngress())
 		}
 		if present, head := reliableIngressCumulativeHead(fixture.sequence); present && head.messageId == target {
 			t.Fatal("canceled final TCP owner entered the cumulative ACK window")
@@ -404,7 +404,7 @@ func TestReceiveMemoryProviderGrowthRevalidatesActualSignedProof(t *testing.T) {
 		larger := sequence.memoryPressure
 		if !larger.activeSet || !larger.ready || larger.owner != nil || larger.pendingSet || larger.borrowedByteCount != 0 ||
 			larger.reservedByteCount != headCharge || larger.active.queueByteCount != headCharge || larger.active.contractProof != verified.verifiedReceiveProof ||
-			sequence.receiveQueue.Len() != 0 || sequence.holdPromise.ingressHead != nil || rx.UsedByteCount() != headCharge || wire.ackedCount != 1 {
+			sequence.receiveQueue.Len() != 0 || sequence.hasReceiveIngress() || rx.UsedByteCount() != headCharge || wire.ackedCount != 1 {
 			t.Fatal("unchanged verified retry did not earn larger credit after returning its actual decoded owner")
 		}
 		free := root.Available()

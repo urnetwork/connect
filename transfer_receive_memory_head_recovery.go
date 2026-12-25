@@ -162,7 +162,7 @@ func (self *ReceiveSequence) receiveHoldsBeyondWithLock(number uint64) bool {
 	if promise.set && number < promise.boundary {
 		return true
 	}
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(number + 1) {
 		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.decodedOwner != nil &&
 			number < pack.decodedOwner.receiveItem.sequenceNumber {
 			return true
@@ -181,7 +181,7 @@ func (self *ReceiveSequence) receiveConsumerHeadBacklogWithLock(scan receiveMemo
 		scan.frameCount == 0 || scan.consumerFrameCount != scan.frameCount || scan.sequenceNumber != self.holdPromise.ingressFloor {
 		return false
 	}
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(scan.sequenceNumber + 1) {
 		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.receivePublishedReliable &&
 			pack.decodedOwner != nil && scan.sequenceNumber < pack.decodedOwner.receiveItem.sequenceNumber {
 			return true
@@ -206,30 +206,37 @@ func (self *ReceiveSequence) receiveConsumerRecoveryPrefixWithLock(number uint64
 	if present == required {
 		return true
 	}
-	visits := 0
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
-		// This opportunistic path cannot turn a large retained flight into
-		// unbounded root-lock work. An incomplete census keeps the old refusal.
-		if visits == 256 {
-			return false
-		}
-		visits++
+	// Exact ordinary RX and recovery owners both pay a real predecessor.
+	// An arbitrary sibling, an outstanding loan or a returned owner does not.
+	pays := func(pack *ReceivePack) bool {
 		if pack.ingressSequence != self || !pack.receiveMemoryOwned || !pack.receivePublishedReliable ||
 			!pack.receiveConsumerData || pack.decodedOwner == nil || pack.ingressLoanByteCount != 0 {
+			return false
+		}
+		budgetOfPack := pack.decodedOwner.receiveItem.memoryBudget
+		return budgetOfPack == budget || budgetOfPack == self.receiveBufferSettings.ReceiveQueueBudget
+	}
+	var oldest *ReceivePack
+	for index := range span {
+		if present&(uint64(1)<<index) != 0 {
 			continue
 		}
-		item := &pack.decodedOwner.receiveItem
-		// Exact ordinary RX and recovery owners both pay a real predecessor.
-		// An arbitrary sibling, an outstanding loan or a returned owner does not.
-		if item.memoryBudget != budget && item.memoryBudget != self.receiveBufferSettings.ReceiveQueueBudget || item.sequenceNumber < floor || number <= item.sequenceNumber {
-			continue
+		var newest *ReceivePack
+		for pack := range self.receiveIngressWithNumberWithLock(floor + index) {
+			if pays(pack) {
+				newest = pack
+				break
+			}
 		}
-		present |= uint64(1) << (item.sequenceNumber - floor)
-		if present == required {
-			return true
+		if newest == nil {
+			return false
+		}
+		if oldest == nil || oldest.newerIngress(newest) {
+			oldest = newest
 		}
 	}
-	return false
+	// Only the newest 256 owners count. An older predecessor keeps the refusal.
+	return self.receiveIngressAmongNewestWithLock(oldest, 256)
 }
 
 // An unknown wire role cannot select the default local session for a newly
@@ -267,7 +274,7 @@ func receiveConsumerOpeningHeadScan(scan receiveMemoryPackScan) bool {
 // The copied role bit remains immutable until the paid owner unlinks under
 // this root lock. Its decoded frames may already have returned to their pool.
 func (self *ReceiveSequence) receiveConsumerOpeningBacklogWithLock() bool {
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(1) {
 		if pack.ingressSequence == self && pack.receiveMemoryOwned && pack.receiveConsumerData &&
 			pack.decodedOwner != nil && pack.decodedOwner.receiveItem.sequenceNumber > 0 {
 			return true
@@ -335,7 +342,7 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 		return false
 	}
 	registered := false
-	for current := promise.ingressHead; current != nil; current = current.ingressNext {
+	for current := range self.receiveIngressFromWithLock(item.sequenceNumber) {
 		if current == pack {
 			registered = true
 			continue
@@ -586,7 +593,7 @@ func (self *ReceiveSequence) bindReceiveFreshOpeningWithLock(pack *ReceivePack) 
 		!receiveHeadRecoveryOpeningPack(pack.Pack) && !receiveHeadRecoveryPack(pack.Pack) ||
 		len(pack.Pack.Frames) != 0 && pack.Unwrapped && self.session != nil && self.session.RequireEncryption() ||
 		self.receiveQueue == nil || !self.receiveQueue.lifetimeBudget ||
-		self.holdPromise.ingressFloor != 0 || self.holdPromise.ingressHead != nil ||
+		self.holdPromise.ingressFloor != 0 || self.hasReceiveIngress() ||
 		self.holdPromise.establishedContract || pack.Source != self.source || pack.SequenceId != self.sequenceId ||
 		pack.EncryptionRole != self.encryptionRole || pack.EncryptionCompanion != self.encryptionCompanion ||
 		pack.Pack.LogicalLane != self.transferKey.LogicalLane || pack.Pack.ForceStream != self.transferKey.ForceStream ||

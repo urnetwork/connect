@@ -357,7 +357,10 @@ type leaseTestDevice struct {
 	// takes those through an extender
 	directRateLimited atomic.Bool
 	limitedFront      *carrierTestH1Front
-	tcpDialCount      atomic.Int64
+	// new direct connections open, and h1 has no answer on them
+	directUnanswered atomic.Bool
+	unansweredFront  *carrierTestH1Front
+	tcpDialCount     atomic.Int64
 	// a connection that is made waits here for its routes, until what it sends
 	// is closed
 	holdsRoutes atomic.Bool
@@ -420,13 +423,14 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		network := newCarrierTestNetwork(10 * time.Millisecond)
 		certificate := newCarrierTestSpaceCertificate(t)
 		device := &leaseTestDevice{
-			network:      network,
-			h1Front:      &carrierTestH1Front{},
-			limitedFront: &carrierTestH1Front{},
-			budget:       NewMobilePlatformTransportBudgetForMemoryTarget(mib(32)),
-			liveCounts:   make([]int, options.transportCount),
-			lostCounts:   make([]int, options.transportCount),
-			routeHolds:   make(chan chan struct{}),
+			network:         network,
+			h1Front:         &carrierTestH1Front{},
+			limitedFront:    &carrierTestH1Front{},
+			unansweredFront: &carrierTestH1Front{},
+			budget:          NewMobilePlatformTransportBudgetForMemoryTarget(mib(32)),
+			liveCounts:      make([]int, options.transportCount),
+			lostCounts:      make([]int, options.transportCount),
+			routeHolds:      make(chan chan struct{}),
 		}
 		network.setShape(func(packet *simnet.Packet) []time.Duration {
 			if to, ok := packet.To.(*net.UDPAddr); ok && to.IP.Equal(leaseTestExtenderIp) && !device.extenderWorks.Load() {
@@ -450,6 +454,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		}
 		dialPlatform := func() net.Conn { return dialFront(device.h1Front) }
 		device.limitedFront.rateLimited.Store(true)
+		device.unansweredFront.unanswered.Store(true)
 		extenderSocket := network.listen(&net.UDPAddr{IP: leaseTestExtenderIp, Port: 443})
 		extender := &http3.Server{
 			TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: []tls.Certificate{certificate.certificate}}),
@@ -510,6 +515,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 							}
 							if device.directRateLimited.Load() {
 								return dialFront(device.limitedFront), nil
+							}
+							if device.directUnanswered.Load() {
+								return dialFront(device.unansweredFront), nil
 							}
 							conn := dialPlatform()
 							if duration := time.Duration(device.directLifeNanos.Load()); 0 < duration {
@@ -610,6 +618,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			workers.Wait()
 			device.h1Front.close()
 			device.limitedFront.close()
+			device.unansweredFront.close()
 			h3Front.close()
 		}()
 		synctest.Wait()

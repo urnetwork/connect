@@ -116,7 +116,7 @@ func TestReceiveMemoryPressurePlanningDefersForActualIngressOwner(t *testing.T) 
 		for _, item := range sequence.receiveQueue.Clear() {
 			item.messagePoolReturn()
 		}
-		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 			t.Fatal("planning interleaving failed terminal owner retirement")
 		}
 		t.Log("[rx-pressure-plan-install] ingress_after_snapshot=true proposal_preserved=true extra_evictions=0 actual_retry_adopted=true root=0")
@@ -197,7 +197,7 @@ func TestReceiveMemoryPressureCancellationDuringActualReclaimBatch(t *testing.T)
 		for _, item := range sequence.receiveQueue.Clear() {
 			item.messagePoolReturn()
 		}
-		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 			t.Fatal("canceled reclaim batch did not retire escrow and remaining actual roots")
 		}
 		t.Log("[rx-pressure-cancel-reclaim] canceled_after_actual_return=1 batch_returns=3 live_claims_preserved=true escrow_closed=true root=0")

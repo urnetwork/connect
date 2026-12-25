@@ -58,8 +58,10 @@ func (self *ReceiveSequence) receiveMemoryIngressPrefixCreditWithLock(messageId 
 
 // Caller holds the shared root admission lock. Each live pending entry already
 // has a paid owner envelope; duplicate lookup cannot allocate a history map.
+// An id may come with another number, so this looks at all of them: only for a
+// message that a loan or a recovery depends on.
 func (self *ReceiveSequence) receiveIngressDuplicateWithLock(messageId Id, number uint64) bool {
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range self.receiveIngressFromWithLock(number) {
 		item := &pack.decodedOwner.receiveItem
 		if item.messageId == messageId || item.sequenceNumber == number {
 			return true
@@ -78,8 +80,7 @@ func (self *ReceiveSequence) registerReceiveIngressWithLock(pack *ReceivePack) {
 		return
 	}
 	pack.ingressSequence = self
-	pack.ingressNext = self.holdPromise.ingressHead
-	self.holdPromise.ingressHead = pack
+	self.addReceiveIngressWithLock(pack)
 }
 
 // Root lock held. How much of a message's byteCount this sequence has already
@@ -87,15 +88,17 @@ func (self *ReceiveSequence) registerReceiveIngressWithLock(pack *ReceivePack) {
 // very message after it was refused.
 func (self *ReceiveSequence) receiveMemoryLoansWithLock(messageId Id, number uint64, byteCount ByteCount) (loan ByteCount, pressureLoan ByteCount) {
 	promise, state := &self.holdPromise, &self.memoryPressure
-	if promise.closed || self.ctx.Err() != nil || number < promise.ingressFloor ||
+	pressed := state.activeSet && state.ready && state.owner == nil &&
+		state.active.messageId == messageId && state.active.sequenceNumber == number
+	promised := promise.set && number < promise.boundary
+	if !pressed && !promised || promise.closed || self.ctx.Err() != nil || number < promise.ingressFloor ||
 		self.receiveIngressDuplicateWithLock(messageId, number) {
 		return 0, 0
 	}
-	if state.activeSet && state.ready && state.owner == nil &&
-		state.active.messageId == messageId && state.active.sequenceNumber == number {
+	if pressed {
 		pressureLoan = min(byteCount, state.reservedByteCount)
 	}
-	if promise.set && number < promise.boundary {
+	if promised {
 		loan = min(byteCount-pressureLoan, self.receiveMemoryIngressPrefixCreditWithLock(messageId, number))
 	}
 	return loan, pressureLoan
@@ -181,7 +184,7 @@ func (self *ReceiveSequence) bindReceiveMemoryOwner(pack *ReceivePack) bool {
 			return false
 		}
 		registered := false
-		for current := self.holdPromise.ingressHead; current != nil; current = current.ingressNext {
+		for current := range self.receiveIngressWithNumberWithLock(pack.decodedOwner.receiveItem.sequenceNumber) {
 			if current == pack {
 				registered = true
 				break
@@ -258,12 +261,7 @@ func (self *ReceiveSequence) publishReceiveMemoryFloor() {
 	if state.pendingSet && state.pending.sequenceNumber < promise.ingressFloor {
 		state.pending, state.pendingSet = receiveMemoryPressureRequest{}, false
 	}
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
-		if pack.ingressLoanByteCount != 0 && pack.decodedOwner.receiveItem.sequenceNumber < promise.ingressFloor {
-			promise.ingressLoanByteCount -= pack.ingressLoanByteCount
-			pack.ingressLoanByteCount = 0
-		}
-	}
+	self.endReceiveIngressLoansWithLock(false)
 	root.admissionLock.Unlock()
 	if released != 0 {
 		budget.notifyCapacityChanged()
@@ -372,15 +370,10 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 	if sequence := pack.ingressSequence; sequence != nil {
 		byteCount = sequence.returnReceiveHeldHeadRepairWithLock(self, budget, byteCount)
 		promise := &sequence.holdPromise
-		previous := &promise.ingressHead
-		for *previous != nil && *previous != pack {
-			previous = &(*previous).ingressNext
-		}
-		if *previous == nil {
+		if !sequence.removeReceiveIngressWithLock(pack) {
 			root.admissionLock.Unlock()
 			panic("paid receive owner missing from its generation")
 		}
-		*previous = pack.ingressNext
 		loan := pack.ingressLoanByteCount
 		if budget != sequence.receiveQueue.budget && (loan != 0 ||
 			sequence.memoryPressure.owner == self || sequence.memoryPressure.reclaimOwner == self) {
@@ -403,7 +396,7 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 		if sequence.memoryPressure.pendingSet {
 			pressureWake = sequence
 		}
-		pack.ingressSequence, pack.ingressNext, pack.ingressLoanByteCount = nil, nil, 0
+		pack.ingressSequence, pack.ingressListNext, pack.ingressLoanByteCount = nil, nil, 0
 	}
 	budget.releaseWithLock(byteCount)
 	root.grantReserveWaitersWithLock()

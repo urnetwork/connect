@@ -132,16 +132,16 @@ func (self *ReceiveBuffer) takeReceiveHeldHeadRepairOwner(sequence *ReceiveSeque
 		return nil
 	}
 	var original *ReceivePack
-	for pack := sequence.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range sequence.receiveIngressWithNumberWithLock(scan.sequenceNumber) {
 		// These flags publish after decoding under this root lock. Return
 		// clears frame/proof roots first, but leaves the Pack pointer and its
 		// Nack/Head/ContractAhead scalars intact until root-locked unlink.
 		if pack.receiveMemoryOwned && pack.decodedOwner != nil &&
 			(pack.heldHeadRepairEligible || pack.receiveConsumerData) && pack.Pack != nil && pack.Pack.ContractAhead == scan.contractAhead {
 			item := &pack.decodedOwner.receiveItem
-			if item.messageId == scan.messageId && item.sequenceNumber == scan.sequenceNumber {
+			if item.messageId == scan.messageId {
 				// A queued duplicate may precede its committed original in
-				// this intrusive list. Always preserve that original's paid
+				// this newest-first list. Always preserve that original's paid
 				// escrow path before considering fresh consumer-child bytes.
 				if pack.heldHeadRepairEligible {
 					original = pack

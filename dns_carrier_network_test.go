@@ -547,6 +547,8 @@ type carrierTestH1Front struct {
 	retryAfterSeconds atomic.Int64
 	// its connections write nothing, as ones a filter froze
 	silent bool
+	// it reads requests and answers none
+	unanswered atomic.Bool
 
 	workers sync.WaitGroup
 
@@ -570,6 +572,10 @@ func (self *carrierTestH1Front) serve(conn net.Conn) {
 	reader := bufio.NewReader(conn)
 	request, err := http.ReadRequest(reader)
 	if err != nil {
+		return
+	}
+	if self.unanswered.Load() {
+		io.Copy(io.Discard, conn)
 		return
 	}
 	if self.rateLimited.Load() {

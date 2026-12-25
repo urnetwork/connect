@@ -135,6 +135,17 @@ func (self *natScriptedTcpSource) send(packet []byte) bool {
 // Opens a flow to destinationIp and waits for its handshake.
 func (self *natScriptedTcpSource) open(destinationIp net.IP, sourcePort int) *natScriptedTcpFlow {
 	self.t.Helper()
+	flow, opened := self.tryOpen(destinationIp, sourcePort)
+	if !opened {
+		self.t.Fatal("a flow's handshake did not complete")
+	}
+	return flow
+}
+
+// As open; false when the handshake did not complete, as for a flow that the
+// nat refused.
+func (self *natScriptedTcpSource) tryOpen(destinationIp net.IP, sourcePort int) (*natScriptedTcpFlow, bool) {
+	self.t.Helper()
 	local, origin := self.newPipe()
 	flow := &natScriptedTcpFlow{
 		path: &IpPath{Version: 4, Protocol: IpProtocolTcp, SourceIp: net.IPv4(10, 0, 0, 1).To4(), SourcePort: sourcePort,
@@ -150,10 +161,10 @@ func (self *natScriptedTcpSource) open(destinationIp net.IP, sourcePort int) *na
 	synctest.Wait()
 	select {
 	case <-flow.established:
+		return flow, true
 	default:
-		self.t.Fatal("a flow's handshake did not complete")
+		return flow, false
 	}
-	return flow
 }
 
 // The source's packet of flow, its window open.

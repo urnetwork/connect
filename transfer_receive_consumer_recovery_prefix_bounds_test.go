@@ -282,7 +282,7 @@ func TestReceiveConsumerRecoveryPrefixBoundsReleaseUnlinkIsRootLocked(t *testing
 	fixture.root.admissionLock.Unlock()
 	<-done
 	fixture.owners[0] = nil
-	if !stable || fixture.allows(1) || fixture.sequence.holdPromise.ingressHead != nil ||
+	if !stable || fixture.allows(1) || fixture.sequence.hasReceiveIngress() ||
 		fixture.head.UsedByteCount() != 0 || fixture.root.UsedByteCount() != 0 {
 		t.Fatal("terminal return changed a root-locked class or left a released prefix member")
 	}

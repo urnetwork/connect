@@ -137,7 +137,8 @@ func (self *TcpSequence) returnChunkSizeWithLock(payloadByteCount int, windowByt
 // flow's ledger: a source whose app stopped reading keeps its window shut for
 // as long as it likes, and whatever its reader held would be kept from every
 // other flow of the ledger. Only the socket reader calls it. False when the
-// flow ended, or when its replay limit can never take the chunk, which ends it.
+// flow ended or closed its upstream (TcpSequence.upstreamClosed), or when its
+// replay limit can never take the chunk, which ends it.
 func (self *TcpSequence) awaitReturnChunk(payloadByteCount int, forwardIter uint64) (full tcpReturnChunkPlan, least tcpReturnChunkPlan, ok bool) {
 	budget := self.returnMemoryBudget()
 	limit := self.returnRetentionLimit()
@@ -146,7 +147,7 @@ func (self *TcpSequence) awaitReturnChunk(payloadByteCount int, forwardIter uint
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	for {
-		if self.ctx.Err() != nil {
+		if self.ctx.Err() != nil || self.upstreamClosed.Load() {
 			return tcpReturnChunkPlan{}, tcpReturnChunkPlan{}, false
 		}
 		if windowByteCount := self.returnWindowByteCountWithLock(); 0 < windowByteCount {

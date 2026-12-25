@@ -78,7 +78,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		contract := target.receiveContract
 		sender := consumerEstablishedWireHeadSender(t, fixture, warm)
 		if contract == nil || !contract.verifiedReceiveProofSet || contract.expired() || !target.holdPromise.establishedContract ||
-			len(sender.sendItems) != 0 || !sender.sendContractAcked || target.holdPromise.ingressHead != nil ||
+			len(sender.sendItems) != 0 || !sender.sendContractAcked || target.hasReceiveIngress() ||
 			target.receiveQueue.Len() != 0 || fixture.deliveredCount != 1 || fixture.ackedCount != 1 || root.UsedByteCount() != 0 {
 			t.Fatal("authority control did not first verify and drain an actual signed generation")
 		}
@@ -158,7 +158,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		scan, status := scanReceiveMemoryPack(head.bytes, path)
 		if status != receiveMemoryPackScanReady || !scan.loanSafe || scan.head == nonHead || scan.consumerFrameCount != 1 || scan.frameCount != 1 ||
 			scan.retainedByteCount <= 0 || scan.retainedByteCount > recovery.Available() || scan.retainedByteCount > root.Available() ||
-			target.receiveContract != contract || target.holdPromise.ingressHead != nil || target.holdPromise.set {
+			target.receiveContract != contract || target.hasReceiveIngress() || target.holdPromise.set {
 			t.Fatal("negative actual full Head lost independently fundable current physical shape")
 		}
 		targetId, targetCost = scan.messageId, scan.retainedByteCount
@@ -172,7 +172,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		firstAttempt = false
 		funded = observed == 1
 		if funded && (!paid || target.ctx.Err() == nil || target.nextSequenceNumber != scan.sequenceNumber ||
-			target.holdPromise.ingressHead != nil || !target.holdPromise.closed) ||
+			target.hasReceiveIngress() || !target.holdPromise.closed) ||
 			!funded && (observed != 0 || paid || target.ctx.Err() != nil) {
 			t.Fatal("actual negative full Head failed the independently funded ordinary worker boundary")
 		}
@@ -201,7 +201,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		}
 		<-target.done
 		synctest.Wait()
-		if target.nextSequenceNumber != scan.sequenceNumber || target.holdPromise.ingressHead != nil ||
+		if target.nextSequenceNumber != scan.sequenceNumber || target.hasReceiveIngress() ||
 			fixture.deliveredCount != 1 || fixture.ackedCount != 1 || len(fixture.receiverOut) != 0 ||
 			contract.ackedByteCount+contract.unackedByteCount != beforeDebit || target.rejectRetransmits == expired ||
 			root.UsedByteCount() != 0 || client.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || recovery.UsedByteCount() != 0 ||

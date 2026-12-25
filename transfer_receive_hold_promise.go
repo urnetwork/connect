@@ -156,15 +156,12 @@ func (self *ReceiveSequence) settleHoldPromise(set bool, boundary uint64, requir
 	if !set {
 		boundary, requiredByteCount = 0, 0
 	}
+	// A loan is only given below the boundary.
+	lowered := !set || boundary < promise.boundary
 	promise.set, promise.boundary, promise.ingressFloor = set, boundary, self.nextSequenceNumber
 	// A returned old copy must never replenish a newer promise. Revoking only
 	// its association leaves the copy's already-paid physical owner intact.
-	for pack := promise.ingressHead; pack != nil; pack = pack.ingressNext {
-		if pack.ingressLoanByteCount != 0 && (!set || pack.decodedOwner.receiveItem.sequenceNumber < promise.ingressFloor || boundary <= pack.decodedOwner.receiveItem.sequenceNumber) {
-			promise.ingressLoanByteCount -= pack.ingressLoanByteCount
-			pack.ingressLoanByteCount = 0
-		}
-	}
+	self.endReceiveIngressLoansWithLock(lowered)
 	targetFree := max(0, requiredByteCount-promise.ingressLoanByteCount)
 	// Pressure may need the surplus a smaller promised arrival did not use.
 	// Keep that portion in this promise until its exact target adopts or retires.
@@ -193,6 +190,7 @@ func (self *ReceiveSequence) releaseHoldPromise() {
 		root.admissionLock.Lock()
 		self.holdPromise.closed = true
 		released := self.clearReceiveMemoryPressureWithLock() + self.releaseReceiveHeldHeadRepairWithLock()
+		self.dropReceiveIngressTableWithLock()
 		root.admissionLock.Unlock()
 		if released != 0 {
 			budget.notifyCapacityChanged()

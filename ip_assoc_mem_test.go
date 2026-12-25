@@ -26,10 +26,26 @@ func testingIpAssocFeed(ipAssoc *IpAssoc, i int) {
 	})
 }
 
+// testingIpAssocAdvance ages the matrix by duration, in place of a wait. The end of a
+// block and the last activity of each entity are all it knows of time.
+func testingIpAssocAdvance(ipAssoc *IpAssoc, duration time.Duration) {
+	ipAssoc.stateLock.Lock()
+	defer ipAssoc.stateLock.Unlock()
+	for _, block := range ipAssoc.blocks {
+		block.endTime = block.endTime.Add(-duration)
+	}
+	for addr, last := range ipAssoc.lastActive {
+		ipAssoc.lastActive[addr] = last.Add(-duration)
+	}
+}
+
 // TestIpAssocSaturationMemoryPressure drives the matrix to its per-block caps across
 // the full block history — clique bursts of MaxEntityCount entities per block — while
-// keeping the clustering epoch dirty, and bounds what saturation may cost:
+// keeping the clustering epoch dirty, and bounds what saturation may cost. The test
+// ends each block itself, so a slow burst stays in its block and the history holds
+// exactly the blocks that were filled:
 //
+//   - the run loop's own passes keep clustering while the history fills and is full
 //   - every block respects its structural caps (entities, pairs)
 //   - retained heap stays bounded (skipped under -race, which inflates memory)
 //   - a dirty clustering epoch allocates a bounded amount (scratch is reused)
@@ -51,17 +67,28 @@ func TestIpAssocSaturationMemoryPressure(t *testing.T) {
 	defer cancel()
 
 	settings := DefaultIpAssocSettings()
-	// blocks long enough that the churn window below (~1.2s) runs against the full
-	// saturated history (blocks rotate only as new ones are created); granule small so
-	// every feed counts; association time short so the isolated pair below stays its
-	// own component
-	settings.AssociationBlockDuration = 2 * time.Second
+	// a block and the association window are far longer than the test runs, so both end
+	// only where testingIpAssocAdvance ends them; granule small so every feed counts
+	settings.AssociationBlockDuration = 1 * time.Hour
 	settings.ActivityGranule = 1 * time.Millisecond
-	settings.PacketAssociationTime = 500 * time.Millisecond
+	settings.PacketAssociationTime = 10 * time.Minute
 	settings.ClusterEpoch = 100 * time.Millisecond
 
 	ipAssoc := NewIpAssoc(ctx, settings)
 	defer ipAssoc.Close()
+
+	// waits until a pass of the run loop has read all activity so far and is over
+	waitForPass := func() {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ipAssoc.isDirty(); time.Sleep(time.Millisecond) {
+			if deadline.Before(time.Now()) {
+				t.Fatal("the run loop stopped clustering")
+			}
+		}
+		// a pass holds the lock until its clusters are published
+		ipAssoc.scratchLock.Lock()
+		defer ipAssoc.scratchLock.Unlock()
+	}
 
 	// an isolated co-active pair, fed before the saturation cliques and outside their
 	// association window: it must still cluster, which proves the clustering passes
@@ -70,14 +97,17 @@ func TestIpAssocSaturationMemoryPressure(t *testing.T) {
 	pairB := netip.AddrFrom4([4]byte{10, 99, 99, 2})
 	ipAssoc.AddEgressPacket(&IpPath{Version: 4, Protocol: IpProtocolUdp, DestinationIp: pairA.AsSlice()})
 	ipAssoc.AddEgressPacket(&IpPath{Version: 4, Protocol: IpProtocolUdp, DestinationIp: pairB.AsSlice()})
-	time.Sleep(settings.PacketAssociationTime + 100*time.Millisecond)
+	waitForPass()
+	testingIpAssocAdvance(ipAssoc, settings.PacketAssociationTime+100*time.Millisecond)
 
-	// fill each block with a clique burst at the entity cap
+	// fill each block with a clique burst at the entity cap. A new block makes the next
+	// pass cluster the whole history again, the pair included
 	for block := range settings.AssociationBlockCount {
 		for i := range settings.MaxEntityCount {
 			testingIpAssocFeed(ipAssoc, block*settings.MaxEntityCount+i)
 		}
-		time.Sleep(settings.AssociationBlockDuration + 50*time.Millisecond)
+		waitForPass()
+		testingIpAssocAdvance(ipAssoc, settings.AssociationBlockDuration)
 	}
 
 	// the isolated pair clustered; the saturated cliques were skipped as degenerate
@@ -88,19 +118,19 @@ func TestIpAssocSaturationMemoryPressure(t *testing.T) {
 		t.Fatal("a saturated clique entity clustered; degenerate components should be skipped")
 	}
 
-	// structural caps hold for every live block
+	// the history is full, and every block is exactly at its structural caps
 	func() {
 		ipAssoc.stateLock.Lock()
 		defer ipAssoc.stateLock.Unlock()
-		if len(ipAssoc.blocks) == 0 {
-			t.Fatal("no blocks after saturation")
+		if len(ipAssoc.blocks) != settings.AssociationBlockCount {
+			t.Fatalf("blocks = %d after saturation, want the full history of %d", len(ipAssoc.blocks), settings.AssociationBlockCount)
 		}
 		for _, block := range ipAssoc.blocks {
-			if settings.MaxEntityCount < len(block.addrs) {
-				t.Fatalf("block entities = %d, cap %d", len(block.addrs), settings.MaxEntityCount)
+			if len(block.addrs) != settings.MaxEntityCount {
+				t.Fatalf("block entities = %d, want the cap %d", len(block.addrs), settings.MaxEntityCount)
 			}
-			if settings.MaxAssociationCount < len(block.coCounts) {
-				t.Fatalf("block pairs = %d, cap %d", len(block.coCounts), settings.MaxAssociationCount)
+			if len(block.coCounts) != settings.MaxAssociationCount {
+				t.Fatalf("block pairs = %d, want the cap %d", len(block.coCounts), settings.MaxAssociationCount)
 			}
 		}
 	}()

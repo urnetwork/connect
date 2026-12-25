@@ -116,7 +116,7 @@ func newPaidPackByteGuardFixture(t *testing.T, geometry paidPackByteGuardSetting
 		}
 		f.sequence.releaseHoldPromise()
 		if f.sequence.packQueueCount.Load() != 0 || f.sequence.packQueueByteCount.Load() != 0 ||
-			f.sequence.holdPromise.ingressHead != nil {
+			f.sequence.hasReceiveIngress() {
 			t.Error("paid-byte guard retained channel or ingress ownership after close")
 		}
 		for _, budget := range []*TransferMemoryBudget{f.pack, f.quotaParent, f.rx, f.client, f.root, f.otherRoot} {
