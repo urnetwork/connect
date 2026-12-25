@@ -515,6 +515,10 @@ func TestTcpBufferFlowLimits(t *testing.T) {
 		tcpBufferSettings := DefaultTcpBufferSettingsWithBufferSize(8)
 		tcpBufferSettings.UserLimit = 2
 		tcpBufferSettings.GlobalLimit = 3
+		// a flow is as old as its open connection, so each one opens before the
+		// next is sent, however busy the machine is
+		opened := make(chan struct{}, 8)
+		tcpBufferSettings.afterUpstreamConnectForTest = func(*net.TCPConn) { opened <- struct{}{} }
 
 		sendTcp, buffer := newTestTcpFlowBuffer(ctx, ipVersion, tcpBufferSettings)
 		sourceIp, destinationIp := testFlowIps(ipVersion, 1)
@@ -534,6 +538,11 @@ func TestTcpBufferFlowLimits(t *testing.T) {
 			if success, err := sendTcp(source, protocol.ProvideMode_Network, parsed, -1, packet); err != nil || !success {
 				MessagePoolReturn(packet)
 				t.Fatalf("tcp syn %d: success=%t err=%v", sourcePort, success, err)
+			}
+			select {
+			case <-opened:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("tcp syn %d: the connection did not open", sourcePort)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
