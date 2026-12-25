@@ -184,7 +184,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 		func() {
 			root.admissionLock.Lock()
 			defer root.admissionLock.Unlock()
-			for current := sequence.holdPromise.ingressHead; current != nil; current = current.ingressNext {
+			for current := range sequence.receiveIngressFromWithLock(0) {
 				if current.decodedOwner != nil && current.decodedOwner.receiveItem.messageId == firstId {
 					firstOwner = current.decodedOwner
 					return

@@ -83,7 +83,7 @@ func TestReceivePaidH1RxSaturationPreservesSiblingCurrentHead(t *testing.T) {
 			}
 			root.admissionLock.Lock()
 			found := 0
-			for current, visited := healthy.holdPromise.ingressHead, 0; current != nil && visited < 256; current, visited = current.ingressNext, visited+1 {
+			for current := range healthy.receiveIngressFromWithLock(0) {
 				owner := current.decodedOwner
 				if owner != nil && owner.receiveItem.messageId == *id && owner.receiveItem.memoryBudget == head &&
 					owner.receiveItem.QueueByteCount() == ByteCount(healthyCost.Load()) && current == &owner.receivePack &&
@@ -121,7 +121,7 @@ func TestReceivePaidH1RxSaturationPreservesSiblingCurrentHead(t *testing.T) {
 		hotSender := consumerEstablishedWireHeadSender(t, fixture, warmHot.frame)
 		if !warmHot.acked.Load() || !warmHealthy.acked.Load() || healthy.receiveContract == nil ||
 			!healthy.receiveContract.verifiedReceiveProofSet || !healthy.holdPromise.establishedContract ||
-			healthy.holdPromise.ingressHead != nil || healthy.holdPromise.set || healthy.receiveQueue.Len() != 0 || root.UsedByteCount() != 0 {
+			healthy.hasReceiveIngress() || healthy.holdPromise.set || healthy.receiveQueue.Len() != 0 || root.UsedByteCount() != 0 {
 			t.Fatal("actual healthy and hot generations were not fully verified, ACKed and quiet before pressure")
 		}
 		arm.Store(true)
@@ -211,7 +211,7 @@ func TestReceivePaidH1RxSaturationPreservesSiblingCurrentHead(t *testing.T) {
 		}
 		if refusedCumulative.Load() == 0 || refusedSelective.Load() != 0 || hotCompleted.Load() != int64(8*len(hot)) || siblingCompleted.Load() != 8 ||
 			len(hotSender.sendItems) != 0 || hotSequence.packQueueCount.Load() != 0 || hotSequence.packQueueByteCount.Load() != 0 ||
-			healthy.holdPromise.ingressHead != nil || hotSequence.holdPromise.ingressHead != nil || root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 ||
+			healthy.hasReceiveIngress() || hotSequence.hasReceiveIngress() || root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 ||
 			head.UsedByteCount() != 0 || pack.Stats().QuotaByteCount != 0 || len(log.messages()) != 0 {
 			t.Fatal("saturated-peer recovery did not finish exact payload/ACK/root/quota ownership")
 		}

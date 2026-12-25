@@ -152,7 +152,7 @@ func TestReceiveConsumerEstablishedPhysicalPermissionDoesNotExtendSignedExpiry(t
 		if contract == nil || !contract.verifiedReceiveProofSet || contract.expired() ||
 			contract.expirationTimeUnixMilli == nil || *contract.expirationTimeUnixMilli != deadline.UnixMilli() ||
 			!target.holdPromise.establishedContract || target.nextSequenceNumber != head.pack.SequenceNumber ||
-			target.holdPromise.ingressFloor != head.pack.SequenceNumber || target.holdPromise.ingressHead != nil ||
+			target.holdPromise.ingressFloor != head.pack.SequenceNumber || target.hasReceiveIngress() ||
 			head.pack.Head || head.pack.ContractFrame != nil || head.pack.ContractId != nil ||
 			fixture.deliveredCount != 0 || fixture.ackedCount != 0 {
 			t.Fatal("expiry witness did not establish actual signed ordered current authority before deadline")
@@ -179,7 +179,7 @@ func TestReceiveConsumerEstablishedPhysicalPermissionDoesNotExtendSignedExpiry(t
 		afterReserved, afterReleased := recovery.Counts()
 		if observed != 1 || !paid || fixture.deliveredCount != 0 || fixture.ackedCount != 0 || len(fixture.receiverOut) != 0 ||
 			target.nextSequenceNumber != head.pack.SequenceNumber || target.ctx.Err() == nil ||
-			target.holdPromise.ingressHead != nil || !target.holdPromise.closed ||
+			target.hasReceiveIngress() || !target.holdPromise.closed ||
 			recovery.UsedByteCount() != 0 || afterReserved-beforeReserved != cost || afterReleased-beforeReleased != cost ||
 			fixture.receiver.receivePackHandoffDropCount.Load() != beforeDrops ||
 			foreign.receiveQueue.GetByMessageId(held.messageId) != held || held.committed ||

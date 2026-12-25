@@ -263,8 +263,8 @@ func (self *ReceiveSequence) packQueueRoomByteCount() ByteCount {
 
 // Root lock held. Whether this sequence has another copy of the message.
 func (self *ReceiveSequence) hasCopyWithLock(sequenceNumber uint64, receivePack *ReceivePack) bool {
-	for pack := self.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
-		if pack != receivePack && pack.decodedOwner.receiveItem.sequenceNumber == sequenceNumber {
+	for pack := range self.receiveIngressWithNumberWithLock(sequenceNumber) {
+		if pack != receivePack {
 			return true
 		}
 	}

@@ -212,7 +212,7 @@ func testReceiveConsumerOrdinaryPrefix(t *testing.T, mode string) {
 			drops := fixture.receiver.receivePackHandoffDropCount.Load() - dropsBefore
 			root.admissionLock.Lock()
 			var paidSuccessor *ReceivePack
-			for owner := firstSequence.holdPromise.ingressHead; owner != nil; owner = owner.ingressNext {
+			for owner := range firstSequence.receiveIngressFromWithLock(0) {
 				if owner.decodedOwner != nil && owner.decodedOwner.receiveItem.messageId == successorId {
 					paidSuccessor = owner
 				}

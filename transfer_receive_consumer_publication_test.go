@@ -121,7 +121,7 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 		pendingCarrier = nil
 		pending.release()
 		pending = nil
-		if rx.UsedByteCount() != 3072 || sequence.holdPromise.ingressHead != nil {
+		if rx.UsedByteCount() != 3072 || sequence.hasReceiveIngress() {
 			t.Fatal("pending decoder return retained its unpublished claim")
 		}
 		fixture.forward(tail, fixture.receiverIn)
@@ -228,13 +228,13 @@ func TestReceiveConsumerFutureProofDuringOriginalRootReturn(t *testing.T) {
 		originalOwner.release()
 		originalOwner = nil
 		if f.rx.UsedByteCount() != 21504 || f.child.UsedByteCount() != cost || f.root.UsedByteCount() != 21504+cost ||
-			f.sequence.holdPromise.ingressHead != proof || proof.ingressNext != nil || f.sequence.heldHeadRepair.owner != proof.decodedOwner {
+			f.sequence.holdPromise.ingressHead != proof || proof.ingressListNext != nil || f.sequence.heldHeadRepair.owner != proof.decodedOwner {
 			t.Fatal("original unlink released the independent live proof owner")
 		}
 		proof.messagePoolReturn()
 		proof = nil
 		if f.rx.UsedByteCount() != 21504 || f.root.UsedByteCount() != 21504 || f.child.UsedByteCount() != 0 ||
-			f.sequence.holdPromise.ingressHead != nil || f.sequence.heldHeadRepair.owner != nil ||
+			f.sequence.hasReceiveIngress() || f.sequence.heldHeadRepair.owner != nil ||
 			f.sequence.heldHeadRepair.eligibleCount != 0 || f.sequence.heldHeadRepair.reservedByteCount != 0 {
 			t.Fatal("final proof return retained a claim or refunded foreign custody")
 		}

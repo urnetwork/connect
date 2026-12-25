@@ -139,7 +139,7 @@ func TestReceiveConsumerFreshOpeningDuplicateKeepsOnePaidOwner(t *testing.T) {
 			default:
 				t.Fatal("new target worker was not held before proof and ACK processing")
 			}
-			if target.receiveContract != nil || target.nextSequenceNumber != 0 || target.holdPromise.ingressHead == nil ||
+			if target.receiveContract != nil || target.nextSequenceNumber != 0 || !target.hasReceiveIngress() ||
 				head.UsedByteCount() <= 0 || f.deliveredCount != 0 || f.ackedCount != 0 || len(f.receiverOut) != 0 {
 				t.Fatal("unverified DATA winner gained delivery authority or lost its actual paid owner")
 			}

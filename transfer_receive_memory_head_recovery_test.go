@@ -141,7 +141,7 @@ func TestReceiveMemoryHeadRecoveryAdoptionKeepsBudgetsSeparate(t *testing.T) {
 	}
 	owner.receivePack.messagePoolReturn()
 	f.owner = nil
-	if f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != f.foreign || f.sequence.holdPromise.ingressHead != nil {
+	if f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != f.foreign || f.sequence.hasReceiveIngress() {
 		t.Fatal("real child return did not unlink and release its own budget once")
 	}
 }
@@ -184,7 +184,7 @@ func TestReceiveMemoryHeadRecoveryCloseKeepsLiveOwnerPaid(t *testing.T) {
 	}
 	owner.receivePack.messagePoolReturn()
 	f.owner = nil
-	if f.recovery.UsedByteCount() != 0 || f.sequence.holdPromise.ingressHead != nil || f.root.UsedByteCount() != f.foreign {
+	if f.recovery.UsedByteCount() != 0 || f.sequence.hasReceiveIngress() || f.root.UsedByteCount() != f.foreign {
 		t.Fatal("late child return restored a closed RX promise or leaked")
 	}
 }
@@ -208,7 +208,7 @@ func TestReceiveMemoryHeadRecoveryFloorAdvanceKeepsOwnerPaid(t *testing.T) {
 	}
 	owner.receivePack.messagePoolReturn()
 	f.owner = nil
-	if f.recovery.UsedByteCount() != 0 || f.sequence.holdPromise.ingressHead != nil || f.root.UsedByteCount() != f.foreign {
+	if f.recovery.UsedByteCount() != 0 || f.sequence.hasReceiveIngress() || f.root.UsedByteCount() != f.foreign {
 		t.Fatal("obsolete child restored credit or released another owner's bytes")
 	}
 }
@@ -309,7 +309,7 @@ func TestReceiveMemoryPastDecodePreservesCurrentCredit(t *testing.T) {
 	f.owner = nil
 	if f.recovery.UsedByteCount() != 0 || f.root.UsedByteCount() != beforeRoot || f.rx.UsedByteCount() != beforeRx ||
 		f.sequence.holdPromise.reservedByteCount != prefix || f.sequence.memoryPressure.reservedByteCount != escrow ||
-		f.sequence.holdPromise.ingressHead != nil {
+		f.sequence.hasReceiveIngress() {
 		t.Fatal("past owner return changed current credit or left a physical claim")
 	}
 	for _, mutate := range []func(*receiveMemoryPackScan){

@@ -160,7 +160,7 @@ func TestReceiveConsumerPublicNonHeadContractSwitchUnderForeignRxPressure(t *tes
 			len(fixture.receiverOut) != 0 || calls[predecessorSlot].Load() != 0 || len(sender.sendItems) != 1 ||
 			sender.sendContract != previous || sender.sendContractRemainingByteCount() != 0 ||
 			target.holdPromise.ingressFloor != predecessor.pack.SequenceNumber+1 ||
-			target.holdPromise.ingressHead != nil || target.holdPromise.set || target.receiveQueue.Len() != 0 || root.UsedByteCount() != 0 {
+			target.hasReceiveIngress() || target.holdPromise.set || target.receiveQueue.Len() != 0 || root.UsedByteCount() != 0 {
 			t.Fatal("withheld actual predecessor ACK did not isolate empty RX from retained TX")
 		}
 		foreignHead, _ := send(0, 1320)
@@ -184,7 +184,7 @@ func TestReceiveConsumerPublicNonHeadContractSwitchUnderForeignRxPressure(t *tes
 			!scan.contractFrameSet || scan.contractIdSet || scan.consumerFrameCount != 1 || scan.protocolFrameCount != 0 ||
 			original.pack.ContractFrame == nil || sha256.Sum256(original.pack.ContractFrame.MessageBytes) != verified.verifiedReceiveProof ||
 			sender.sendContract != successor || target.receiveContract.contractId != previous.contractId ||
-			scan.sequenceNumber != target.holdPromise.ingressFloor || target.holdPromise.ingressHead != nil || target.holdPromise.set ||
+			scan.sequenceNumber != target.holdPromise.ingressFloor || target.hasReceiveIngress() || target.holdPromise.set ||
 			target.receiveQueue.Len() != 0 || calls[predecessorSlot].Load() != 0 || len(sender.sendItems) != 2 ||
 			scan.retainedByteCount <= 0 || scan.retainedByteCount > head.Available() || scan.retainedByteCount > root.Available() {
 			t.Fatalf("public producer did not isolate payable current non-Head successor proof: head=%t proof=%t compact=%t cost=%d", scan.head, scan.contractFrameSet, scan.contractIdSet, scan.retainedByteCount)
@@ -198,7 +198,7 @@ func TestReceiveConsumerPublicNonHeadContractSwitchUnderForeignRxPressure(t *tes
 		fixture.forward(original, fixture.receiverIn)
 		blocked = fixture.receiver.ReceiveStats().PackHandoffDropCount != beforeDrops
 		if blocked && (targetOwners.Load() != 0 || fixture.deliveredCount != beforeDeliveries || len(fixture.receiverOut) != 0 ||
-			target.holdPromise.ingressFloor != scan.sequenceNumber || target.holdPromise.ingressHead != nil ||
+			target.holdPromise.ingressFloor != scan.sequenceNumber || target.hasReceiveIngress() ||
 			target.holdPromise.set || calls[targetSlot].Load() != 0 || head.UsedByteCount() != 0) {
 			t.Fatal("refused non-Head proof changed delivery, ACK, authority or memory custody")
 		}
@@ -232,7 +232,7 @@ func TestReceiveConsumerPublicNonHeadContractSwitchUnderForeignRxPressure(t *tes
 		if targetOwners.Load() != 1 || targetPaidOwners.Load() != 1 || successes[targetSlot].Load() != 1 ||
 			successes[predecessorSlot].Load() != 1 || fixture.deliveredCount != beforeDeliveries+1 ||
 			target.receiveContract.contractId != successor.contractId || target.holdPromise.ingressFloor != scan.sequenceNumber+1 ||
-			target.holdPromise.ingressHead != nil || target.holdPromise.set || head.UsedByteCount() != 0 ||
+			target.hasReceiveIngress() || target.holdPromise.set || head.UsedByteCount() != 0 ||
 			rx.UsedByteCount() != foreignBytes || foreign.receiveQueue.GetByMessageId(foreignId) != foreignOwner || foreignOwner.committed {
 			t.Fatal("real successor delivery/ACK did not retain exact independent custody and foreign original")
 		}

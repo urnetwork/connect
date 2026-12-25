@@ -238,7 +238,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 			if sequence.holdPromise.set || sequence.holdPromise.reservedByteCount != 0 || sequence.holdPromise.closed {
 				invalidOwner = true
 			}
-			for owned := sequence.holdPromise.ingressHead; owned != nil; owned = owned.ingressNext {
+			for owned := range sequence.receiveIngressFromWithLock(0) {
 				owner := owned.decodedOwner
 				if owner == nil || !owned.receiveMemoryOwned || owner.receiveItem.memoryBudget != rx ||
 					owner.receiveItem.QueueByteCount() != retainedCost || owner.receiveItem.messageId != tail[index].scan.messageId {

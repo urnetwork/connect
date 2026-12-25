@@ -212,7 +212,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		sender := consumerEstablishedWireHeadSender(t, fixture, warm)
 		contract := target.receiveContract
 		if contract == nil || !contract.verifiedReceiveProofSet || contract.expired() ||
-			!target.holdPromise.establishedContract || target.holdPromise.ingressHead != nil ||
+			!target.holdPromise.establishedContract || target.hasReceiveIngress() ||
 			target.receiveQueue.Len() != 0 || target.holdPromise.set || target.holdPromise.reservedByteCount != 0 ||
 			len(sender.sendItems) != 0 || !sender.sendContractAcked || sender.sendContract == nil ||
 			compact && !sender.sendContract.compactContractRecoverySupported ||
@@ -264,7 +264,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 			head.pack.Frames[0].MessageType != protocol.MessageType_IpIpPacketFromProvider ||
 			RequireIdFromBytes(head.pack.SequenceId) != target.sequenceId || head.pack.SequenceNumber != target.nextSequenceNumber ||
 			target.nextSequenceNumber != target.holdPromise.ingressFloor || target.receiveQueue.Len() != 0 ||
-			target.holdPromise.ingressHead != nil || target.holdPromise.set || target.holdPromise.reservedByteCount != 0 {
+			target.hasReceiveIngress() || target.holdPromise.set || target.holdPromise.reservedByteCount != 0 {
 			t.Fatal("real producer did not emit an exact current application Head without its own paid tail/promise")
 		}
 		if compact {
@@ -347,7 +347,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		if result.blocked {
 			if paid || result.drops != 1 || fixture.receiver.receivePackHandoffDropByteCount.Load()-beforeDropBytes != uint64(scan.messageByteCount) ||
 				fixture.deliveredCount != beforeDelivered || fixture.ackedCount != beforeAcked || len(fixture.receiverOut) != 0 ||
-				target.nextSequenceNumber != scan.sequenceNumber || target.holdPromise.ingressHead != nil ||
+				target.nextSequenceNumber != scan.sequenceNumber || target.hasReceiveIngress() ||
 				contract.ackedByteCount+contract.unackedByteCount != beforeDebit {
 				t.Fatal("current Head refusal was not exact predecode pressure without delivery/ACK/debit")
 			}
@@ -424,7 +424,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		if fixture.deliveredCount != beforeDelivered+3 || fixture.ackedCount != beforeAcked+3 || targetDeliveries != 1 ||
 			target.nextSequenceNumber != scan.sequenceNumber+1 || target.receiveContract != contract ||
 			contract.ackedByteCount+contract.unackedByteCount != beforeDebit+max(contract.minUpdateByteCount, scan.messageByteCount) ||
-			target.receiveQueue.Len() != 0 || target.holdPromise.ingressHead != nil || target.ctx.Err() != nil ||
+			target.receiveQueue.Len() != 0 || target.hasReceiveIngress() || target.ctx.Err() != nil ||
 			root.UsedByteCount() != 0 || client.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || recovery.UsedByteCount() != 0 ||
 			packBudget.UsedByteCount() != 0 || packBudget.Stats().QuotaByteCount != 0 || len(log.messages()) != 0 {
 			t.Fatalf("actual current Head retry failed exact delivery/ACK/debit/refund cleanup: delivered=%d acked=%d expected=%d observed=%d", fixture.deliveredCount, fixture.ackedCount, beforeDelivered+3, observed)

@@ -36,7 +36,7 @@ func privateProviderAssertRepairFixtureCustody(t *testing.T, sequence *ReceiveSe
 		t.Fatalf("provider tails did not fund the exact proof-metadata slot: metadata=%d reserved=%d eligible=%d owner=%p", metadata, state.reservedByteCount, state.eligibleCount, state.owner)
 	}
 	count := 0
-	for pack := sequence.holdPromise.ingressHead; pack != nil; pack = pack.ingressNext {
+	for pack := range sequence.receiveIngressFromWithLock(0) {
 		if pack.heldHeadRepairEligible {
 			if pack.decodedOwner == nil || !pack.receiveMemoryOwned || pack.ingressSequence != sequence || pack.decodedOwner.receiveItem.memoryBudget != sequence.receiveQueue.budget {
 				t.Fatal("provider proof metadata escaped the actual RX-backed committed originals")

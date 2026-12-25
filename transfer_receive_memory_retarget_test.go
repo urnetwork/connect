@@ -104,7 +104,7 @@ func TestReceiveMemoryMixedGrowthRetargetSurvivesBorrowedDecode(t *testing.T) {
 		for _, item := range sequence.receiveQueue.Clear() {
 			item.messagePoolReturn()
 		}
-		if root.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 			t.Fatal("mixed retarget did not retire all physical and promised custody")
 		}
 		t.Log("[rx-prefix-pressure-retarget] pending_growth_replaced_by_earlier=true current_decode_borrowed_during_plan=true proposal_preserved=true extra_evictions=0 root=0")
