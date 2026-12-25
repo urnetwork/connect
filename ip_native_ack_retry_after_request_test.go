@@ -515,6 +515,46 @@ func (self *nativeAckAfterRequestFixture) waitInLane(ack []byte) (opening []byte
 	return opening, request
 }
 
+// Two of a refused group say the same number, and the app has read in between. The exit
+// hears the later one, also when the first said that there is no room.
+func TestNativeRefusedAckGroupLeavesWithTheLaterWindow(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, window := range []uint16{0, 1024} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newNativeAckAfterRequestFixture(t)
+			opening, request := f.fillLane()
+			later := groupDispositionControlPacket(107, 9000, 4096, tcpFlagAck)
+			f.requireRefused(groupDispositionControlPacket(107, 9000, window, tcpFlagAck), later)
+			f.unpark()
+			f.requireReceived(opening, request, later)
+		})
+	}
+}
+
+// The lane has taken the acknowledgement and refuses its one repeat. Data with the same
+// number says the first again, not the repeat, which still leaves.
+func TestNativeRefusedRepeatOutlivesData(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newNativeAckAfterRequestFixture(t)
+		ack := groupDispositionControlPacket(107, 18000, 4096, tcpFlagAck)
+		f.waitInLane(ack)
+		f.requireRefused(ack)
+		if !f.offerNative(groupRecoveryPacket(107, 18000, 4096, tcpFlagAck|tcpFlagPsh, []byte("more")))[0] {
+			t.Fatal("the lane refused the data")
+		}
+		count := 0
+		for _, packet := range f.received() {
+			if bytes.Equal(packet, ack) {
+				count++
+			}
+		}
+		if count != 2 {
+			t.Fatalf("the exit received the acknowledgement %d times, want 2", count)
+		}
+	})
+}
+
 // Eight busy connections have one acknowledgement kept each when a new connection's
 // first packet is refused. It leaves before them, and they leave in their order.
 func TestNativeRefusedSynLeavesBeforeTheKeptAcks(t *testing.T) {
