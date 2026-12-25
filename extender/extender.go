@@ -136,6 +136,10 @@ func DefaultExtenderSettings() *ExtenderSettings {
 		ExtenderCamouflageSpliceMaxCount:     256,
 		ExtenderCamouflageSpliceMaxPerTarget: 32,
 
+		ExtenderCamouflageSpliceMaxPerTargetPerHour: 240,
+		ExtenderCamouflageSpliceMaxClientByteCount:  32 * 1024,
+		ExtenderCamouflageSpliceMaxDuration:         2 * time.Minute,
+
 		Measurement: DefaultExtenderLagSettings(),
 	}
 }
@@ -406,6 +410,13 @@ type ExtenderSettings struct {
 	// and the connection is terminated instead. <= 0 disables each.
 	ExtenderCamouflageSpliceMaxCount     int
 	ExtenderCamouflageSpliceMaxPerTarget int
+	// What one extender may cost one borrowed site beyond that (P3): the splices
+	// it begins to the site in an hour, the bytes one visitor can send the site
+	// through it (its hello included), and how long one splice lasts. The site's
+	// answers keep the ProxyMaxResponseByteCount bound. <= 0 disables each.
+	ExtenderCamouflageSpliceMaxPerTargetPerHour int
+	ExtenderCamouflageSpliceMaxClientByteCount  int64
+	ExtenderCamouflageSpliceMaxDuration         time.Duration
 	// The borrowed names this extender has verified and will splice to (P5),
 	// the verified subset of the bundled borrow list. Empty leaves the splice
 	// with no target, so an unauthenticated hello in splice mode degrades to
