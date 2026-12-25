@@ -135,7 +135,7 @@ func (self *h1CarrierClaimFixture) relay(w http.ResponseWriter, r *http.Request)
 		defer self.stateLock.Unlock()
 		self.relayConns = append(self.relayConns, destination)
 	}()
-	frameBytes, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+	frameBytes, err := ExtenderResponseFrame(DefaultExtenderFormatSettings(), &protocol.ExtenderResponse{})
 	if err != nil {
 		return
 	}

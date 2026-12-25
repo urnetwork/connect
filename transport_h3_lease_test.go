@@ -629,7 +629,7 @@ func relayLeaseTestCarrier(w http.ResponseWriter, r *http.Request, dialPlatform 
 	if err := ProtoUnmarshal(headerBytes, &protocol.ExtenderHeader{}); err != nil {
 		return
 	}
-	frameBytes, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+	frameBytes, err := ExtenderResponseFrame(DefaultExtenderFormatSettings(), &protocol.ExtenderResponse{})
 	if err != nil {
 		return
 	}
@@ -671,7 +671,7 @@ func (self *leaseTestDevice) dialTcpExtender(certificate tls.Certificate, dialPl
 		if err := ProtoUnmarshal(headerBytes, &protocol.ExtenderHeader{}); err != nil {
 			return
 		}
-		frameBytes, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+		frameBytes, err := ExtenderResponseFrame(DefaultExtenderFormatSettings(), &protocol.ExtenderResponse{})
 		if err != nil {
 			return
 		}

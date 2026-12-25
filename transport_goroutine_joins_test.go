@@ -64,7 +64,6 @@ const (
 	h3ModeGroupFramePrefix = "(*PlatformTransport).startH3ModeGroup"
 	// the family group's run loop, and anything it starts
 	familyGroupRunFramePrefix = "(*FamilyPlatformTransportGroup).run"
-	familyGroupRunFrame       = "(*FamilyPlatformTransportGroup).run"
 )
 
 // Runs start under a fresh goroutine label, so every goroutine it starts, and
@@ -964,7 +963,7 @@ func TestFamilyPlatformTransportGroupRunStartsNoGoroutineAndCloseJoinsIt(t *test
 	if err := group.CloseAndWait(closeCtx); err != nil {
 		t.Fatalf("CloseAndWait = %v", err)
 	}
-	if n := goroutineJoinTestFrameCount(t, labelValue, familyGroupRunFrame); n != 0 {
+	if n := goroutineJoinTestFrameCount(t, labelValue, familyGroupRunFramePrefix); n != 0 {
 		t.Fatalf("%d group run loops left once CloseAndWait returned, want 0", n)
 	}
 	for _, transport := range group.Transports() {

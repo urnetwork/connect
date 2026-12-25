@@ -216,7 +216,7 @@ func silentExtenderTestRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer destination.Close()
-	frameBytes, err := ExtenderResponseFrame(&protocol.ExtenderResponse{})
+	frameBytes, err := ExtenderResponseFrame(DefaultExtenderFormatSettings(), &protocol.ExtenderResponse{})
 	if err != nil {
 		return
 	}

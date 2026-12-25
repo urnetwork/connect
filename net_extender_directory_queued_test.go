@@ -93,7 +93,7 @@ func TestExtenderDirectoryHeldByteCountCoversWhatSubscribersQueue(t *testing.T) 
 			for range keyCount {
 				publicKeys = append(publicKeys, newTestExtenderKey(t))
 			}
-			messageBytes := testQueuedRecordBytes(t, rootPrivateKey, clock, publicKeys, ExtenderDirectorySubscribeBufferCount)
+			messageBytes := testQueuedRecordBytes(t, rootPrivateKey, clock, publicKeys, DefaultExtenderDirectorySettings().SubscribeBufferCount)
 			queues := make([]<-chan *protocol.ExtenderGossipMessage, subscriberCount)
 			unsubscribes := make([]func(), subscriberCount)
 			emptyByteCount := directory.HeldByteCount()
@@ -104,7 +104,7 @@ func TestExtenderDirectoryHeldByteCountCoversWhatSubscribersQueue(t *testing.T) 
 			}
 			applyTestQueued(t, directory, messageBytes)
 			for _, queue := range queues {
-				if len(queue) != ExtenderDirectorySubscribeBufferCount {
+				if len(queue) != DefaultExtenderDirectorySettings().SubscribeBufferCount {
 					t.Fatalf("a queue holds %d messages", len(queue))
 				}
 			}
@@ -139,7 +139,7 @@ func TestExtenderDirectoryHeldByteCountCoversWhatSubscribersQueue(t *testing.T) 
 	measure("1 subscriber, messages replaced since", 1, 1)
 	measure("16 subscribers, messages replaced since", 16, 1)
 	measure("256 subscribers, messages replaced since", 256, 1)
-	measure("1 subscriber, messages the directory holds", 1, ExtenderDirectorySubscribeBufferCount)
+	measure("1 subscriber, messages the directory holds", 1, DefaultExtenderDirectorySettings().SubscribeBufferCount)
 }
 
 // A queued message counts once: with the directory's own while the directory
@@ -254,7 +254,7 @@ func TestExtenderDirectoryCutOffSubscriberCountsNothing(t *testing.T) {
 	alone.SetRootKeys(directory.RootKeys())
 	publicKeys := []ed25519.PublicKey{newTestExtenderKey(t)}
 	messages, unsubscribe := directory.Subscribe()
-	messageBytes := testQueuedRecordBytes(t, rootPrivateKey, clock, publicKeys, ExtenderDirectorySubscribeBufferCount+1)
+	messageBytes := testQueuedRecordBytes(t, rootPrivateKey, clock, publicKeys, DefaultExtenderDirectorySettings().SubscribeBufferCount+1)
 	last := len(messageBytes) - 1
 	applyTestQueued(t, directory, messageBytes[:last])
 	applyTestQueued(t, alone, messageBytes[:last])
@@ -294,7 +294,7 @@ func TestExtenderDirectoryQueuedCountReadConcurrently(t *testing.T) {
 	messageBytes := testQueuedRecordBytes(t, rootPrivateKey, clock, publicKeys, messageCount)
 	// a full queue of the largest message, over what an empty directory and
 	// two records take
-	maxByteCount := directory.HeldByteCount() + (ExtenderDirectorySubscribeBufferCount+4)*8*1024 + 16*1024
+	maxByteCount := directory.HeldByteCount() + ByteCount(DefaultExtenderDirectorySettings().SubscribeBufferCount+4)*8*1024 + 16*1024
 
 	done := make(chan struct{})
 	var readers sync.WaitGroup

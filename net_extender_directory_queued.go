@@ -48,12 +48,29 @@ type extenderDirectorySubscribers struct {
 // size and not itself, so a message lives no longer than the queues it is in.
 type extenderPublishedMessages struct {
 	// under the directory's state lock
-	messages [ExtenderDirectorySubscribeBufferCount]extenderPublishedMessage
+	messages []extenderPublishedMessage
 
 	// what each message takes beyond what the directory holds of it, as last
 	// settled, and the messages ever published, which any goroutine may read
-	byteCounts [ExtenderDirectorySubscribeBufferCount]atomic.Int64
+	byteCounts []atomic.Int64
 	count      atomic.Int64
+}
+
+// The published messages for queues of bufferCount each (the directory's
+// SubscribeBufferCount), at least one.
+func newExtenderPublishedMessages(bufferCount int) *extenderPublishedMessages {
+	bufferCount = max(1, bufferCount)
+	return &extenderPublishedMessages{
+		messages:   make([]extenderPublishedMessage, bufferCount),
+		byteCounts: make([]atomic.Int64, bufferCount),
+	}
+}
+
+// What the messages' notes take.
+func (self *extenderPublishedMessages) byteCount() ByteCount {
+	return heapSlotByteCount[extenderPublishedMessages]() +
+		HeapObjectByteCount(cap(self.messages)*int(unsafe.Sizeof(extenderPublishedMessage{}))) +
+		HeapObjectByteCount(cap(self.byteCounts)*int(unsafe.Sizeof(atomic.Int64{})))
 }
 
 // One published record or revocation.
@@ -123,7 +140,7 @@ func (self *ExtenderDirectory) setSubscriptionsWithLock(subscriptions []*extende
 	if subscribers := self.subscribers.Load(); subscribers != nil {
 		next.published = subscribers.published
 	} else {
-		next.published = &extenderPublishedMessages{}
+		next.published = newExtenderPublishedMessages(self.settings.SubscribeBufferCount)
 	}
 	self.subscribers.Store(next)
 }
@@ -165,7 +182,7 @@ func (self *extenderDirectorySubscribers) depth() int {
 // takes off what the directory holds of it.
 func (self *extenderPublishedMessages) add(message extenderPublishedMessage) {
 	count := self.count.Load()
-	i := count % ExtenderDirectorySubscribeBufferCount
+	i := count % int64(len(self.messages))
 	self.messages[i] = message
 	self.byteCounts[i].Store(message.envelopeByteCount + message.messageByteCount + message.fieldsByteCount)
 	self.count.Store(count + 1)
@@ -183,7 +200,7 @@ func (self *ExtenderDirectory) queuedByteCount() ByteCount {
 	count := subscribers.published.count.Load()
 	byteCount := ByteCount(0)
 	for i := count - depth; i < count; i += 1 {
-		byteCount += subscribers.published.byteCounts[i%ExtenderDirectorySubscribeBufferCount].Load()
+		byteCount += subscribers.published.byteCounts[i%int64(len(subscribers.published.byteCounts))].Load()
 	}
 	return byteCount
 }
@@ -194,8 +211,9 @@ func (self *ExtenderDirectory) settleQueuedWithLock(subscribers *extenderDirecto
 	published := subscribers.published
 	count := published.count.Load()
 	for i := count - int64(subscribers.depth()); i < count; i += 1 {
-		message := &published.messages[i%ExtenderDirectorySubscribeBufferCount]
-		published.byteCounts[i%ExtenderDirectorySubscribeBufferCount].Store(self.queuedMessageByteCountWithLock(message))
+		at := i % int64(len(published.messages))
+		message := &published.messages[at]
+		published.byteCounts[at].Store(self.queuedMessageByteCountWithLock(message))
 	}
 }
 
@@ -233,9 +251,12 @@ func (self *extenderDirectorySubscribers) byteCount() ByteCount {
 		// subscription
 		unsubscribeByteCount = 3 * pointerByteCount
 	)
-	return heapSlotByteCount[extenderDirectorySubscribers]() + heapSlotByteCount[extenderPublishedMessages]() +
-		HeapObjectByteCount(cap(self.subscriptions)*pointerByteCount) +
-		ByteCount(len(self.subscriptions))*(heapSlotByteCount[extenderDirectorySubscription]()+
-			channelByteCount+HeapObjectByteCount(ExtenderDirectorySubscribeBufferCount*pointerByteCount)+
-			HeapObjectByteCount(unsubscribeByteCount))
+	byteCount := heapSlotByteCount[extenderDirectorySubscribers]() + self.published.byteCount() +
+		HeapObjectByteCount(cap(self.subscriptions)*pointerByteCount)
+	for _, subscription := range self.subscriptions {
+		byteCount += heapSlotByteCount[extenderDirectorySubscription]() +
+			channelByteCount + HeapObjectByteCount(cap(subscription.messages)*pointerByteCount) +
+			HeapObjectByteCount(unsubscribeByteCount)
+	}
+	return byteCount
 }
