@@ -294,7 +294,12 @@ func TestH3DialsLeaveRoomOnlyUntilAnH1DialHasMemory(t *testing.T) {
 		line.join("h3 b", TransportModeH3)
 		line.wantAdmitted("right after the change", "h3 a")
 		line.join("h1", TransportModeH1)
-		line.wantAdmitted("the h1 dial asked", "h3 a", "h1", "h3 b")
+		// the h1 dial's reservation gives the h3 dial that waits its memory in the same
+		// step, and each notes it on its own goroutine, so their order says nothing
+		admitted := slices.Sorted(slices.Values(line.admittedNames()))
+		if want := []string{"h1", "h3 a", "h3 b"}; !slices.Equal(admitted, want) {
+			t.Fatalf("the h1 dial asked: the dials with memory were %v, want %v", admitted, want)
+		}
 	})
 }
 
