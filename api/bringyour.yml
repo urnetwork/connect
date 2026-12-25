@@ -1063,6 +1063,12 @@ paths:
         and its current Pro state. It keeps the create time of the JWT it
         renews, so a password reset that expires one expires the other.
 
+        With the JSON body `{"limited": true}` the result is a limited
+        sign-in of the same session (`BearerAuth` says what one is refused),
+        and the JWT it was asked with stays as it is. A limited one renews to
+        a limited one, whatever the body says. A request without a body asks
+        for a plain renewal.
+
         Renew a network JWT before it expires. While the server still accepts
         expired JWTs, an expired network JWT renews too; once it does not, the
         user signs in again.
@@ -30605,6 +30611,20 @@ components:
         URnetwork apps call with their client JWT, and a client's own payout
         routes, refuse only the client JWTs of an Embed network
         (`EmbedClientJwtRefused`).
+
+        A sign-in can be a limited one: a network JWT with the claim
+        `limited`, from `POST /auth/network-refresh`, and every JWT made from
+        it. It reads the account and serves everyday use. What sets up a
+        device, makes a key, a credential or an invitation, changes how the
+        person signs in, deletes the account or a team, moves money or
+        changes where it is paid, or changes where names and mail lead asks
+        for a recent sign-in, and answers a limited one with 403 and the JSON
+        body `{"error": "Sign in again to do this.", "code":
+        "sign_in_again"}`. The route did nothing, and the sign-in stays good:
+        never sign out on it. Read the `code`, not the sentence. Once the
+        person has signed in again, send the same request with the new JWT,
+        with the same idempotency key if it has one. The server can count a
+        sign-in made long ago as a limited one too. An API key is never one.
 
         API key: `POST /account/api-key`, called with a JWT, returns a
         long-lived key beginning `urn_` in `api_key`, shown only in that
