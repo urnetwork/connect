@@ -20852,7 +20852,8 @@ paths:
         signature, a malformed body, or another client or network than the
         token's), 403 `sidecar_revoked`, 403 `other_member` (a client of
         another member of the network than the bound one's), 409
-        `generation_conflict` and 409 `client_bound`.
+        `generation_conflict`, 409 `client_bound` and 409 `team_unpaid`
+        (the first device of a team that is not paid for yet).
       operationId: sidecarBind
       security:
         - BearerAuth: []
@@ -29325,8 +29326,8 @@ components:
     SidecarIdentityRefused:
       description: |
         A refusal of a sidecar identity route, with its code: `binding_invalid`,
-        `sidecar_revoked`, `other_member`, `generation_conflict` or
-        `client_bound`.
+        `sidecar_revoked`, `other_member`, `generation_conflict`,
+        `client_bound` or `team_unpaid`.
       content:
         application/json:
           schema:
@@ -42503,6 +42504,12 @@ components:
             devices hold its settings and files, and the plan needs them with
             URnetwork. Credits can still be bought.
           type: string
+        storage_stays:
+          description: |
+            True where a plan is sold and the network's settings and files
+            stay on its own devices all the same, which the buyer is told
+            before paying.
+          type: boolean
         may_buy:
           type: boolean
         paygo:
