@@ -477,7 +477,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			waitingForReturnChunk = false
 		}
 		settings := owner.provider.localUserNat.settings.TcpBufferSettings
-		if 0 < waitingFlowByteCount && !natFlowMemoryFits(settings.MemoryBudget, waitingFlowByteCount, settings.flowRoom()) {
+		if 0 < waitingFlowByteCount && !natFlowMemoryFits(settings.flowLedger(), waitingFlowByteCount, settings.flowRoom()) {
 			// whatever is given back anywhere under the ledger's root wakes it,
 			// and a try builds the flow's settings anew
 			return owner.waitForRoom()
