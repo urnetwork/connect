@@ -28459,6 +28459,51 @@ paths:
         "503":
           description: Mail is not served, or the zone cannot be written now.
 
+  /mail/burned:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Refuse mail in DNS to deleted Burner addresses
+      description: |
+        Has DNS refuse mail to deleted Burner addresses for good, with the
+        calling device's client token: a null MX (RFC 7505) at each one's own
+        label, so a sender bounces at once though every device of the network
+        is off. The body is the device's signed statement, which holds the
+        network, the device and at most 32 labels, and never the site or the
+        name an address was for. Only a member's own device may send one.
+        The answer names the labels DNS refuses mail at now, those it already
+        did among them; a label left out is past the pace, and the device
+        sends it again later. Sending the same labels again changes nothing,
+        and no route takes a record back. 503 with Retry-After while the
+        server does not serve mail yet, while a check cannot be read, or while
+        the zone cannot be written.
+      operationId: mailBurned
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MailBurnedArgs"
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailBurnedResult"
+        "400":
+          description: The statement is not the calling device's, or names no deleted address's label (code mail_burned_statement).
+        "403":
+          description: The caller is no sidecar of the network, may not delete its addresses, or the network's zone is suspended (code mail_burned_no_sidecar or mail_burned_refused).
+        "409":
+          description: The network's zone holds no more deleted addresses (code mail_burned_full).
+        "429":
+          description: Too many addresses were deleted in a short time; Retry-After and retry_after_ms say how long to wait (code mail_burned_pace).
+        "503":
+          description: Mail is not served, a check cannot be read, or the zone cannot be written now.
+
   /mail/status:
     get:
       x-internal: true
@@ -49637,6 +49682,23 @@ components:
         disabled:
           description: This call turned mail off. False where it was off already.
           type: boolean
+    MailBurnedArgs:
+      type: object
+      required: [statement]
+      properties:
+        statement:
+          description: The device's signed statement of the labels, base64.
+          type: string
+          format: byte
+    MailBurnedResult:
+      type: object
+      required: [published]
+      properties:
+        published:
+          description: The statement's labels that DNS refuses mail at now.
+          type: array
+          items:
+            type: string
     MailStatus:
       type: object
       required: [enabled, storage_full, spent, direct_mx, strict_domains]
