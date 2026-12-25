@@ -50,25 +50,31 @@ func runSpliceVisitor(t *testing.T, fixture *extenderFixture, serverName string,
 	io.Copy(io.Discard, conn)
 }
 
-// Sends one hello for serverName and requires that the extender ends the
-// connection without a byte of answer.
-func requireNoAnswer(t *testing.T, fixture *extenderFixture, serverName string) {
+// Opens a connection to the extender and sends a visitor's first bytes on it.
+func openVisitor(t *testing.T, fixture *extenderFixture, firstBytes []byte) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", fixture.authority(fixture.tcpPort))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
-	if _, err := conn.Write(rawUnauthenticatedHelloRecord(t, serverName)); err != nil {
+	if _, err := conn.Write(firstBytes); err != nil {
 		t.Fatal(err)
 	}
-	answerByteCount, err := io.Copy(io.Discard, conn)
+	return conn
+}
+
+// Sends a visitor's first bytes and requires that the extender ends the
+// connection without a byte of answer.
+func requireNoAnswer(t *testing.T, fixture *extenderFixture, firstBytes []byte) {
+	t.Helper()
+	answerByteCount, err := io.Copy(io.Discard, openVisitor(t, fixture, firstBytes))
 	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 		t.Fatal("the connection was left open")
 	}
 	if answerByteCount != 0 {
-		t.Fatalf("the hello was answered with %d bytes", answerByteCount)
+		t.Fatalf("the visitor was answered with %d bytes", answerByteCount)
 	}
 }
 
@@ -214,7 +220,7 @@ func TestExtenderCamouflageSpliceOverABoundEndsWithoutAnAnswer(t *testing.T) {
 				t.Fatal("the first splice was refused")
 			}
 			defer fixture.server.camouflage.endSplice("only.example")
-			requireNoAnswer(t, fixture, "only.example")
+			requireNoAnswer(t, fixture, rawUnauthenticatedHelloRecord(t, "only.example"))
 			if dialed := recorder.dialedNames(); len(dialed) != 0 {
 				t.Fatalf("dialed %v over a bound", dialed)
 			}
@@ -234,13 +240,45 @@ func TestExtenderCamouflageSpliceWithNoSiteEndsWithoutAnAnswer(t *testing.T) {
 		t.Run(label, func(t *testing.T) {
 			recorder := &spliceDialRecorder{}
 			fixture := newExtenderFixture(t, "127.0.0.1", spliceBoundsSettings(mustSeed(t), names, recorder.dial, nil))
-			requireNoAnswer(t, fixture, "first.example")
+			requireNoAnswer(t, fixture, rawUnauthenticatedHelloRecord(t, "first.example"))
 			if dialed := recorder.dialedNames(); len(dialed) != len(names) {
 				t.Fatalf("dialed %v, expected each of %v", dialed, names)
 			}
 			stats := fixture.server.CamouflageStats()
 			if stats.SpliceFallbackTerminatedCount != 1 || stats.TerminatedCount != 0 {
 				t.Fatalf("stats = %+v, expected one hello in the degraded state alone", stats)
+			}
+		})
+	}
+}
+
+// Bytes the peek does not read as a hello are ended without an answer while the
+// splice is on, and reach no site. tls.Server would answer both of these: it reads
+// a hello past the peek's size bound and shows it the extender's own certificate.
+// With the splice off it still does.
+func TestExtenderCamouflageSpliceEndsUnreadableBytesWithoutAnAnswer(t *testing.T) {
+	cases := map[string][]byte{
+		"a hello over the size bound": rawUnauthenticatedHelloRecord(t, "only.example"),
+		// a handshake record that holds an empty message of type 2
+		"another handshake message": {22, 0x03, 0x01, 0, 4, 2, 0, 0, 0},
+	}
+	for label, firstBytes := range cases {
+		t.Run(label, func(t *testing.T) {
+			recorder := &spliceDialRecorder{}
+			fixture := newExtenderFixture(t, "127.0.0.1", spliceBoundsSettings(mustSeed(t), []string{"only.example"}, recorder.dial, func(settings *ExtenderSettings) {
+				settings.ExtenderCamouflageHelloMaxByteCount = 64
+			}))
+			requireNoAnswer(t, fixture, firstBytes)
+			if dialed := recorder.dialedNames(); len(dialed) != 0 {
+				t.Fatalf("dialed %v for bytes that are no hello", dialed)
+			}
+			if count := fixture.server.CamouflageStats().TerminatedCount; count != 1 {
+				t.Fatalf("terminated count = %d, expected 1", count)
+			}
+
+			fixture.server.SetCamouflageSplice(false)
+			if _, err := io.ReadFull(openVisitor(t, fixture, firstBytes), make([]byte, 1)); err != nil {
+				t.Fatalf("the visitor was not answered with the splice off: %v", err)
 			}
 		})
 	}

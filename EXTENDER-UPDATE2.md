@@ -664,8 +664,12 @@ TCP-only change.
 > meets the old probe response. It still counts in `SpliceFallbackTerminatedCount` and
 > still means "not covered". A legacy client that dials such an extender fails, as it does
 > while the sites are reachable; the capability requirement keeps it off these records.
-> With the splice off or its gate closed, nothing changes. Bytes that do not parse as a
-> hello still go to the extender's own tls server.
+> With the splice off or its gate closed, nothing changes.
+>
+> The same holds for bytes the peek does not read as a hello, such as one over
+> `ExtenderCamouflageHelloMaxByteCount`: with the splice on they end without an answer and
+> reach no site. A real site may answer them with a tls alert or an http error, so the
+> silence is not real-site behavior. It only keeps the extender's own certificate back.
 >
 > **Owner decision open:** rollback on operator hosts. `connectctl` has no run-time lever,
 > so a rollback is a restart without `--camouflage_splice`, which drops that host's working

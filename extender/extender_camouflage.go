@@ -245,9 +245,16 @@ func (self *ExtenderServer) camouflageDemultiplex(ctx context.Context, conn net.
 		return newConnWithInitialBytes(conn, readBytes, ""), false, false
 	}
 	if !ok {
+		self.camouflageTerminatedCount.Add(1)
+		if self.camouflageSpliceEnabled() {
+			// tls.Server may read what the peek did not, such as a hello over the
+			// size bound, and show it the extender's own certificate. The bytes go
+			// to no site either: they end here without an answer.
+			conn.Close()
+			return nil, false, true
+		}
 		// not a parseable ClientHello: terminate it as today, the peeked bytes
 		// replayed so tls.Server sees whatever the peer sent
-		self.camouflageTerminatedCount.Add(1)
 		return newConnWithInitialBytes(conn, readBytes, ""), false, false
 	}
 
