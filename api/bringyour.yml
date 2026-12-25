@@ -3834,6 +3834,9 @@ paths:
             `credential_refused`: neither a sidecar's token nor the network's
             credential, a client JWT bound to no admitted sidecar, or an
             agent's scoped credential.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -3905,6 +3908,9 @@ paths:
             (§9.10). `guest_sign_in_required`: the network has no sign-in
             method, so what it buys could not be found again. Add one, then
             send the same request.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -3995,6 +4001,9 @@ paths:
           description: |
             A non-device credential, guest payment, missing or spent approval,
             closed sales, daily purchase limit or balance cap refused the purchase.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             text/plain:
               schema:
@@ -4063,7 +4072,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: This credential cannot read the network's plans.
+          description: |
+            This credential cannot read the network's plans.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4112,6 +4125,9 @@ paths:
           description: |
             `credential_refused`: only an untagged member device, or a member
             signed in on ur.io, may request a plan.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4163,7 +4179,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: This device or member cannot request a compute invoice.
+          description: |
+            This device or member cannot request a compute invoice.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4210,7 +4230,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: The credential cannot read this network's metered usage.
+          description: |
+            The credential cannot read this network's metered usage.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4293,6 +4317,9 @@ paths:
             `credential_refused` for a caller who is not signed in on ur.io,
             `role_required`, or `guest_sign_in_required`, where the network has
             no sign-in method. Add one before turning billing on.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4344,7 +4371,12 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_see` or `credential_refused`: the caller sees no charges (§9.10)."
+          description: |
+            `may_not_see` or `credential_refused`: the caller sees no charges
+            (§9.10).
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4449,7 +4481,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: The caller cannot see provider questions.
+          description: |
+            The caller cannot see provider questions.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           $ref: "#/components/responses/ComputeApiUnavailable"
     post:
@@ -4499,7 +4535,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: The caller cannot answer provider questions.
+          description: |
+            The caller cannot answer provider questions.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "409":
           description: Refresh the provider revision and confirm a new decision.
         "503":
@@ -4538,7 +4578,12 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`may_not_see` or `credential_refused`: the caller sees no statements (§9.10)."
+          description: |
+            `may_not_see` or `credential_refused`: the caller sees no
+            statements (§9.10).
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4586,7 +4631,12 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`consented_device_required`, `may_not_see` or `credential_refused` (§9.10, §14.3)."
+          description: |
+            `consented_device_required`, `may_not_see` or `credential_refused`
+            (§9.10, §14.3).
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4629,7 +4679,12 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`role_required`: not an Owner or a Billing admin on a person's surface."
+          description: |
+            `role_required`: not an Owner or a Billing admin on a person's
+            surface.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4682,7 +4737,12 @@ paths:
               schema:
                 $ref: "#/components/schemas/ComputeApiRefusal"
         "403":
-          description: "`may_not_buy` or `credential_refused`: the caller may not buy (§9.10)."
+          description: |
+            `may_not_buy` or `credential_refused`: the caller may not buy
+            (§9.10).
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4736,7 +4796,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`credential_refused` for a credential that cannot read reserves."
+          description: |
+            `credential_refused` for a credential that cannot read reserves.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4790,7 +4854,12 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`credential_refused` for an ineligible credential or `role_required` without authority over this enclave."
+          description: |
+            `credential_refused` for an ineligible credential or
+            `role_required` without authority over this enclave.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4841,7 +4910,12 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`credential_refused`: no member device's sidecar, or not the network's credential."
+          description: |
+            `credential_refused`: no member device's sidecar, or not the
+            network's credential.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -4883,7 +4957,11 @@ paths:
         "401":
           $ref: "#/components/responses/ComputeApiUnauthenticated"
         "403":
-          description: "`role_required`: not an Owner or an Admin on a person's surface."
+          description: |
+            `role_required`: not an Owner or an Admin on a person's surface.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -20619,6 +20697,7 @@ paths:
     post:
       tags: [Other]
       summary: Start ur-cli's device authorization
+      security: []
       description: |
         RFC 8628's device authorization request, ur-cli's alone, as a form
         post: `client_id` ur-cli, `scope`, `resource` (the api's origin),
@@ -21377,7 +21456,11 @@ paths:
         "400":
           $ref: "#/components/responses/SidecarIdentityRefused"
         "403":
-          description: The sidecar is revoked, with code `sidecar_revoked`.
+          description: |
+            The sidecar is revoked, with code `sidecar_revoked`.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -21438,6 +21521,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SidecarIdentityResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: The caller's network holds no such sidecar.
 
@@ -21467,6 +21552,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SidecarIdentityResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: No binding names that client in the caller's network.
 
@@ -21515,6 +21602,8 @@ paths:
                     description: The key's bytes, in standard base64.
         "400":
           description: The hash is not 64 hex digits.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: The caller's network names no key by that hash.
         "503":
@@ -21563,6 +21652,8 @@ paths:
                 format: binary
         "400":
           description: The cursor is not base64url.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: Push is disabled, or the server holds too many polls; see Retry-After.
 
@@ -21599,6 +21690,8 @@ paths:
                 format: binary
         "400":
           description: The cursor is not one this route gave.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /sidecar/sync/{topic}:
     get:
@@ -21655,6 +21748,8 @@ paths:
                 $ref: "#/components/schemas/SidecarSyncCoreResult"
         "400":
           description: The since parameter is not a decimal version.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: The topic is not served here.
 
@@ -21690,6 +21785,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/QuotaLimits"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /sidecar/label:
     get:
@@ -21732,6 +21829,9 @@ paths:
             whose token this route does not take. The route did nothing. The
             body is the plain text message "A sidecar token cannot call this
             route."
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             text/plain:
               schema:
@@ -21794,7 +21894,12 @@ paths:
         "400":
           description: "`after` is not a change id, or `limit` is not a positive count."
         "403":
-          description: The caller is not the current client of the sidecar `ServiceSettings.scim_signer` names, standing.
+          description: |
+            The caller is not the current client of the sidecar
+            `ServiceSettings.scim_signer` names, standing.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Teams or the authorization log are not available.
 
@@ -22453,6 +22558,8 @@ paths:
           description: The platform is not `apns` or `fcm`, or the token is not one the route takes.
         "401":
           description: The caller is not a client, or its client is removed.
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: Wakes are not enabled; see Retry-After.
 
@@ -22495,7 +22602,12 @@ paths:
         "401":
           description: The caller is not a client, or its client is removed.
         "403":
-          description: The caller is no sidecar's client, or `sidecar_id` is not another admitted device of its member.
+          description: |
+            The caller is no sidecar's client, or `sidecar_id` is not another
+            admitted device of its member.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "429":
           description: The device was summoned within the hour.
         "503":
@@ -22532,7 +22644,11 @@ paths:
         "401":
           description: The caller is not a client, or its client is removed.
         "403":
-          description: The caller is not an admitted device of a member.
+          description: |
+            The caller is not an admitted device of a member.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: The network's state is not available.
 
@@ -22585,7 +22701,11 @@ paths:
         "401":
           description: The caller is not a client, or its client is removed.
         "403":
-          description: The caller is no sidecar's client.
+          description: |
+            The caller is no sidecar's client.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "429":
           description: Past the network's 600 items a minute. The body gives `retry_after_ms`, and Retry-After the same in whole seconds.
         "503":
@@ -25192,7 +25312,12 @@ paths:
         "400":
           description: The body names no invite or device, or its `mac` is not 32 bytes.
         "403":
-          description: The credential is not that device's own, or its member no longer stands.
+          description: |
+            The credential is not that device's own, or its member no longer
+            stands.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "413":
           description: The body is over 1 KiB.
         "429":
@@ -25244,7 +25369,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/QuotaRefusal"
         "403":
-          description: The caller is no Owner or Admin of the team, nor a device of one.
+          description: |
+            The caller is no Owner or Admin of the team, nor a device of one.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             text/plain:
               schema:
@@ -25285,6 +25414,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkConfigProjectionResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "409":
           description: The network's log is held by its local store (`local_store`), outside a downgrade's grace.
           content:
@@ -25334,7 +25465,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkConfigPinResult"
         "403":
-          description: The base fails at the tip, turns on a feature a service serving the network does not implement (feature_unsupported), or the client publishes no base.
+          description: |
+            The base fails at the tip, turns on a feature a service serving
+            the network does not implement (feature_unsupported), or the
+            client publishes no base.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -25389,7 +25526,13 @@ paths:
         "400":
           description: An upload past its bounds.
         "403":
-          description: Outside a restore, from a client no sidecar binds, a run that disagrees with the restored head, or a re-seeded head off the adopted run.
+          description: |
+            Outside a restore, from a client no sidecar binds, a run that
+            disagrees with the restored head, or a re-seeded head off the
+            adopted run.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -25440,7 +25583,12 @@ paths:
         "400":
           description: A malformed adoption.
         "403":
-          description: A run that does not verify, a Genesis naming another device or owner, or a caller the run does not admit.
+          description: |
+            A run that does not verify, a Genesis naming another device or
+            owner, or a caller the run does not admit.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -25482,7 +25630,12 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkConfigPinResult"
         "403":
-          description: The statement fails at the tip. The body names the tip, and the signer re-evaluates.
+          description: |
+            The statement fails at the tip. The body names the tip, and the
+            signer re-evaluates.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
           content:
             application/json:
               schema:
@@ -25546,7 +25699,11 @@ paths:
         "400":
           description: The version or time is invalid.
         "403":
-          description: Not a client token.
+          description: |
+            Not a client token.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Acks are not available on this server yet.
 
@@ -25585,7 +25742,12 @@ paths:
         "400":
           description: The cancel or the decision does not parse.
         "403":
-          description: Not a client token, or the cancel is not the decision's approver's.
+          description: |
+            Not a client token, or the cancel is not the decision's
+            approver's.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Server-gated approvals are not available on this server yet.
 
@@ -25622,7 +25784,12 @@ paths:
         "400":
           description: A code hash that is not 32 bytes, a use count or window out of range, an empty or oversized table, or a code filed before.
         "403":
-          description: Not a sidecar's client token, a plan without network shares, or a standing that allows no outbound share.
+          description: |
+            Not a sidecar's client token, a plan without network shares, or a
+            standing that allows no outbound share.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Network shares are not available on this server yet.
 
@@ -25662,7 +25829,12 @@ paths:
         "400":
           description: A code hash that is not 32 bytes, a network claiming its own invite, or a completion with no table, version or status.
         "403":
-          description: Not a sidecar's client token, a plan without network shares, or a sharing network whose standing allows no outbound share.
+          description: |
+            Not a sidecar's client token, a plan without network shares, or a
+            sharing network whose standing allows no outbound share.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "404":
           description: No such invite, its uses run out or its window closed; or a share the caller's network did not claim.
         "409":
@@ -25698,7 +25870,11 @@ paths:
         "400":
           description: The share id is invalid.
         "403":
-          description: Not a sidecar's client token.
+          description: |
+            Not a sidecar's client token.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "404":
           description: No such share, or none of the caller's network.
         "503":
@@ -25736,7 +25912,12 @@ paths:
         "400":
           description: An empty or oversized table, a version below 1, or a status the caller's side cannot set.
         "403":
-          description: Not a sidecar's client token, or the sharing network may not share outbound.
+          description: |
+            Not a sidecar's client token, or the sharing network may not share
+            outbound.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "404":
           description: No such share, or none of the caller's network.
         "409":
@@ -28601,6 +28782,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TlsCertsResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
 
   /tls/cert-revoke:
     post:
@@ -28625,7 +28808,11 @@ paths:
         "200":
           description: The revocation is queued.
         "403":
-          description: Another client's certificate, without a network admin's token.
+          description: |
+            Another client's certificate, without a network admin's token.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "404":
           description: No such certificate in the network.
 
@@ -28857,7 +29044,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/MailRecords"
         "403":
-          description: The caller lacks permission.
+          description: |
+            The caller lacks permission.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Mail records are unavailable.
 
@@ -28877,7 +29068,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/MailRecords"
         "403":
-          description: The caller lacks permission.
+          description: |
+            The caller lacks permission.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Mail records are unavailable.
 
@@ -28897,7 +29092,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/MailRecords"
         "403":
-          description: The caller lacks permission.
+          description: |
+            The caller lacks permission.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Mail records are unavailable.
 
@@ -28979,7 +29178,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/MailEnableResult"
         "403":
-          description: The network's zone is suspended.
+          description: |
+            The network's zone is suspended.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Mail is not served, not open to the network, or its zone cannot be written now.
 
@@ -29057,7 +29260,13 @@ paths:
         "400":
           description: The statement is not the calling device's, or names no deleted address's label (code mail_burned_statement).
         "403":
-          description: The caller is no sidecar of the network, may not delete its addresses, or the network's zone is suspended (code mail_burned_no_sidecar or mail_burned_refused).
+          description: |
+            The caller is no sidecar of the network, may not delete its
+            addresses, or the network's zone is suspended (code
+            mail_burned_no_sidecar or mail_burned_refused).
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "409":
           description: The network's zone holds no more deleted addresses (code mail_burned_full).
         "429":
@@ -29087,6 +29296,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MailStatus"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: Mail is not served.
 
@@ -29206,7 +29417,13 @@ paths:
         "402":
           description: Past the network's dns_dkim_selectors, which a higher tier lifts (a QuotaRefusal).
         "403":
-          description: The caller is no sidecar of the network, holds no mail_send grant, or the network's zone is suspended (code smtp_no_sidecar or mail_send).
+          description: |
+            The caller is no sidecar of the network, holds no mail_send grant,
+            or the network's zone is suspended (code smtp_no_sidecar or
+            mail_send).
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "409":
           description: A selector is stored under another key, another sidecar, or retired (code smtp_dkim_selector_taken).
         "429":
@@ -29235,6 +29452,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SmtpStatusResult"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "503":
           description: Not served yet, or the status cannot be read now.
 
@@ -29280,7 +29499,12 @@ paths:
         "400":
           description: No since, or a cursor this route did not give.
         "403":
-          description: The caller is no sidecar of the network, or may not read the network's reports.
+          description: |
+            The caller is no sidecar of the network, or may not read the
+            network's reports.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Not served yet, or a check or the reports cannot be read now.
 
@@ -29465,6 +29689,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AbuseStatus"
+        "403":
+          $ref: "#/components/responses/AgentKeyRefused"
         "404":
           description: The caller's network does not exist.
 
