@@ -31,6 +31,13 @@ func TestNativeAckRetrySupersessionRequiresLatestNativeOfferOnLiveOwners(t *test
 		}
 		source := f.source
 		update := f.update
+		// A repeat leaves the retained one, and a greater acknowledgement ends it.
+		later := reraceTcpPacket(group.ipPath, tcpFlagAck, 100, 501, nil)
+		path, payload, err := ParseIpPathWithPayload(later)
+		if err != nil {
+			t.Fatal(err)
+		}
+		group.ipPath, group.packets = path, []parsedPacket{{packet: later, ipPath: path, payload: payload}}
 		func() {
 			update.stateLock.Lock()
 			defer update.stateLock.Unlock()
@@ -74,7 +81,7 @@ func TestNativeAckRetrySupersessionRequiresLatestNativeOfferOnLiveOwners(t *test
 				group.prepareNativeAckRetryWithLock(update)
 			}
 		}()
-		err := attempt.replayDisposition(source)
+		err = attempt.replayDisposition(source)
 		if err == nil || !errors.Is(err, errNativeAckRetrySuperseded) || !sendPackFailedUnwritten(err) ||
 			IsSendPackNativeAckRetrySuperseded(err) != (name == "two pure feedback groups" || name == "mixed native group") {
 			t.Errorf("%s: changed original veto or assigned unsupported proof: %v", name, err)

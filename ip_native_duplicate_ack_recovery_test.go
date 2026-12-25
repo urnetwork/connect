@@ -109,8 +109,10 @@ type nativeDuplicateAckFixture struct {
 	consumer         nativeDuplicateAckConsumer
 	senderTerminals  atomic.Int64
 	returnTerminals  atomic.Int64
-	initial          uint32
-	window           uint16
+	// The test fills the lane, which then refuses what the app offers.
+	laneFull atomic.Bool
+	initial  uint32
+	window   uint16
 }
 
 // Constructors keep production collapse and original recovery timers. All routes
@@ -158,7 +160,7 @@ func newNativeDuplicateAckFixtureConfigured(t *testing.T, loss bool, window uint
 				return
 			}
 			if event.Err != nil {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && !f.laneFull.Load() {
 					t.Errorf("native packet Transfer completion: %v", event.Err)
 				}
 				return

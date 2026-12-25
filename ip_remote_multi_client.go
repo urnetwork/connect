@@ -13286,6 +13286,9 @@ type multiClientChannelUpdate struct {
 	// reopening a zero window after the application drains its socket. Treating
 	// that packet as a duplicate deadlocks the provider's split-TCP return path.
 	tcpWindowSize uint16 // guarded by stateLock
+	// How many of the last steps of nativeAckSerial data took that carried the
+	// same acknowledgement (offerCurrentWithLock). Here, where it takes no room.
+	nativeAckDataCount uint16
 	// sequenceNumber wraps at 2^32. ordering is determined via `int32(a - b)`
 	// signed-delta arithmetic (per RFC 1323 PAWS / RFC 7323), wraparound-tolerant
 	// across the 32-bit boundary.
