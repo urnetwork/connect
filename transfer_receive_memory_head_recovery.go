@@ -4,10 +4,10 @@
 // downstream owners; a UDP head with later data held must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
-// does not refuse the exact next message of a sequence, its first one included and at
-// a provider also where it started over (receivesNextWithLock), nor, where the
-// sequence holds later data and within ReceiveHeadRunMaxByteCount, the consumer run
-// just above it.
+// does not refuse the exact next message of a sequence, its first one included, nor,
+// where the sequence holds later data and within ReceiveHeadRunMaxByteCount, the
+// consumer run just above it, and at a provider a later message that its sender marks
+// as its next, as after the sequence started over (receivesNextWithLock).
 package connect
 
 import (
@@ -105,16 +105,18 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	// (consumerPrefix) delivers with it, so where later data is held it passes
 	// as well: a gap retransmitted in order arrives before the worker delivers
 	// its head, so a cut that admitted the head alone closed the gap one Pack a
-	// round trip. Both may fill the root up to its nominal total, the run
-	// within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
-	run := ByteCount(0)
+	// round trip. A provider's message that its sender marks as its next is
+	// delivered as it arrives too, wherever its number is, and passes as the run
+	// does. All may fill the root up to its nominal total, the run and the marked
+	// ones together within ReceiveHeadRunMaxByteCount. Nothing else may pass the cut.
+	run := false
 	if !budget.tryReserveWithLock(scan.retainedByteCount) {
-		if !next {
-			if !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) ||
+		if scan.sequenceNumber != promise.ingressFloor {
+			if !next && !consumerPrefix || !sequence.receiveHeadRunFitsWithLock(scan.retainedByteCount) ||
 				!sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) {
 				return nil
 			}
-			run = scan.retainedByteCount
+			run = true
 		}
 		if !budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
 			return nil
@@ -126,9 +128,8 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	pack := &owner.receivePack
 	pack.decodedOwner, pack.receiveMemoryOwned = owner, true
 	sequence.registerReceiveIngressWithLock(pack)
-	if run != 0 {
-		owner.receiveItem.headRun = true
-		promise.headRunByteCount += uint32(run)
+	if run {
+		sequence.countHeadRunWithLock(&owner.receiveItem, scan.retainedByteCount)
 	}
 	return owner
 }
@@ -154,6 +155,37 @@ func (self *ReceiveSequence) receiveHeadRunFitsWithLock(byteCount ByteCount) boo
 	limit := min(self.receiveBufferSettings.ReceiveHeadRunMaxByteCount, ByteCount(math.MaxUint32))
 	held := ByteCount(self.holdPromise.headRunByteCount)
 	return 0 < limit && 0 < byteCount && byteCount <= limit && held <= limit-byteCount
+}
+
+// Root admission lock held. Counts byteCount that item took past a root cut in this
+// sequence's head run, which it fits, until item's owner returns.
+func (self *ReceiveSequence) countHeadRunWithLock(item *receiveItem, byteCount ByteCount) {
+	item.headRun = true
+	item.countedByteCount += uint32(byteCount)
+	self.holdPromise.headRunByteCount += uint32(byteCount)
+}
+
+// Root admission lock held. Reserves byteCount more in the recovery budget for the
+// downstream owner of a provider's message that was admitted there. Past a root cut
+// only the next message of a held sequence takes it, as it was admitted: one above
+// the expected number within the head run.
+func (self *ReceiveSequence) growHeadRecoveryWithLock(item *receiveItem, byteCount ByteCount) bool {
+	budget := item.memoryBudget
+	if budget.tryReserveWithLock(byteCount) {
+		return true
+	}
+	if !self.receivesNextWithLock(item.sequenceNumber, item.head) ||
+		!self.receiveHoldsBeyondWithLock(item.sequenceNumber) {
+		return false
+	}
+	run := item.sequenceNumber != self.holdPromise.ingressFloor
+	if run && !self.receiveHeadRunFitsWithLock(byteCount) || !budget.tryReserveHeadRecoveryWithLock(byteCount) {
+		return false
+	}
+	if run {
+		self.countHeadRunWithLock(item, byteCount)
+	}
+	return true
 }
 
 // Root admission lock held. Whether the worker delivers the message number as soon as
@@ -375,7 +407,9 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// counter first so neither a release/reacquire gap nor transient double
 	// payment can reject a final footprint that fits the unchanged hard caps.
 	// This exact head drains its hold, so a root cut does not refuse it: the
-	// root admits up to its nominal total (tryReserveHeadRecoveryWithLock).
+	// root admits up to its nominal total (tryReserveHeadRecoveryWithLock). One
+	// above the expected number takes what passes the cut within the head run.
+	pastCut := false
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
 		if current == budget {
@@ -386,6 +420,11 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 		if total < charge || total-charge < used {
 			return false
 		}
+		pastCut = pastCut || current.liveTotalByteCount()-used < charge
+	}
+	run := pastCut && item.sequenceNumber != promise.ingressFloor
+	if run && !self.receiveHeadRunFitsWithLock(growth) {
+		return false
 	}
 	for current := budget; current != nil; current = current.parent {
 		charge := growth
@@ -409,6 +448,9 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 		released = true
 	}
 	item.memoryBudget, item.queueByteCount = budget, full
+	if run {
+		self.countHeadRunWithLock(item, growth)
+	}
 	return true
 }
 

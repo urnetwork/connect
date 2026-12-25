@@ -18046,8 +18046,9 @@ type ReceiveBufferSettings struct {
 	// stops 64 Packs past the delivery point. The bytes are transient: the run
 	// delivers as its head does. The default, 256 KiB, passes about fourteen
 	// full H1 Packs (eight 1280-byte packets each) or all 64 single-packet
-	// Packs a round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
-	// head passes a root cut.
+	// Packs a round trip. At a provider a message above the delivery point that its
+	// sender marks as its next counts here too, with what its downstream owner takes.
+	// Values past 4 GiB act as 4 GiB. Nonpositive: only the exact head passes a root cut.
 	ReceiveHeadRunMaxByteCount ByteCount
 	// What a sequence with an open gap leaves free of the memory it shares with
 	// the other sequences, the admission root of ReceiveQueueBudget: one part in
@@ -22545,7 +22546,8 @@ type receiveItem struct {
 	frames            []*protocol.Frame
 	deliverFrameCount int32
 	// What a protocol Pack counts in its owner's countedBudget
-	// (countReceiveMemory). Alive through both item rebuilds.
+	// (countReceiveMemory), or a data Pack in its sequence's head run (headRun).
+	// Alive through both item rebuilds.
 	countedByteCount uint32
 	// Extra downstream ownership credit, separately added before any SACK.
 	// Only this exact portion may move to the NAT while receive roots live.
@@ -22589,9 +22591,9 @@ type receiveItem struct {
 	// Physical prepayment for an unbound opening; the worker supplies all
 	// proof authority and clears this ingress-only flag on adoption.
 	receiveFreshOpening bool
-	// Admitted past a root cut in its sequence's head run. Its claim, fixed
-	// for a consumer recovery owner, counts in receiveHoldPromise's
-	// headRunByteCount until it returns. Alive through both item rebuilds.
+	// Admitted or grown past a root cut in its sequence's head run. What it took
+	// there (countedByteCount) counts in receiveHoldPromise's headRunByteCount
+	// until it returns. Alive through both item rebuilds.
 	headRun bool
 }
 

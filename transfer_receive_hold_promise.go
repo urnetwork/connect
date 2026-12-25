@@ -38,11 +38,11 @@ type receiveHoldPromise struct {
 	// under a verified contract. This buys physical current-item storage, not
 	// contract validity, delivery or ACK authority; those remain worker checks.
 	establishedContract bool
-	// What live owners of the head run hold past a root cut: each admitted
-	// above ingressFloor only because the root's nominal total, not its live
+	// What live owners of the head run took past a root cut: each admitted, or
+	// grown, above ingressFloor only because the root's nominal total, not its live
 	// limit, had room. At most ReceiveHeadRunMaxByteCount, which admission
 	// caps at 4 GiB, so it fits the flags' padding; each owner
-	// (receiveItem.headRun) returns its claim when it unlinks.
+	// (receiveItem.headRun) returns its part when it unlinks.
 	headRunByteCount uint32
 }
 
