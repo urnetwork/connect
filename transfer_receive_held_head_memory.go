@@ -63,9 +63,6 @@ func (self *ReceiveSequence) reserveReceiveHeldHeadRepairFrom(item *receiveItem,
 		return ok
 	}
 	owner := item.decodedOwner
-	if hook := self.receiveBufferSettings.receiveOwnerStageForTest; hook != nil {
-		hook(self, owner, "held_promised")
-	}
 	budget := self.receiveQueue.budget
 	root := budget.admissionRoot()
 	root.admissionLock.Lock()
@@ -86,8 +83,7 @@ func (self *ReceiveSequence) reserveReceiveHeldHeadRepairFrom(item *receiveItem,
 		if credit != nil {
 			reclaimed = min(limit, *credit)
 		}
-		// Others may have come to keep room since the promise was reserved.
-		if reclaimed < limit && !self.tryReserveRepeatedContractWithLock(limit-reclaimed) {
+		if reclaimed < limit && !budget.tryReserveWithLock(limit-reclaimed) {
 			return false
 		}
 		if credit != nil {

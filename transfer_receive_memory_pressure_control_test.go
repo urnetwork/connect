@@ -227,9 +227,8 @@ func TestReceiveHeldMessageIsAcknowledgedBelowATcpAcknowledgement(t *testing.T) 
 // Every arrangement of three held messages: data or a TCP acknowledgement, each told
 // to the sender or not. Which ones go, by the pressure of the next message and by
 // the promise to a missing one, against the rule written down once more: from the
-// latest on, a control message not told of stays and is passed. Anything told of is
-// passed for the next message, and ends the search for the promise. Where the data
-// found is too little, all stay.
+// latest on, a control message not told of stays and is passed, anything told of
+// ends the search, and where the data before that is too little, all stay.
 func TestReceiveWhichHeldMessagesGiveWay(t *testing.T) {
 	const placeCount = 3
 	dropped, none := 0, 0
@@ -280,10 +279,10 @@ func TestReceiveWhichHeldMessagesGiveWay(t *testing.T) {
 					stay, going, freed := []uint64{}, []uint64{}, ByteCount(0)
 					for index := placeCount - 1; first <= index && freed < need; index-- {
 						at := places[index]
-						if at.told && promise {
+						if at.told {
 							break
 						}
-						if !at.told && !at.control {
+						if !at.control {
 							going, freed = append(going, at.number), freed+at.cost
 						}
 					}

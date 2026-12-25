@@ -53,33 +53,11 @@ func (self *tunnelFullLane) checkWaitingPacketsCount(budget *TransferMemoryBudge
 		self.t.Errorf("%d waiting packets count %d bytes, want the %d they take on the heap, within a tenth", len(packets), counted, heap)
 	}
 	self.unpark()
-	self.acknowledgeConnections(self.packetsByConnection(append(held, packets...))...)
-	// the lane keeps the index of what waited and of its resend queue
-	if counted, index := budget.CountedByteCount(), self.indexByteCount(); counted != index {
+	self.acknowledgeAll(append(held, packets...)...)
+	// the lane keeps the index of its resend queue, which grew with them
+	if counted, index := budget.CountedByteCount(), self.resendIndexByteCount(); counted != index {
 		self.t.Errorf("the written packets still count %d bytes", counted-index)
 	}
-}
-
-// Each connection's packets in the order they were offered. The app's and the
-// tunnel's connection take turns at the lane.
-func (self *tunnelFullLane) packetsByConnection(packets [][]byte) (connections [][][]byte) {
-	self.t.Helper()
-	indexes := map[sendSchedulingKey]int{}
-	for _, packet := range packets {
-		path, err := ParseIpPath(packet)
-		if err != nil {
-			self.t.Fatal(err)
-		}
-		key := ipSendSchedulingKey(path)
-		index, ok := indexes[key]
-		if !ok {
-			index = len(connections)
-			indexes[key] = index
-			connections = append(connections, nil)
-		}
-		connections[index] = append(connections[index], packet)
-	}
-	return
 }
 
 // Root cause: a waiting packet counted its envelope, its frame and the size of
@@ -211,7 +189,7 @@ func TestWaitingPacketsPastTheBudgetHoldNothingBack(t *testing.T) {
 		}
 		budget.Release(large)
 		lane.unpark()
-		lane.acknowledgeConnections(lane.packetsByConnection(sent)...)
+		lane.acknowledgeAll(sent...)
 	})
 }
 

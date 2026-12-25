@@ -3,7 +3,6 @@ package connect
 import (
 	"errors"
 	"sync/atomic"
-	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -51,9 +50,7 @@ func (s *receiveCapacitySignal) notify() {
 // instead, and this sequence's worker retries it on either workspace's
 // capacity edge. Later data of the sequence queues behind deferred data, so
 // each flow reaches the NAT in arrival order. A small control never queues:
-// as at final admission it may pass pending data, which it can release. A
-// frame of a source that finds every place taken
-// (acquireSourceLifecycleOrFull) is deferred the same way.
+// as at final admission it may pass pending data, which it can release.
 func (self *RemoteUserNatProvider) receiveReliableFrames(source TransferPath, frames []*protocol.Frame, peer Peer) {
 	for _, frame := range frames {
 		if !receiveDeliveryHasTcp([]*protocol.Frame{frame}) {
@@ -84,10 +81,8 @@ func reliableFrameControl(frame *protocol.Frame) bool {
 	return err == nil && smallNatControlPacket(packet)
 }
 
-// Decodes one frame under transient workspace. Waiting means no workspace, or
-// no place for its source, can be had now but can later; the frame is
-// untouched. A provider without prepaid workspace has no edge to wait on, and
-// rejects a source without a place.
+// Decodes one frame under transient workspace. Waiting means no workspace
+// can be had now but some can later; the frame is untouched.
 func (self *RemoteUserNatProvider) receiveReliableFrame(source TransferPath, frame *protocol.Frame, peer Peer) receiveDeliveryAttempt {
 	if natProtocolOnlyFrames([]*protocol.Frame{frame}) {
 		if self.memoryOperations != nil && !self.memoryOperations.start() {
@@ -96,7 +91,10 @@ func (self *RemoteUserNatProvider) receiveReliableFrame(source TransferPath, fra
 		if self.memoryOperations != nil {
 			defer self.memoryOperations.finish()
 		}
-		return self.receiveReliableAdmitted(source, frame, peer)
+		if self.clientReceiveAdmitted(source, []*protocol.Frame{frame}, peer) {
+			return receiveDeliverySecured
+		}
+		return receiveDeliveryRejected
 	}
 	bytes := providerFrameOperationBytes([]*protocol.Frame{frame})
 	memory, admitted := self.startMemoryOperation(bytes)
@@ -126,24 +124,15 @@ func (self *RemoteUserNatProvider) receiveReliableFrame(source TransferPath, fra
 		}
 	}
 	defer self.finishMemoryOperation(&memory)
-	return self.receiveReliableAdmitted(source, frame, peer)
-}
-
-func (self *RemoteUserNatProvider) receiveReliableAdmitted(source TransferPath, frame *protocol.Frame, peer Peer) receiveDeliveryAttempt {
-	admitted, full := self.clientReceiveAdmitted(source, []*protocol.Frame{frame}, peer)
-	if admitted {
+	if self.clientReceiveAdmitted(source, []*protocol.Frame{frame}, peer) {
 		return receiveDeliverySecured
-	}
-	if full && self.ingressMemory != nil {
-		return receiveDeliveryWaiting
 	}
 	return receiveDeliveryRejected
 }
 
-// Defers a frame refused workspace, or a place for its source, to an operation
-// on its receipt, which owns a read-only share of the borrowed frame bytes. The
-// NAT owner its decode creates takes a successor claim before the deferred
-// claim completes.
+// Defers a frame refused workspace to an operation on its receipt, which owns
+// a read-only share of the borrowed frame bytes. The NAT owner its decode
+// creates takes a successor claim before the deferred claim completes.
 func (self *RemoteUserNatProvider) deferReliableFrame(source TransferPath, frame *protocol.Frame, peer Peer, control bool) bool {
 	deferred := &protocol.Frame{MessageType: frame.MessageType, Raw: frame.Raw,
 		MessageBytes: MessagePoolShareReadOnly(frame.MessageBytes)}
@@ -155,20 +144,7 @@ func (self *RemoteUserNatProvider) deferReliableFrame(source TransferPath, frame
 	if fallback != nil {
 		subscribe = fallback.CapacityNotify
 	}
-	var op *receiveDeliveryOperation
-	op = peer.deliveryReceipt().operation(ipPacketFlowKey{}, control, subscribe, func() receiveDeliveryAttempt {
-		// Without a place it takes no workspace: giving that back would wake
-		// this operation again at once. Only a freed place lets it go on, which
-		// wakes the edge above, so it leaves the busy data budget's alone.
-		if self.ingressMemory != nil && self.missSourcePlace(source.LocalMask().SourceId) {
-			op.budget = nil
-			return receiveDeliveryWaiting
-		}
-		if op.budget == nil && self.memoryBudget() != nil {
-			// once more, with the data budget's edge subscribed
-			op.budget = self.memoryBudget()
-			peer.deliveryReceipt().queue.notify()
-		}
+	op := peer.deliveryReceipt().operation(ipPacketFlowKey{}, control, subscribe, func() receiveDeliveryAttempt {
 		return self.receiveReliableFrame(source, deferred, peer)
 	}, func() {
 		MessagePoolReturn(deferred.MessageBytes)
@@ -198,40 +174,6 @@ type providerReliablePacket struct {
 	prepaid bool
 	// Bind retries without retaining the retired sequence's socket/flow graph.
 	tcpGeneration <-chan struct{}
-	// Since when a connect waits for room, and what looks at it again when its
-	// time is over (waitForRoom); nil before it waits.
-	waitingNanos int64
-	waitingTimer *time.Timer
-}
-
-// How long a connect that finds no room is held for some, and behind how many
-// separate ranges of messages delivered early (receiveImmediateHistory), as a
-// part of what the history holds. The messages behind a held one stay without a
-// cumulative receipt, so it is held for a moment only.
-const (
-	providerOpeningHoldTime         = 1 * time.Second
-	providerOpeningHoldRangeDivisor = 2
-)
-
-// What an attempt that found no room returns. The packet waits, but a connect
-// not for long: the provider then drops it, which secures its receipt, and its
-// app sends it again.
-func (owner *providerReliablePacket) waitForRoom() receiveDeliveryAttempt {
-	var path IpPath
-	if _, err := parseIpPathWithPayloadBorrowed(owner.packet, &path); err != nil || !path.Syn || path.Ack || path.Rst {
-		return receiveDeliveryWaiting
-	}
-	queue := owner.peer.deliveryReceipt().queue
-	now := monotonicNanos()
-	if owner.waitingTimer == nil {
-		owner.waitingNanos = now
-		owner.waitingTimer = time.AfterFunc(providerOpeningHoldTime, queue.notify)
-	}
-	if now-owner.waitingNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(providerOpeningHoldRangeDivisor) {
-		return receiveDeliveryWaiting
-	}
-	owner.provider.localUserNat.flowCounters.tcp.openingDropped()
-	return receiveDeliverySecured
 }
 
 func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer Peer,
@@ -249,9 +191,6 @@ func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer
 		self.localUserNat.reliableCapacity.subscribe, owner.enterNat, func() {
 			MessagePoolReturn(owner.packet)
 			owner.packet = nil
-			if owner.waitingTimer != nil {
-				owner.waitingTimer.Stop()
-			}
 			owner.credit.release()
 			owner.memory.release()
 			self.releaseSourceLifecycle(source.SourceId, lifecycle)
@@ -290,9 +229,6 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, owner.packet)
 	if !protocolOnly && owner.memory.budget == nil && nat.settings.MemoryBudget != nil {
 		if result, taken := owner.takeNatMemory(); !taken {
-			if result == receiveDeliveryWaiting {
-				return owner.waitForRoom()
-			}
 			return result
 		}
 	}
@@ -449,8 +385,6 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 	// whether the packet gave its charge back to wait for its nat's ledger
 	// (natFlowUploads)
 	waitingForReturnChunk := false
-	// what a connect that found no room needs, zero for any other packet
-	waitingFlowByteCount := ByteCount(0)
 	finalAttempt := func() receiveDeliveryAttempt {
 		if !owner.alive() {
 			return receiveDeliveryRejected
@@ -475,12 +409,6 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 				return receiveDeliveryRejected
 			}
 			waitingForReturnChunk = false
-		}
-		settings := owner.provider.localUserNat.settings.TcpBufferSettings
-		if 0 < waitingFlowByteCount && !natFlowMemoryFits(settings.flowLedger(), waitingFlowByteCount, settings.flowRoom()) {
-			// whatever is given back anywhere under the ledger's root wakes it,
-			// and a try builds the flow's settings anew
-			return owner.waitForRoom()
 		}
 		accepted, err := attempt()
 		if accepted {
@@ -508,10 +436,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			owner.traceFinalRejection(&tcp, err)
 			return receiveDeliveryRejected
 		}
-		if tcp.syn && !tcp.ack && !tcp.rst && waitingFlowByteCount == 0 {
-			waitingFlowByteCount = natTcpFlowMemoryByteCount(settings)
-		}
-		return owner.waitForRoom()
+		return receiveDeliveryWaiting
 	}
 	// Healthy final admission stays on the existing NAT worker. Only actual
 	// queue pressure installs a retry edge in the ReceiveSequence slow path.

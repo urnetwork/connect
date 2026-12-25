@@ -195,8 +195,6 @@ func TestTransferPayloadOwnerContractHeadReplacement(t *testing.T) {
 		}
 		seq.openSendContracts[contract.contractId] = contract
 		seq.sendContract, seq.sendContractAcked = contract, true
-		// of the message that brought the contract
-		seq.lastMessageTime = time.Now()
 		route := make(Route, 1)
 		client.RouteManager().UpdateTransport(NewSendClientTransport(DestinationId(destination)), []Route{route})
 		frame := budgetTestFrame(128)

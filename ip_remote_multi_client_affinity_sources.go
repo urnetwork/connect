@@ -199,7 +199,6 @@ func (self *multiClientChannel) sendControlGroup(group *parsedPacketGroup, packe
 		return false
 	}
 	shared := MessagePoolShareReadOnly(packet)
-	group.marks |= groupMarkUnasked
 	group.ipPath, group.byteCount = path, ByteCount(len(shared))
 	group.packets = []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: group.collapseAdmission}}
 	accepted, _ := self.SendGroupDetailedWithAck(group, timeout, true)

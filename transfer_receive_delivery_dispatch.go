@@ -8,15 +8,6 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// What a TCP packet's way on costs beside the packet's own bytes: what it holds
-// in the connection's queue, what its receipt holds here, and the receipt.
-const (
-	receiveDeliveryTcpItemByteCount = 320 + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
-	receiveDeliveryPacketByteCount  = ByteCount(unsafe.Sizeof(receiveDeliveryOperation{})+unsafe.Sizeof(receiveDeliveryClaim{})+
-		unsafe.Sizeof(providerReliablePacket{})) + 512
-	receiveDeliveryReceiptByteCount = ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})) + 64
-)
-
 func (peer Peer) deliveryReceipt() *receiveDeliveryReceipt {
 	receipt, _ := peer.delivery.(*receiveDeliveryReceipt)
 	return receipt
@@ -32,7 +23,7 @@ func (self *ReceiveSequence) prepareReceiveDeliveryCredit(item *receiveItem) boo
 		return true
 	}
 	prepaid := ByteCount(0)
-	metadata := receiveDeliveryReceiptByteCount
+	metadata := ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})) + 64
 	for _, frame := range item.frames {
 		if frame == nil || frame.MessageType != protocol.MessageType_IpIpPacketToProvider {
 			continue
@@ -48,8 +39,9 @@ func (self *ReceiveSequence) prepareReceiveDeliveryCredit(item *receiveItem) boo
 		// Normalized legacy/control roots cannot exceed this rounded size;
 		// raw data may retain a larger borrowed root, so charge the maximum.
 		root := max(ByteCount(cap(packet)), retainedMessageCapacity(ByteCount(len(packet))))
-		prepaid += root + receiveDeliveryTcpItemByteCount
-		metadata += receiveDeliveryPacketByteCount
+		prepaid += 320 + root + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
+		metadata += ByteCount(unsafe.Sizeof(receiveDeliveryOperation{})+unsafe.Sizeof(receiveDeliveryClaim{})+
+			unsafe.Sizeof(providerReliablePacket{})) + 512
 	}
 	additional := prepaid + (metadata+63)/64*64
 	if item.memoryBudget != nil {

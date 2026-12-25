@@ -66,7 +66,7 @@ func TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail(t *testin
 			tailScan.frameCount != 1 || tailScan.consumerFrameCount != 1 || tailScan.sequenceNumber != 2 {
 			t.Fatal("publication fixture actual tail has no complete physical envelope")
 		}
-		pending = fixture.receiver.receiveBuffer.takeReceiveMemoryOwner(sequence, tailScan.messageId, tailScan.sequenceNumber, tailScan.retainedByteCount, false)
+		pending = fixture.receiver.receiveBuffer.takeReceiveMemoryOwner(sequence, tailScan.messageId, tailScan.sequenceNumber, tailScan.retainedByteCount)
 		if pending == nil {
 			t.Fatal("publication fixture could not fund the actual pending tail")
 		}

@@ -68,8 +68,7 @@ func (self *RemoteUserNatMultiClient) reuseAffinitySyn(
 	}
 	client.stateLock.Lock()
 	defer client.stateLock.Unlock()
-	if update.client.loadSelection() != selection || client.IsDone() ||
-		!client.healthy && !(update.followsSite && client.answersUnjudgedWithLock()) ||
+	if update.client.loadSelection() != selection || client.IsDone() || !client.healthy ||
 		client.warning || client.quarantined || client.endErr != nil || !client.supportsIpPath(path) {
 		return false
 	}
@@ -93,13 +92,7 @@ func (self *RemoteUserNatMultiClient) sendAffinityClientPath(
 		self.sendOwnedSynRetryPath(group, timeout, callback)
 		return
 	}
-	pin := group.pin()
-	pin.dnsConnection = group.marks&groupMarkTunnel != 0 && group.ipPath.Protocol == IpProtocolTcp
-	if pin.dnsConnection && 0 < group.ipPath.TcpPayloadByteCount {
-		// what the tunnel's own DNS connections send is an app's question
-		self.noteAppOpening(time.Now())
-	}
-	self.sendClientPath(group.ipPath, pin, func(update *multiClientChannelUpdate, current *multiClientChannel) {
+	self.sendClientPath(group.ipPath, group.pin(), func(update *multiClientChannelUpdate, current *multiClientChannel) {
 		if self.sendClientPathForTest != nil || len(group.packets) == 0 || group.packets[0].ipPath == nil ||
 			self.reuseAffinitySyn(update, current, group.packets[0].ipPath) {
 			group.affinitySynReuse = self.sendClientPathForTest == nil && current != nil &&
@@ -123,7 +116,7 @@ func (self *RemoteUserNatMultiClient) sendAffinityClientPath(
 		if timeout == 0 {
 			deadline = time.Now().Add(20 * time.Second)
 		}
-		transition := self.reserveAffinityTransition(update, group.ipPath, pin, deadline)
+		transition := self.reserveAffinityTransition(update, group.ipPath, group.pin(), deadline)
 		if transition == nil {
 			return
 		}

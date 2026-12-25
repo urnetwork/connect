@@ -58,7 +58,7 @@ func (self *receiveRecoveryPrefixBoundsFixture) add(t *testing.T, number uint64,
 	settings := DefaultReceiveBufferSettings()
 	settings.ReceiveQueueBudget = budget
 	allocator := &ReceiveBuffer{receiveBufferSettings: settings}
-	owner := allocator.takeReceiveMemoryOwner(nil, NewId(), number, decodedPackOwnerQueueByteCount, false)
+	owner := allocator.takeReceiveMemoryOwner(nil, NewId(), number, decodedPackOwnerQueueByteCount)
 	if owner == nil {
 		t.Fatal("bounded prefix descriptor could not obtain its exact physical allocation")
 	}

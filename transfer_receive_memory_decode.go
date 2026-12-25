@@ -100,7 +100,7 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 		}
 		buffer.mutex.Unlock()
 	}
-	owner := self.receiveBuffer.takeReceiveMemoryOwner(sequence, scan.messageId, scan.sequenceNumber, scan.retainedByteCount, scan.head)
+	owner := self.receiveBuffer.takeReceiveMemoryOwner(sequence, scan.messageId, scan.sequenceNumber, scan.retainedByteCount)
 	repairCopy := false
 	if owner == nil {
 		owner = self.receiveBuffer.takeReceiveHeldHeadRepairOwner(sequence, scan, carrier)

@@ -716,7 +716,7 @@ func TestReceiveHeldProofAdjacentPartialCommitSettlesActualBoundary(t *testing.T
 			MessagePoolReturn(wire)
 			t.Fatal("controlled original failed structural preflight")
 		}
-		owner := buffer.takeReceiveMemoryOwner(sequence, scan.messageId, number, scan.retainedByteCount, false)
+		owner := buffer.takeReceiveMemoryOwner(sequence, scan.messageId, number, scan.retainedByteCount)
 		if owner == nil {
 			MessagePoolReturn(wire)
 			t.Fatal("controlled original has no physical backing")
@@ -739,8 +739,7 @@ func TestReceiveHeldProofAdjacentPartialCommitSettlesActualBoundary(t *testing.T
 	sequence.commitHeldPrefix()
 	if !originals[0].committed || originals[1].committed || originals[2].committed ||
 		!sequence.holdPromise.set || sequence.holdPromise.boundary != originals[0].sequenceNumber ||
-		// one missing original, as a whole packet with a contract
-		sequence.holdPromise.reservedByteCount != 5120 ||
+		sequence.holdPromise.reservedByteCount != sequence.maxHeldQueueByteCount ||
 		sequence.heldHeadRepair.eligibleCount != 1 || !originals[0].decodedOwner.receivePack.heldHeadRepairEligible ||
 		originals[1].decodedOwner.receivePack.heldHeadRepairEligible || originals[2].decodedOwner.receivePack.heldHeadRepairEligible ||
 		len(sequence.ackWindow.selectiveAcks) != 1 {

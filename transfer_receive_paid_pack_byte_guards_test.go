@@ -148,7 +148,7 @@ func (f *paidPackByteGuardFixture) original() *ReceivePack {
 		f.callers[pack] = true
 		return pack
 	}
-	owner := f.buffer.takeReceiveMemoryOwner(f.sequence, scan.messageId, scan.sequenceNumber, scan.retainedByteCount, false)
+	owner := f.buffer.takeReceiveMemoryOwner(f.sequence, scan.messageId, scan.sequenceNumber, scan.retainedByteCount)
 	if owner == nil {
 		MessagePoolReturn(wire)
 		f.t.Fatal("paid-byte guard failed its independently bounded physical reservation")
@@ -229,7 +229,7 @@ func TestReceivePaidPackBytesUsesSharedQuotaAtFullPhysicalRoot(t *testing.T) {
 		f.root.UsedByteCount() != 2*f.physical || f.client.UsedByteCount() != 2*f.physical {
 		t.Fatal("paid-byte exception lost encoded accounting or double charged the physical owner")
 	}
-	if extra := f.buffer.takeReceiveMemoryOwner(f.sequence, NewId(), 3, f.physical, false); extra != nil {
+	if extra := f.buffer.takeReceiveMemoryOwner(f.sequence, NewId(), 3, f.physical); extra != nil {
 		extra.release()
 		t.Fatal("paid-byte exception expanded the physical root")
 	}

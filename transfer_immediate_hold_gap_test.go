@@ -93,8 +93,7 @@ func testImmediateReceiptDataHoldPromise(t *testing.T, count int) {
 				count, receiver.nextSequenceNumber, f.nextNumber-1, held != nil,
 				receiver.holdPromise.reservedByteCount, rx.UsedByteCount(), rx.Available())
 		}
-		// one real hole has the room of one whole packet with a contract
-		if receiver.holdPromise.reservedByteCount != 5120 {
+		if receiver.holdPromise.reservedByteCount != held.queueByteCount {
 			t.Fatalf("one real hole has phantom protocol credit: promise=%d original=%d", receiver.holdPromise.reservedByteCount, held.queueByteCount)
 		}
 		ack := f.take(f.receiverOut)

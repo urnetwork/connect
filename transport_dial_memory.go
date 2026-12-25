@@ -27,16 +27,6 @@ package connect
 // total; a dial larger than the whole ledger reserves the whole ledger, so
 // it still runs alone.
 //
-// Dials over tcp and dials over udp wait in shares of their own
-// (dialMemoryShares): memory that comes free goes to the longest waiting dial of
-// the share that holds the least, and with a tie to the longest waiting of all.
-// A network that carries only one of the two leaves every dial of the other to
-// its timeout, and in one line those held the whole ledger while the dials that
-// would have connected waited behind them. Nothing is set aside: a share that
-// waits alone is given all that comes free. Only for a moment after a network change
-// do the dials over udp leave room for the first one over tcp
-// (leaveDialMemoryForH1Dials).
-//
 // The reservation is taken after the runner's pacing and, for the h3 family,
 // after its gate (platform_h3_gate.go), right before the dial, and is held
 // only through the dial. A holder waits on nothing but its own dial, which
@@ -58,48 +48,6 @@ package connect
 import (
 	"context"
 )
-
-// The shares of a dial ledger, by what the network has to carry for a dial to
-// connect (newTransferMemoryBudgetEvenShareWithParent). An h1 dial takes its
-// memory before the strategy picks its ways, and tcp to the platform is always
-// among them beside those through extenders, so all of it is in the tcp share.
-// The h3 family is in the udp share, its dns modes too: it goes through an
-// extender only for a strategy that has no other way, and then the h1 dials go
-// there as well.
-type dialMemoryShares struct {
-	tcp *TransferMemoryBudget
-	udp *TransferMemoryBudget
-}
-
-// The share of this ledger that a dial of the mode reserves from.
-func (self *TransferMemoryBudget) dialShare(mode TransportMode) *TransferMemoryBudget {
-	shares := self.dialShares.Load()
-	if shares == nil {
-		self.dialShares.CompareAndSwap(nil, &dialMemoryShares{
-			tcp: newTransferMemoryBudgetEvenShareWithParent(self),
-			udp: newTransferMemoryBudgetEvenShareWithParent(self),
-		})
-		shares = self.dialShares.Load()
-	}
-	if isH3TransportMode(mode) {
-		return shares.udp
-	}
-	return shares.tcp
-}
-
-// A network change ends the dials under way, and each transport dials again after a
-// short random delay (ReconnectFastPathMaxDelay), while a dial that waited in line is
-// given its memory at once. So h3 dials could take all of the ledger before the first
-// h1 dial asked, and on a network that carries no h3 the h1 dials then waited until
-// those had failed. For as long as that delay can last, the h3 dials have the memory
-// of one and leave the rest to the first h1 dial. An h1 dial is never held back.
-func (self *PlatformTransport) leaveDialMemoryForH1Dials() {
-	if self.settings == nil || self.settings.DialMemoryBudget == nil || self.clientStrategy == nil || self.targetMode != TransportModeAuto {
-		return
-	}
-	budget := self.settings.DialMemoryBudget
-	budget.dialShare(TransportModeH3).leaveRoomFor(budget.dialShare(TransportModeH1), self.clientStrategy.settings.ReconnectFastPathMaxDelay)
-}
 
 // The bytes a dial of the mode reserves from the owner's dial ledger.
 func (self *PlatformTransportSettings) dialMemoryByteCount(mode TransportMode) ByteCount {
@@ -123,8 +71,8 @@ func (self *PlatformTransportSettings) dialRetryMemoryByteCount(mode TransportMo
 	}
 }
 
-// Reserves the memory of one dial of the mode from its share of the owner's dial
-// ledger, waiting in order while the ledger is full. ctx bounds the wait: the runner's
+// Reserves the memory of one dial of the mode from the owner's dial ledger,
+// waiting in order while it is full. ctx bounds the wait: the runner's
 // context, or for the h3 family its gate lease's. Returns the release, which
 // may be called more than once and must be called once the dial ends, and
 // dialWaitElapsed when the dial may start; dialWaitHeld when the transport
@@ -149,7 +97,6 @@ func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode T
 	if byteCount <= 0 {
 		return nil, dialWaitElapsed
 	}
-	budget = budget.dialShare(mode)
 	retryByteCount := self.settings.dialRetryMemoryByteCount(mode)
 	// over the backstop's line the device's dials go one at a time
 	// (memory_backstop.go)

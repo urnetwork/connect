@@ -34,9 +34,6 @@ type LocalUserNatFlowStats struct {
 	UdpFlowLedgerRefusalCount  uint64
 	TcpFlowLedgerRefusalCount  uint64
 	IcmpFlowLedgerRefusalCount uint64
-	// connects a provider dropped after they had waited for room
-	// (providerReliablePacket.waitForRoom); their apps send them again
-	TcpOpeningDropCount uint64
 	// egress packets the memory ledger refused, for a new flow or an open
 	// one: at the nat's send queue, or at a flow's send queue
 	PacketLedgerRefusalCount uint64
@@ -93,7 +90,6 @@ type natProtocolFlowCounters struct {
 	peakFlowCount          atomic.Int64
 	flowLedgerRefusalCount atomic.Uint64
 	flowLimitEvictionCount atomic.Uint64
-	openingDropCount       atomic.Uint64
 }
 
 // Links each protocol's counters to the all-protocol ones. Called once, before
@@ -169,14 +165,6 @@ func (self *natProtocolFlowCounters) flowLimitEvicted() {
 	self.flowLimitEvictionCount.Add(1)
 }
 
-// A provider dropped a connect that had waited for room.
-func (self *natProtocolFlowCounters) openingDropped() {
-	if self == nil {
-		return
-	}
-	self.openingDropCount.Add(1)
-}
-
 // The ledger refused an egress packet claiming byteCount at a flow's send
 // queue.
 func (self *natProtocolFlowCounters) packetLedgerRefused(budget *TransferMemoryBudget, byteCount ByteCount) {
@@ -210,7 +198,6 @@ func (self *LocalUserNat) FlowStats() LocalUserNatFlowStats {
 		UdpFlowLedgerRefusalCount:  c.udp.flowLedgerRefusalCount.Load(),
 		TcpFlowLedgerRefusalCount:  c.tcp.flowLedgerRefusalCount.Load(),
 		IcmpFlowLedgerRefusalCount: c.icmp.flowLedgerRefusalCount.Load(),
-		TcpOpeningDropCount:        c.tcp.openingDropCount.Load(),
 		PacketLedgerRefusalCount:   c.packetLedgerRefusalCount.Load(),
 		ParentLedgerRefusalCount:   c.parentLedgerRefusalCount.Load(),
 		FlowQueueFullDropCount:     c.flowQueueFullDropCount.Load(),

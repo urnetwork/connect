@@ -36,7 +36,7 @@ func newReceiveIngressFixture(t *testing.T) *receiveIngressFixture {
 
 func (self *receiveIngressFixture) take(number uint64) *decodedPackOwner {
 	self.t.Helper()
-	owner := self.buffer.takeReceiveMemoryOwner(self.sequence, NewId(), number, receiveIngressTestByteCount, false)
+	owner := self.buffer.takeReceiveMemoryOwner(self.sequence, NewId(), number, receiveIngressTestByteCount)
 	if owner == nil {
 		self.t.Fatalf("premise: message %d was refused", number)
 	}

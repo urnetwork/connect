@@ -394,10 +394,9 @@ func (q *receiveDeliveryQueue) advanceLocked(changed *receiveDeliveryReceipt) []
 			returns = append(returns, previous.item)
 			previous.item = nil
 		}
-		// The receipt of an immediate message stays until it is written. The
-		// sender has a bounded number of them on the way, and nothing but its
-		// own receipt gives a place back while an older message is open.
-		q.sequence.ackWindow.dropCompacted(previous.ack.messageId)
+		q.sequence.ackWindow.ackLock.Lock()
+		delete(q.sequence.ackWindow.selectiveAcks, previous.ack.messageId)
+		q.sequence.ackWindow.ackLock.Unlock()
 		copy(q.items[index-1:], q.items[index:])
 		q.items[len(q.items)-1] = nil
 		q.items = q.items[:len(q.items)-1]

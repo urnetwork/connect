@@ -117,8 +117,6 @@ func runWindowPacingLifetimeContractFeedback(t *testing.T, matching, fullProof, 
 		manager.mutex.Unlock()
 		fixture.sequence.sendContract = contract
 		fixture.sequence.sendContractAcked = true
-		// of the message that brought the contract
-		fixture.sequence.lastMessageTime = time.Now()
 		fixture.sequence.sendContractMetadataGeneration = fixture.sequence.contractMetadata().generation
 		fixture.sequence.openSendContracts[contractId] = contract
 	})

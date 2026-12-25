@@ -142,30 +142,6 @@ func (self *UdpSequence) takeReturnReadCredit(budget *TransferMemoryBudget, byte
 	return &preparedSendMemory{budget: budget, bytes: bytes}, true
 }
 
-// Whether the flow still stands in the budget's line for its credit, which
-// takeReturnReadCredit would refuse.
-func (self *UdpSequence) returnReadCreditQueued(budget *TransferMemoryBudget) bool {
-	waiter := self.returnReadCredit.Load()
-	if waiter == nil || waiter.budget != budget {
-		return false
-	}
-	select {
-	case <-waiter.ready:
-		return false
-	default:
-		return true
-	}
-}
-
-// Gives up the flow's place in the budget's line, or the credit already
-// reserved for it there. Another live provider's line is not touched.
-func (self *UdpSequence) giveUpReturnReadCredit(budget *TransferMemoryBudget) {
-	waiter := self.returnReadCredit.Load()
-	if waiter != nil && waiter.budget == budget && self.returnReadCredit.CompareAndSwap(waiter, nil) {
-		waiter.abandon()
-	}
-}
-
 // Gives up a place in line, or the credit already reserved for it, that no
 // live provider can serve.
 func (self *UdpSequence) releaseUnservedReturnReadCredit(senders []*providerDatagramSender) {

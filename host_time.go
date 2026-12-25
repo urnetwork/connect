@@ -49,12 +49,6 @@ func (self hostTime) elapsed(now time.Time) time.Duration {
 	return max(now.Sub(self.time()), now.Round(0).Sub(time.Unix(0, self.wallNanos)))
 }
 
-// How long the host slept between the reading and now: hostSlept of the time.Time
-// it was made of, and zero where that is negative.
-func (self hostTime) slept(now time.Time) time.Duration {
-	return self.elapsed(now) - now.Sub(self.time())
-}
-
 // A hostTime that some goroutines store and others read without a lock.
 //
 // The two numbers of a stamp are written one after the other, so there are two
@@ -96,12 +90,6 @@ func (self *atomicHostTime) set(value hostTime) {
 	slot.monotonic.Store(int64(value.monotonic))
 	slot.wallNanos.Store(value.wallNanos)
 	self.version.Store(version + 2)
-}
-
-// Whether a time is stored and the host has not slept since then.
-func (self *atomicHostTime) awake(now time.Time) bool {
-	value := self.Load()
-	return !value.IsZero() && value.slept(now) < carrierMinSleep
 }
 
 // The last time stored, zero for none.

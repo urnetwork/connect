@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -215,19 +214,8 @@ func (self *groupDispositionQueueFixture) requireParked() {
 // No callback result, cursor, or queue entry is treated as a physical write.
 func (self *groupDispositionQueueFixture) acknowledgeAll(templates ...[]byte) {
 	self.t.Helper()
-	self.acknowledgeConnections(templates)
-}
-
-// The same for the packets of several connections. They take turns on the wire,
-// and what each of them sends keeps its order.
-func (self *groupDispositionQueueFixture) acknowledgeConnections(connections ...[][]byte) {
-	self.t.Helper()
 	synctest.Wait()
-	seen, want := 0, 0
-	left := slices.Clone(connections)
-	for _, templates := range connections {
-		want += len(templates)
-	}
+	seen := 0
 	for len(self.route) != 0 {
 		wire := <-self.route
 		pack := decodeSendPackLifecycleWirePack(self.t, wire)
@@ -236,14 +224,10 @@ func (self *groupDispositionQueueFixture) acknowledgeConnections(connections ...
 			self.t.Fatal("TCP group lost reliable retention")
 		}
 		for _, frame := range pack.Frames {
-			index := slices.IndexFunc(left, func(templates [][]byte) bool {
-				return 0 < len(templates) && bytes.Equal(frame.MessageBytes, templates[0])
-			})
-			if index < 0 {
+			if seen >= len(templates) || !bytes.Equal(frame.MessageBytes, templates[seen]) {
 				MessagePoolReturn(wire)
 				self.t.Fatalf("physical group frame %d differs from source order", seen)
 			}
-			left[index] = left[index][1:]
 			seen++
 		}
 		accepted := self.client.sendBuffer.Ack(self.peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0)
@@ -252,8 +236,8 @@ func (self *groupDispositionQueueFixture) acknowledgeConnections(connections ...
 			self.t.Fatal("actual peer acknowledgement refused")
 		}
 	}
-	if seen != want {
-		self.t.Fatalf("physically wrote %d originals, want %d", seen, want)
+	if seen != len(templates) {
+		self.t.Fatalf("physically wrote %d originals, want %d", seen, len(templates))
 	}
 	synctest.Wait()
 }
