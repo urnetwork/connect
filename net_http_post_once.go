@@ -211,6 +211,11 @@ func (self *ClientStrategy) httpPostOnceAttempt(
 		if transport.Proxy != nil {
 			return &evalResult{err: errHttpPostOnceTransport}
 		}
+		if 0 < transport.MaxConnsPerHost {
+			// net/http doesn't count this connection when it opens, and panics when HTTP/1 closes it under a cap
+			transport = transport.Clone()
+			transport.MaxConnsPerHost = 0
+		}
 		address := net.JoinHostPort(request.URL.Hostname(), request.URL.Port())
 		connection, dialErr := transport.NewClientConn(ctx, request.URL.Scheme, address)
 		if dialErr != nil {
