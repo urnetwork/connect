@@ -66,7 +66,6 @@ func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool) 
 		defaults := DefaultSendBufferSettings()
 		if !senderSettings.SendBufferSettings.DeferTimeoutResendWhileCumulativeProgress ||
 			!senderSettings.SendBufferSettings.DeferTimeoutResendBackoff ||
-			senderSettings.SendBufferSettings.ReliableTimerUsesDeviation ||
 			senderSettings.SendBufferSettings.ReliableLaneProvenRecovery ||
 			senderSettings.SendBufferSettings.MinResendInterval != defaults.MinResendInterval ||
 			senderSettings.SendBufferSettings.RttMinResendInterval != defaults.RttMinResendInterval ||

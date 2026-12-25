@@ -58,6 +58,8 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		// kept the selective acknowledgements from recovering a message whose
 		// own timer had been deferred
 		{settings: SendBufferSettings{}, names: []string{"DeferredItemIsLateForTheScoreboard"}},
+		// a retransmit timer of the mean round trip plus four deviations
+		{settings: SendBufferSettings{}, names: []string{"ReliableTimerUsesDeviation"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {

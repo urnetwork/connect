@@ -33,7 +33,7 @@ func TestRttReceiverTimingKeepsRawRecoveryAndPairedWindowResidence(t *testing.T)
 		timed.observeReceiverRoundTrip(raw, raw-5*time.Millisecond, 10000, at)
 		plain.closeSendTime(uint64(at.Add(-raw).UnixMilli()), at)
 		got, want := timed.estimate(at), plain.estimate(at)
-		if got.Mean != want.Mean || got.Min != want.Min || timed.scaledRtt(at) != plain.scaledRtt(at) || timed.deviationRtt(at) != plain.deviationRtt(at) {
+		if got.Mean != want.Mean || got.Min != want.Min || timed.scaledRtt(at) != plain.scaledRtt(at) {
 			t.Fatal("receiver delay changed raw RTT or recovery")
 		}
 	}

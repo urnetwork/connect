@@ -238,9 +238,6 @@ type mixedLaneOptions struct {
 	// (2.75 to 2.9 s without a cumulative advance) (FLIGHTGATEFIX §25.1).
 	slowStallAfter time.Duration
 	slowStallFor   time.Duration
-	// reliableTimerUsesDeviation turns on FLIGHTGATEFIX §25.2's RFC 6298
-	// timer, off in the landed tree.
-	reliableTimerUsesDeviation bool
 	// reliableLaneProvenRecovery turns on FLIGHTGATEFIX §26.2's lane rule,
 	// off in the landed tree.
 	reliableLaneProvenRecovery bool
@@ -359,8 +356,6 @@ func newMixedLaneHarnessWithOptions(
 			!options.reliableAdmissionUnbounded
 		settings.SendBufferSettings.DeferTimeoutResendBackoff =
 			!options.deferTimeoutResendBackoffOff
-		settings.SendBufferSettings.ReliableTimerUsesDeviation =
-			options.reliableTimerUsesDeviation
 		settings.SendBufferSettings.ReliableLaneProvenRecovery =
 			options.reliableLaneProvenRecovery
 		if 0 < options.receiveQueueMaxByteCount {
