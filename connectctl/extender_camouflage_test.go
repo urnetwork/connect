@@ -42,6 +42,8 @@ func TestExtenderUsageParsesTheCamouflageFlags(t *testing.T) {
 		"--camouflage",
 		"--camouflage_splice",
 		"--camouflage_revalidate_interval=12h",
+		"--camouflage_exclude=first.example",
+		"--camouflage_exclude=second.example",
 	}, ConnectCtlVersion)
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +57,9 @@ func TestExtenderUsageParsesTheCamouflageFlags(t *testing.T) {
 	}
 	if options.camouflageRevalidationInterval != 12*time.Hour {
 		t.Errorf("revalidation interval = %s", options.camouflageRevalidationInterval)
+	}
+	if !slices.Equal(options.camouflageExcludeNames, []string{"first.example", "second.example"}) {
+		t.Errorf("excluded names = %v", options.camouflageExcludeNames)
 	}
 
 	// --camouflage alone is Phase A: it does not read as a prefix of the others
@@ -121,6 +126,16 @@ func TestExtenderCamouflageFlagsRefuseWhatTheyCannotMean(t *testing.T) {
 			name:     "a negative interval",
 			argv:     []string{"--camouflage", "--camouflage_revalidate_interval=-6h"},
 			expected: "--camouflage_revalidate_interval must be at least",
+		},
+		{
+			name:     "an excluded name alone",
+			argv:     []string{"--camouflage_exclude=first.example"},
+			expected: "--camouflage_exclude needs --camouflage",
+		},
+		{
+			name:     "two excluded names in one flag",
+			argv:     []string{"--camouflage", "--camouflage_exclude=first.example,second.example"},
+			expected: "--camouflage_exclude must be one host name",
 		},
 	}
 	for _, c := range cases {

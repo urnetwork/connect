@@ -139,6 +139,7 @@ Usage:
         [--camouflage]
         [--camouflage_splice]
         [--camouflage_revalidate_interval=<duration>]
+        [--camouflage_exclude=<name>]...
         [--camouflage_report]
         [--webrtc]
         [--connect_url=<connect_url>]
@@ -195,6 +196,8 @@ Options:
     --camouflage_revalidate_interval=<duration>
                                      How often the borrowed names are verified again, such as 6h
                                      (default 6h, at least 10m). Needs --camouflage.
+    --camouflage_exclude=<name>      A borrowed name this extender leaves alone: never verified
+                                     and never spliced to. Repeatable. Needs --camouflage.
     --webrtc                         Also serve the peer-to-peer webrtc carrier, which a host
                                      behind NAT is accepted on without a public tcp port. Its
                                      offers arrive through a client under --jwt (a client jwt)

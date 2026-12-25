@@ -30,6 +30,14 @@ Status update 2026-11-02: items 3 and 4 are on main, off unless a host opts in
 host that passes `--camouflage` verifies nothing, posts no key and reports
 `no_verified_target`, so Phase A has no effect on any client yet.
 
+Status update 2026-12-25: a bundled list carries its manifest in its own resource
+(`net_extender_borrow_manifest.go`): the list version, the measurement time and its
+maximum age, the revalidation interval, and the versions that select each staged or
+retiring name. `EncodeExtenderBorrowListResource` writes it. A list whose manifest is
+missing, of a later format, or without a measurement from an extender's own place is
+unmeasured: Phase A can use it, and no client claims the capability from it. The
+bundled list is still empty.
+
 ## Controls
 
 Per-extender (connect `extender.ExtenderSettings`, set by the provider role):
@@ -42,6 +50,7 @@ Per-extender (connect `extender.ExtenderSettings`, set by the provider role):
 | `CamouflageSpliceGate func() bool` | extra admission gate; splice runs only while it returns true. The role wires it to the safe-flip rule (below). |
 | `CamouflageBorrowNames` | the role-start-verified borrowed names this extender splices to. Empty ⇒ no coverage. |
 | `ExtenderCamouflageSpliceMaxCount` (256), `...MaxPerTarget` (32) | per-extender concurrent-splice caps. |
+| `...SpliceMaxPerTargetPerHour` (240), `...SpliceMaxClientByteCount` (32 KiB), `...SpliceMaxDuration` (2m) | what one extender may cost one borrowed site: splices begun in an hour, bytes one visitor can send, and the length of one splice. A hello over a site's bound is refused, and one hello is tried on at most three sites. |
 | `ExtenderCamouflageTimeWindow` (2m), `...ReplayTagCount` (65536), `...HelloMaxByteCount` (16 KiB) | the hello time window, the replay cache size, the peek byte bound. Preserve these. |
 
 Role options (added 2026-11-02). `connectctl extender`, for operator hosts, takes
@@ -53,6 +62,7 @@ these as flags, and each is off unless given. The role behind them is
 | `--camouflage` | Sets `CamouflageEnabled`, so Phase A. Verifies the borrowed names and publishes the key while one verifies. Needs a kept identity. |
 | `--camouflage_splice` | Sets `ExtenderCamouflageSplice`, so Phase B once this host's records settle. Needs `--camouflage`. |
 | `--camouflage_revalidate_interval=<duration>` | How often the names are verified again. Needs `--camouflage`. Default `extender.DefaultExtenderCamouflageRevalidationInterval`, 6 h, at least 10 m. **The value is the owner's decision** and goes in the rollout config (gate 6 below). A list whose manifest asks for less gets less. |
+| `--camouflage_exclude=<name>` | A borrowed name this host leaves alone, such as one whose site asked not to be borrowed: never verified and never spliced to. Repeatable. Needs `--camouflage`. It takes effect at a restart. The bundled list drops the name in its next version. |
 | `--nlayer-hop=...&key=<hex>&camouflage_key=<hex>` | The camouflage key of a tcp hop, beside the identity key its leaf check needs. A hop that splices can be reached only with it. |
 
 - **The key.** It derives from the identity seed, so there is no second file: it
