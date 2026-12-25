@@ -739,7 +739,8 @@ func TestReceiveHeldProofAdjacentPartialCommitSettlesActualBoundary(t *testing.T
 	sequence.commitHeldPrefix()
 	if !originals[0].committed || originals[1].committed || originals[2].committed ||
 		!sequence.holdPromise.set || sequence.holdPromise.boundary != originals[0].sequenceNumber ||
-		sequence.holdPromise.reservedByteCount != sequence.maxHeldQueueByteCount ||
+		// one missing original, as a whole packet with a contract
+		sequence.holdPromise.reservedByteCount != 5120 ||
 		sequence.heldHeadRepair.eligibleCount != 1 || !originals[0].decodedOwner.receivePack.heldHeadRepairEligible ||
 		originals[1].decodedOwner.receivePack.heldHeadRepairEligible || originals[2].decodedOwner.receivePack.heldHeadRepairEligible ||
 		len(sequence.ackWindow.selectiveAcks) != 1 {

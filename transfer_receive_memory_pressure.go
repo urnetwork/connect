@@ -20,6 +20,8 @@ type receiveMemoryPressureRequest struct {
 	contractFrameSet bool
 	head             bool
 	decrypted        bool
+	// queueByteCount is only what the message takes decoded, not its way on
+	part bool
 }
 
 // The RX root lock guards this state. The worker validates and installs active;
@@ -32,6 +34,8 @@ type receiveMemoryPressure struct {
 	activeSet         bool
 	ready             bool
 	reservedByteCount ByteCount
+	// what is reserved is only what the message takes decoded, not its way on
+	part              bool
 	owner             *decodedPackOwner
 	borrowedByteCount ByteCount
 	// Set only around a synchronous worker-owned tentative return. The release
@@ -56,6 +60,16 @@ func (self *ReceiveSequence) requestReceiveMemoryPressure(scan receiveMemoryPack
 	root := budget.admissionRoot()
 	root.admissionLock.Lock()
 	state := &self.memoryPressure
+	whole := request.queueByteCount
+	if self.client != nil && self.client.reliableProviderIngress.Load() {
+		whole = addReceiveQueueByteCount(whole, scan.deliveryByteCount())
+	}
+	if self.othersKeepRoomWithLock(root) {
+		// Only the whole room helps the message then.
+		request.queueByteCount = whole
+	} else {
+		request.part = request.queueByteCount < whole
+	}
 	if self.holdPromise.closed || self.ctx.Err() != nil || request.sequenceNumber < self.holdPromise.ingressFloor ||
 		self.receiveIngressDuplicateWithLock(request.messageId, request.sequenceNumber) ||
 		state.pendingSet && state.pending.sequenceNumber <= request.sequenceNumber ||
@@ -136,6 +150,13 @@ func (self *ReceiveSequence) requestReceiveMemoryGrowth(item *receiveItem, addit
 			root.admissionLock.Unlock()
 			return
 		}
+	} else if self.othersKeepRoomWithLock(root) {
+		// Only the whole room helps this message then. Its copy returns what it
+		// took, and the worker asks for all of it.
+		if state.pendingSet {
+			root.admissionLock.Unlock()
+			return
+		}
 	} else {
 		// A fresh decode can fit every time while its downstream claim never
 		// fits. Associate its already-paid roots with this exact retry before
@@ -153,6 +174,8 @@ func (self *ReceiveSequence) requestReceiveMemoryGrowth(item *receiveItem, addit
 		// The existing prefix loan returns to its promise. Only the fresh
 		// remainder may also return to this pressure reservation.
 		state.owner, state.borrowedByteCount = owner, item.QueueByteCount()-pack.ingressLoanByteCount
+		state.part = true
+		self.countKeptRoomWithLock()
 	}
 	state.pending, state.pendingSet = request, true
 	root.admissionLock.Unlock()
@@ -225,6 +248,11 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 	}
 	request := state.pending
 	state.pending, state.pendingSet = receiveMemoryPressureRequest{}, false
+	if request.part && self.othersKeepRoomWithLock(root) {
+		// Others came to keep room since. The next copy asks for the whole room.
+		root.admissionLock.Unlock()
+		return
+	}
 	credit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request.sequenceNumber))
 	root.admissionLock.Unlock()
 	if !self.receiveMemoryPressureAuthorized(request) {
@@ -286,7 +314,8 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 		root.admissionLock.Unlock()
 		return
 	}
-	state.active, state.activeSet, state.ready = request, true, false
+	state.active, state.activeSet, state.ready, state.part = request, true, false, request.part
+	self.countKeptRoomWithLock()
 	root.admissionLock.Unlock()
 	for index := len(self.heldScratch) - 1; removeCount > 0; index-- {
 		item := self.heldScratch[index]
@@ -320,7 +349,11 @@ func (self *ReceiveSequence) clearReceiveMemoryPressureWithLock() ByteCount {
 		panic("pressure revoked during tentative return")
 	}
 	released := state.reservedByteCount
+	part := state.part
 	*state = receiveMemoryPressure{}
+	if part {
+		self.countKeptRoomWithLock()
+	}
 	if released != 0 {
 		budget := self.receiveQueue.budget
 		budget.releaseWithLock(released)

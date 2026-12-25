@@ -443,14 +443,16 @@ func TestReceiveMemoryPressurePackRefusalRestoresExactRetry(t *testing.T) {
 	t.Log("[rx-pressure-handoff] first_refused=true resident_alive=true exact_credit_restored=true next_adopted=true root=0 quota=0")
 }
 
-// Two genuine SACKed tails plus their predecessor promise fill three cells.
+// Two genuine SACKed tails plus their predecessor promise fill the root.
 // A genuinely larger missing original cannot turn pressure into a withdrawal
 // of either committed owner, even when EvictionNotice is enabled.
 func TestReceiveMemoryPressureNeverPreemptsCommittedOwners(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		// Three physical cells and the exact metadata-only promotion escrow.
-		capacity := 3*receivePressureTestCost + decodedPackOwnerQueueByteCount
+		// Two physical cells, the promised room of a whole packet with a
+		// contract, and the exact metadata-only promotion escrow.
+		const promised = ByteCount(5120)
+		capacity := 2*receivePressureTestCost + promised + decodedPackOwnerQueueByteCount
 		root := NewTransferMemoryBudget(capacity)
 		rx := NewTransferMemoryBudgetWithParent(capacity, root)
 		t.Cleanup(func() {
@@ -465,7 +467,7 @@ func TestReceiveMemoryPressureNeverPreemptsCommittedOwners(t *testing.T) {
 			settings.ReceiveQueueBudget = rx
 			settings.ReceiveQueueRetainedByteAccounting = true
 			settings.ReceiveQueueMinByteCount = 0
-			settings.ReceiveQueueMaxByteCount = 4*1283 + 1
+			settings.ReceiveQueueMaxByteCount = 16 * 1024
 			settings.ReceiveHoldPolicy = ReceiveHoldCommittedPrefix
 			settings.AdvertiseReceiveWindow = false
 			settings.EvictionNotice = true
@@ -474,7 +476,7 @@ func TestReceiveMemoryPressureNeverPreemptsCommittedOwners(t *testing.T) {
 		warm := fixture.write(1280)
 		fixture.forward(warm, fixture.receiverIn)
 		fixture.acknowledge()
-		missing := fixture.write(2100)
+		missing := fixture.write(5000)
 		tail2, tail3 := fixture.write(1280), fixture.write(1280)
 		fixture.forward(tail2, fixture.receiverIn)
 		fixture.forward(tail3, fixture.receiverIn)
@@ -492,14 +494,14 @@ func TestReceiveMemoryPressureNeverPreemptsCommittedOwners(t *testing.T) {
 			}
 			fixture.forward(ack, fixture.senderIn)
 		}
-		if root.UsedByteCount() != capacity || sequence.holdPromise.reservedByteCount != receivePressureTestCost ||
+		if root.UsedByteCount() != capacity || sequence.holdPromise.reservedByteCount != promised ||
 			sequence.heldHeadRepair.reservedByteCount != decodedPackOwnerQueueByteCount {
-			t.Fatal("SACK predecessor promise did not saturate three cells")
+			t.Fatal("SACK predecessor promise did not saturate the root")
 		}
 		before := fixture.receiver.ReceiveStats()
 		fixture.forward(missing, fixture.receiverIn)
 		after := fixture.receiver.ReceiveStats()
-		if root.UsedByteCount() != capacity || sequence.holdPromise.reservedByteCount != receivePressureTestCost ||
+		if root.UsedByteCount() != capacity || sequence.holdPromise.reservedByteCount != promised ||
 			sequence.receiveQueue.Len() != 2 || sequence.memoryPressure.activeSet ||
 			after.ReceiveQueueEvictionCount != before.ReceiveQueueEvictionCount || after.ReceiveQueueTentativeEvictionCount != before.ReceiveQueueTentativeEvictionCount ||
 			len(fixture.receiverOut) != 0 || sequence.ctx.Err() != nil || fixture.receiver.ctx.Err() != nil {

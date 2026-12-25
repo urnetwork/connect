@@ -115,8 +115,10 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 				return nil
 			}
 			run = scan.retainedByteCount
-		}
-		if !budget.tryReserveHeadRecoveryWithLock(scan.retainedByteCount) {
+			if !budget.tryReserveHeadRecoveryWithLock(run) {
+				return nil
+			}
+		} else if !sequence.tryReserveHeadWithLock(budget, scan.messageId, scan.sequenceNumber, scan.retainedByteCount) {
 			return nil
 		}
 	}
@@ -145,6 +147,42 @@ func (self *ReceiveSequence) repeatAnswer(scan receiveMemoryPackScan, decrypted 
 	}
 	return self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
 		compactContractRecoverySupported: true, unwrapped: !decrypted})
+}
+
+// Root admission lock held. Pays byteCount for the exact next message from the
+// budget beside the receive budget, past a root cut. Where the memory lacks a part
+// of it up to the nominal total, the room this sequence keeps for the message gives
+// that part. If the message is not adopted after all, the promise is short, and
+// settleHoldPromise makes up for it once there is room.
+func (self *ReceiveSequence) tryReserveHeadWithLock(budget *TransferMemoryBudget, messageId Id, number uint64, byteCount ByteCount) bool {
+	if budget.tryReserveHeadRecoveryWithLock(byteCount) {
+		return true
+	}
+	lacking := byteCount - budget.parent.roomByteCount(true)
+	if budget.totalByteCount.Load()-budget.usedByteCount.Load()-budget.quotaByteCount.Load() < byteCount {
+		return false
+	}
+	prefix, escrow, ok := self.keptForHeadWithLock(messageId, number, lacking, 0, 0)
+	if !ok {
+		return false
+	}
+	self.holdPromise.reservedByteCount -= prefix
+	self.memoryPressure.reservedByteCount -= escrow
+	self.receiveQueue.budget.releaseWithLock(lacking)
+	return budget.tryReserveHeadRecoveryWithLock(byteCount)
+}
+
+// Root admission lock held. Splits byteCount over what this sequence keeps for its
+// exact next message: first the room made for this very message, then the promise
+// to the missing ones. loan and pressureLoan are what the message holds of each and
+// is about to return.
+func (self *ReceiveSequence) keptForHeadWithLock(messageId Id, number uint64, byteCount ByteCount, loan ByteCount, pressureLoan ByteCount) (prefix ByteCount, escrow ByteCount, ok bool) {
+	state := &self.memoryPressure
+	if state.activeSet && state.ready && state.active.messageId == messageId && state.active.sequenceNumber == number {
+		escrow = min(byteCount, state.reservedByteCount+pressureLoan)
+	}
+	prefix = byteCount - escrow
+	return prefix, escrow, prefix <= self.receiveMemoryIngressPrefixCreditWithLock(messageId, number)+loan
 }
 
 // Root admission lock held. Whether byteCount more of the head run fits what
@@ -370,6 +408,14 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	if !registered || ordinary < 0 || rx.usedByteCount.Load() < ordinary {
 		return false
 	}
+	// What it borrowed of the kept room returns there, as far as the memory has
+	// room for both. The rest is spent on it (tryReserveHeadWithLock).
+	spent := max(0, growth-budget.parent.roomByteCount(true))
+	spentPrefix, spentEscrow, ok := self.keptForHeadWithLock(item.messageId, item.sequenceNumber, spent, loan, pressureLoan)
+	if !ok {
+		return false
+	}
+	growth, prefix, escrow = growth-spent, prefix-spentPrefix, escrow-spentEscrow
 	// RX and recovery are siblings. Already-paid ordinary bytes change leaf;
 	// their common ancestors admit only the net growth. Validate every target
 	// counter first so neither a release/reacquire gap nor transient double
@@ -398,11 +444,11 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	promise.reservedByteCount = prefix
 	promise.ingressLoanByteCount -= loan
 	pack.ingressLoanByteCount = 0
+	state.reservedByteCount = escrow
 	if state.owner == owner {
-		state.reservedByteCount = escrow
 		state.owner, state.borrowedByteCount = nil, 0
 	}
-	if ordinary != 0 {
+	if ordinary += spent; ordinary != 0 {
 		rx.usedByteCount.Add(-ordinary)
 		rx.releasedByteCount.Add(ordinary)
 		root.grantReserveWaitersWithLock()

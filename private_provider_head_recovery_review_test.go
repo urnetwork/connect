@@ -268,6 +268,8 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 		func() {
 			f := newPrivateProviderHeadRecoveryReviewFixture(t, true, true)
 			owner := f.take()
+			// where the parent or the root is full, the head has the room that is kept for it
+			kept := f.prefix + f.escrow
 			restore := func() {}
 			switch fence {
 			case "child_shrink":
@@ -275,11 +277,11 @@ func TestPrivateProviderRecoveryAdmissionFencesAreAtomic(t *testing.T) {
 				f.recovery.SetTotalByteCount(f.full - 1)
 				restore = func() { f.recovery.SetTotalByteCount(old) }
 			case "parent_full":
-				occupied := f.parent.Available() - (f.full - 1)
+				occupied := f.parent.Available() - (f.full - kept - 1)
 				f.reserve(f.parent, occupied)
 				restore = func() { f.release(f.parent, occupied) }
 			case "root_full":
-				occupied := f.root.Available() - (f.full - 1)
+				occupied := f.root.Available() - (f.full - kept - 1)
 				f.reserve(f.sibling, occupied)
 				restore = func() { f.release(f.sibling, occupied) }
 			case "child_above_rx":
