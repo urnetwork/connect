@@ -799,6 +799,43 @@ func TestEpochSealsOnlyOnceItsOwnIdentityProofIsHandedOff(t *testing.T) {
 	}
 }
 
+// A newer epoch can establish while the one before it still waits for its own
+// proof's hand-off. The peer opens neither, so neither seals, until one of the
+// two proofs is handed off, which wakes the senders waiting for a cipher. A
+// responder whose newer proof is handed off does not wait for the peer's seal
+// on a prior that cannot seal. Before, the prior sealed without its proof, and
+// the peer dropped what it sealed.
+func TestPriorEpochSealsOnlyOnceItsOwnIdentityProofIsHandedOff(t *testing.T) {
+	for _, role := range []sequenceTlsRole{sequenceTlsRoleClient, sequenceTlsRoleServer} {
+		for _, priorFirst := range []bool{false, true} {
+			session := &peerEncryptionSession{
+				peerId:   NewId(),
+				role:     role,
+				settings: DefaultEncryptionSettings(),
+			}
+			prior := establishTestEpoch(session, true)
+			e := establishTestEpoch(session, true)
+			if session.Cipher() != nil {
+				t.Fatalf("role %s: an epoch seals before its proof is handed off", role)
+			}
+			_, changed, _, _ := session.requiredCipherState()
+			first := e
+			if priorFirst {
+				first = prior
+			}
+			session.markIdentityProofHandedOff(first)
+			select {
+			case <-changed:
+			default:
+				t.Fatalf("role %s, prior first %t: the senders waiting for a cipher were not woken", role, priorFirst)
+			}
+			if session.Cipher() != first.derivedTlsCipher {
+				t.Fatalf("role %s, prior first %t: the epoch whose proof is handed off does not seal", role, priorFirst)
+			}
+		}
+	}
+}
+
 // The peer can verify this side's identity proof, establish, and seal under the
 // new epoch before this side's worker has recorded that the send path took that
 // proof, and until it has, this side seals under its prior epoch. A reseal taken

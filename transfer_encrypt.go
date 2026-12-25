@@ -2577,6 +2577,10 @@ func (self *peerEncryptionSession) markIdentityProofHandedOff(e *tlsHandshakeEpo
 		}
 		e.awaitingProofHandOff = false
 		if self.establishedEpoch != e {
+			if self.priorEstablishedEpoch == e && self.sealingEpochWithLock() == e {
+				// the prior epoch seals from here, until the established one does
+				self.notifyRequiredCipherChangedWithLock()
+			}
 			return 0
 		}
 		self.notifyRequiredCipherChangedWithLock()
@@ -3951,6 +3955,11 @@ func (self *peerEncryptionSession) cipherWithLock() *sequenceCipher {
 //     still opens the prior epoch. A responder with no prior epoch seals at
 //     once, as it always has, rather than send nothing.
 //
+// The prior epoch is held to the same: a newer epoch can establish while the
+// prior's own proof still waits for its worker, and until that proof is handed
+// off the peer opens the prior no more than the newer one. Such a prior seals
+// nothing, and a responder that has only it seals as one with no prior.
+//
 // A peer restarted in place holds none of its previous process's epochs, so
 // what a responder seals under the prior epoch does not reach it; it nacks
 // that, and once it seals under the established epoch the responder writes it
@@ -3972,10 +3981,12 @@ func (self *peerEncryptionSession) sealingEpochWithLock() *tlsHandshakeEpoch {
 	if e == nil {
 		return nil
 	}
-	if !e.awaitingProofHandOff && (!e.awaitingPeerSeal || self.resealOwed.Load()) {
+	prior := self.priorEstablishedEpoch
+	priorAwaitsProof := prior != nil && prior.awaitingProofHandOff
+	if !e.awaitingProofHandOff && (!e.awaitingPeerSeal || self.resealOwed.Load() || priorAwaitsProof) {
 		return e
 	}
-	if prior := self.priorEstablishedEpoch; prior != nil && prior.derivedTlsCipher != nil {
+	if prior != nil && prior.derivedTlsCipher != nil && !priorAwaitsProof {
 		return prior
 	}
 	return nil
