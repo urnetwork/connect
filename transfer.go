@@ -852,23 +852,6 @@ func (self *SendBufferSettings) ApplyWindowSizing() {
 func (self *SendBufferSettings) applyWindowSizingForMemoryTarget(memoryTargetByteCount ByteCount) {
 	switch self.WindowSizing {
 	case WindowSizingFromDelivery:
-		// The rule and the delivery-bounded reliable admission of
-		// FLIGHTGATEFIX §22 must not coexist, and this refuses rather than
-		// documents it (THROUGHPUTFIX §38.13).
-		//
-		// That admission bound derives its limit from delivery rather than
-		// from the window, so with it on the sender sits below the ceiling
-		// whatever the ceiling says — which is exactly the failure the clamped
-		// regime has to rule out. A comment saying two settings conflict is
-		// the weakest protection there is, and this program has already found
-		// a setting pair recorded only in a comment separated by whoever came
-		// next.
-		if self.ReliableAdmissionBoundedByDelivery {
-			self.DeliverySizedWindowScale = 0
-			self.DeliverySizedWindowCeilingByteCount = 0
-			self.TargetGoodputByteRate = 0
-			return
-		}
 		self.DeliverySizedWindowScale = deliverySizedWindowScale
 		self.TargetGoodputByteRate = targetGoodputByteRate
 		// The budget first: derived from the process share, or the one a
@@ -904,8 +887,7 @@ func (self *SendBufferSettings) applyWindowSizingForMemoryTarget(memoryTargetByt
 // and gets false here has a process with no memory budget attached.
 func (self *SendBufferSettings) WindowSizingActive() bool {
 	return 0 < self.DeliverySizedWindowScale &&
-		self.ResendQueueBudget != nil &&
-		!self.ReliableAdmissionBoundedByDelivery
+		self.ResendQueueBudget != nil
 }
 
 // The idle timeout of one send sequence, by its class (IdleTimeout): the
@@ -1082,16 +1064,9 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		WindowQualityRemeasureInterval: 5 * time.Second,
 		// zero preserves the behavior of every tree before THROUGHPUTFIX §27;
 		// the lane campaign sets it
-		LaneFloorByteCount: 0,
-		// Off by default: the bound is implemented to §22 and measured on
-		// the §21.5 instrument, where it holds the resend queue below the
-		// budget as designed but costs about twice the transfer time in
-		// every arm and acts on the shallow-queue arm the design calls
-		// inert. Landing it on awaits a shape where it pays
-		// (FLIGHTGATEFIX §22.4).
-		ReliableAdmissionBoundedByDelivery: false,
-		DeferTimeoutResendBackoff:          true,
-		ReliableLaneProvenRecovery:         false,
+		LaneFloorByteCount:         0,
+		DeferTimeoutResendBackoff:  true,
+		ReliableLaneProvenRecovery: false,
 		// Acknowledged traffic moves to the next contract at 0.9 of the signed
 		// size. The last tenth is headroom that no-acknowledgement Packs ride
 		// while the successor's acknowledged introduction is in flight
@@ -2401,13 +2376,9 @@ type ClientSendRecoveryStatsSnapshot struct {
 	// Ordinary RTO resends issued while the cumulative ack advanced within the
 	// last scaled RTT: the spurious whole-window timeout cascade (M4).
 	TimeoutResendWithRecentCumulativeProgress uint64
-	// ReliableAdmissionWaitCount and ReliableAdmissionWaitDuration are how
-	// often and how long a new Pack waited because the reliable lane
-	// already held what it had shown it could carry, and
-	// ReliableAdmissionByteLimitMinimum is the smallest bound that was
-	// applied (FLIGHTGATEFIX §22). All three read zero where the bound is
-	// inert, which is how the inertness claim is measured rather than
-	// asserted.
+	// ReliableAdmissionWaitCount, ReliableAdmissionWaitDuration and
+	// ReliableAdmissionByteLimitMinimum are always 0; they stay for their
+	// readers.
 	// SelectiveGapWritesOfDeferredItems attributes a scoreboard recovery to
 	// the lane that carried the hole, counting only items whose own timeout
 	// had already been deferred, indexed by gapHoleCarrier*. Those are the
@@ -2641,9 +2612,6 @@ type Client struct {
 	reliableLaneStallOnsetIntervalNanos         atomic.Uint64
 	reliableLaneStallOnsetOutstanding           atomic.Uint64
 	reliableLaneStallOnsetOffsetNanos           atomic.Uint64
-	reliableAdmissionWaitCount                  atomic.Uint64
-	reliableAdmissionWaitNanos                  atomic.Uint64
-	reliableAdmissionByteLimitMinimum           atomic.Uint64
 	unreliableCarrierLastAckNanos               atomic.Int64
 	receiveAckRouteWriteCountByTransport        [ackTransportSlotCount]atomic.Uint64
 	receiveAckRouteWriteWaitNanosByTransport    [ackTransportSlotCount]atomic.Uint64
@@ -3143,11 +3111,8 @@ func (self *Client) SendRecoveryStats() ClientSendRecoveryStatsSnapshot {
 		ReliableLaneStallOnsetOutstanding: self.reliableLaneStallOnsetOutstanding.Load(),
 		ReliableLaneStallOnsetOffset: time.Duration(
 			self.reliableLaneStallOnsetOffsetNanos.Load()),
-		ReliableAdmissionWaitCount:        self.reliableAdmissionWaitCount.Load(),
-		ReliableAdmissionWaitDuration:     time.Duration(self.reliableAdmissionWaitNanos.Load()),
-		ReliableAdmissionByteLimitMinimum: self.reliableAdmissionByteLimitMinimum.Load(),
-		ResendBudgetRefusalCount:          self.resendBudgetRefusalCount.Load(),
-		UnreliableCarrierLastAckAge:       self.unreliableCarrierLastAckAge(),
+		ResendBudgetRefusalCount:    self.resendBudgetRefusalCount.Load(),
+		UnreliableCarrierLastAckAge: self.unreliableCarrierLastAckAge(),
 	}
 }
 
@@ -6470,18 +6435,6 @@ type SendBufferSettings struct {
 	// ceiling is full, while explicitly uncharged protocol originals retain
 	// their own admission and negotiated ordering lanes.
 	LaneFloorByteCount ByteCount
-	// ReliableAdmissionBoundedByDelivery bounds what a sequence may hold
-	// unacknowledged on a reliable lane by what that lane has shown it can
-	// carry: the bytes it acknowledged over the last measured minimum round
-	// trip, floored at ResendQueueMinByteCount (FLIGHTGATEFIX §22, with
-	// THROUGHPUTFIX §36.7's interval correction applied here too). Delivery is a
-	// count the sequence already has rather than a model, and no queue
-	// depth can inflate it, where the window's mean round trip lags an
-	// inflation by design and is what the retransmit timer already reads.
-	// Inert where the floor is the budget, which is the mobile envelope,
-	// and on any lane delivering more than the budget per scaled round
-	// trip.
-	ReliableAdmissionBoundedByDelivery bool
 	// DeferTimeoutResendBackoff makes a deferral back off like the rewrite
 	// it replaces (FLIGHTGATEFIX §24.3). Without it a deferral re-arms at
 	// the same scaled round trip and leaves sendCount alone, so a window
@@ -8771,7 +8724,7 @@ type SendSequence struct {
 	beforeContractWriterAccessForTest func(publish bool)
 	// Delivery checkpoints pair time, cumulative release and first-delivered
 	// service totals. The 64-entry ring costs 1,536 bytes, allocated only for
-	// a delivery-sized window or delivery-bounded reliable admission.
+	// a delivery-sized window.
 	// The ring is advanced by the acknowledgement worker and read by the
 	// window rule, which a stats caller on any goroutine can reach through
 	// DestinationSendStats. A leaf lock: nothing is taken under it.
@@ -8954,11 +8907,7 @@ func newSendSequenceWithLogicalLane(
 	rttWindow.timeBase = client.feedbackTimeBase
 
 	var deliveredBytes []deliveredBytesSample
-	if sendBufferSettings.ReliableAdmissionBoundedByDelivery ||
-		0 < sendBufferSettings.DeliverySizedWindowScale {
-		// the ring is the instrument both rules read, in opposite directions:
-		// one bounds admission below the queue, the other raises the queue
-		// above its constant
+	if 0 < sendBufferSettings.DeliverySizedWindowScale {
 		deliveredBytes = make([]deliveredBytesSample, deliveredBytesRingSize)
 	}
 
@@ -11606,9 +11555,6 @@ func (self *SendSequence) Run() {
 	publishedIdleSince := int64(0)
 
 	scheduler := self.packScheduler
-	// FLIGHTGATEFIX §22: when the reliable admission bound first blocks, this
-	// records the moment so the wait's duration is charged once.
-	reliableAdmissionWaitStart := time.Time{}
 	// FLIGHTGATEFIX §23.3: the route generation this sequence last saw, so a
 	// change is counted beside the carrier-change writes it produces.
 	lastRouteGeneration := uint64(0)
@@ -11998,22 +11944,6 @@ sendSequenceLoop:
 			resendCapacity = self.resendQueue.preparedWindowAvailable(self.sendWindowEstimate(sendTime).Window)
 		}
 		self.observeRouteStall(sendTime)
-		// FLIGHTGATEFIX §22: a reliable lane may hold what it has shown it
-		// can carry. Beyond that the queue only adds delay, the scaled timer
-		// fires on depth rather than on loss, and the whole window is
-		// rewritten against a lane that is still delivering.
-		reliableAdmission := self.reliableAdmissionAvailable(flightPolicy, sendTime)
-		if !reliableAdmission {
-			if reliableAdmissionWaitStart.IsZero() {
-				reliableAdmissionWaitStart = sendTime
-				self.client.reliableAdmissionWaitCount.Add(1)
-			}
-		} else if !reliableAdmissionWaitStart.IsZero() {
-			self.client.reliableAdmissionWaitNanos.Add(
-				uint64(sendTime.Sub(reliableAdmissionWaitStart)),
-			)
-			reliableAdmissionWaitStart = time.Time{}
-		}
 		// Do not refill ahead of a fixed, already-passed recovery cohort.
 		// Protocol and genuine NoAck selection below keep their existing path.
 		cohortAdmission := !self.fifoRepair.admission.set
@@ -12027,13 +11957,13 @@ sendSequenceLoop:
 				self.resendMemoryGrant = 0
 			}
 		}
-		resendCapacity = resendCapacity && reliableAdmission && cohortAdmission
+		resendCapacity = resendCapacity && cohortAdmission
 		// Bytes that a queued next message reserved past a root cut are for it
 		// alone: nothing else enters beside it.
 		nextMessagePasses = nextMessagePasses && 0 < self.resendMemoryGrant
 		self.resendCapacityUnavailable.Store(!resendCapacity || nextMessagePasses)
-		self.publishNextMessageOffer(resendBudgetRefused && reliableAdmission && cohortAdmission)
-		preparedFlightAvailable := reliableAdmission && cohortAdmission &&
+		self.publishNextMessageOffer(resendBudgetRefused && cohortAdmission)
+		preparedFlightAvailable := cohortAdmission &&
 			self.resendQueue.preparedWindowAvailable(self.sendWindowEstimate(sendTime).Window)
 		self.preparedFlightUnavailable.Store(!preparedFlightAvailable)
 		self.observeImmediateCapacityWait(scheduler, sendTime)
@@ -12779,7 +12709,7 @@ sendSequenceLoop:
 		// and no other gate holds it.
 		self.setResendBudgetBound(
 			(resendBudgetRefused || resendWindowAdmits && retainedMemoryShort) &&
-				reliableAdmission && cohortAdmission && !flightBlocked &&
+				cohortAdmission && !flightBlocked &&
 				(0 < scheduler.Len() || 0 < len(self.packs) ||
 					self.resendCapacityUnavailable.waiterCount.Load() != 0),
 		)
@@ -12788,8 +12718,6 @@ sendSequenceLoop:
 			switch {
 			case memoryWaiter != nil:
 				reason = "retained_memory"
-			case !reliableAdmission:
-				reason = "reliable_delivery"
 			case flightBlocked:
 				reason = "unreliable_flight"
 			case self.noAckContractHoldActive:
@@ -15155,15 +15083,12 @@ func (self *SendSequence) releaseUnreliableFlight(item *sendItem) {
 // The cadence starts at ten milliseconds and grows to retain two effective
 // round trips at longer delays. A rate must cover several acknowledgement
 // bursts; projecting one burst's rate instead underfills or inflates a window.
-// The ring is allocated only for a sequence whose settings turn one of the
-// delivery-sized rules on, so an unconfigured client keeps none of it.
+// The ring is allocated only for a sequence with a delivery-sized window, so
+// an unconfigured client keeps none of it.
 const deliveredBytesRingSize = 64
 
 // The window rule's sampling cadence. Fine enough that a rate can be read
-// across a short round trip, against the pacing-floor quarter that serves the
-// reliable-admission bound, which reads a sum over a horizon and does not care
-// (THROUGHPUTFIX §36.6: the 75 ms cadence is coarser than a 25 ms round trip,
-// which is why the sum form cannot serve a short path).
+// across a short round trip.
 const deliverySizedWindowSampleInterval = 10 * time.Millisecond
 
 // The receive hold a legacy peer is known to hold, which is the ceiling until
@@ -15514,41 +15439,6 @@ func (self *SendSequence) deliveredSampleCount() int {
 	return self.deliveredBytesCount
 }
 
-// deliveredBytesOver reports what this lane acknowledged in the last d: the
-// running total now, less the total at the newest sample older than d. A
-// scan of at most sixty-four entries, allocation-free.
-func (self *SendSequence) deliveredBytesOver(d time.Duration, now time.Time) ByteCount {
-	if self.deliveredBytes == nil || d <= 0 {
-		return 0
-	}
-	self.deliveredBytesMutex.Lock()
-	defer self.deliveredBytesMutex.Unlock()
-	if self.deliveredBytesCount == 0 {
-		return 0
-	}
-	horizon := self.client.feedbackTime(now).Add(-d).UnixNano()
-	base := ByteCount(0)
-	found := false
-	for offset := range self.deliveredBytesCount {
-		index := (self.deliveredBytesHead - offset + len(self.deliveredBytes)) %
-			len(self.deliveredBytes)
-		sample := self.deliveredBytes[index]
-		if sample.atNanos <= horizon {
-			base = sample.total
-			found = true
-			break
-		}
-	}
-	if !found {
-		// the whole history is inside the window; the oldest sample is the
-		// earliest total this sequence can attribute
-		oldest := (self.deliveredBytesHead - self.deliveredBytesCount + 1 +
-			len(self.deliveredBytes)) % len(self.deliveredBytes)
-		base = self.deliveredBytes[oldest].total
-	}
-	return max(0, self.deliveredByteTotal-base)
-}
-
 // What the window rule computed and the evidence it computed it from, carried
 // together for the same reason the round-trip estimate is: a campaign has to
 // confirm the rule engaged, and this program has twice run campaigns against
@@ -15735,15 +15625,6 @@ func (self *SendSequence) estimateSendWindow(now time.Time, retainService bool, 
 				estimate.ServiceBacklogged = service.backloggedCapacityAt(estimate.ServiceByteRate, proofAtNanos, now)
 			}
 		}
-	}
-	// The same refusal at the point of use, so a cell that sets the fields
-	// directly cannot have both either. With delivery-bounded admission on,
-	// the sender's limit comes from delivery over a resend timer rather than
-	// from this window, and it would sit below the ceiling whatever the
-	// ceiling says (THROUGHPUTFIX §38.13).
-	if self.sendBufferSettings.ReliableAdmissionBoundedByDelivery {
-		estimate.Reason = "delivery-bounded admission owns the limit"
-		return estimate
 	}
 
 	// Memory it can see: absent a shared budget there is nothing bounding what
@@ -16087,75 +15968,6 @@ func (self SendWindowEstimate) bindingTerm(sequence *SendSequence, configuredCei
 		return "the memory budget's share"
 	}
 	return "sized"
-}
-
-// reliableAdmissionByteLimit is what this sequence may hold unacknowledged
-// on a reliable lane: what the lane delivered over one scaled round trip,
-// never below the per-sequence floor. A lane may hold what it has shown it
-// can carry, which is a statement about the lane rather than an estimate of
-// its rate (FLIGHTGATEFIX §22).
-// The bytes a reliable lane has shown it can carry over one round trip.
-//
-// The horizon is the measured minimum round trip, not the scaled resend timer.
-// Those are different quantities and the difference is the interval defect
-// THROUGHPUTFIX §36.7 corrected for the window rule: ScaledRtt is floored at
-// RttMinResendInterval, 300 ms, so on a 25 ms path it reads twelve times the
-// round trip and on a 6.7 ms path forty-five. Measured across three paths
-// before that correction: 300 ms flat against real round trips of 6.7, 27 and
-// 102 ms, an overshoot of 2.9 to 44.8 times. A bound that admits what the lane
-// delivered over the last twelve round trips is not a bandwidth-delay product.
-//
-// This is the same defect in a second place. It ships off, so it has never
-// been the binder, but a campaign turning it on would have reimposed at
-// admission exactly what the window rule had just removed.
-func (self *SendSequence) reliableAdmissionByteLimit(now time.Time) ByteCount {
-	floor := self.sendBufferSettings.ResendQueueMinByteCount
-	horizon := self.rttWindow.ScaledRtt()
-	if estimate := self.rttWindow.Estimate(); estimate.Sampled() && 0 < estimate.Min {
-		horizon = estimate.Min
-	}
-	delivered := self.deliveredBytesOver(horizon, now)
-	return max(floor, delivered)
-}
-
-// reliableUnackedBytes is what the reliable lane holds: everything awaiting
-// acknowledgement less what the unreliable flight already bounds.
-func (self *SendSequence) reliableUnackedBytes() ByteCount {
-	_, queued := self.resendQueue.QueueSize()
-	if self.flightController == nil {
-		return queued
-	}
-	return max(0, queued-self.flightController.byteCount)
-}
-
-// reliableAdmissionAvailable reports whether a new Pack may be admitted to
-// a reliable lane now. It applies to a Pack whose write would be
-// reliable-only, and to every new Pack when no unreliable carrier is
-// active; retransmits, probes and gap recoveries are not admissions.
-func (self *SendSequence) reliableAdmissionAvailable(
-	policy transferFlightPolicySnapshot,
-	now time.Time,
-) bool {
-	if !self.sendBufferSettings.ReliableAdmissionBoundedByDelivery {
-		return true
-	}
-	if policy.limited && !self.reliableOnlyWrite(policy) {
-		// the unreliable flight admits this Pack and bounds it already
-		return true
-	}
-	limit := self.reliableAdmissionByteLimit(now)
-	if self.sendBufferSettings.ResendQueueMinByteCount < limit {
-		for {
-			current := self.client.reliableAdmissionByteLimitMinimum.Load()
-			if current != 0 && current <= uint64(limit) {
-				break
-			}
-			if self.client.reliableAdmissionByteLimitMinimum.CompareAndSwap(current, uint64(limit)) {
-				break
-			}
-		}
-	}
-	return self.reliableUnackedBytes() < limit
 }
 
 // unreliableFlightGates reports whether a full unreliable flight must stop

@@ -179,8 +179,6 @@ func measureSilentLaneWindow(t *testing.T, windowSize int, laneRule bool) Client
 		settings.SendBufferSettings.RttMinResendInterval = 750 * time.Millisecond
 		settings.SendBufferSettings.DeferTimeoutResendWhileCumulativeProgress = true
 		settings.SendBufferSettings.ReliableLaneProvenRecovery = laneRule
-		// This row owns its window size; admission throughput must not choose it.
-		settings.SendBufferSettings.ReliableAdmissionBoundedByDelivery = false
 		client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 		peerId := NewId()
 		client.ContractManager().AddNoContractPeer(peerId)

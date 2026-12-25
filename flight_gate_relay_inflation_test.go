@@ -42,7 +42,6 @@ func newRelayInflationHarness(
 	t testing.TB,
 	queueFrames int,
 	deferTimeoutResend bool,
-	boundOff bool,
 	beforeSlowDelivery func([]byte),
 ) *mixedLaneGapHarness {
 	t.Helper()
@@ -58,7 +57,6 @@ func newRelayInflationHarness(
 		h1EstablishedMessageByteCount: relayInflationPackByteLimit,
 		beforeSlowDelivery:            beforeSlowDelivery,
 		deferTimeoutResend:            deferTimeoutResend,
-		reliableAdmissionUnbounded:    boundOff,
 		constantSendWindow:            true,
 	})
 }
@@ -70,7 +68,6 @@ func runRelayInflation(
 	messageCount int,
 	queueFrames int,
 	deferTimeoutResend bool,
-	boundOff bool,
 ) relayInflationResult {
 	t.Helper()
 	start := time.Now()
@@ -80,7 +77,7 @@ func runRelayInflation(
 	maximumFrames := 0
 	var wireError error
 	afterStepPositions := 0
-	harness := newRelayInflationHarness(t, queueFrames, deferTimeoutResend, boundOff, func(frameBytes []byte) {
+	harness := newRelayInflationHarness(t, queueFrames, deferTimeoutResend, func(frameBytes []byte) {
 		number, data := decodeFlightGatePackSequenceNumber(frameBytes)
 		if !data {
 			return
@@ -196,7 +193,7 @@ func TestRelayInflationUsesConstantSendWindow(t *testing.T) {
 		{queueFrames: 4096, deferTimeoutResend: false},
 		{queueFrames: 4096, deferTimeoutResend: true},
 	} {
-		harness := newRelayInflationHarness(t, c.queueFrames, c.deferTimeoutResend, true, nil)
+		harness := newRelayInflationHarness(t, c.queueFrames, c.deferTimeoutResend, nil)
 		if cap(harness.received) != 4096 {
 			t.Fatal("historical Pack fixture changed the delivery-count observer")
 		}
@@ -219,10 +216,6 @@ func TestRelayInflationUsesConstantSendWindow(t *testing.T) {
 				t.Errorf("queue=%d defer=%t %s: historical control uses policy=%d scale=%d target=%d budget=%v; delivery sizing and H1 pacing must be off",
 					c.queueFrames, c.deferTimeoutResend, endpoint.name, settings.WindowSizing,
 					settings.DeliverySizedWindowScale, settings.TargetGoodputByteRate, settings.ResendQueueBudget)
-			}
-			if settings.ReliableAdmissionBoundedByDelivery {
-				t.Errorf("queue=%d defer=%t %s: historical control enabled delivery-bounded admission",
-					c.queueFrames, c.deferTimeoutResend, endpoint.name)
 			}
 		}
 	}
@@ -295,7 +288,7 @@ func TestInflatedRelayQueueDepthDominatesTheStorm(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			// The clock belongs to this arm, not host scheduling or the suite
 			// deadline; cleanup joins each graph before the next arm starts.
-			result = runRelayInflation(struct{ testing.TB }{TB: t}, messageCount, queueFrames, deferTimeoutResend, true)
+			result = runRelayInflation(struct{ testing.TB }{TB: t}, messageCount, queueFrames, deferTimeoutResend)
 		})
 		return result
 	}

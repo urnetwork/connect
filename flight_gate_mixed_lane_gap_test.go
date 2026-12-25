@@ -220,9 +220,6 @@ type mixedLaneOptions struct {
 	slowStepAfter              time.Duration
 	slowSerializationAfterStep time.Duration
 	slowQueueFrames            int
-	// reliableAdmissionUnbounded turns off FLIGHTGATEFIX §22's delivery
-	// bound, which is the arm the reproduction measured before it existed.
-	reliableAdmissionUnbounded bool
 	// Historical queue-depth controls need a constant send window and no H1
 	// service pacing, independently of the process's shipping default.
 	constantSendWindow bool
@@ -352,8 +349,6 @@ func newMixedLaneHarnessWithOptions(
 		settings.ReceiveBufferSettings.IdleTimeout = 120 * time.Second
 		settings.SendBufferSettings.DeferTimeoutResendWhileCumulativeProgress =
 			options.deferTimeoutResend
-		settings.SendBufferSettings.ReliableAdmissionBoundedByDelivery =
-			!options.reliableAdmissionUnbounded
 		settings.SendBufferSettings.DeferTimeoutResendBackoff =
 			!options.deferTimeoutResendBackoffOff
 		settings.SendBufferSettings.ReliableLaneProvenRecovery =

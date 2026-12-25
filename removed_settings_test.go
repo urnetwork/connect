@@ -60,6 +60,8 @@ func TestRemovedSettingsStayRemoved(t *testing.T) {
 		{settings: SendBufferSettings{}, names: []string{"DeferredItemIsLateForTheScoreboard"}},
 		// a retransmit timer of the mean round trip plus four deviations
 		{settings: SendBufferSettings{}, names: []string{"ReliableTimerUsesDeviation"}},
+		// a bound on what a reliable carrier may hold, from what it delivered
+		{settings: SendBufferSettings{}, names: []string{"ReliableAdmissionBoundedByDelivery"}},
 	} {
 		settingsType := reflect.TypeOf(removed.settings)
 		for _, name := range removed.names {
