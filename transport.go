@@ -1673,9 +1673,11 @@ type PlatformTransport struct {
 	// routing refuses its family. Nil for a family-agnostic transport, which
 	// holds nothing.
 	routeHold *pinnedRouteHold
-	// failBackoff paces a family-agnostic transport's retries after
-	// consecutive failed dials. See dialRetryAfter.
-	failBackoff *pinnedDialBackoff
+	// failBackoff paces a family-agnostic transport's h1 retries after
+	// consecutive failed h1 dials, and h3FailBackoffs those of each mode of the
+	// h3 family after its own. See dialRetryAfter.
+	failBackoff    *pinnedDialBackoff
+	h3FailBackoffs map[TransportMode]*pinnedDialBackoff
 	// unresolvable is a pinned transport's mark that its most recent dial
 	// attempt failed because the hostname does not resolve; the group reads
 	// it to release the standby early. See noteDialError.
@@ -2446,6 +2448,7 @@ func NewPlatformTransportWithTargetMode(
 		reconnectMaxTimeout = 60 * time.Second
 	}
 	transport.failBackoff = newDialFailureBackoff(settings.ReconnectTimeout, reconnectMaxTimeout)
+	transport.h3FailBackoffs = newH3FailBackoffs(settings.ReconnectTimeout, reconnectMaxTimeout)
 	if transport.pinned() {
 		transport.routeHold = newPinnedRouteHold(settings.PinnedNoRouteHoldTimeout, settings.PinnedNoRouteHoldMaxTimeout)
 	}
@@ -3785,7 +3788,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// path that went away, says nothing about the backend either, and
 			// neither does one the owner's or the family's hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
-				self.noteDialFailure(err)
+				self.noteDialFailure(TransportModeH1, err)
 				if !rateLimited {
 					self.setH1DialFailed(true)
 				}
@@ -3809,7 +3812,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				runner.set(platformRunnerRefused)
 			}
 			self.yieldH1CarrierRoom(carrierWait)
-			retryDelay := self.dialRetryDelay(reconnect, err)
+			retryDelay := self.dialRetryDelay(TransportModeH1, reconnect, err)
 			if rateLimited {
 				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
 			}
@@ -5156,7 +5159,7 @@ func (self *PlatformTransport) runH3(
 			// neither does one a hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
 				if !attemptCanceled {
-					self.noteDialFailure(err)
+					self.noteDialFailure(ptMode, err)
 					// the h3 resolve error reaches here typed, unlike the
 					// h1 strategy's exhaustion
 					self.noteDialError(err)
@@ -5176,7 +5179,7 @@ func (self *PlatformTransport) runH3(
 			if platformDialRefused(err) || refusal != 0 {
 				runner.set(platformRunnerRefused)
 			}
-			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
+			switch self.waitDial(ctx, self.dialRetryAfter(ptMode, reconnect, err), kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:

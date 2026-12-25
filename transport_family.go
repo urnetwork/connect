@@ -405,6 +405,15 @@ func newDialFailureBackoff(base time.Duration, max time.Duration) *pinnedDialBac
 	return backoff
 }
 
+// A dial failure backoff for each mode of the h3 family.
+func newH3FailBackoffs(base time.Duration, max time.Duration) map[TransportMode]*pinnedDialBackoff {
+	return map[TransportMode]*pinnedDialBackoff{
+		TransportModeH3:        newDialFailureBackoff(base, max),
+		TransportModeH3Dns:     newDialFailureBackoff(base, max),
+		TransportModeH3DnsPump: newDialFailureBackoff(base, max),
+	}
+}
+
 // delay is the wait before the next dial: zero after a success or a reset (or
 // within the grace), otherwise uniform in [d/2, d) where d doubles per
 // consecutive failure past the grace up to the cap.
@@ -983,7 +992,26 @@ func (self *PlatformTransport) waitDialPacing(
 	return dialWaitElapsed, releaseReconnect, cancelConnect
 }
 
-// noteDialFailure records a failed connect. A pinned transport's failure is
+// The backoff of the mode's failed dials. Each mode has its own: on a network that
+// carries nothing for a while, the dials of all modes fail in turn, and together they
+// made h1 wait for up to ReconnectMaxTimeout after its second failure, also once the
+// network carried it again.
+func (self *PlatformTransport) dialFailBackoff(mode TransportMode) *pinnedDialBackoff {
+	if backoff := self.h3FailBackoffs[mode]; backoff != nil {
+		return backoff
+	}
+	return self.failBackoff
+}
+
+// Every mode's next failed dial is its first.
+func (self *PlatformTransport) resetFailBackoffs() {
+	self.failBackoff.reset()
+	for _, backoff := range self.h3FailBackoffs {
+		backoff.reset()
+	}
+}
+
+// noteDialFailure records a failed connect of the mode. A pinned transport's failure is
 // evidence about one family on this device, not about the backend, so it only
 // feeds the transport's own backoff, and its no-route hold when the routing
 // refused every attempt of the dial; the process-wide degraded gate is left to
@@ -994,7 +1022,7 @@ func (self *PlatformTransport) waitDialPacing(
 // gate for as long as the dns carrier carried the client, and with it every
 // contract request and the window's growth. Nor is a 429: the platform
 // answered it, so the backend is reachable (transport_retry_after.go).
-func (self *PlatformTransport) noteDialFailure(err error) {
+func (self *PlatformTransport) noteDialFailure(mode TransportMode, err error) {
 	if self.pinned() {
 		self.pinnedBackoff.fail()
 		// a live connection of another mode is a route of the family,
@@ -1008,7 +1036,7 @@ func (self *PlatformTransport) noteDialFailure(err error) {
 		}
 		return
 	}
-	self.failBackoff.fail()
+	self.dialFailBackoff(mode).fail()
 	if !self.clientStrategy.platformConnected() && !platformRateLimited(err) {
 		noteBackendFailure()
 	}
@@ -1054,23 +1082,23 @@ func (self *PlatformTransport) withinNoRouteHoldGrace() bool {
 // every transport then retried a full dial roughly every second for as long
 // as the outage lasted -- the reconnect storm in
 // https://github.com/urnetwork/connect/issues/175. After the first failure
-// (which keeps the old timing) consecutive failures now back off
+// (which keeps the old timing) consecutive failures of the mode now back off
 // exponentially from ReconnectTimeout to ReconnectMaxTimeout. A successful
-// dial or a network change resets it.
+// dial of any mode or a network change resets it.
 //
 // err is the failed dial's: a refusal that asked the client to wait, a 429
 // with Retry-After or the platform's QUIC connection cap close, holds the
 // retry at least that long, on top of either timing
 // (transport_retry_after.go).
-func (self *PlatformTransport) dialRetryAfter(reconnect *Reconnect, err error) <-chan time.Time {
-	return afterDelay(self.dialRetryDelay(reconnect, err))
+func (self *PlatformTransport) dialRetryAfter(mode TransportMode, reconnect *Reconnect, err error) <-chan time.Time {
+	return afterDelay(self.dialRetryDelay(mode, reconnect, err))
 }
 
 // The wait dialRetryAfter waits out.
-func (self *PlatformTransport) dialRetryDelay(reconnect *Reconnect, err error) time.Duration {
+func (self *PlatformTransport) dialRetryDelay(mode TransportMode, reconnect *Reconnect, err error) time.Duration {
 	delay := time.Duration(0)
 	if !self.pinned() {
-		delay = self.failBackoff.delay()
+		delay = self.dialFailBackoff(mode).delay()
 	}
 	if delay <= 0 {
 		delay = reconnect.delay()
@@ -1089,7 +1117,7 @@ func (self *PlatformTransport) noteDialSuccess() {
 		self.routeHold.reset()
 		return
 	}
-	self.failBackoff.reset()
+	self.resetFailBackoffs()
 	noteBackendSuccess()
 }
 
@@ -1132,7 +1160,7 @@ func (self *PlatformTransport) noteKick() {
 	if self.pinned() {
 		self.pinnedBackoff.reset()
 	} else {
-		self.failBackoff.reset()
+		self.resetFailBackoffs()
 	}
 }
 
