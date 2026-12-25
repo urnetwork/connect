@@ -1087,7 +1087,7 @@ func TestContractResponseAfterRoutePromotionDoesNotReopenDirectQueue(t *testing.
 		t.Fatal("in-flight request did not retain its queue generation")
 	}
 
-	client.ContractManager().FlushContractQueue(directKey)
+	client.ContractManager().FlushContractQueue(directKey, false)
 	if !directQueue.Drained() {
 		t.Fatal("route promotion did not drain the request's queue generation")
 	}

@@ -503,7 +503,7 @@ func TestContractResultForADrainedQueueClosesItWithoutWaiting(t *testing.T) {
 		contractQueue := manager.openContractQueue(contractKey)
 		defer manager.closeContractQueue(contractKey, contractQueue)
 		// the sequence's end drains the generation the request was made from
-		manager.FlushContractQueue(contractKey)
+		manager.FlushContractQueue(contractKey, false)
 		h.fillCloseReportShare()
 		contractId := NewId()
 		storedContractBytes, err := proto.Marshal(&protocol.StoredContract{

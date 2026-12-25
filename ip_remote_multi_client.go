@@ -2381,6 +2381,9 @@ type MultiClientSettings struct {
 	SecurityPolicyStatsSettings SecurityPolicyStatsSettings
 
 	RemoteUserNatMultiClientMonitorSettings
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	UdpCollapsePrevention bool
 }
 
 type WindowSizeSettings struct {

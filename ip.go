@@ -4968,6 +4968,19 @@ type TcpBufferSettings struct {
 	afterChunkReservedForTest func()
 
 	ConnectSettings
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ProviderKeepAliveConfig *net.KeepAliveConfig
+	// Deprecated: has no effect any more. Removed with the next module path.
+	QuickackEverySegments int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	StartQuickackByteCount ByteCount
+	// Deprecated: has no effect any more. Removed with the next module path.
+	RecoveryQuickackByteBound ByteCount
+	// Deprecated: has no effect any more. Removed with the next module path.
+	QuickackImmediateSegmentCount int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	QuiescenceBound time.Duration
 }
 
 type Tcp4Buffer struct {
@@ -8283,6 +8296,9 @@ type RemoteUserNatProviderSettings struct {
 	// speed (provider_share_limiter.go). The owner keeps the limiter and
 	// changes its rate in place. Nil does not pace.
 	ShareLimiter *ProviderShareLimiter
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	IngressDispatchTimeout time.Duration
 }
 
 // RemoteUserNatProviderReturnSendPhase identifies exact item admission and

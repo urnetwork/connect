@@ -1206,6 +1206,13 @@ type WebRtcSettings struct {
 	// channel to open once the SDP exchange is done, on both sides
 	// (net_extender_webrtc.go). <= 0 takes the default of 30 s.
 	ExtenderCarrierOpenTimeout time.Duration
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	FastPathNoProgressTimeout time.Duration
+	// Deprecated: has no effect any more. Removed with the next module path.
+	SctpMinCwnd uint32
+	// Deprecated: has no effect any more. Removed with the next module path.
+	SctpFastRtxWnd uint32
 }
 
 func webRtcDataChannelInit(settings *WebRtcSettings) *webrtc.DataChannelInit {

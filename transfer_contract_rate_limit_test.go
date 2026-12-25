@@ -862,7 +862,7 @@ func TestContractRateLimitRefusedKeyLifetime(t *testing.T) {
 			if !manager.createContractRateLimitedKey(key) {
 				t.Fatal("a refused key was not kept")
 			}
-			manager.FlushContractQueue(key)
+			manager.FlushContractQueue(key, false)
 			if manager.createContractRateLimitedKey(key) {
 				t.Error("a key whose queue was flushed is still refused")
 			}
@@ -871,7 +871,7 @@ func TestContractRateLimitRefusedKeyLifetime(t *testing.T) {
 	t.Run("refused after the flush", func(t *testing.T) {
 		refused(t, func(t *testing.T, manager *ContractManager, oob *pendingContractOob, key ContractKey) {
 			manager.CreateContract(key, 0, ByteCount(1024))
-			manager.FlushContractQueue(key)
+			manager.FlushContractQueue(key, false)
 			oob.fail(key.Destination.DestinationId, contractRateLimitTestError())
 			if manager.createContractRateLimitedKey(key) {
 				t.Error("a refusal after the flush kept a key nothing clears")

@@ -250,7 +250,7 @@ func TestCreateContractRequestIdNotSharedWithRequestInFlight(t *testing.T) {
 	key := ContractKey{Destination: DestinationId(NewId())}
 	manager.CreateContract(key, 0, 1024)
 	retired := contractRequestIdOf(t, oob, 0)
-	manager.FlushContractQueue(key)
+	manager.FlushContractQueue(key, false)
 	manager.CreateContract(key, 0, 1024)
 	replacement := contractRequestIdOf(t, oob, 1)
 	if bytes.Equal(replacement, retired) {

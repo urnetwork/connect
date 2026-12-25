@@ -39,6 +39,9 @@ type EgressRealismStats struct {
 	TtlReadErrorCount      uint64
 	TtlApplyCount          uint64
 	TtlApplyErrorCount     uint64
+
+	// Deprecated: always 0. Removed with the next module path.
+	KeepAliveApplyErrorCount uint64
 }
 
 // Shared across the owning NAT's protocols, families, and dispatch shards.

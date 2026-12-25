@@ -888,6 +888,13 @@ type ContractManagerSettings struct {
 	ContractsNoRecordSendTimeout time.Duration
 
 	ProtocolVersion int
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ProvidePingTimeout time.Duration
+	// Deprecated: has no effect any more. Removed with the next module path.
+	LegacyCreateContract bool
+	// Deprecated: has no effect any more. Removed with the next module path.
+	TrackUsedContracts bool
 }
 
 func (self *ContractManagerSettings) ContractsEnabled() bool {
@@ -3187,7 +3194,8 @@ func (self *ContractManager) ResetLocalStats() {
 	self.localStats.ContractOpenKeys = openKeys
 }
 
-func (self *ContractManager) Flush() []Id {
+// Deprecated argument: resetUsedContractIds has no effect.
+func (self *ContractManager) Flush(resetUsedContractIds bool) []Id {
 	// close queued contracts
 	contracts := func() []*protocol.Contract {
 		self.mutex.Lock()
@@ -3212,7 +3220,8 @@ func (self *ContractManager) Flush() []Id {
 	return self.closeContracts(contracts)
 }
 
-func (self *ContractManager) FlushContractQueue(contractKey ContractKey) []Id {
+// Deprecated argument: resetUsedContractIds has no effect.
+func (self *ContractManager) FlushContractQueue(contractKey ContractKey, resetUsedContractIds bool) []Id {
 	var contractQueue *contractQueue
 	var contracts []*protocol.Contract
 	func() {
@@ -3261,7 +3270,7 @@ func (self *ContractManager) flushDestinationContractQueues(destinationId Id) []
 
 	contractIds := []Id{}
 	for _, contractKey := range contractKeys {
-		contractIds = append(contractIds, self.FlushContractQueue(contractKey)...)
+		contractIds = append(contractIds, self.FlushContractQueue(contractKey, false)...)
 	}
 	return contractIds
 }

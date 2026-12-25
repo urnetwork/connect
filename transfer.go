@@ -2019,6 +2019,9 @@ type ClientSettings struct {
 	// accepts an offer regardless, stamping and echoing only. Nil offers
 	// nothing; only non-provider window clients set it (D3).
 	TransportDelay *TransportDelaySettings
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	SendPeerAudits bool
 }
 
 // MinimumMessageLenLimit returns the smallest per-transport framer
@@ -5751,7 +5754,7 @@ func (self *Client) Flush() {
 	self.receiveBuffer.Flush()
 	self.forwardBuffer.Flush()
 
-	self.contractManager.Flush()
+	self.contractManager.Flush(false)
 }
 
 // Per-sender policy bounds only already-ready message coalescing. It
@@ -6439,6 +6442,21 @@ type SendBufferSettings struct {
 	LogicalLaneOpenByteCount ByteCount
 
 	ProtocolVersion int
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	WindowLatencyBudget time.Duration
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ResendQueueBudgetFraction float64
+	// Deprecated: has no effect any more. Removed with the next module path.
+	UnreliableFloorSingleFlight bool
+	// Deprecated: has no effect any more. Removed with the next module path.
+	DeferredItemIsLateForTheScoreboard bool
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ReliableTimerUsesDeviation bool
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ReliableAdmissionBoundedByDelivery bool
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ReliableLaneProvenRecovery bool
 }
 
 // SendPackLifecyclePhase identifies one ordered phase of an original Pack.
@@ -8816,7 +8834,7 @@ func (self *SendSequence) adoptContractIntermediaryIds(intermediaryIds MultiHopI
 	// queue. Flush closes queued contracts and drains the old generation so no
 	// waiter can consume it after promotion.
 	cancelPreviousContext()
-	self.client.ContractManager().FlushContractQueue(previousMetadata.key)
+	self.client.ContractManager().FlushContractQueue(previousMetadata.key, false)
 }
 
 // id reconstructs the immutable logical lookup identity. Contract path
@@ -12567,7 +12585,7 @@ func (self *SendSequence) endAdmission() {
 		return
 	}
 	self.admissionEnded = true
-	self.client.ContractManager().FlushContractQueue(self.contractMetadata().key)
+	self.client.ContractManager().FlushContractQueue(self.contractMetadata().key, false)
 }
 
 // Ends this sequence, and with a lane zero its pair's data lanes, before the
@@ -17423,6 +17441,21 @@ type ReceiveBufferSettings struct {
 
 	// Borrows the decoded owner at stable lifetime boundaries outside locks/callbacks.
 	receiveOwnerStageForTest func(*ReceiveSequence, *decodedPackOwner, string)
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	H1SequenceBufferAdaptiveMaxSize int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	H1SequenceBufferAdaptiveStepSize int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	H1SequenceBufferAdaptiveSaturationThreshold int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	H1SequenceBufferAdaptiveSaturationWindow time.Duration
+	// Deprecated: has no effect any more. Removed with the next module path.
+	H1SequenceBufferAdaptiveMaxByteCount ByteCount
+	// Deprecated: has no effect any more. Removed with the next module path.
+	H1SequenceBufferAdaptiveStepByteCount ByteCount
+	// Deprecated: has no effect any more. Removed with the next module path.
+	MaxPeerAuditDuration time.Duration
 }
 
 func (self *ReceiveBufferSettings) packHandoffTimeout(

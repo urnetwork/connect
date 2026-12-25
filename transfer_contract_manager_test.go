@@ -790,7 +790,7 @@ func TestFlushContractQueueDrainAndDetachAreAtomic(t *testing.T) {
 
 	flushDone := make(chan struct{})
 	go func() {
-		manager.FlushContractQueue(key)
+		manager.FlushContractQueue(key, false)
 		close(flushDone)
 	}()
 
@@ -867,7 +867,7 @@ func TestLogicalLanesUseIndependentContractQueueGenerations(t *testing.T) {
 		t.Fatal("distinct logical lanes shared one local contract queue")
 	}
 
-	manager.FlushContractQueue(laneOneKey)
+	manager.FlushContractQueue(laneOneKey, false)
 	if !laneOneQueue.Drained() {
 		t.Fatal("flushed logical lane did not drain its queue")
 	}

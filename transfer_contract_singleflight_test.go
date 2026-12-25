@@ -235,7 +235,7 @@ func TestContractCreateOldCompletionCannotReleaseReplacement(t *testing.T) {
 	manager := client.ContractManager()
 	key := ContractKey{Destination: DestinationId(NewId())}
 	manager.CreateContract(key, 0, 1024)
-	manager.FlushContractQueue(key)
+	manager.FlushContractQueue(key, false)
 	manager.CreateContract(key, 0, 1024)
 	if got := oob.count(); got != 2 {
 		t.Fatalf("replacement inherited old admission: requests=%d", got)
