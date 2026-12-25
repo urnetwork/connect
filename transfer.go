@@ -1134,8 +1134,10 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		ContractPrefetchMinUsedByteCount: kib(64),
 		CompactContractHead:              true,
 		// Disabled until the 1/4/8-lane low-bar campaign selects a measured
-		// default. Receivers always understand and advertise bounded lanes, so a
-		// rollout can enable senders independently without breaking legacy peers.
+		// default; toward a device with full receive memory 8 was worse than 0
+		// (LOWBAR.md, 2026-12-24). Receivers always understand and advertise
+		// bounded lanes, so a rollout can enable senders independently without
+		// breaking legacy peers.
 		LogicalDataLaneCount: 0,
 		// a transfer's mark, as for the successor prefetch above
 		LogicalLaneOpenByteCount: kib(64),
