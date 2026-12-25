@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -161,6 +162,50 @@ func TestClosingCarrierKeepsNothingOfItsClient(t *testing.T) {
 		}
 		if routeManager.Value() != nil {
 			t.Error("CLOSED_CLIENT_HELD: the closing carrier keeps the route manager of the client it carried")
+		}
+	})
+}
+
+// A phone gives up a connection attempt over an extender, and can start the next one at
+// once: a read of the attempt that comes just after its close ends at once, as the one
+// that the close interrupts does. On virtual time.
+//
+// Root cause: a read after the close waited until the close was through.
+func TestAnAttemptOverAnExtenderThatIsGivenUpEndsAtOnce(t *testing.T) {
+	cert := closingCarrierTestCertificate(t)
+	// the process-wide message pool worker must not start inside the bubble
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		network, stop := startClosingCarrierTestNetwork(t, cert)
+		defer stop()
+		conn := network.dial(t, t.Context()).(*streamConn)
+		network.silent.Store(true)
+		interrupted := make(chan error, 1)
+		go func() {
+			_, err := conn.Read(make([]byte, 1))
+			interrupted <- err
+		}()
+		synctest.Wait()
+
+		startTime := time.Now()
+		conn.Close()
+		if err := <-interrupted; !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the read that the close interrupted ended with %v, want a closed connection", err)
+		}
+		// the close goes on in the background
+		synctest.Wait()
+		if network.conn.closed.Load() {
+			t.Fatal("the carrier went before its time, and the test shows nothing")
+		}
+		if !conn.readLock.TryLock() {
+			t.Fatal("a read after the close waits until the close is through")
+		}
+		conn.readLock.Unlock()
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the read after the close ended with %v, want a closed connection", err)
+		}
+		if duration := time.Since(startTime); duration != 0 {
+			t.Errorf("the attempt ended %s after it was given up, want at once", duration)
 		}
 	})
 }
