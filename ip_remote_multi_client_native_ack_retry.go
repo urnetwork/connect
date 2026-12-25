@@ -80,7 +80,7 @@ type tcpNativeAckRetry struct {
 	attempt tcpNativeAckRetryAttempt
 	packet  []byte
 	credit  *transferRetainedControlCredit
-	// Descriptive physical envelope; the detached protocol token is not DATA permission.
+	// What the flows' ledger counts for it while the credit lives.
 	memoryByteCount ByteCount
 	inputSource     TransferPath
 	provideMode     protocol.ProvideMode
@@ -413,10 +413,8 @@ func (self *RemoteUserNatMultiClient) retainNativeAckRetry(group *parsedPacketGr
 	if owner != nil && owner.attempt.currentWithLock() {
 		attempt.addEarlierOffersWithLock(&owner.attempt)
 	}
-	size := addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(len(newest.packet))),
-		retainedMessageCapacity(ByteCount(unsafe.Sizeof(tcpNativeAckRetry{}))))
-	envelope := addReceiveQueueByteCount(size, transferRetainedControlCreditByteCount())
-	credit, ok := attempt.source.reserveRetainedControlMemory(size, true)
+	size := nativeAckRetryByteCount(len(newest.packet))
+	credit, ok := self.reserveFlowControlMemory(attempt.source, size)
 	if !ok {
 		update.stateLock.Unlock()
 		self.stateLock.Unlock()
@@ -437,7 +435,7 @@ func (self *RemoteUserNatMultiClient) retainNativeAckRetry(group *parsedPacketGr
 		update.nativeAckReplayEvidence == nil {
 		update.nativeAckReplayEvidence = &nativeAckReplayEvidence{lastHardInvalidation: update.nativeAckLastUnrelatedSerial}
 	}
-	owner.credit, owner.memoryByteCount = credit, envelope
+	owner.credit, owner.memoryByteCount = credit, size
 	owner.attempt = *attempt
 	owner.packet = MessagePoolCopy(newest.packet)
 	owner.inputSource, owner.provideMode, owner.pin = source, mode, group.pin()
@@ -451,6 +449,12 @@ func (self *RemoteUserNatMultiClient) retainNativeAckRetry(group *parsedPacketGr
 	previousCredit.Release()
 	// A closed gate returns no installation; the visit still returns its owner.
 	self.notifyFlowReaper()
+}
+
+// What a kept acknowledgement of packetByteCount bytes holds: its copy and its record.
+func nativeAckRetryByteCount(packetByteCount int) ByteCount {
+	record := (ByteCount(unsafe.Sizeof(tcpNativeAckRetry{})) + 63) / 64 * 64
+	return addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(packetByteCount)), record)
 }
 
 func (self *RemoteUserNatMultiClient) appendNativeAckRetryWithLock(owner *tcpNativeAckRetry) {

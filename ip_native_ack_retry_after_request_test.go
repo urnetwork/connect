@@ -561,6 +561,48 @@ func TestNativeRefusedSynLeavesBeforeTheKeptAcks(t *testing.T) {
 	})
 }
 
+// The flows' ledger counts one kept acknowledgement of a connection, whatever number
+// of them the lane refused, until it has left or its connection or the client ends.
+func TestNativeKeptAckCountsInTheFlowsLedger(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, end := range []func(f *nativeAckAfterRequestFixture){
+		func(f *nativeAckAfterRequestFixture) {
+			f.unpark()
+			f.received()
+		},
+		func(f *nativeAckAfterRequestFixture) {
+			f.parent.stateLock.Lock()
+			delete(f.parent.ip4PathUpdates, f.update.ipPath.ToIp4Path())
+			f.parent.stateLock.Unlock()
+			f.parent.notifyFlowReaper()
+		},
+		func(f *nativeAckAfterRequestFixture) { f.parent.cancel() },
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newNativeAckAfterRequestFixture(t)
+			synctest.Wait()
+			budget := NewTransferMemoryBudget(1024 * 1024)
+			f.parent.settings.FlowMemoryBudget = budget
+			f.fillLane()
+			before := budget.HeldByteCount()
+			for _, ack := range []uint32{9000, 18000} {
+				packet := groupDispositionControlPacket(107, ack, 4096, tcpFlagAck)
+				want := before + nativeAckRetryByteCount(len(packet))
+				f.requireRefused(packet)
+				// two while the reaper still offers the first
+				if kept, held := f.keptCount(), budget.HeldByteCount(); kept != 1 || held != want {
+					t.Fatalf("the ledger holds %d bytes with %d kept acknowledgements, want %d with one", held, kept, want)
+				}
+			}
+			end(f)
+			synctest.Wait()
+			if held := budget.HeldByteCount(); held != before {
+				t.Fatalf("the ledger holds %d bytes after the kept acknowledgement, want %d", held, before)
+			}
+		})
+	}
+}
+
 // The lane that the connection's packets take to the exit.
 func (self *nativeDuplicateAckFixture) lane() *SendSequence {
 	self.t.Helper()

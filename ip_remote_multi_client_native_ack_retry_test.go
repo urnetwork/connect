@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -168,7 +167,7 @@ func TestNativeWindowRetryLargerReplacementReturnsPriorPacketAndToken(t *testing
 		t.Fatal("option-bearing replacement is not a complete protocol packet")
 	}
 	replaced := f.retain(t, f.prepare(t, large))
-	wanted := addReceiveQueueByteCount(addReceiveQueueByteCount(retainedMessageCapacity(ByteCount(len(large))), retainedMessageCapacity(ByteCount(unsafe.Sizeof(tcpNativeAckRetry{})))), transferRetainedControlCreditByteCount())
+	wanted := nativeAckRetryByteCount(len(large))
 	if replaced != owner || owner.credit == oldCredit || !oldCredit.released.Load() || !MessagePoolReturn(witness) || cap(owner.packet) <= oldCapacity || owner.memoryByteCount <= oldSize || owner.memoryByteCount != wanted || f.parent.nativeAckRetryCount != 1 {
 		t.Fatal("larger replacement reused stale lifetime/size or retained a second packet owner")
 	}
