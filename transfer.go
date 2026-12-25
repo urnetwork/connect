@@ -1135,6 +1135,8 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 		// an hour; a transfer reaches this within a few round trips.
 		ContractPrefetchMinUsedByteCount: kib(64),
 		CompactContractHead:              true,
+		// half a minute below ReceiveBufferSettings.IdleTimeout
+		CompactContractHeadMaxQuietTime: 90 * time.Second,
 		// Disabled until the 1/4/8-lane low-bar campaign selects a measured
 		// default; toward a device with full receive memory 8 was worse than 0
 		// (LOWBAR.md, 2026-12-24). Receivers always understand and advertise
@@ -6836,6 +6838,15 @@ type SendBufferSettings struct {
 	// It activates only after the receiver advertises explicit missing-contract
 	// recovery, so legacy peers continue to receive complete contracts.
 	CompactContractHead bool
+	// How long after the sequence's last new message a head may name its
+	// contract by the id alone, the host's sleep counted. The receiver holds
+	// the contract for its own idle timeout (ReceiveBufferSettings.IdleTimeout)
+	// after a message, and one that no longer has it asks for it, which costs
+	// the message a round trip. Below that timeout by enough for the message's
+	// way and its first repeats. The complete contract is up to about 1.5 kB,
+	// once per quiet time. Nonpositive names it by the id however long the quiet
+	// time was.
+	CompactContractHeadMaxQuietTime time.Duration
 
 	// LogicalDataLaneCount enables a bounded number of five-tuple-hashed data
 	// ordering lanes after the peer advertises transferLogicalLaneVersion on a
@@ -8598,6 +8609,9 @@ type SendSequence struct {
 	sendContract                   *sequenceContract
 	sendContractAcked              bool
 	sendContractMetadataGeneration uint64
+	// When the last new message that expects an acknowledgement was written
+	// first, a time.Now reading. Owned by the sequence goroutine.
+	lastMessageTime time.Time
 	// contracts are closed when the data are acked
 	// these contracts are waiting for acks to close
 	openSendContracts map[Id]*sequenceContract
@@ -14614,6 +14628,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 	compactContractHead := head && self.sendContract != nil &&
 		self.sendContractAcked && self.sendBufferSettings.CompactContractHead &&
 		self.sendContract.compactContractRecoverySupported &&
+		self.receiverHoldsContract(sendTime) &&
 		!setContract
 
 	// The contract this Pack carries a frame for, and why.
@@ -14830,6 +14845,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			item.immediateCounted = true
 		}
 		self.sendItems = append(self.sendItems, item)
+		self.lastMessageTime = sendTime
 		self.addResendItem(item)
 	}
 	ownDisposition = false
@@ -14924,6 +14940,18 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 		}
 	}
 	return true
+}
+
+// Whether the receiver of a new head can be taken to still have the contract it
+// acknowledged (CompactContractHeadMaxQuietTime). The message before a head was
+// acknowledged, so it reached the receiver after its first write, or it ran out
+// of time without an acknowledgement (expireSendItem). In that case the receiver
+// may have the contract no longer, and asks for it. A wall clock set forward
+// reads as a sleep and costs one complete contract; one set back changes nothing
+// (hostElapsed).
+func (self *SendSequence) receiverHoldsContract(now time.Time) bool {
+	maxQuietTime := self.sendBufferSettings.CompactContractHeadMaxQuietTime
+	return maxQuietTime <= 0 || hostElapsed(self.lastMessageTime, now) < maxQuietTime
 }
 
 func (self *SendSequence) setHead(
