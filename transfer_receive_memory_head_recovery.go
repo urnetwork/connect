@@ -4,10 +4,10 @@
 // downstream owners; a UDP head with later data held must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
-// does not refuse the exact next message of a sequence, its first one included and at
-// a provider also where it started over (receivesNextWithLock), nor, where the
-// sequence holds later data and within ReceiveHeadRunMaxByteCount, the consumer run
-// just above it.
+// does not refuse the exact next message of a sequence, its first one and the one
+// where it started over included (receivesNextWithLock), nor, where the sequence
+// holds later data and within ReceiveHeadRunMaxByteCount, the consumer run just
+// above it.
 package connect
 
 import (
@@ -88,7 +88,7 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 	allowed := establishedPast || provider && sequence.receiveHoldsBeyondWithLock(scan.sequenceNumber) ||
 		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
-	next := scan.sequenceNumber == promise.ingressFloor || provider && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
+	next := scan.sequenceNumber == promise.ingressFloor || (consumer || provider) && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
 	if promise.closed || sequence.ctx.Err() != nil ||
 		!next && !consumerPrefix && !establishedPast ||
 		!allowed ||
@@ -188,7 +188,7 @@ func (self *ReceiveSequence) receiveHoldsBeyondWithLock(number uint64) bool {
 // The copied publication flag avoids reading Pack during decode or return.
 func (self *ReceiveSequence) receiveConsumerHeadBacklogWithLock(scan receiveMemoryPackScan) bool {
 	if !scan.loanSafe || scan.compatibility || scan.nack || scan.contractAhead || scan.hasEncryptedControl ||
-		scan.frameCount == 0 || scan.consumerFrameCount != scan.frameCount || scan.sequenceNumber != self.holdPromise.ingressFloor {
+		scan.frameCount == 0 || scan.consumerFrameCount != scan.frameCount || !self.receivesNextWithLock(scan.sequenceNumber, scan.head) {
 		return false
 	}
 	for pack := range self.receiveIngressFromWithLock(scan.sequenceNumber + 1) {
