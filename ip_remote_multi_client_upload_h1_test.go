@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -166,5 +168,94 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 				t.Errorf("%d bytes are still held for messages that left", used)
 			}
 		}
+	})
+}
+
+// Several lanes of a phone's H1 connection wait for their next contract beside a call. A
+// lane that has one still sends at once. Before, each of them kept room on the connection
+// for the message it could not send yet, until none was left for the others.
+func TestLanesThatWaitForAContractLeaveTheConnectionToOthers(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		settings := DefaultClientSettingsWithBufferSizeAndMemoryTarget(16, mib(32))
+		settings.EncryptionSettings.Mode = EncryptionModeOff
+		settings.ControlPingTimeout = 0
+		settings.Log = NewNoopLogger()
+		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+		settings.ContractManagerSettings = DefaultContractManagerSettingsNoNetworkEvents()
+		settings.ContractManagerSettings.InitialContractTransferByteCount = kib(16)
+		id, secret := NewId(), bytes.Repeat([]byte{7}, 32)
+		oob := &laneContractOob{ctx: ctx, openingByteCount: kib(16),
+			granting: &grantingClientOob{sourceId: id, settings: DefaultContractManagerSettingsNoNetworkEvents(),
+				destSecretKey: func(Id) ([]byte, bool) { return secret, true }},
+			// a lane's first contract comes, and no other
+			answerDelay: func(opening bool, count int) time.Duration {
+				if opening && count == 1 {
+					return laneContractControlDelay
+				}
+				return -1
+			}}
+		client := NewClient(ctx, id, oob, settings)
+		h1 := newUploadTestH1()
+		defer unregisterH1AckPriorityRoute(h1.ordinary)
+		client.RouteManager().UpdateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{h1.ordinary}, h1.properties())
+		send := func(peer Id) bool {
+			frame := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: strings.Repeat("x", 1200)})
+			sent := client.SendWithTimeout(frame, peer, func(error) {}, 0)
+			if !sent {
+				MessagePoolReturn(frame.MessageBytes)
+			}
+			return sent
+		}
+		// what the connection sends for each lane, beside a call
+		take := func(peers ...Id) (count int) {
+			for synctest.Wait(); len(h1.ordinary) != 0; synctest.Wait() {
+				message := <-h1.ordinary
+				pack := decodeSendPackLifecycleWirePack(t, message)
+				for _, peer := range peers {
+					if client.sendBuffer.Ack(peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0) {
+						count += len(pack.Frames)
+						break
+					}
+				}
+				returnH1RetainedMessage(message, &h1.retained.send)
+			}
+			h1.datagrams.placedAt.Store(time.Now().UnixNano())
+			return
+		}
+		ready := NewId()
+		client.ContractManager().AddNoContractPeer(ready)
+		if !send(ready) || take(ready) != 1 {
+			t.Fatal("premise: the lane that needs no contract sends nothing")
+		}
+		waiting, sent, left := make([]Id, 8), 0, 0
+		for index := range waiting {
+			waiting[index] = NewId()
+		}
+		for range 24 {
+			for _, peer := range waiting {
+				if send(peer) {
+					sent += 1
+				}
+			}
+			left += take(waiting...)
+			time.Sleep(laneContractControlDelay)
+			left += take(waiting...)
+		}
+		if left < len(waiting) || sent-left < len(waiting) {
+			t.Fatalf("premise: %d of %d messages left, and no lane waits for a contract", left, sent)
+		}
+		if used := h1RetainedTestByteCount(&h1.retained.send); used != 0 {
+			t.Errorf("lanes that wait for a contract keep %d of the connection's %d bytes", used, h1.retained.send.byteLimit)
+		}
+		if !send(ready) || take(ready) != 1 {
+			t.Error("the message of another lane waits as well")
+		}
+		cancel()
+		client.CloseAndWait(context.Background())
+		synctest.Wait()
+		take()
 	})
 }

@@ -13768,6 +13768,9 @@ func (self *SendSequence) updateContractForMode(
 		}
 	}
 
+	// While it waits, other lanes have the room it took on the connection. The message
+	// that opens the contract is written first, and takes what it needs.
+	self.ordinaryRoom.release()
 	self.sendBufferSettings.providerEvaluation.beginContractWait(self.destination)
 	createStartTime := time.Now()
 	var ok bool
