@@ -174,7 +174,7 @@ func (self *RemoteUserNatMultiClient) forgetDnsExitHintsWithLock(client *multiCl
 func (self *RemoteUserNatMultiClient) inheritDnsExitHintWithLock(
 	update *multiClientChannelUpdate,
 	ipPath *IpPath,
-	affinityPaths []IpPath,
+	affinityPaths []affinityGroupPath,
 ) bool {
 	if update == nil || update.client.Load() != nil || ipPath == nil {
 		return false

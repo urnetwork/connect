@@ -107,7 +107,7 @@ func clientFailsServerNameReputation(client *multiClientChannel, serverNames []s
 	return false
 }
 
-func clientFailsAffinityPathReputation(client *multiClientChannel, affinityPaths []IpPath) bool {
+func clientFailsAffinityPathReputation(client *multiClientChannel, affinityPaths []affinityGroupPath) bool {
 	if client == nil || client.args == nil || len(client.args.ReputationFailures) == 0 {
 		return false
 	}

@@ -521,7 +521,7 @@ func TestDnsExitHintSkipsAnExitThatCannotCarryTheFlow(t *testing.T) {
 	if !parent.bindDnsResultToExit(dohPath, "media.example.test", []netip.Addr{address}) {
 		t.Fatal("the answer was not joined to its DoH exit")
 	}
-	affinityPaths := []IpPath{{ServerName: affinityNameForServerName("media.example.test")}}
+	affinityPaths := []affinityGroupPath{{ServerName: affinityNameForServerName("media.example.test")}}
 
 	quic := destinationServiceTestPath(4, address.String(), 443)
 	quic.Protocol = IpProtocolUdp

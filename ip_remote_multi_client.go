@@ -5102,30 +5102,28 @@ func clusterAffinityRepresentative(members []netip.Addr) (netip.Addr, bool) {
 // its sender's stack.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *IpPath) (IpPath, bool) {
+func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *IpPath) (affinityGroupPath, bool) {
 	switch ipPath.DestinationPort {
 	case 80, 53, 443:
 	default:
-		return IpPath{}, false
+		return affinityGroupPath{}, false
 	}
 
-	destinationIp := ipPath.DestinationIp
+	destinationAddr, ok := ipAssocAddr(ipPath.DestinationIp)
 	// this function is otherwise a pure function of the config and the path,
 	// and is exercised that way from bare clients, so an unset settings falls
 	// back to plain per-ip affinity rather than panicking
-	if self.reliabilitySettings().ClusterAffinityFallback && self.ipAssoc != nil {
-		if addr, ok := ipAssocAddr(ipPath.DestinationIp); ok {
-			// Immutable members use one lock-free atomic publication load.
-			_, members := self.ipAssoc.clusterMembers(addr)
-			if rep, ok := clusterAffinityRepresentative(members); ok {
-				destinationIp = rep.AsSlice()
-			}
+	if ok && self.reliabilitySettings().ClusterAffinityFallback && self.ipAssoc != nil {
+		// Immutable members use one lock-free atomic publication load.
+		_, members := self.ipAssoc.clusterMembers(destinationAddr)
+		if rep, ok := clusterAffinityRepresentative(members); ok {
+			destinationAddr = rep
 		}
 	}
 
-	return IpPath{
+	return affinityGroupPath{
 		Version:         ipPath.Version,
-		DestinationIp:   destinationIp,
+		DestinationAddr: destinationAddr,
 		DestinationPort: ipPath.DestinationPort,
 	}, true
 }
@@ -5162,7 +5160,7 @@ func (self *RemoteUserNatMultiClient) affinityFallbackIpPathsWithLock(ipPath *Ip
 // values, at most two: a new flow's sender passes an array of its stack.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fallbackPaths []IpPath, ipPath *IpPath) []IpPath {
+func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fallbackPaths []affinityGroupPath, ipPath *IpPath) []affinityGroupPath {
 	if !self.reliabilitySettings().ServerNameAffinityBridge {
 		return fallbackPaths
 	}
@@ -5183,29 +5181,67 @@ func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fall
 		}
 	}
 
-	fallbackPaths = append(fallbackPaths, IpPath{
+	destinationAddr, _ := ipAssocAddr(ipPath.DestinationIp)
+	fallbackPaths = append(fallbackPaths, affinityGroupPath{
 		Version:         ipPath.Version,
-		DestinationIp:   ipPath.DestinationIp,
+		DestinationAddr: destinationAddr,
 		DestinationPort: ipPath.DestinationPort,
 	})
 	// the cluster representative is the broader guess, consulted only if the
 	// exact destination group has no usable donor
 	if destinationPath, ok := self.destinationAffinityIpPathWithLock(ipPath); ok &&
-		!destinationPath.DestinationIp.Equal(ipPath.DestinationIp) {
+		destinationPath.DestinationAddr != destinationAddr {
 		fallbackPaths = append(fallbackPaths, destinationPath)
 	}
 	return fallbackPaths
 }
 
-// Pointers to each of paths, for the callers that take the groups as
-// pointers.
-func affinityIpPathPointers(paths []IpPath) []*IpPath {
+// The path of an affinity group: what its key is made of. The destination is an
+// address and not the slice an IpPath has, so that also a cluster's
+// representative, which no packet holds, is a value on its sender's stack.
+type affinityGroupPath struct {
+	Version         int
+	DestinationAddr netip.Addr
+	DestinationPort int
+	ServerName      string
+}
+
+func (self *affinityGroupPath) ToIp4Path() Ip4Path {
+	ip4Path := Ip4Path{
+		DestinationPort: self.DestinationPort,
+		ServerName:      self.ServerName,
+	}
+	if self.DestinationAddr.Is4() {
+		ip4Path.DestinationIp = self.DestinationAddr.As4()
+	}
+	return ip4Path
+}
+
+func (self *affinityGroupPath) ToIp6Path() Ip6Path {
+	ip6Path := Ip6Path{
+		DestinationPort: self.DestinationPort,
+		ServerName:      self.ServerName,
+	}
+	if self.DestinationAddr.IsValid() {
+		ip6Path.DestinationIp = self.DestinationAddr.As16()
+	}
+	return ip6Path
+}
+
+// Each of paths as an IpPath of its own, for the callers that take the groups
+// as pointers.
+func affinityIpPathPointers(paths []affinityGroupPath) []*IpPath {
 	if len(paths) == 0 {
 		return nil
 	}
 	pointers := make([]*IpPath, len(paths))
 	for i := range paths {
-		pointers[i] = &paths[i]
+		pointers[i] = &IpPath{
+			Version:         paths[i].Version,
+			DestinationIp:   paths[i].DestinationAddr.AsSlice(),
+			DestinationPort: paths[i].DestinationPort,
+			ServerName:      paths[i].ServerName,
+		}
 	}
 	return pointers
 }
@@ -6163,7 +6199,7 @@ func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) []
 // every new flow are not garbage.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPaths []IpPath, ipPath *IpPath) []IpPath {
+func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPaths []affinityGroupPath, ipPath *IpPath) []affinityGroupPath {
 	config := self.config.Load()
 
 	singleIp := false
@@ -6172,7 +6208,7 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 	}
 
 	if singleIp {
-		affinityPaths = append(affinityPaths, IpPath{
+		affinityPaths = append(affinityPaths, affinityGroupPath{
 			Version: ipPath.Version,
 		})
 	} else {
@@ -6193,7 +6229,7 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 					continue
 				}
 				seen[affinityName] = true
-				affinityPaths = append(affinityPaths, IpPath{
+				affinityPaths = append(affinityPaths, affinityGroupPath{
 					ServerName: affinityName,
 				})
 			}
@@ -6201,22 +6237,23 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 			// cycle per destination ip: pings to one host share a client with
 			// each other, and with the host's other flows when the
 			// destination resolves via the server name branch above
-			affinityPaths = append(affinityPaths, IpPath{
-				Version:       ipPath.Version,
-				DestinationIp: ipPath.DestinationIp,
+			destinationAddr, _ := ipAssocAddr(ipPath.DestinationIp)
+			affinityPaths = append(affinityPaths, affinityGroupPath{
+				Version:         ipPath.Version,
+				DestinationAddr: destinationAddr,
 			})
 		} else if destinationPath, ok := self.destinationAffinityIpPathWithLock(ipPath); ok {
 			// for these ports, cycle the path per destination ip/port, regardless of protocol
 			affinityPaths = append(affinityPaths, destinationPath)
 		} else if ipPath.DestinationPort < 1024 {
 			// for these ports, cycle the path per destination port, regardless of protocol or ip
-			affinityPaths = append(affinityPaths, IpPath{
+			affinityPaths = append(affinityPaths, affinityGroupPath{
 				Version:         ipPath.Version,
 				DestinationPort: ipPath.DestinationPort,
 			})
 		} else {
 			// for user space ports, use a single path, regardless of protocol, ip, or port
-			affinityPaths = append(affinityPaths, IpPath{
+			affinityPaths = append(affinityPaths, affinityGroupPath{
 				Version: ipPath.Version,
 			})
 		}
@@ -6725,8 +6762,8 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 
 			// the flow's keys are values in arrays of this stack, not garbage
 			// of every new flow
-			var affinityIpPathArray [4]IpPath
-			var affinityIpPaths []IpPath
+			var affinityIpPathArray [4]affinityGroupPath
+			var affinityIpPaths []affinityGroupPath
 			if self.settings.DestinationAffinity {
 				affinityIpPaths = self.appendAffinityIpPathsWithLock(affinityIpPathArray[:0], ipPath)
 			}
@@ -6755,7 +6792,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			update.pinAppId = pin.appId
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
-				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
+				affinityIpPaths = append(affinityIpPathArray[:0], affinityGroupPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// DNS placement carries the originating connection's age, not the
 			// answer's refresh time. Disabled ordinary affinity skips lookup.
@@ -6812,7 +6849,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// use. NOT for an app-pinned flow: its placement is the app's,
 			// and a destination bridge would hand it a stranger's exit.
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
-				var fallbackIpPathArray [2]IpPath
+				var fallbackIpPathArray [2]affinityGroupPath
 				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp4Path := fallbackIpPath.ToIp4Path()
 					if update.affinityIp4Paths.has(fallbackIp4Path) {
@@ -6865,8 +6902,8 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			self.notifyFlowReaper()
 
 			// see the v4 twin for the keys' arrays
-			var affinityIpPathArray [4]IpPath
-			var affinityIpPaths []IpPath
+			var affinityIpPathArray [4]affinityGroupPath
+			var affinityIpPaths []affinityGroupPath
 			if self.settings.DestinationAffinity {
 				affinityIpPaths = self.appendAffinityIpPathsWithLock(affinityIpPathArray[:0], ipPath)
 			}
@@ -6882,7 +6919,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			update.pinAppId = pin.appId
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
-				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
+				affinityIpPaths = append(affinityIpPathArray[:0], affinityGroupPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// See the v4 twin for age-bounded DNS placement.
 			if pin.appId == "" && hardAffinity {
@@ -6926,7 +6963,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// joining them, so this flow converges onto the exit already in
 			// use. NOT for an app-pinned flow; see the v4 twin.
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
-				var fallbackIpPathArray [2]IpPath
+				var fallbackIpPathArray [2]affinityGroupPath
 				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp6Path := fallbackIpPath.ToIp6Path()
 					if update.affinityIp6Paths.has(fallbackIp6Path) {

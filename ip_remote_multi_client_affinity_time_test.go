@@ -584,7 +584,7 @@ func TestAffinityMaxTimeDnsHealthChangesAfterRecording(t *testing.T) {
 				path.DestinationIp = address.AsSlice()
 				update := newMultiClientChannelUpdate(parent.ctx, path)
 				parent.stateLock.Lock()
-				bound := parent.inheritDnsExitHintWithLock(update, path, []IpPath{{ServerName: affinityNameForServerName(domain)}})
+				bound := parent.inheritDnsExitHintWithLock(update, path, []affinityGroupPath{{ServerName: affinityNameForServerName(domain)}})
 				parent.stateLock.Unlock()
 				update.Close()
 				if !visited || bound || update.client.Load() != nil || old.client.Load() != donor {
