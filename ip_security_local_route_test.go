@@ -132,7 +132,7 @@ func (self *neverLocalSweepClient) requireUnreachable(t *testing.T, name string,
 		if !ok || ipProtocol != ipProtocolNumberIcmp4 || !sourceIp.Equal(destination) || transport[0] != 3 || transport[1] != 3 {
 			t.Fatalf("%s: the delivered packet is no icmp port unreachable", name)
 		}
-	} else if packet[6] != ipProtocolNumberIcmp6 || !net.IP(packet[8:24]).Equal(destination) ||
+	} else if packet[6] != byte(ipProtocolNumberIcmp6) || !net.IP(packet[8:24]).Equal(destination) ||
 		packet[Ipv6HeaderSize] != 1 || packet[Ipv6HeaderSize+1] != 4 {
 		t.Fatalf("%s: the delivered packet is no icmpv6 port unreachable", name)
 	}
