@@ -730,6 +730,29 @@ type memoryBoundScratchControlPerOperation struct {
 	leafSites         []memoryBoundScratchControlSite
 }
 
+// Has the runtime make more threads than it can run goroutines at once, and
+// leaves them idle. A thread that stands still in a system call on a busy
+// machine makes the runtime start another; without an idle one it allocates it
+// (5-6 KB), in whatever window that happens.
+func memoryBoundScratchControlStartThreads() {
+	count := 2 * runtime.GOMAXPROCS(0)
+	var held, done sync.WaitGroup
+	held.Add(count)
+	release := make(chan struct{})
+	for range count {
+		done.Go(func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			held.Done()
+			<-release
+		})
+	}
+	// every goroutine holds a thread of its own
+	held.Wait()
+	close(release)
+	done.Wait()
+}
+
 // Runs op once to warm its connections and caches, then count times one after
 // the other, and measures what the runs allocated. reserved reads the
 // cumulative bytes the operations' ledger reserved.
@@ -740,6 +763,7 @@ func measureMemoryBoundScratchControlPerOperation(
 	op func(i int),
 ) memoryBoundScratchControlPerOperation {
 	t.Helper()
+	memoryBoundScratchControlStartThreads()
 	op(-1)
 	profileBefore := readMemoryBoundScratchControlProfile(t)
 	reservedBefore := reserved()
