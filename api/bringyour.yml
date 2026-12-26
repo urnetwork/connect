@@ -3818,12 +3818,38 @@ paths:
         whether to offer credits. Older clients can read the legacy status
         in `auto_renew`. Read metered usage from `GET /compute/paygo`.
 
+        With `with=period` the answer also has `period` for a role that sees
+        the network's spend, and lacks it for a Member and for a device that
+        counts to nobody: `start_time_ms`, midnight UTC of the first day,
+        which is that of the compute plan's last renewal where `plan` is
+        true and else 29 days before today; `used_nano_usd`, what was charged
+        since then net of refunds; and `set_aside_nano_usd`, the holds and
+        reserves together. With `available_nano_usd` these are all the credit
+        there was to use in the period. A server from before the period
+        refuses the parameter with 400.
+
+        With `with=period` the answer also has `storage` where the
+        network's plan includes storage with URnetwork and the network can
+        use it: `included_byte_count`, what the plan includes, a Team's as
+        one pool; `held_byte_count`, what is stored of it now, which can be
+        more; and `month_nano_usd`, what the included bytes would cost a
+        month from the balance. It is used before the balance: only the
+        bytes held above the included ones are charged.
+
         Takes a client JWT bound to an admitted sidecar or the network's
         own credential. Rights come from the verified network state.
         The route returns 503 while that state is unavailable.
       operationId: computeBalance
       security:
         - BearerAuth: []
+      parameters:
+        - name: with
+          in: query
+          required: false
+          description: What to answer beside the balance.
+          schema:
+            type: string
+            enum: [period]
       responses:
         "200":
           description: The balance, as the sidecar's compute client reads it (`ComputeBalance`, sidecar/compute_client_api.go).
@@ -4557,6 +4583,13 @@ paths:
         lots bought or redeemed, and what of a promotion lapsed (§9.13), to
         the callers `GET /compute/charges` takes. The handler is
         BAL-M12-15's; until it lands the route answers `501` `not_built`.
+
+        With `part=lots` the answer has no rows, and in `lots` those made up
+        to the month's end, newest first: whole months back until they are
+        at least 20, or all there are. `previous_lot_month`, YYYY-MM, is the
+        month to go on with, empty after the first lot. A Member, who sees
+        no lot, is then refused with `may_not_see`. A lot has
+        `refunded_nano_usd` where part of it was paid back.
       operationId: computeStatement
       security:
         - BearerAuth: []
@@ -4568,6 +4601,13 @@ paths:
           schema:
             type: string
             pattern: "^[0-9]{4}-[0-9]{2}$"
+        - name: part
+          in: query
+          required: false
+          description: The part of the statement to answer alone.
+          schema:
+            type: string
+            enum: [lots]
       responses:
         "200":
           description: The month's statement (`ComputeStatement`, sidecar/compute_client_api.go).
