@@ -4417,12 +4417,11 @@ func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *
 
 	// an equivalent profile is a no-op: presentation code commonly re-applies
 	// an equal profile on resume, and that must not touch the windows
-	previousPerformanceProfile := self.config.Load().performanceProfile
-	if performanceProfilesEqual(previousPerformanceProfile, performanceProfile) {
+	if performanceProfilesEqual(self.config.Load().performanceProfile, performanceProfile) {
 		return nil
 	}
 
-	func() {
+	previousPerformanceProfile := func() *PerformanceProfile {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 
@@ -4435,6 +4434,7 @@ func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *
 			serverNameLookup:    prev.serverNameLookup,
 			blocker:             prev.blocker,
 		})
+		return prev.performanceProfile
 	}()
 	// before the windows discover again: a window lists under its new profile
 	// generation only after this, so such a listing always carries the
@@ -15008,6 +15008,8 @@ type multiClientWindow struct {
 	// What the window's searches found. Guarded by stateLock. See
 	// ip_remote_multi_client_search.go.
 	search windowSearch
+	// see ip_remote_multi_client_fill.go; guarded by stateLock
+	pool windowPool
 	// Whether the payer's balance holds the refill. Guarded by stateLock. See
 	// ip_remote_multi_client_balance_hold.go.
 	balanceHold windowBalanceHold
@@ -16333,6 +16335,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		if _, fixed := self.generator.FixedDestinationSize(); !fixed {
 			self.windowListingRetryReset()
 			if demandRead == nil && !probeOnly {
+				self.notePoolAnswer(searchPass, !emptyListing, cooloffExcluded)
 				self.noteSearchAnswer(searchPass, !emptyListing)
 			}
 		}
@@ -18249,6 +18252,7 @@ func (self *multiClientWindow) expand(
 		// the outcome watchdog stands down: this window has proven it can
 		// install a provider (and a latched failed state is cleared)
 		self.noteClientAdded(client)
+		self.notePoolAdmission()
 		if pass.publishFill != nil {
 			pass.publishFill()
 		}

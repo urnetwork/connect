@@ -9,13 +9,12 @@
 // when the exits it will use are there, such as measuring them, reads these two
 // fields instead:
 //   - Filled: every window the profile uses holds its target, the standing
-//     reserve included, or holds a usable exit while its last search added none
-//     (ip_remote_multi_client_search.go): it has what there is. False while a
-//     cold device's window is held to one exit
-//     (ip_remote_multi_client_cold_hold.go), and while the control api is
-//     degraded and the window short of its target. A window that loses an exit
-//     reads false until it is replaced, unless its last search had already
-//     found no other. The limited window is left out, as in MinSatisfied.
+//     reserve included, or holds a usable exit and every provider there is
+//     (windowPool). False while a cold device's window is held to one exit
+//     (ip_remote_multi_client_cold_hold.go). Where the platform goes on
+//     offering providers that fail, a window short of its target never reads
+//     filled, so a reader needs a time limit of its own. The limited window is
+//     left out, as in MinSatisfied.
 //   - FormGeneration: changes when the windows of one connection start over: a
 //     profile change that chooses another window or size, or that the exits
 //     cannot carry (performanceProfileRetiresClients), a shuffle, and the end
@@ -32,8 +31,10 @@
 //   - A pass judges its window by the target it planned. One that began under
 //     another profile than the window has now publishes not filled; the next pass,
 //     which the profile change woke, plans under the new one. The profile is on
-//     every window before the formation it starts, so it is read after the
-//     generation.
+//     every window before the formation it starts, and a shuffle ends the exits
+//     before it starts one, so both are read after the generation.
+//   - That a window holds every provider there is counts in the formation its
+//     pass began in alone.
 //   - A window that was not used says nothing of a formation it has not
 //     published in: the new profile may use it. Every new formation therefore
 //     wakes all windows to publish.
@@ -45,13 +46,15 @@ package connect
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 // The formation of one connection's normal windows. Safe for concurrent use;
 // nil, for a bare window, counts nothing.
 type windowFormation struct {
-	stateLock  sync.Mutex
-	generation uint64
+	stateLock sync.Mutex
+	// written under stateLock
+	generation atomic.Uint64
 	// the ends of the exits each window the profile uses held when it last
 	// published
 	windowExitDones map[WindowType][]<-chan struct{}
@@ -80,9 +83,16 @@ func (self *windowFormation) start() {
 }
 
 func (self *windowFormation) startWithLock() {
-	self.generation += 1
+	self.generation.Add(1)
 	// what they held before says nothing of the new formation
 	clear(self.windowExitDones)
+}
+
+func (self *windowFormation) currentGeneration() uint64 {
+	if self == nil {
+		return 0
+	}
+	return self.generation.Load()
 }
 
 func (self *windowFormation) wake() {
@@ -118,7 +128,7 @@ func (self *windowFormation) note(windowType WindowType, exitDones []<-chan stru
 			self.startWithLock()
 		}
 		self.windowExitDones[windowType] = exitDones
-		return self.generation, started
+		return self.generation.Load(), started
 	}()
 	if started {
 		self.wake()
@@ -137,6 +147,66 @@ func performanceProfileStartsFormation(previous *PerformanceProfile, next *Perfo
 		performanceProfileRetiresClients(previous, next)
 }
 
+// Whether a window holds every provider there is, as its passes find out. The
+// search's own note (ip_remote_multi_client_search.go) doesn't say that: a pass
+// whose candidates all failed added no exit, where the platform may have many
+// more, and that note stays for as long as the window holds an exit. Guarded by
+// the window stateLock.
+type windowPool struct {
+	// the formation the pass began in
+	passGeneration uint64
+	// the platform's last answer to the pass held no provider beside the
+	// window's exits and candidates, and the pass left none out
+	// (ip_remote_multi_client_cooloff.go)
+	empty bool
+	// found by a pass that began in heldGeneration, and no provider has been
+	// offered or admitted since
+	held           bool
+	heldGeneration uint64
+}
+
+// Records the platform's answer to a request for the whole pool, asked for
+// pass. leftOutCount is the providers the request left out though the window
+// has none of them.
+func (self *multiClientWindow) notePoolAnswer(pass uint64, offered bool, leftOutCount int) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	empty := !offered && leftOutCount == 0
+	if !empty {
+		self.pool.held = false
+	}
+	if self.search.passCount == pass {
+		self.pool.empty = empty
+	}
+}
+
+// An exit joined the window: what it holds is counted anew.
+func (self *multiClientWindow) notePoolAdmission() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.pool.held = false
+}
+
+// Settles what the current pass found: with nobody else on offer, the window
+// holds every provider there is once each candidate the pass tried is an exit.
+// One that failed is still on offer.
+//
+// must be called with stateLock
+func (self *multiClientWindow) settlePoolWithLock(triedCount int, admittedCount int) {
+	if self.pool.empty && triedCount == admittedCount {
+		self.pool.held = true
+		self.pool.heldGeneration = self.pool.passGeneration
+	}
+}
+
+// Whether the window was found, in this formation, to hold every provider there
+// is.
+func (self *multiClientWindow) holdsPool(generation uint64) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.pool.held && self.pool.heldGeneration == generation
+}
+
 // What a pass judges its window's fill by.
 type windowFillPlan struct {
 	// the pass's target, before a degraded control api caps it
@@ -148,7 +218,7 @@ type windowFillPlan struct {
 	performanceProfile *PerformanceProfile
 }
 
-// Publishes whether the window holds the plan's target, or all there are; never
+// Publishes whether the window holds the plan's target, or all there is; never
 // while it is held cold, nor when its profile is no longer the plan's. Must be
 // called with no window or channel lock held.
 func (self *multiClientWindow) publishFill(plan windowFillPlan) {
@@ -157,7 +227,6 @@ func (self *multiClientWindow) publishFill(plan windowFillPlan) {
 	}
 	self.fillLock.Lock()
 	defer self.fillLock.Unlock()
-	usableCount := self.hardMinimumClientCount(plan.fixedDestination)
 	isUnused := func() bool {
 		return !plan.fixedDestination && self.profileInactive()
 	}
@@ -169,9 +238,10 @@ func (self *multiClientWindow) publishFill(plan windowFillPlan) {
 	// read after the generation (see the file comment)
 	performanceProfile, _ := self.performanceProfileSnapshot()
 	unused := isUnused()
+	usableCount := self.hardMinimumClientCount(plan.fixedDestination)
 	filled := !plan.held && !unused && performanceProfile == plan.performanceProfile &&
 		0 < plan.targetSize && 0 < usableCount &&
-		(plan.targetSize <= usableCount || !plan.fixedDestination && self.searchAddedNone())
+		(plan.targetSize <= usableCount || !plan.fixedDestination && self.holdsPool(generation))
 	self.monitor.setFill(filled, unused, generation)
 }
 

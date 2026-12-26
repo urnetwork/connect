@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -86,13 +87,225 @@ func TestWindowsAreFilledOnlyOnceEachHoldsItsTarget(t *testing.T) {
 }
 
 // Where the platform has fewer providers than the window looks for, the window
-// is filled once its search says so.
+// is filled once it holds them and nobody else is on offer.
 func TestWindowWithAllThereIsIsFilled(t *testing.T) {
 	windowFillTestRun(t, func(t *testing.T, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile, configure ...func(settings *MultiClientSettings)) *RemoteUserNatMultiClient) {
 		network.addProvider(true)
 		multi := connect(unfixedTestProfile(WindowTypeQuality))
 		windowFillTestWait(t, "one provider offered", multi, time.Minute, windowFillTestAny)
 	})
+}
+
+// A window of at least six exits.
+func windowFillTestSixProfile() *PerformanceProfile {
+	return &PerformanceProfile{
+		WindowType: WindowTypeQuality,
+		WindowSize: WindowSizeSettings{WindowSizeMin: 6, WindowSizeMax: 6},
+	}
+}
+
+// A pass whose candidates all failed is no sign that the window holds all there
+// is: two of six exits are not filled, for as long as the providers that fail
+// are on offer, and the window fills up once others are.
+func TestWindowWhoseCandidatesFailIsNotFilled(t *testing.T) {
+	windowFillTestRun(t, func(t *testing.T, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile, configure ...func(settings *MultiClientSettings)) *RemoteUserNatMultiClient) {
+		for range 2 {
+			network.addProvider(true)
+		}
+		for range 6 {
+			network.addDeadProvider()
+		}
+		multi := connect(windowFillTestSixProfile())
+		quality := multi.windows[WindowTypeQuality]
+		requireNoneShort := func(duration time.Duration) (filled bool) {
+			t.Helper()
+			for start := time.Now(); time.Since(start) < duration && !filled; time.Sleep(10 * time.Millisecond) {
+				filled, _, _ = windowFillTestState(multi)
+				if count := quality.hardMinimumClientCount(false); filled && count < 6 {
+					t.Fatalf("filled with %d exits after %s", count, time.Since(start))
+				}
+			}
+			return filled
+		}
+		requireNoneShort(10 * time.Minute)
+		if count := quality.hardMinimumClientCount(false); count != 2 {
+			t.Fatalf("the window holds %d exits, want the 2 that answer", count)
+		}
+		for range 10 {
+			network.addProvider(true)
+		}
+		if !requireNoneShort(10 * time.Minute) {
+			t.Errorf("not filled with %d exits", quality.hardMinimumClientCount(false))
+		}
+	})
+}
+
+// A shuffle where the platform has three providers for a window of six: the new
+// formation is filled once all three are back, not with the first of them.
+func TestWindowOfAllThereIsIsFilledAgainOnlyWithAllOfThem(t *testing.T) {
+	windowFillTestRun(t, func(t *testing.T, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile, configure ...func(settings *MultiClientSettings)) *RemoteUserNatMultiClient) {
+		// one provider answers at once, the others take a while
+		network.addProvider(true)
+		for range 2 {
+			network.addProviderWithAnswerDelay(2 * time.Second)
+		}
+		multi := connect(windowFillTestSixProfile())
+		quality := multi.windows[WindowTypeQuality]
+		formGeneration := uint64(0)
+		for _, what := range []string{"connected", "shuffled", "shuffled again"} {
+			after := formGeneration
+			formGeneration = windowFillTestWait(t, what, multi, 10*time.Minute, func(formGenerationNow uint64) bool {
+				return what == "connected" || after < formGenerationNow
+			})
+			if count := quality.hardMinimumClientCount(false); count != 3 {
+				t.Fatalf("%s: filled with %d of the 3 exits there are", what, count)
+			}
+			// past the search that found nobody else
+			time.Sleep(5 * time.Minute)
+			multi.Shuffle()
+		}
+	})
+}
+
+// The window held all there was, others are offered since, and the user chooses
+// a larger size, which keeps the exits: the new formation is filled by its own
+// search, not by what the one before had found.
+func TestWindowOfAllThereIsIsFilledUnderALargerSizeOnlyByItsOwnSearch(t *testing.T) {
+	windowFillTestRun(t, func(t *testing.T, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile, configure ...func(settings *MultiClientSettings)) *RemoteUserNatMultiClient) {
+		network.addProvider(true)
+		multi := connect(unfixedTestProfile(WindowTypeQuality))
+		quality := multi.windows[WindowTypeQuality]
+		formGeneration := windowFillTestWait(t, "one provider offered", multi, time.Minute, windowFillTestAny)
+		// past the search that found nobody else
+		time.Sleep(5 * time.Minute)
+		for range 10 {
+			network.addProviderWithAnswerDelay(2 * time.Second)
+		}
+		if err := multi.SetPerformanceProfile(windowFillTestSixProfile()); err != nil {
+			t.Fatal(err)
+		}
+		windowFillTestWait(t, "a larger size chosen", multi, 10*time.Minute, func(formGenerationNow uint64) bool {
+			return formGeneration < formGenerationNow
+		})
+		if count := quality.hardMinimumClientCount(false); count < 6 {
+			t.Errorf("filled with %d exits, want 6 at least", count)
+		}
+	})
+}
+
+// What makes a window hold every provider there is, one step at a time: a pass
+// that is offered nobody, leaves nobody out, and admits whomever it tried, for
+// as long as its formation lasts and nobody else is offered or joins.
+func TestWindowHoldsAllThereIsOnlyWhenItsPassSaysSo(t *testing.T) {
+	type step func(window *multiClientWindow, formation *windowFormation)
+	begin := func(window *multiClientWindow, formation *windowFormation) { window.beginSearch() }
+	start := func(window *multiClientWindow, formation *windowFormation) { formation.start() }
+	admit := func(window *multiClientWindow, formation *windowFormation) { window.notePoolAdmission() }
+	answer := func(offered bool, leftOutCount int) step {
+		return func(window *multiClientWindow, formation *windowFormation) {
+			window.notePoolAnswer(window.searchPass(), offered, leftOutCount)
+		}
+	}
+	lateAnswer := func(window *multiClientWindow, formation *windowFormation) {
+		window.notePoolAnswer(window.searchPass()-1, false, 0)
+	}
+	settle := func(triedCount int, failedCount int, admittedCount int) step {
+		return func(window *multiClientWindow, formation *windowFormation) {
+			window.settleSearch(triedCount, failedCount, admittedCount)
+		}
+	}
+	for _, test := range []struct {
+		name  string
+		steps []step
+		held  bool
+	}{
+		{"nobody else offered", []step{begin, answer(false, 0), settle(0, 0, 0)}, true},
+		{"nobody beside the ones it admitted", []step{begin, answer(true, 0), answer(false, 0), admit, settle(3, 0, 3)}, true},
+		{"no answer", []step{begin, settle(0, 0, 0)}, false},
+		{"every candidate failed", []step{begin, answer(true, 0), settle(4, 4, 0)}, false},
+		{"nobody else offered, and one candidate failed", []step{begin, answer(false, 0), settle(3, 1, 2)}, false},
+		{"a candidate still evaluated", []step{begin, answer(false, 0), settle(3, 0, 2)}, false},
+		{"some left out", []step{begin, answer(false, 2), settle(0, 0, 0)}, false},
+		{"the answer to the pass before", []step{begin, begin, lateAnswer, settle(0, 0, 0)}, false},
+		{"offered since", []step{begin, answer(false, 0), settle(0, 0, 0), begin, answer(true, 0)}, false},
+		{"left out since", []step{begin, answer(false, 0), settle(0, 0, 0), begin, answer(false, 1)}, false},
+		{"admitted since", []step{begin, answer(false, 0), settle(0, 0, 0), admit}, false},
+		{"found again", []step{begin, answer(false, 0), settle(0, 0, 0), begin, answer(true, 0), answer(false, 0), admit, settle(1, 0, 1)}, true},
+		{"a new formation since", []step{begin, answer(false, 0), settle(0, 0, 0), start}, false},
+		{"a new formation during the pass", []step{begin, start, answer(false, 0), settle(0, 0, 0)}, false},
+		{"found again in the new formation", []step{begin, start, answer(false, 0), settle(0, 0, 0), begin, answer(false, 0), settle(0, 0, 0)}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			formation := newWindowFormation()
+			window := &multiClientWindow{}
+			window.formation.Store(formation)
+			for _, step := range test.steps {
+				step(window, formation)
+			}
+			if held := window.holdsPool(formation.currentGeneration()); held != test.held {
+				t.Errorf("held=%t, want %t", held, test.held)
+			}
+		})
+	}
+}
+
+// The window's exits end and the windows start over while a pass publishes: what
+// the window held before does not fill the new formation.
+func TestExitsThatEndWhileTheFillIsPublishedDoNotFillTheNewFormation(t *testing.T) {
+	formation := newWindowFormation()
+	window := &multiClientWindow{
+		windowType: WindowTypeQuality,
+		clients:    map[Id]*multiClientChannel{},
+		monitor:    NewRemoteUserNatMultiClientMonitorWithDefaults(),
+	}
+	window.formation.Store(formation)
+	exit := reputationTestClient(DestinationStats{})
+	ending := &windowFillTestEndingContext{Context: context.Background(), done: make(chan struct{})}
+	exit.ctx = ending
+	window.clients[NewId()] = exit
+	plan := windowFillPlan{targetSize: 1}
+
+	window.publishFill(plan)
+	if event := window.monitor.WindowExpandEvent(); !event.Filled || event.FormGeneration != 0 {
+		t.Fatalf("filled=%t in formation %d with its exit, want true 0", event.Filled, event.FormGeneration)
+	}
+
+	// each read of the window's exits looks at the exit's end once or more: the
+	// second look is after the first count, whatever is counted first
+	ending.endAtLook(2, formation.start)
+	window.publishFill(plan)
+	if !exit.IsDone() {
+		t.Fatal("the exit did not end")
+	}
+	if event := window.monitor.WindowExpandEvent(); event.Filled || event.FormGeneration != 1 {
+		t.Errorf("filled=%t in formation %d with no exit, want false 1", event.Filled, event.FormGeneration)
+	}
+}
+
+// Ends at the given look at its end, after which it calls ended. Not safe for
+// concurrent use.
+type windowFillTestEndingContext struct {
+	context.Context
+	done chan struct{}
+	// the looks left before the end, zero for no end to come
+	lookCount int
+	ended     func()
+}
+
+func (self *windowFillTestEndingContext) endAtLook(lookCount int, ended func()) {
+	self.lookCount = lookCount
+	self.ended = ended
+}
+
+func (self *windowFillTestEndingContext) Done() <-chan struct{} {
+	if 0 < self.lookCount {
+		self.lookCount -= 1
+		if self.lookCount == 0 {
+			close(self.done)
+			self.ended()
+		}
+	}
+	return self.done
 }
 
 // A cold device's window holds its hold's one exit, not what it looks for.
