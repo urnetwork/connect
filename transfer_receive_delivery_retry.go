@@ -1,6 +1,9 @@
 package connect
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 type receiveDeliveryAttempt uint8
 
@@ -29,7 +32,13 @@ type receiveDeliveryOperation struct {
 	attempting bool
 	// Whether the packet's charge was moved out of the receive item's prepaid
 	// delivery credit (takePacketCredit). Only its attempt reads or sets it.
-	packetPrepaid     bool
+	packetPrepaid bool
+	// Since when a connect waits for room, and what looks at it again when its
+	// time is over (providerReliablePacket.waitForRoom); nil before it waits.
+	// Only its attempt sets them. They stand here, since the packet's own
+	// charge is a fixed one.
+	roomNanos         int64
+	roomTimer         *time.Timer
 	generation        uint64
 	completionPending bool
 	completionSecured bool
@@ -213,6 +222,9 @@ func (op *receiveDeliveryOperation) complete(secured bool) {
 	op.completionSecured = secured
 	release := op.release
 	op.release, op.attempt, op.subscribe = nil, nil, nil
+	if op.roomTimer != nil {
+		op.roomTimer.Stop()
+	}
 	op.mutex.Unlock()
 	if release != nil {
 		release()

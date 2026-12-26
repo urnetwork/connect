@@ -185,19 +185,22 @@ func TestTcpGroupRecoveryResetSameSynCannotReopen(t *testing.T) {
 	})
 }
 
-// Cancel the second actual receive after the first physical reset has a real
-// applied peer ACK. The optional producer pause covers callback-before-return.
-func testTcpGroupRecoveryResetSynCancellation(t *testing.T, producerPaused bool) {
+// Cancel the source at the second actual receive, before the reset's physical
+// write, or while the received SYN waits for its turn and the physical reset has
+// a real applied peer ACK. The optional producer pause covers
+// callback-before-return.
+func testTcpGroupRecoveryResetSynCancellation(t *testing.T, producerPaused, synWaits bool) {
 	t.Helper()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		first, releaseFirst := make(chan struct{}), make(chan struct{})
 		producerEntered, releaseProducer := make(chan struct{}), make(chan struct{})
-		terminal := make(chan struct{}, 1)
+		terminal := make(chan struct{}, 2)
 		var firstOnce, producerOnce, firstWriteOnce sync.Once
 		unparkFirst := func() { firstOnce.Do(func() { close(releaseFirst) }) }
 		unparkProducer := func() { producerOnce.Do(func() { close(releaseProducer) }) }
 		var offers, receives, appliedAcks atomic.Int64
+		var canceled atomic.Pointer[SendSequence]
 		budget := NewTransferMemoryBudget(kib(64))
 		f := newGroupDispositionQueueFixture(t, budget, func(settings *ClientSettings) {
 			observer := settings.SendBufferSettings.SendPackLifecycleObserver
@@ -233,9 +236,17 @@ func testTcpGroupRecoveryResetSynCancellation(t *testing.T, producerPaused bool)
 			}
 			settings.SendBufferSettings.beforeGroupDequeueForTest = func(source *SendSequence) {
 				if receives.Add(1) == 2 {
-					if appliedAcks.Load() != 1 {
-						t.Error("first physical reset's ACK was not applied before second-receive cancellation")
+					if appliedAcks.Load() != 0 {
+						t.Error("second receive did not precede the first physical reset's ACK")
 					}
+					canceled.Store(source)
+					if !synWaits {
+						source.Cancel()
+					}
+				}
+			}
+			settings.SendBufferSettings.afterApplyAckSnapshotForTest = func(sendSequenceId) {
+				if source := canceled.Load(); synWaits && source != nil && appliedAcks.Load() == 1 {
 					source.Cancel()
 				}
 			}
@@ -261,23 +272,35 @@ func testTcpGroupRecoveryResetSynCancellation(t *testing.T, producerPaused bool)
 			t.Fatal("second successful public admission refused")
 		}
 		f.unpark()
-		synctest.Wait()
-		select {
-		case <-first:
-		default:
-			t.Fatal("source did not reach the reset's first physical write")
+		canceledCount := 2
+		if synWaits {
+			canceledCount = 1
+			synctest.Wait()
+			select {
+			case <-first:
+			default:
+				t.Fatal("source did not reach the reset's first physical write")
+			}
+			if !producerPaused && f.update.sourceRstSequence() != 800 {
+				t.Fatal("older reset replay overwrote the later successful admission before serialization")
+			}
+			f.acknowledgeAll(rst)
+			unparkFirst()
 		}
-		if !producerPaused && f.update.sourceRstSequence() != 800 {
-			t.Fatal("older reset replay overwrote the later successful admission before serialization")
-		}
-		f.acknowledgeAll(rst)
-		unparkFirst()
-		// This actual terminal follows the typed target callback. Do not wait
+		// These actual terminals follow the typed target callback. Do not wait
 		// for source Close while the deliberately paused producer holds Pack.
-		<-terminal
-		if f.update.sourceRstSequence() != 800 || f.update.synGenerationNumber != 100 ||
+		for range canceledCount {
+			<-terminal
+		}
+		// Only a SYN that a live source received opens its generation.
+		wantGeneration := uint32(100)
+		if synWaits {
+			wantGeneration = 900
+		}
+		if f.update.sourceRstSequence() != 800 || f.update.synGenerationNumber != wantGeneration ||
 			f.update.sequenceClaims != nil || f.terminal.Load() != 2 || len(f.route) != 0 {
-			t.Fatal("canceled receive reset the cohort, lost accepted ACK, or forwarded the raw SYN")
+			t.Fatalf("canceled receive reset the cohort, lost accepted ACK, or forwarded the raw SYN: ack %d, generation %d, claims %v, %d terminal, %d written",
+				f.update.sourceRstSequence(), f.update.synGenerationNumber, f.update.sequenceClaims != nil, f.terminal.Load(), len(f.route))
 		}
 		if producerPaused {
 			if f.update.IsDone() || f.update.sequenceSynOffers != 1 {
@@ -289,21 +312,46 @@ func testTcpGroupRecoveryResetSynCancellation(t *testing.T, producerPaused bool)
 			}
 		}
 		synctest.Wait()
-		if !f.update.IsDone() || f.update.sourceRstSequence() != 800 || f.update.sequenceSynOffers != 0 ||
-			f.update.synAdmissions != nil || budget.UsedByteCount() != 0 {
-			t.Fatal("completed cancellation retained its close barrier or lost the latest accepted ACK")
+		if !synWaits {
+			select {
+			case <-first:
+				t.Fatal("canceled source wrote the reset")
+			default:
+			}
+		}
+		// The earlier reset closes its own cohort, not the one that a received
+		// SYN opened. The application's next try of that SYN is taken.
+		if f.update.IsDone() == synWaits || f.update.sourceRstSequence() != 800 || f.update.sequenceSynOffers != 0 ||
+			f.update.synAdmissions != nil || budget.HeldByteCount() != 0 {
+			t.Fatalf("completed cancellation retained its close barrier or lost the latest accepted ACK: done %v, ack %d, %d offers, admissions %v, %d bytes",
+				f.update.IsDone(), f.update.sourceRstSequence(), f.update.sequenceSynOffers, f.update.synAdmissions != nil, budget.HeldByteCount())
+		}
+		if admission := canceled.Load().packAdmission; admission.count != 0 || admission.beyondCount != 0 {
+			t.Fatalf("canceled groups kept %d places and %d beyond them", admission.count, admission.beyondCount)
+		}
+		if synWaits && !f.update.canUpdateSequence(groupRecoveryParsed(t, syn)) {
+			t.Fatal("the SYN that was never written gates its own retransmission")
 		}
 	})
 }
 
 // Successful public return precedes cancellation, but not SYN serialization.
 func TestTcpGroupRecoveryResetSynCancellationKeepsAcceptedAck(t *testing.T) {
-	testTcpGroupRecoveryResetSynCancellation(t, false)
+	testTcpGroupRecoveryResetSynCancellation(t, false, false)
 }
 
 // The source reconciles admission even when cancellation beats its producer.
 func TestTcpGroupRecoveryResetSynCanceledObserverGap(t *testing.T) {
-	testTcpGroupRecoveryResetSynCancellation(t, true)
+	testTcpGroupRecoveryResetSynCancellation(t, true, false)
+}
+
+// A SYN that waits for its turn behind the reset is released and reported too.
+func TestTcpGroupRecoveryResetWaitingSynCancellationKeepsAcceptedAck(t *testing.T) {
+	testTcpGroupRecoveryResetSynCancellation(t, false, true)
+}
+
+func TestTcpGroupRecoveryResetWaitingSynCanceledObserverGap(t *testing.T) {
+	testTcpGroupRecoveryResetSynCancellation(t, true, true)
 }
 
 // An older canceled receive can also beat its paused producer while a later
@@ -394,20 +442,18 @@ func testTcpGroupRecoveryCanceledDrain(t *testing.T, flowIsolation, coldStart bo
 					source.Cancel()
 				case 2:
 					flags := first.completionFlags.Load()
-					if source.ctx.Err() == nil || source.flowIsolation.Load() != flowIsolation ||
+					// A cold source reads its queue before its first preparation
+					// opens the writer that knows the carrier.
+					if source.ctx.Err() == nil || source.flowIsolation.Load() != (flowIsolation && !coldStart) ||
 						flags&groupCompletionReceived == 0 || flags&(groupCompletionDequeued|groupCompletionSourceControls) != 0 {
 						t.Error("second receive lost cancellation or replayed earlier source controls")
 					}
-					if coldStart {
-						if retains.Load() != 1 || flags&(groupCompletionDisposed|groupCompletionTerminal) !=
-							groupCompletionDisposed|groupCompletionTerminal || flags&groupCompletionLinked != 0 ||
-							first.collapseSource != nil || first.affinitySourceState&affinitySourceMaterialized != 0 ||
-							len(terminalErrs) != 1 || !errors.Is(terminalErrs[0], context.Canceled) ||
-							second.completionFlags.Load()&groupCompletionReceived != 0 {
-							t.Error("cold cleanup received its tail before the predecessor's canceled preparation finished")
-						}
-					} else if flags&groupCompletionDisposed != 0 || flags&groupCompletionLinked == 0 {
+					if flags&(groupCompletionDisposed|groupCompletionTerminal) != 0 || flags&groupCompletionLinked == 0 {
 						t.Error("drain did not retain the earlier cleanup-received group without control replay")
+					}
+					if coldStart && (retains.Load() != 0 || len(terminalErrs) != 0 ||
+						second.completionFlags.Load()&groupCompletionReceived != 0) {
+						t.Error("cold cleanup prepared or reported a group before both were received")
 					}
 				default:
 					t.Error("unexpected extra source receive")
@@ -435,15 +481,15 @@ func testTcpGroupRecoveryCanceledDrain(t *testing.T, flowIsolation, coldStart bo
 					if attempt == 2 {
 						group = second
 					}
-					if receives.Load() != attempt || source.ctx.Err() != context.Canceled || !source.flowIsolation.Load() ||
+					if receives.Load() != 2 || source.ctx.Err() != context.Canceled || !source.flowIsolation.Load() ||
 						source.contractMultiRouteWriter == nil || source.currentPreparedHandoff != nil ||
 						group.completionFlags.Load()&groupCompletionReceived == 0 ||
 						group.completionFlags.Load()&(groupCompletionDisposed|groupCompletionDequeued|groupCompletionSourceControls) != 0 ||
 						len(terminalErrs) != int(attempt)-1 {
 						t.Error("cold cleanup did not reach its exact canceled preparation boundary")
 					}
-					if attempt == 1 && second.completionFlags.Load()&groupCompletionReceived != 0 {
-						t.Error("cold cleanup received the queued tail before its predecessor's preparation")
+					if attempt == 1 && second.completionFlags.Load()&(groupCompletionDisposed|groupCompletionTerminal) != 0 {
+						t.Error("cold cleanup gave up the queued tail before its predecessor")
 					}
 				}
 			}

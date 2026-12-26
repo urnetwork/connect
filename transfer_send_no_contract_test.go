@@ -13,6 +13,7 @@ package connect
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // newSendNoContractHarness builds a client + directly-driven SendSequence
@@ -57,6 +58,8 @@ func newSendNoContractHarness(t *testing.T, ctx context.Context) (client *Client
 	ss.openSendContracts[contract.contractId] = contract
 	ss.sendContract = contract
 	ss.sendContractAcked = true
+	// of the message that brought the contract
+	ss.lastMessageTime = time.Now()
 	return
 }
 

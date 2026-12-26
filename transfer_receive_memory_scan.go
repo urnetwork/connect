@@ -71,6 +71,19 @@ type receiveMemoryPackScan struct {
 	payloadRootByteCount  ByteCount
 	metadataByteCount     ByteCount
 	retainedByteCount     ByteCount
+	// the packets of the providerTcpFrameCount frames, as their way on retains them
+	providerTcpRootByteCount ByteCount
+}
+
+// What the message's way on costs a provider beside retainedByteCount, as
+// prepareReceiveDeliveryCredit charges it.
+func (self receiveMemoryPackScan) deliveryByteCount() ByteCount {
+	if self.providerTcpFrameCount == 0 {
+		return 0
+	}
+	count := ByteCount(self.providerTcpFrameCount)
+	return self.providerTcpRootByteCount + count*receiveDeliveryTcpItemByteCount +
+		(receiveDeliveryReceiptByteCount+count*receiveDeliveryPacketByteCount+63)/64*64
 }
 
 // These local views borrow only for the current scan; neither is published.
@@ -479,6 +492,7 @@ func receiveMemoryScanPackBody(body []byte, base int, scan *receiveMemoryPackSca
 					}
 					if packetProtocol == IpProtocolTcp {
 						scan.providerTcpFrameCount++
+						scan.providerTcpRootByteCount += max(receiveMemoryScanCopyRoot(size), retainedMessageCapacity(ByteCount(size)))
 					}
 				}
 				scan.messageByteCount, ok = receiveMemoryScanAdd(scan.messageByteCount, ByteCount(size))

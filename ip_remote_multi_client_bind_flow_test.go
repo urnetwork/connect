@@ -604,7 +604,7 @@ func TestAppPinJoinsAppGroup(t *testing.T) {
 	// the app group REPLACES the domain groups: a pinned flow that also
 	// joined youtube.com would donate its app-chosen exit to unrelated
 	// youtube traffic
-	if got := strings.Count(body, "affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})"); got < 2 {
+	if got := strings.Count(body, "affinityIpPaths = append(affinityIpPathArray[:0], affinityGroupPath{ServerName: appAffinityName(pin.appId)})"); got < 2 {
 		t.Errorf("the app group replaces the domain groups in %d ip version(s), want 2: a pinned flow contaminates every domain group it joins", got)
 	}
 

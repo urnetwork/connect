@@ -49,6 +49,12 @@ func (self hostTime) elapsed(now time.Time) time.Duration {
 	return max(now.Sub(self.time()), now.Round(0).Sub(time.Unix(0, self.wallNanos)))
 }
 
+// How long the host slept between the reading and now: hostSlept of the time.Time
+// it was made of, and zero where that is negative.
+func (self hostTime) slept(now time.Time) time.Duration {
+	return self.elapsed(now) - now.Sub(self.time())
+}
+
 // A hostTime that some goroutines store and others read without a lock.
 //
 // The two numbers of a stamp are written one after the other, so there are two
@@ -82,14 +88,44 @@ func (self *atomicHostTime) Clear() {
 }
 
 func (self *atomicHostTime) set(value hostTime) {
-	version := self.version.Load()
-	if version&1 != 0 || !self.version.CompareAndSwap(version, version+1) {
-		return
+	if version := self.version.Load(); version&1 == 0 {
+		self.setAfter(version, value)
+	}
+}
+
+// The store that follows the ones counted in version. Does nothing and returns false
+// when another one came first.
+func (self *atomicHostTime) setAfter(version uint32, value hostTime) bool {
+	if !self.version.CompareAndSwap(version, version+1) {
+		return false
 	}
 	slot := &self.slots[(version/2+1)&1]
 	slot.monotonic.Store(int64(value.monotonic))
 	slot.wallNanos.Store(value.wallNanos)
 	self.version.Store(version + 2)
+	return true
+}
+
+// Stores t unless a later time is there, and returns whether one of the two is. False
+// when another store is under way or came between, whose time may be the earlier one:
+// who needs the latest time to stand tries again. It does not wait itself.
+func (self *atomicHostTime) storeLatest(t time.Time) bool {
+	version := self.version.Load()
+	if version&1 != 0 {
+		return false
+	}
+	value := hostTimeOf(t)
+	last := monotonicTime(self.slots[version/2&1].monotonic.Load())
+	if !last.IsZero() && value.monotonic < last {
+		return self.version.Load() == version
+	}
+	return self.setAfter(version, value)
+}
+
+// Whether a time is stored and the host has not slept since then.
+func (self *atomicHostTime) awake(now time.Time) bool {
+	value := self.Load()
+	return !value.IsZero() && value.slept(now) < carrierMinSleep
 }
 
 // The last time stored, zero for none.
