@@ -414,7 +414,7 @@ func (self *ReceiveSequence) markPressureSince(messageId Id) {
 
 // The room kept for a missing message goes back when its gap would have ended, also
 // with nothing held behind it, and before that once memory isn't short any more.
-// Returns when its gap ends, zero with no room kept. Called by Run with nothing held.
+// Returns when to look again, zero with no room kept. Called by Run with nothing held.
 func (self *ReceiveSequence) expireReceiveMemoryPressure(now time.Time) time.Time {
 	budget := self.receiveQueue.budget
 	if self.pressureSince.IsZero() || budget == nil {
@@ -435,6 +435,11 @@ func (self *ReceiveSequence) expireReceiveMemoryPressure(now time.Time) time.Tim
 	if !kept {
 		self.pressureSince = time.Time{}
 		return time.Time{}
+	}
+	if interval := self.receiveBufferSettings.KeptRoomLookTimeout; 0 < interval {
+		if again := now.Add(interval); again.Before(deadline) {
+			return again
+		}
 	}
 	return deadline
 }
