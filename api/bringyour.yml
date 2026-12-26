@@ -23405,19 +23405,25 @@ paths:
     get:
       x-internal: true
       tags: [Authentication]
-      summary: Finish a sign-in through a team's IdP
+      summary: Return from a team's IdP
       description: |
         The redirect a team's IdP sends the browser back to. `state` names the
         sign-in flow, which is taken once, so a replayed state is refused. The
         server redeems `code` with the flow's PKCE verifier and verifies the
         ID token, its issuer, audience, expiry and the flow's `nonce`, under
-        the IdP's keys. An identity the server has not seen links only to the
-        user whose own sign-in began the flow, never by its email; one with
-        no such user is refused with `error`. A first sign-in to the team makes
-        a pending member, answered `pending` with no credential until an admin
-        device admits it; a live member gets `by_jwt`, a network credential
-        for the IdP's team alone, and its access lasts 7 days past its newest
-        IdP sign-in. 503 while sign-in through an IdP is not available.
+        the IdP's keys. It signs nobody in and links nothing: it answers `302`
+        to the app that began the flow, by the `platform` in that app's state,
+        with a sign-in code or with why there is none:
+
+        ```
+        <scheme>://oauth/sso?state=…&code=…
+        <scheme>://oauth/sso?state=…&error=…
+        https://ur.io/auth/sso/callback#state=…&code=…
+        ```
+
+        The app checks `state` and redeems `code` with `POST
+        /auth/sso-sign-in`. `error` is one of `cancelled`, `not_verified` and
+        `provider_gone`, never the IdP's own words.
       operationId: authSsoCallback
       security: []
       parameters:
@@ -23437,12 +23443,12 @@ paths:
           schema:
             type: string
       responses:
-        "200":
-          description: OK, or `error`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/NetworkSsoCallbackResult"
+        "302":
+          description: Redirect to the app that began the sign-in.
+        "400":
+          description: No such flow. It ended, or was finished already.
+        "405":
+          description: Not a `GET`.
         "503":
           description: Sign-in through an IdP is not available.
 
@@ -23940,22 +23946,27 @@ paths:
         Takes the address a person signs in with. When its domain is one a
         team holds verified and the team has an IdP, the server begins a
         sign-in through that IdP and answers `authorization_url`, where the
-        browser goes next; the sign-in ends at `GET /auth/sso/callback`.
+        browser goes next. The IdP returns it to `GET /auth/sso/callback`,
+        which returns it to the app.
+
+        The app makes a `state`, unpadded base64url of `{"platform": …,
+        "token": …}` with `platform` one of `android`, `ios`, `macos`,
+        `windows`, `linux` and `web`, and a PKCE verifier of its own, and sends
+        the verifier's S256 `code_challenge`. It keeps both until the browser
+        returns. An unknown platform is refused, 400.
 
         Only the address's domain is read, never a user, so the answer says
         nothing of whether the address exists. Every address that routes
         nowhere answers alike, an empty object: one that does not parse, a
         domain no network added, one added and not verified, one dropped, and
-        a verified one whose team has no IdP.
+        a verified one whose team has no IdP. An IdP that does not answer is
+        told as `error` with the code `provider_unavailable`.
 
-        A request may carry the caller's own network credential. An IdP
-        identity the server has not seen links only to that user, never by its
-        email. A caller address makes at most 30 discoveries in 10 minutes
-        (429). 503 while sign-in through an IdP is not available.
+        No credential is read. A caller address makes at most 30 discoveries
+        in 10 minutes and 200 in a day (429). 503 while sign-in through an IdP
+        is not available.
       operationId: authSsoDiscover
-      security:
-        - {}
-        - BearerAuth: []
+      security: []
       requestBody:
         required: true
         content:
@@ -23969,10 +23980,60 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkSsoDiscoverResult"
+        "400":
+          description: A missing or malformed `state` or `code_challenge`.
         "429":
           description: Too many discoveries from the caller's address.
-        "502":
-          description: The IdP is unavailable.
+        "503":
+          description: Sign-in through an IdP is not available.
+
+  /auth/sso-sign-in:
+    post:
+      x-internal: true
+      tags: [Authentication]
+      summary: Finish a sign-in through a team's IdP
+      description: |
+        Redeems the code `GET /auth/sso/callback` returned to the app, with the
+        verifier of the `code_challenge` the app sent with `POST
+        /auth/sso-discover`. A code is redeemed once and lives 10 minutes.
+
+        A live member of the team gets `by_jwt`, a network credential for that
+        team alone, and its access lasts 7 days past its newest IdP sign-in. A
+        first sign-in to the team makes a pending member, answered `pending`
+        with no credential until an admin device admits it.
+
+        An identity the server has not seen belongs to nobody by itself, never
+        by its email. The answer is then `link_required` with `link_code`: the
+        person signs in to their own account, or makes one, and the app sends
+        `link_code` with the same verifier, `link` and that sign-in's
+        credential. `link_code` ends when the first code would have. A
+        credential that is not the person's own sign-in is refused with the
+        code `own_sign_in`, one from a team's IdP among them; a limited
+        sign-in is answered 403 `sign_in_again` before the code is taken, so
+        the same request may be sent again. Without `link` no credential is
+        read.
+
+        Every refusal has a `code`: `expired`, `provider_gone`, `own_sign_in`,
+        `other_account` and `no_access`.
+      operationId: authSsoSignIn
+      security:
+        - {}
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkSsoSignInArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkSsoSignInResult"
+        "403":
+          description: 'With `link`, a limited sign-in: `{"error": …, "code": "sign_in_again"}`. The code still stands.'
         "503":
           description: Sign-in through an IdP is not available.
 
@@ -50784,26 +50845,59 @@ components:
             message:
               type: string
 
-    NetworkSsoCallbackResult:
+    NetworkSsoError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          enum: [cancelled, provider_unavailable, not_verified, provider_gone, expired, own_sign_in, other_account, no_access]
+        message:
+          type: string
+
+    NetworkSsoSignInArgs:
+      type: object
+      required:
+        - code
+        - code_verifier
+      properties:
+        code:
+          description: The `code` the browser returned with, or an answer's `link_code`.
+          type: string
+        code_verifier:
+          description: The verifier of the `code_challenge` that began the sign-in.
+          type: string
+        link:
+          description: Links the identity to the account of the request's credential.
+          type: boolean
+
+    NetworkSsoSignInResult:
       type: object
       properties:
         by_jwt:
           description: A live member's network credential for the IdP's team; absent for a pending member.
           type: string
         network_id:
-          description: udid
+          description: udid. The team.
+          type: string
+        network_name:
+          description: The team's name.
           type: string
         pending:
           description: The member awaits an admin device's admission.
           type: boolean
         linked:
-          description: This sign-in linked the IdP identity to the user that began it.
+          description: This sign-in linked the IdP identity to the caller's account.
           type: boolean
+        link_required:
+          description: The identity belongs to no account yet. Send `link_code` with `link` and the person's own sign-in.
+          type: boolean
+        link_code:
+          type: string
         error:
-          type: object
-          properties:
-            message:
-              type: string
+          $ref: "#/components/schemas/NetworkSsoError"
 
     NetworkDomainArgs:
       type: object
@@ -50860,9 +50954,17 @@ components:
       type: object
       required:
         - email
+        - state
+        - code_challenge
       properties:
         email:
           description: The address the person signs in with. Only its domain is read.
+          type: string
+        state:
+          description: The app's state, at most 400 characters. Its `platform` names where the browser returns.
+          type: string
+        code_challenge:
+          description: The S256 challenge of the app's verifier, 43 characters of base64url.
           type: string
 
     NetworkSsoDiscoverResult:
@@ -50871,6 +50973,8 @@ components:
         authorization_url:
           description: The IdP's authorization request to send the browser to. Absent when the address's domain routes to no IdP.
           type: string
+        error:
+          $ref: "#/components/schemas/NetworkSsoError"
 
     NetworkAdminEvent:
       type: object
