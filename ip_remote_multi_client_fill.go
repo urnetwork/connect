@@ -189,14 +189,26 @@ func (self *multiClientWindow) notePoolAdmission() {
 
 // Settles what the current pass found: with nobody else on offer, the window
 // holds every provider there is once each candidate the pass tried is an exit.
-// One that failed is still on offer.
+// One that failed is still on offer. So may be the provider of an exit that has
+// ended, which the pass's requests left out: the next pass clears such an exit
+// away before it asks.
 //
 // must be called with stateLock
 func (self *multiClientWindow) settlePoolWithLock(triedCount int, admittedCount int) {
-	if self.pool.empty && triedCount == admittedCount {
+	if self.pool.empty && triedCount == admittedCount && !self.holdsEndedExitWithLock() {
 		self.pool.held = true
 		self.pool.heldGeneration = self.pool.passGeneration
 	}
+}
+
+// must be called with stateLock
+func (self *multiClientWindow) holdsEndedExitWithLock() bool {
+	for _, client := range self.clients {
+		if client.IsDone() {
+			return true
+		}
+	}
+	return false
 }
 
 // Whether the window was found, in this formation, to hold every provider there
