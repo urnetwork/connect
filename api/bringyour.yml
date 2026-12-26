@@ -54135,6 +54135,16 @@ components:
       required:
         - members
       properties:
+        admins_standing:
+          description: |
+            On the first page. `one_left`: an Owner or Admin is gone whose end
+            is not signed, and if one more goes before that, too few are left
+            to change the team's admins. `short`: too few are left already.
+            The team, its data and its members go on then, while its admins,
+            their number of signatures and the ends that are owed can't be
+            changed. Absent otherwise.
+          type: string
+          enum: [one_left, short]
         members:
           type: array
           items:
