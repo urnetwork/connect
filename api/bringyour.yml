@@ -8957,10 +8957,9 @@ paths:
       tags: [Account]
       summary: Account Revoke API Key
       description: |
-        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
-        key signs in nowhere from now on, its OAuth tokens end at the hosted
-        MCP within a minute, and every client and proxy it opened is removed
-        now. The key's row stays, revoked, so its usage keeps its name. A key
+        One-switch revoke of an agent key: the key signs in nowhere from now
+        on, its OAuth tokens end at the hosted MCP within a minute, and every
+        client and proxy it opened is removed now. The key's row stays, revoked, so its usage keeps its name. A key
         may revoke itself and no other. A key that expires, or is removed, ends
         its clients and proxies too, within a minute.
       operationId: accountRevokeApiKey
@@ -8991,7 +8990,7 @@ paths:
         spend caps in dollars and transfer caps in GiB, a day and a month,
         the locations its proxies may use (two-letter country codes or
         location ids), an expiry, and its x402 payment cap, at most $100 a
-        payment (sidecar DESIGN-MCP.md §51.5). A revoke already set stays set.
+        payment. A revoke already set stays set.
       operationId: accountSetApiKeyPolicy
       security:
         - BearerAuth: []
@@ -9016,9 +9015,9 @@ paths:
       tags: [Account]
       summary: Account Agent Key Usage
       description: |
-        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
-        §51.12): bytes, enclave hours, model calls, compute charges, searches
-        and x402 purchases with their settlement ids. Never a site, a
+        Usage per agent key per UTC day, counts only: bytes, enclave hours,
+        model calls, compute charges, searches and x402 purchases with their
+        settlement ids. Never a site, a
         destination, content, a DNS query or an address. A caller signed in
         with a key, or a token minted for one, sees that key's alone; the
         network signed in sees every key's. Rows are kept 400 days.
@@ -17923,9 +17922,9 @@ components:
           $ref: "#/components/schemas/NetworkAcquisition"
         agent:
           description: |
-            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
-            §51.5): by `wallet_auth` or a seedphrase only. The network is
-            agent_only until a person attaches. Free sign-ups are under the
+            An agent's own sign-up, with no person: by `wallet_auth` or a
+            seedphrase only. The network is agent_only until a person
+            attaches. Free sign-ups are under the
             per-source limit, unchanged.
           type: boolean
         agent_payment:
@@ -17933,9 +17932,8 @@ components:
 
     NetworkCreateAgentPayment:
       description: |
-        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
-        an x402 payment for `sku_id`, a Team month, a data pack or compute
-        credit (never the Pro month). Without `payment` the sign-up is
+        A paid agent sign-up: an x402 payment for `sku_id`, one of the skus
+        `GET /x402/skus` lists for agents. Without `payment` the sign-up is
         answered 402 with the sku's terms in its body (`x402`, the v1 terms;
         `payment_required`, the v2 terms). With it, once the sign-up's
         credentials are proven, the payment settles in place of the
@@ -26882,8 +26880,8 @@ components:
     AgentKeyPolicyArgs:
       type: object
       description: |
-        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
-        optional; an absent cap is no cap.
+        An agent key's policy. Every field is optional; an absent cap is no
+        cap.
       properties:
         spend_cap_day_usd:
           type: number
