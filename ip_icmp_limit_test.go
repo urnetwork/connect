@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -169,6 +170,52 @@ func TestIcmpEchoLimitStateIsBounded(t *testing.T) {
 			t.Errorf("%d sources remembered after a rest, want 1", len(limiter.sources))
 		}
 	})
+}
+
+// What the limit remembers stays small beside the memory target it is sized
+// for, counted with every source it may hold at every target it may hold. A
+// source still remembers well more targets than it may ping at once, so a
+// monitor over that many hosts stays free.
+func TestIcmpEchoLimitStateFitsItsMemoryTarget(t *testing.T) {
+	for _, c := range []struct {
+		memoryTargetByteCount ByteCount
+		maxByteCount          ByteCount
+	}{
+		{memoryTargetByteCount: mib(16), maxByteCount: kib(256)},
+		{memoryTargetByteCount: mib(32), maxByteCount: kib(256)},
+		{memoryTargetByteCount: mib(64), maxByteCount: mib(1)},
+		// no target
+		{memoryTargetByteCount: 0, maxByteCount: mib(1)},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			settings := defaultIcmpEchoLimitSettingsWithMemoryTarget(c.memoryTargetByteCount)
+			if settings.TargetMemoryCount < 2*settings.TargetBurst {
+				t.Errorf("a source remembers %d targets, and may ping %d at once", settings.TargetMemoryCount, settings.TargetBurst)
+			}
+			limiter := newIcmpEchoLimiter(settings)
+			sourceIds := make([]Id, settings.SourceMemoryCount)
+			for i := range sourceIds {
+				sourceIds[i] = NewId()
+			}
+			for i := range settings.TargetMemoryCount {
+				for _, sourceId := range sourceIds {
+					if !limiter.allow(sourceId, icmpLimitTestTarget(i), 1) {
+						t.Fatalf("target %d was refused", i)
+					}
+				}
+				time.Sleep(settings.TargetInterval)
+			}
+			byteCount := ByteCount(0)
+			for _, source := range limiter.sources {
+				byteCount += ByteCount(unsafe.Sizeof(Id{})) + ByteCount(unsafe.Sizeof(*source)) +
+					ByteCount(cap(source.targets))*ByteCount(unsafe.Sizeof(icmpEchoTarget{}))
+			}
+			if len(limiter.sources) != settings.SourceMemoryCount || c.maxByteCount < byteCount {
+				t.Errorf("at a target of %d MiB, %d sources of %d targets hold %d bytes, want at most %d",
+					c.memoryTargetByteCount/mib(1), len(limiter.sources), settings.TargetMemoryCount, byteCount, c.maxByteCount)
+			}
+		})
+	}
 }
 
 // A provider's nat opens sockets for a walker's burst only, on every shard

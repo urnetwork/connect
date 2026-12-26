@@ -38,7 +38,8 @@ type IcmpEchoLimitSettings struct {
 	EchoBurst int
 	// the time after which it may send one more
 	EchoInterval time.Duration
-	// the sources remembered at once. One forgotten early starts over.
+	// the sources remembered at once, the ones quiet longest forgotten first.
+	// One forgotten early starts over.
 	SourceMemoryCount int
 }
 
@@ -48,14 +49,17 @@ func DefaultIcmpEchoLimitSettings() *IcmpEchoLimitSettings {
 	return defaultIcmpEchoLimitSettingsWithMemoryTarget(MemoryBudget())
 }
 
+// No ledger charges what the limit remembers, so both counts bound it: with
+// every source at all its targets, 192 KiB at the low-memory tier and 768 KiB
+// at 64 MiB and above.
 func defaultIcmpEchoLimitSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *IcmpEchoLimitSettings {
 	return &IcmpEchoLimitSettings{
 		TargetBurst:       64,
 		TargetInterval:    3 * time.Second,
-		TargetMemoryCount: 256,
+		TargetMemoryCount: 128,
 		EchoBurst:         100,
 		EchoInterval:      20 * time.Millisecond,
-		SourceMemoryCount: memoryTargetScaledCount(memoryTargetByteCount, 1024, 64),
+		SourceMemoryCount: memoryTargetLowTierCount(memoryTargetByteCount, 256, 64),
 	}
 }
 
