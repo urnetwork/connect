@@ -8795,6 +8795,10 @@ paths:
         Creates an anonymous payment identifier to be used with purchases.
         This keeps network information out of the payment processor system.
         For example in Google Play this is called the "obfuscated account id".
+
+        A Team member's credential needs the role or the right that
+        manages billing, and is refused (403, RolePermissionRefused)
+        without it.
       operationId: subscriptionCreatePaymentId
       security:
         - BearerAuth: []
@@ -9570,6 +9574,9 @@ paths:
         price is the card price in US dollars at the caller's tier (the
         256 GiB pack's is the same on both rails that sell it), and one gamma
         is one dollar, so `amount_gamma` needs no rate.
+
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`); data packs are sold to it.
 
         The answer names `deposit_hotkey`: the hotkey URnetwork assigned
         this account, on `netuid` 25. It is not a pay-to address, and there
@@ -12260,6 +12267,11 @@ paths:
         The plan starts where the Pro the network has already paid for ends,
         as for /pay/crypto/intent.
 
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`). A Team member's credential needs the role or the right that
+        manages billing, and is refused (403, RolePermissionRefused)
+        without it.
+
         The client's `reference` is the intent's natural key: a request sent
         again with it makes no second intent, and is refused with
         `start_failed`.
@@ -12360,6 +12372,8 @@ paths:
         a client JWT of any other network are served.
         A payment that could not be started is refused with `error.code`
         `start_failed` (PurchaseError).
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`).
       operationId: stripePaymentIntent
       security:
         - BearerAuth: []
@@ -12868,6 +12882,12 @@ paths:
         the signed-in network. Crypto invoices cannot buy a recurring
         compute tier. For other items and plans omit `quantity` or send
         zero. A compute credit invoice requires a positive quantity.
+
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`); data packs and compute credits are sold to it. For a
+        plan or a data pack, a Team member's credential needs the role or the
+        right that manages billing, and is refused (403,
+        RolePermissionRefused) without it.
 
         Each invoice has its own receive address (`address`), except USDC,
         which pays the one merchant address with a unique amount and a
@@ -14553,6 +14573,11 @@ paths:
         is sold. If both are paid, both are credited, one after the other; the
         one credited last goes on, and the other's renewal is turned off and
         named in `card_other_plan`.
+
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`). A Team member's credential needs the role or the right
+        that manages billing, and is refused (403, RolePermissionRefused)
+        without it.
 
         A refusal carries its own `error.code` (PurchaseError), for example
         `already_subscribed`, `plan_unavailable` or `start_failed`.
@@ -18112,6 +18137,9 @@ paths:
         The charged tier is finalized from the card's billing country before
         the trial ends and the tier is recorded on the subscription.
         Calling again replaces a pending, unfinished sheet.
+
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`).
 
         A plan is sold beside any plan that is not a card plan, with its days
         and next charge after the ones already paid for, as in
@@ -36963,6 +36991,13 @@ components:
             Absent when nothing does (no plan, or only a free trial, a free
             grant or a grace period), and from older servers. A store purchase
             starts when it is made.
+        team:
+          type: boolean
+          description: |
+            True for a Team, whose own plan takes the place of Pro; absent for
+            a personal network, and from older servers. Offer it no Pro, and
+            open no app store's purchase of Pro for it: the store takes the
+            money before the server hears of the purchase.
         store_overlap_added:
           type: boolean
           description: |
@@ -37391,6 +37426,9 @@ components:
             no reason to refuse a new one. A Pro checkout the network paid
             in the last two days and that is not credited yet is credited
             first. One whose payment is still being taken refuses nothing.
+            `team_plan`: the network is a Team, whose own plan takes the place
+            of Pro (/network/team-checkout); nothing was charged. Data packs
+            and compute credits are sold to a Team as to anybody.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the item cannot be sold now.
