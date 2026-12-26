@@ -461,7 +461,7 @@ func TestUnwrapFrameTakesTheKeyOfTheSessionThatOpenedIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plaintext, _, companion, verifiedKey, err := client.unwrapFrame(peerId, protocol.SequenceRole_SequenceRoleUnknown, nil, wrapped)
+		plaintext, _, companion, verifiedKey, _, err := client.unwrapFrame(peerId, protocol.SequenceRole_SequenceRoleUnknown, nil, wrapped)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -58,6 +58,16 @@ func waitForSealedSession(t *testing.T, ctx context.Context, client *Client) {
 	}
 }
 
+// A client loses all that it holds of a peer, as when its process restarts: the
+// sequences of both directions, and then the sessions that they hold. A sequence
+// left behind would keep the lost session, and with it the peer's key, which a
+// new session has from the contract of a new sequence.
+func losePeerState(client *Client, peerId Id) {
+	client.sendBuffer.cancelDestinationAndWait(peerId)
+	client.receiveBuffer.cancelSourceAndWait(peerId)
+	client.encryptionSessionManager.Testing_DropSessions(peerId)
+}
+
 // TestEncryptedPeerSessionLossRecovery: an established, actively-sending flow
 // must recover promptly (well under the sequence AckTimeout) after the peer
 // loses all of its encryption-session state.
@@ -93,7 +103,7 @@ func TestEncryptedPeerSessionLossRecovery(t *testing.T) {
 
 	// the peer restarts: b forgets every session for a, while a's established
 	// epoch keeps serving its sends — which b can no longer read
-	b.encryptionSessionManager.Testing_DropSessions(aClientId)
+	losePeerState(b, aClientId)
 
 	// an active flow: keep sending; the recovery bound is the assertion.
 	// 20s sits far above a nack-driven recovery (a round trip + handshake +
@@ -300,7 +310,7 @@ func TestNackStormDuringRecoveryConverges(t *testing.T) {
 	// the peer restarts, and the storm begins: a nack every 25ms, far denser
 	// than the organic once-per-second emission, modeling the stale-nack
 	// pileup the in-flight recovery observed (plus adversarial replay)
-	b.encryptionSessionManager.Testing_DropSessions(aClientId)
+	losePeerState(b, aClientId)
 	stormCtx, stormCancel := context.WithCancel(ctx)
 	defer stormCancel()
 	go func() {

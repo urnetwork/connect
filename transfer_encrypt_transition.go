@@ -1,5 +1,7 @@
 package connect
 
+import "time"
+
 // Role and generation policy of the ordered handshake inbox.
 type sequenceHandshakeAction uint8
 
@@ -34,4 +36,15 @@ func selectSequenceHandshake(role sequenceTlsRole, hello, live, ordered bool, cu
 // Both inboxes apply the same lifetime check while the session lock protects the epoch.
 func (self *tlsHandshakeEpoch) acceptsHandshakeWithLock() bool {
 	return self != nil && !isClosed(self.handshakeDone) && !self.identityFailed && self.ctx.Err() == nil
+}
+
+// Whether the attempt has yet to come about or to fail: its TLS runs, or it waits for the peer's proof of its identity, which
+// the same timeout bounds (establishmentTimeoutWatcher), or this side's own proof has yet to go. That one goes for the current
+// attempt alone (sendEncryptedControl), and where it can not go the attempt is under way for timeout at most.
+func (self *tlsHandshakeEpoch) underWayWithLock(timeout time.Duration) bool {
+	if !self.standsWithLock() {
+		return false
+	}
+	return !isClosed(self.handshakeDone) || self.establishmentDone != nil && !isClosed(self.establishmentDone) ||
+		self.awaitingProofHandOff && time.Since(self.startTime) < timeout
 }

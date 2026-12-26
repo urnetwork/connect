@@ -241,6 +241,10 @@ type mixedLaneOptions struct {
 	// (2.75 to 2.9 s without a cumulative advance) (FLIGHTGATEFIX §25.1).
 	slowStallAfter time.Duration
 	slowStallFor   time.Duration
+	// slowStallAfterFrames starts the stall behind that many frames of the
+	// slow lane instead of at a time since the harness began, so it falls in
+	// the same place of a transfer however loaded the machine is.
+	slowStallAfterFrames int64
 	// reliableTimerUsesDeviation turns on FLIGHTGATEFIX §25.2's RFC 6298
 	// timer, off in the landed tree.
 	reliableTimerUsesDeviation bool
@@ -686,12 +690,18 @@ func newMixedLaneHarnessWithOptions(
 			},
 		}
 		if 0 < serialization {
+			slowFrames := int64(0)
 			settings.serialization = func() time.Duration {
 				pace := serialization
 				if stepped := slowSerializationNow(); to == receiverInSlow && 0 < stepped {
 					pace = stepped
 				}
-				if to == receiverInSlow && 0 < options.slowStallFor {
+				if to == receiverInSlow && 0 < options.slowStallAfterFrames {
+					// the lane sends one frame at a time, so all behind this one wait with it
+					if slowFrames += 1; slowFrames == options.slowStallAfterFrames {
+						pace += options.slowStallFor
+					}
+				} else if to == receiverInSlow && 0 < options.slowStallFor {
 					since := time.Since(harnessStart)
 					if options.slowStallAfter <= since &&
 						since < options.slowStallAfter+options.slowStallFor {

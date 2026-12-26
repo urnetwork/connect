@@ -3,6 +3,7 @@ package connect
 import (
 	"errors"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -155,6 +156,10 @@ func (self *RemoteUserNatProvider) deferReliableFrame(source TransferPath, frame
 	return true
 }
 
+// What the local NAT's budget is charged for one reliable packet's owner, beside
+// the packet: no less than the owner takes, which grows with `Peer`.
+const providerReliablePacketByteCount = ByteCount(max(320, unsafe.Sizeof(providerReliablePacket{})))
+
 // One packet/claim survives NAT and final TCP queue pressure. No retry
 // duplicates the original owner and no downstream WAN ACK is required.
 type providerReliablePacket struct {
@@ -222,7 +227,7 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, owner.packet)
 	if !protocolOnly && owner.memory.budget == nil && nat.settings.MemoryBudget != nil {
 		budget := nat.settings.MemoryBudget
-		bytes := ByteCount(320) + natPacketMemoryByteCount(owner.packet)
+		bytes := providerReliablePacketByteCount + natPacketMemoryByteCount(owner.packet)
 		if budget == nil || budget.TotalByteCount() < bytes {
 			return receiveDeliveryRejected
 		}

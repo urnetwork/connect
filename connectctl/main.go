@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -265,6 +266,18 @@ func expandByJwt(result map[string]any) {
 	}
 }
 
+// A client of the api that follows no redirect. Its requests carry a password or a jwt, and net/http hands a
+// redirect's target the bearer on the same host name and, with a 307 or 308, the body on any.
+func newApiHttpClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		// the error is what the person reads: a redirect's own body is no answer of the api
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("the api answered with a redirect, which is not followed: --api_url must be the api's own address")
+		},
+	}
+}
+
 func createNetwork(opts docopt.Opts) {
 	apiUrl, err := opts.String("--api_url")
 	if err != nil {
@@ -303,9 +316,7 @@ func createNetwork(opts docopt.Opts) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{
-		Timeout: timeout,
-	}
+	client := newApiHttpClient(timeout)
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -353,9 +364,7 @@ func verifySend(opts docopt.Opts) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{
-		Timeout: timeout,
-	}
+	client := newApiHttpClient(timeout)
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -404,9 +413,7 @@ func verifyNetwork(opts docopt.Opts) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{
-		Timeout: timeout,
-	}
+	client := newApiHttpClient(timeout)
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -455,9 +462,7 @@ func loginNetwork(opts docopt.Opts) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{
-		Timeout: timeout,
-	}
+	client := newApiHttpClient(timeout)
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -510,9 +515,7 @@ func clientId(opts docopt.Opts) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", bearer))
 
-	client := &http.Client{
-		Timeout: timeout,
-	}
+	client := newApiHttpClient(timeout)
 
 	res, err := client.Do(req)
 	if err != nil {

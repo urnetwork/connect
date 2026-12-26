@@ -44,7 +44,7 @@ func privateProviderRecoveryFullProof(t *testing.T, f *privateProviderEncryptedA
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, role, companion, _, err := f.receiver.unwrapFrame(path.SourceId, outer.GetSessionRole(), outer.SessionCompanion, outer.EncryptedTransferFrame)
+	plain, role, companion, _, _, err := f.receiver.unwrapFrame(path.SourceId, outer.GetSessionRole(), outer.SessionCompanion, outer.EncryptedTransferFrame)
 	if err != nil {
 		t.Fatal(err)
 	}

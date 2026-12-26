@@ -782,6 +782,14 @@ paths:
         both the raw text and the polkadot-js `<Bytes>…</Bytes>`-wrapped form
         of the signature verify, and the unwrapped text is what the client
         submits. Rate limited per client address. See server/BITTENSOR-LOGIN.md.
+
+        A chain wallet signs with a 256-bit curve alone. Where the answer says
+        `double_key: true`, a sign-up or an added wallet can register a double
+        key too (Ed25519 and ML-DSA-65; `wallet_auth.double_public_key` and
+        `wallet_auth.double_signature`, over the same challenge). From then on
+        every use of that wallet needs both signatures. A wallet that
+        registered none signs in by its own signature, and rests on its
+        chain's key. `ur signup --agent` always registers one.
       operationId: authWalletChallenge
       security: []
       requestBody:
@@ -1375,8 +1383,10 @@ paths:
         `POST /network/team-delete` action. A last Owner must first make
         another member Owner or explicitly delete the Team. This refusal
         returns `error.code` equal to `last_team_owner` with the affected
-        `team_network_id` and `team_network_name`. The check runs before
-        store actions and again when the account is removed.
+        `team_network_id` and `team_network_name`. Where the Team requires its
+        IdP and no other Owner has signed in through it, the code is
+        `last_team_idp_owner`: a new Owner alone does not help. The check runs
+        before store actions and again when the account is removed.
 
         On committed personal network deletion, `deleted_network_id` names
         that personal network, even if the person signed in to a Team.
@@ -3750,6 +3760,9 @@ paths:
         The caller's purchase rights and the availability of sales determine
         whether to offer credits. Older clients can read the legacy status
         in `auto_renew`. Read metered usage from `GET /compute/paygo`.
+        `owner_sign_in` is told to a device alone, where the network's log
+        is on its own devices: `may_buy` is then false for the device, and
+        its owner's own sign-in buys.
 
         Takes a client JWT bound to an admitted sidecar or the network's
         own credential. Rights come from the verified network state.
@@ -3798,6 +3811,14 @@ paths:
         the network credential or an untagged member device's sidecar.
         Agents, tagged sidecars and enclaves may not buy. Send one JSON
         object of at most 64 KiB and no query parameters.
+
+        Where api knows no device of the network, on Community and on a Pro
+        network whose log is on its own devices, a purchase takes its owner's
+        own sign-in: signed in, or once by the one-command admin token `ur`
+        presents with the `all` scope, whose JSON body names `network` and the
+        act, as strings. A tier's body also names the price and the plan its
+        person confirmed, and `409` `plan_changed` answers it once either
+        differs.
       operationId: computeCheckout
       security:
         - BearerAuth: []
@@ -4063,6 +4084,12 @@ paths:
         and step count against the reviewed purchase. The only response
         fields are the display values below. No status token, payment
         status or refund code is sent to the device.
+
+        Where api knows no device of the network, on Community and on a Pro
+        network whose log is on its own devices, an invoice takes its owner's
+        own sign-in: signed in, or once by the one-command admin token `ur`
+        presents with the `all` scope, whose JSON body names `network` and the
+        act, as strings.
       operationId: computeCreditsCrypto
       security:
         - BearerAuth: []
@@ -4237,6 +4264,12 @@ paths:
         stored member is theirs, from a person's surface (an untagged member
         device's sidecar or the network's credential). The handler is
         BAL-M12-15's; until it lands the route answers `501` `not_built`.
+
+        On Community, where api knows no device of the network, a sidecar's
+        token is refused and the network's credential reads this, or its
+        owner's one-command admin token with the `all` scope, once (`ur`
+        presents it). An admin token takes no query: its JSON body names
+        `network` and the query's fields, as strings.
       operationId: computeCharges
       security:
         - BearerAuth: []
@@ -4430,6 +4463,12 @@ paths:
         lots bought or redeemed, and what of a promotion lapsed (§9.13), to
         the callers `GET /compute/charges` takes. The handler is
         BAL-M12-15's; until it lands the route answers `501` `not_built`.
+
+        On Community, where api knows no device of the network, a sidecar's
+        token is refused and the network's credential reads this, or its
+        owner's one-command admin token with the `all` scope, once (`ur`
+        presents it). An admin token takes no query: its JSON body names
+        `network` and the query's fields, as strings.
       operationId: computeStatement
       security:
         - BearerAuth: []
@@ -4479,6 +4518,12 @@ paths:
         credential, and then to the callers `GET /compute/charges` refuses.
         The handler is BAL-M12-15's; until it lands the route answers `501`
         `not_built`.
+
+        On Community, and on a Pro network whose log is on its own devices,
+        where api knows no device of the network, only its owner's own sign-in
+        reads this: signed in, or once by the one-command
+        admin token `ur` presents with the `all` scope, which takes no query;
+        its JSON body names `network` and the query's fields, as strings.
       operationId: computeSpend
       security:
         - BearerAuth: []
@@ -4522,6 +4567,12 @@ paths:
         body is a JSON object of at most 64 KiB naming the lot, with no
         query. The handler is BAL-M12-14's; until it lands the route answers
         `501` `not_built`.
+
+        Where api knows no device of the network, on Community and on a Pro
+        network whose log is on its own devices, a refund takes its owner's
+        own sign-in: signed in, or once by the one-command admin token `ur`
+        presents with the `all` scope, whose JSON body names `network` and the
+        act, as strings.
       operationId: computeRefund
       security:
         - BearerAuth: []
@@ -4569,6 +4620,12 @@ paths:
         `429` `rate_limited` until the next UTC midnight. Takes a caller who
         may buy, as `POST /compute/checkout` does, and the code in a JSON
         body, never a query. The handler is BAL-M12-13's.
+
+        Where api knows no device of the network, on Community and on a Pro
+        network whose log is on its own devices, a redemption takes its owner's
+        own sign-in: signed in, or once by the one-command admin token `ur`
+        presents with the `all` scope, whose JSON body names `network` and a
+        commitment to the code, which the `Ur-Compute-Promo-Opening` header opens.
       operationId: computePromoRedeem
       security:
         - BearerAuth: []
@@ -4741,6 +4798,11 @@ paths:
         whom and when (`compute_terms`, §21.9). Takes any member device's
         sidecar, untagged, or the network's credential. The handler is
         BAL-M13-03's; until it lands the route answers `501` `not_built`.
+
+        On Community, and on a Pro network whose log is on its own devices,
+        where api knows no device of the network, only its owner's own sign-in
+        reads this: signed in, or once by the one-command admin token `ur`
+        presents with the `all` scope, whose JSON body names `network`.
       operationId: computeTerms
       security:
         - BearerAuth: []
@@ -4776,6 +4838,12 @@ paths:
         credential, and a JSON object of at most 64 KiB with no query. The
         handler is BAL-M13-03's; until it lands the route answers `501`
         `not_built`.
+
+        On Community, and on a Pro network whose log is on its own devices,
+        where api knows no device of the network, only its owner's own sign-in
+        accepts: signed in, or once by the one-command admin token `ur`
+        presents with the `all` scope, whose JSON body names `network`
+        and the clause and its version, as strings.
       operationId: computeAcceptTerms
       security:
         - BearerAuth: []
@@ -5164,6 +5232,36 @@ paths:
           $ref: "#/components/responses/ComputeUnauthenticated"
         "403":
           $ref: "#/components/responses/ComputeScope"
+        "503":
+          $ref: "#/components/responses/ComputeUnavailable"
+
+  /v1/search/admission:
+    servers:
+      - url: https://compute.bringyour.com
+    get:
+      x-internal: true
+      x-status: planned
+      tags: [Other]
+      summary: Whether the broker takes the device's web searches
+      description: |
+        Asked before a search's query leaves the device: the operator's
+        pause, the policy's search line, the network's compute policy, the
+        web search clause and a review (§21.5). It has no body, holds and
+        signs nothing and writes no log line, only metrics; each refusal is
+        the one that /v1/search/authorize gives for the same reason. The
+        handler is SRCH's.
+      operationId: computeSearchAdmission
+      security:
+        - ServiceTokenAuth: []
+      responses:
+        "200":
+          description: The broker takes the device's searches.
+        "401":
+          $ref: "#/components/responses/ComputeUnauthenticated"
+        "403":
+          $ref: "#/components/responses/ComputeScope"
+        "451":
+          $ref: "#/components/responses/ComputeRegionRefused"
         "503":
           $ref: "#/components/responses/ComputeUnavailable"
 
@@ -18652,6 +18750,77 @@ paths:
   /gkm/repos/{repo_id}/migrate:
     servers:
       - url: https://gkm.bringyour.com
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: Read a moving repo's gkm objects
+      description: |
+        The source's side of a store migration's copy, for a mover that does not
+        hold the source store. Needs `admin`, only while the repo is moving under
+        `migration`. With neither `prefix` nor `key` it answers an
+        `EvsRepoObject` holding the repo's id, state, migration and moved gkm
+        floor. With `prefix` it answers a page of that prefix, ascending, as an
+        `EvsObjectsReply` with each object's size and SHA-256. With `key` it
+        answers one object's bytes as stored. The prefixes and keys are the
+        repo's own: its GroupForms; a group's objects, where a form of the repo
+        and the group's owner marker both name it; and a member's recovery wraps
+        of such a group. A sidecar's KeyPackages, ReaderKey and welcomes are
+        never served.
+      operationId: gkmRepoMigrateSource
+      security:
+        - ServiceTokenAuth: []
+      parameters:
+        - name: repo_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: migration
+          in: query
+          required: true
+          description: The migration that stopped the repo.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{32}$"
+        - name: prefix
+          in: query
+          description: The prefix to list. Not with key.
+          schema:
+            type: string
+        - name: after
+          in: query
+          description: The previous page's `after`; none for the first page.
+          schema:
+            type: string
+        - name: key
+          in: query
+          description: The object to read. Not with prefix.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The repo's state, the page, or the object's bytes.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: A malformed query, or a key or prefix that is not the repo's.
+        "403":
+          description: >
+            Out of scope, the repo is not moving under this migration, or the
+            group is not the repo's.
+        "404":
+          description: The repo or the object is missing.
+        "503":
+          description: |
+            gkm cannot answer now, or a write admitted before the repo stopped
+            may still land. No body. The same request goes again after
+            `Retry-After`.
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/GkmRetryAfter"
     post:
       x-internal: true
       tags: [Other]
@@ -21799,18 +21968,21 @@ paths:
       tags: [Network]
       summary: Summon another device of the caller's member
       description: |
-        A sidecar asks for another admitted device of its own member, an app
-        host that has gone silent, to be woken, so it can check the network's
-        state with its peers again. The server writes a content-free hint to
-        that device's current client, which wakes the app only if it holds a
-        wake token. One device is summoned at most once an hour, whoever
-        asks; past that the answer is 429.
+        A sidecar asks for another admitted device of its own member to be
+        woken: an app host that has gone silent, so it can check the
+        network's state with its peers again, or one with a result to show.
+        The server writes a content-free hint to that device's current
+        client, which wakes the app only if it holds a wake token. One device
+        is summoned at most once an hour, whoever asks and for whatever; past
+        that the answer is 429 with the time left.
 
         The caller must be a sidecar's client, and `sidecar_id` must name
         another device of the caller's member that the network's verified
-        state holds admitted, neither revoked nor parked. Any other
-        `sidecar_id` is refused with 403, which says nothing of the device.
-        503 with Retry-After while wakes are not enabled.
+        state holds admitted, neither revoked nor parked. For a network whose
+        own device holds its log, it must name another sidecar whose active
+        client signs in for the caller's member. Any other `sidecar_id` is
+        refused with 403, which says nothing of the device. 503 with
+        Retry-After while wakes are not enabled.
       operationId: sidecarWake
       security:
         - BearerAuth: []
@@ -21834,7 +22006,7 @@ paths:
         "403":
           description: The caller is no sidecar's client, or `sidecar_id` is not another admitted device of its member.
         "429":
-          description: The device was summoned within the hour.
+          description: The device was summoned within the hour. The body gives `retry_after_ms`, how long until it may be summoned again, and Retry-After the same in whole seconds.
         "503":
           description: Wakes are not enabled, or the network's state is not available; see Retry-After.
 
@@ -22185,10 +22357,11 @@ paths:
       description: |
         Creates a Stripe Checkout Session for the caller's team network, one
         `POST /network/team-create` made. The session sells one subscription:
-        the monthly base, which covers the included seats, each active seat
-        above them, and transfer overage; storage overage joins it once it is
-        priced. The amounts are the server's, and a Stripe price whose amount
-        differs is never sold.
+        the monthly base, which covers the included seats, and transfer
+        overage; storage overage joins it once it is priced. Further seats are
+        added when a person needs one (`POST /network/team-seat-quote`). The
+        amounts are the server's, and a Stripe price whose amount differs is
+        never sold.
 
         The session expires an hour after it is made. The billing cycle is
         anchored at the first 00:00:00 UTC after that, so the first period runs
@@ -22234,6 +22407,208 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: Teams are not available.
+
+  /network/team-seats:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: Read a team's seats
+      description: |
+        The seats the caller's team bought and holds, and the joins that wait
+        for one. A seat is bought up front and stays until it is removed; a
+        join past the seats waits, reaching nothing, until an Owner or a
+        Billing admin adds a seat or one frees. An Auditor and a Billing admin
+        take none.
+
+        An Owner, an Admin or a Billing admin reads it, signed in: every other
+        role is refused 403. Who waits is named only to an Owner and an Admin.
+        A network outside the team tier is refused 402 with a `QuotaRefusal`.
+        503 while team seats are not available.
+      operationId: getNetworkTeamSeats
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSeatsResult"
+        "402":
+          description: The network is not on the team tier, with a `QuotaRefusal`.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Team seats are not available.
+
+  /network/team-seat-quote:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Price more seats for a team
+      description: |
+        What `seats` further seats cost the caller's team: the amount charged
+        at the approval, prorated to the end of the paid period by Stripe's own
+        preview, and what they add to each renewal. It charges nothing. Removed
+        seats that are still paid are kept at no charge.
+
+        The team's Owner or a Billing admin asks, signed in: any other member
+        is refused by the role gate (`RolePermissionRefused`), and so is an API
+        key. Each other refusal is a 200 with `error` and its `code`:
+        `seats_not_sold` for a team that buys none here, `seats_checkout` for
+        one whose included seats a store bills and which has no further ones
+        yet (`POST /network/team-seat-checkout`), `plan_unavailable`, `payment_due`, `seats_busy` while another purchase
+        is charged, `seats_keep_first`, `seats_changed`, `invalid_request` or
+        `start_failed`. 402 outside the team tier, and 503 while team seats are
+        not available.
+      operationId: networkTeamSeatQuote
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamSeatQuoteArgs"
+      responses:
+        "200":
+          description: The quote, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSeatQuoteResult"
+        "402":
+          description: The network is not on the team tier, with a `QuotaRefusal`.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Team seats are not available.
+
+  /network/team-seat-approve:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Buy a team's quoted seats
+      description: |
+        Buys the seats of one quote of `POST /network/team-seat-quote`, within
+        15 minutes of it. The team's card is charged at once, and the joins
+        that wait are let in, oldest first. A card that is refused buys
+        nothing. The same approval sent again charges once and answers what
+        became of it.
+
+        By the same callers as the quote. Each refusal is a 200 with `error`
+        and its `code`: `no_quote`, `seats_changed` where the seats changed
+        since the quote or it passed its time, `seats_busy`, `card_declined`,
+        `payment_due`, `seats_not_sold`, or `start_failed` where Stripe did not
+        confirm. 402 outside the team tier, and 503 while team seats are not
+        available.
+      operationId: networkTeamSeatApprove
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamSeatApproveArgs"
+      responses:
+        "200":
+          description: The team's seats after it, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSeatApproveResult"
+        "402":
+          description: The network is not on the team tier, with a `QuotaRefusal`.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Team seats are not available.
+
+  /network/team-seat-remove:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Stop a team's seats renewing
+      description: |
+        Takes `seats` further seats, which nobody holds, out of what renews.
+        They stay paid to the end of the period, with no refund, and no new
+        join takes one. `renews` is the renewing seats the caller read, so a
+        repeated request removes nothing twice.
+
+        By the same callers as the quote. Each refusal is a 200 with `error`
+        and its `code`: `seats_held` where people hold the seats,
+        `seats_changed`, `seats_busy`, `seats_not_sold`, `payment_due`,
+        `invalid_request` or `start_failed`. 402 outside the team tier, and 503
+        while team seats are not available.
+      operationId: networkTeamSeatRemove
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamSeatRemoveArgs"
+      responses:
+        "200":
+          description: The team's seats after it, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamSeatRemoveResult"
+        "402":
+          description: The network is not on the team tier, with a `QuotaRefusal`.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Team seats are not available.
+
+  /network/team-seat-checkout:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Buy the first further seats of a team a store bills
+      description: |
+        Creates a Stripe Checkout Session for `seats` further seats of the
+        caller's team, whose included seats the App Store or Google Play bills.
+        The seats renew by the month on a subscription of their own, and keep
+        the network a team while they are paid. They come with the
+        `invoice.paid` webhook, never by the client. Opening the page charges
+        nothing. From then on seats are added and removed by
+        `POST /network/team-seat-quote` and the routes beside it.
+
+        `ui_mode` and `redirect_on_completion` are as
+        `POST /network/team-checkout` takes them.
+
+        By the same callers as the quote. Each refusal is a 200 with `error`
+        and its `code`: `seats_not_sold` where no store bills the team,
+        `seats_changed` where it has a subscription to add seats to,
+        `seats_busy` while a payment is confirmed, `plan_unavailable`,
+        `checkout_unavailable`, `invalid_request` or `start_failed`. 402
+        outside the team tier, and 503 while team seats are not available.
+      operationId: networkTeamSeatCheckout
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamSeatCheckoutArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamCheckoutResult"
+        "402":
+          description: The network is not on the team tier, with a `QuotaRefusal`.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Team seats are not available.
 
   /network/idp:
     post:
@@ -22282,6 +22657,64 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-remove:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Take an IdP away from a team
+      description: |
+        Removes one of the team's IdPs with the identities linked at it. The
+        team's verified domains lead to its oldest IdP, so from then on they
+        lead to the next one, or to none. Without `idp_id` nothing changes and
+        the answer lists the team's IdPs. With `plan` the answer says what the
+        removal would do, its refusals too, and nothing changes.
+
+        While the team signs in only through its IdP (`POST
+        /network/sso-required`), the IdP its domains lead to is removed only
+        if the next one has let in both the caller and the person whose
+        account became the team; anything else answers `error`, and the only
+        IdP is never removed. Stop the rule first.
+
+        Sessions stay, bounded as before by each member's
+        `reauth_deadline`, which a sign-in through the next IdP moves. With no
+        IdP left the deadlines still ahead are cleared; a member past theirs
+        stays out. The IdP may have ended a member whose deadline was still
+        ahead, and only an Owner can tell: `members` names each one whose
+        access stays open, for the Owner to remove whoever it had ended. The
+        team's SCIM bearer ends with the IdP its domains led
+        to. Invitations stay.
+
+        The team's Owner removes it: any other member is refused by the role
+        gate (`RolePermissionRefused`), and an API key or an OAuth client's
+        token is refused 403. It needs no team tier. A removal records an
+        admin event, with one for each member whose access it leaves open,
+        and sends the network's Owners and Admins a security notice. Asked
+        again for an IdP that is gone, by an Owner whose answer was lost, it
+        answers `error`. 503 while teams are not available.
+
+        A one-command admin token with the `all` scope runs it once (`ur admin
+        idp remove`), and a retry of the same token answers the first result.
+      operationId: networkIdpRemove
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoveNetworkIdpArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoveNetworkIdpResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
@@ -23410,6 +23843,59 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/sso-required:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Set whether a team signs in only through its identity provider
+      description: |
+        With `required` true, the caller's team refuses every sign-in but its
+        identity provider's from the commit on (403 `team_sso_required`).
+        Sessions signed in before it stay. With `required` false the team
+        takes its members' other sign-ins again. `GET /network/team-settings`
+        answers the rule as `idp.sso_required`.
+
+        Requiring it answers an `error` while the team has no identity
+        provider, and until the caller itself has signed in to the team
+        through one of its providers, so the person who can end the rule is
+        never shut out by it.
+
+        The team's Owner sets it: any other member is refused by the role gate
+        (`RolePermissionRefused`), and an API key or an OAuth client's token is
+        refused 403. A network outside the team tier is refused 402 with a
+        `QuotaRefusal`. Each change records an admin event and sends the
+        network's Owners and Admins a security notice. 503 while teams are not
+        available.
+
+        A one-command admin token with the `all` scope runs it once (`ur admin
+        idp require`), and a retry of the same token answers the first result.
+      operationId: networkSsoRequired
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkSsoRequiredArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkSsoRequiredResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
   /scim/v2/{networkId}/ServiceProviderConfig:
     get:
       tags: [Network]
@@ -24346,6 +24832,56 @@ paths:
                 $ref: "#/components/schemas/NetworkConfigRefusal"
         "409":
           description: An adoption without an eligible hand-back or a second hand-back (`config_adopted`), or a Community network (`local_store`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
+        "503":
+          description: The store is unavailable; retry the same body.
+
+  /network/config/release:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Stop the hosted authorization log for a store that takes it over
+      description: |
+        The hosted store of a network whose plan keeps its store on its own
+        devices, Community's or a Pro one's with no compute plan, moves down
+        whole into a store one of its Owner's devices holds. Before that store
+        continues the log, the
+        device has the server stop its own copy at `n` and `chain`, its tip.
+        From then on the server appends nothing, whatever the network pays,
+        until the log is handed back past that tip or at it
+        (`/network/config/adopt`). The caller is an untagged, lasting
+        top-level client whose sidecar the log admits as an Owner's at the
+        tip, neither read_only nor paired. The same call again answers the
+        same pin.
+      operationId: networkConfigRelease
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkConfigPinResult"
+      responses:
+        "200":
+          description: The tip the hosted log stopped at.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigPinResult"
+        "400":
+          description: A malformed pin.
+        "403":
+          description: A pin the hosted log does not end at, or a caller that is no Owner's device.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkConfigRefusal"
+        "409":
+          description: A network whose plan keeps its log at the server (`config_adopted`).
           content:
             application/json:
               schema:
@@ -27881,6 +28417,34 @@ paths:
         "503":
           description: Mail is not served, not open to the network, or its zone cannot be written now.
 
+  /mail/disable:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Turn mail off for the caller's network
+      description: |
+        Turns mail off for the caller's network, for its owner or an Owner or
+        Admin of its Team: its mail row, its receivers' keys and its zone's
+        mail records go in one write, after which mxedge refuses the
+        network's mail. The body is empty. Calling it again changes nothing.
+        503 with Retry-After while the server does not serve mail, takes no
+        mail changes, or cannot write the zone; 403 for another member, or
+        while the network's zone is suspended.
+      operationId: mailDisable
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MailDisableResult"
+        "403":
+          description: The caller is no Owner or Admin, or the network's zone is suspended.
+        "503":
+          description: Mail is not served, takes no changes, or its zone cannot be written now.
+
   /mail/status:
     get:
       x-internal: true
@@ -28184,6 +28748,57 @@ paths:
                 $ref: "#/components/schemas/AbuseReportResult"
         "400":
           description: A category not listed, no URL or header block, or too many or too long.
+        "413":
+          description: The body is too large.
+        "429":
+          description: Too many reports from this network address. Retry-After says when to try again.
+        "503":
+          description: Reports cannot be taken now.
+
+  /abuse/mail-report:
+    post:
+      x-internal: true
+      x-status: planned
+      tags: [Other]
+      summary: Report mail URnetwork carried as spam
+      description: |
+        The headers of one message its reader reported as spam, from the
+        reader's own device, on a client token. Only of mail URnetwork
+        carried: a report joins the network that sent the message when that
+        network's DKIM signature verifies over the headers and the send is in
+        the edge's log, and opens a case against it. Never the message's body
+        or its attachments, and a request with bytes past the headers' blank
+        line is refused.
+
+        The headers are read only to find the sending network and are then
+        dropped. Which network or account reported is not kept; the caller's
+        network address counts its reports as a keyed hash, with those of
+        `POST /abuse/report`. The answer is the same whether or not the
+        headers named a send.
+
+        At most 64 KiB of headers. 429 with Retry-After past 30 reports an
+        hour from one network address. 503 with Retry-After while reports
+        cannot be taken.
+      operationId: abuseMailReport
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AbuseMailReportArgs"
+      responses:
+        "200":
+          description: Received, whether or not the headers named a send.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AbuseMailReportResult"
+        "400":
+          description: No whole header block, bytes past it, or too many bytes.
+        "403":
+          description: The caller is no active sidecar of the network.
         "413":
           description: The body is too large.
         "429":
@@ -30425,7 +31040,7 @@ components:
           properties:
             code:
               type: string
-              description: A last Owner refusal carries last_team_owner.
+              description: A last Owner refusal carries last_team_owner, or last_team_idp_owner where no other Owner has signed in through the IdP that the Team requires.
             team_network_id:
               type: string
               description: udid. The Team that needs another Owner.
@@ -30631,10 +31246,16 @@ components:
           type: boolean
         client_public_key:
           description: |
-            With `forward_only` on a new client only: the forwarding client's
-            Ed25519 public key, 32 bytes, base64. With no binding, the key its
-            own `DPoP` proofs are checked against. A re-auth may repeat it but
-            never name another; any other request naming it is refused.
+            The Ed25519 public key, 32 bytes, base64, of a new forwarding
+            client (`forward_only`), or of the sidecar an app enrolls: a new
+            child of the caller's own client, `source_client_id`, with
+            `admin_refused` and `strict_exp`. With no binding, the key the
+            client's own `DPoP` proofs are checked against, and the key its
+            first binding must name. A repeat naming a key that an active child
+            of the same client and kind already holds reissues that client, so
+            a mint whose answer was lost leaves no second one. A forwarding
+            client's re-auth may repeat it but never name another; any other
+            request naming it is refused.
           type: string
           format: byte
         provide_intent:
@@ -38043,6 +38664,9 @@ components:
         message_template:
           description: "The exact text to sign: `Sign in to URnetwork\nChallenge: <challenge>\nTimestamp: <timestamp>`"
           type: string
+        double_key:
+          description: true where this server registers a wallet's double key and asks for its signature from then on. Absent where it keeps none; a double key sent there would not protect the wallet.
+          type: boolean
         error:
           type: object
           required:
@@ -38076,6 +38700,22 @@ components:
             `wallet_message` and echoed here. Optional during the client
             rollout; enforced whenever it is present. The newer
             /auth/wallet-challenge flow supersedes it.
+          type: string
+        double_public_key:
+          description: |
+            The wallet's double key, base64 of 1,984 bytes: its Ed25519 public key,
+            then its ML-DSA-65 public key. Sent with /auth/network-create or
+            /auth/add-auth it is registered with the wallet, once both
+            signatures verified. Comes with `double_signature` or not at all.
+          type: string
+        double_signature:
+          description: |
+            The double key's signature, base64 of 3,373 bytes: Ed25519, then
+            ML-DSA-65 with the context `urnetwork-sidecar-v1/double`, both over
+            `urnetwork-sidecar-v1/wallet-sign-in`, a zero byte, the wallet's
+            address, a zero byte and the exact `wallet_message`. Needed at
+            every use of a wallet that registered a double key (sidecar
+            DESIGN-MCP.md §51.5, DESIGN.md §6.9).
           type: string
 
     AccountPoint:
@@ -39813,6 +40453,12 @@ components:
           type: string
         message:
           description: The exact single-use challenge text issued by POST /auth/wallet-challenge for blockchain TAO and this address.
+          type: string
+        double_public_key:
+          description: The coldkey's double key, as `WalletAuthArgs.double_public_key`. Only for a coldkey that also signs in to a network and registered one.
+          type: string
+        double_signature:
+          description: The double key's signature over `message`, as `WalletAuthArgs.double_signature`.
           type: string
 
     SnSetWalletResult:
@@ -41835,6 +42481,9 @@ components:
         network_plan:
           type: string
           enum: [community, network_pro, team]
+        owner_sign_in:
+          type: boolean
+          description: Told to a device alone, where the network's log is on its own devices and its owner's own sign-in reads the charges and the terms, buys, redeems, refunds and accepts the web search clause.
         sales_open:
           type: boolean
         may_buy:
@@ -42401,6 +43050,12 @@ components:
           description: Milliseconds before the same request goes again; 0 for none.
           type: integer
           minimum: 0
+        owner_sign_in:
+          description: |
+            Told to a client of the network bound to no sidecar, such as an
+            app's own, where the network's log is on its own devices: the
+            owner's own sign-in is taken in its place.
+          type: boolean
 
     ComputeRefusal:
       description: |
@@ -48236,6 +48891,90 @@ components:
             message:
               type: string
 
+    RemoveNetworkIdpArgs:
+      type: object
+      properties:
+        idp_id:
+          description: udid. Without it nothing is removed and the answer lists the team's IdPs.
+          type: string
+        plan:
+          description: Answer what the removal of `idp_id` would do, and remove nothing.
+          type: boolean
+
+    RemoveNetworkIdpMember:
+      type: object
+      required:
+        - member_id
+        - role
+        - access
+        - reauth_deadline
+      properties:
+        member_id:
+          description: udid
+          type: string
+        email:
+          type: string
+        role:
+          description: As GET /network/members names it.
+          type: string
+        access:
+          description: |
+            `open` for access that no `reauth_deadline` ends any more, `bounded`
+            for access that ends at it unless the member signs in through the
+            team's next IdP, `over` for a member past it, who stays out.
+          type: string
+          enum: [open, bounded, over]
+        reauth_deadline:
+          description: The member's deadline before the removal, a set time after the newest sign-in through an IdP.
+          type: string
+          format: date-time
+
+    RemoveNetworkIdpResult:
+      type: object
+      required:
+        - removed
+        - providers
+        - sso_required
+      properties:
+        removed:
+          type: boolean
+        providers:
+          description: The team's IdPs after the call, oldest first. Its verified domains lead to the first.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamIdpProvider"
+        more:
+          description: IdPs follow the last one listed.
+          type: boolean
+        sso_required:
+          description: The team signs in only through its IdP.
+          type: boolean
+        scim_removed:
+          description: The team's SCIM bearer ended with the IdP.
+          type: boolean
+        freed_member_count:
+          description: Members whose access no longer ends at a `reauth_deadline`.
+          type: integer
+        unlinked_member_count:
+          description: Members whose access ends at theirs unless they sign in through the next IdP, which has let none of them in yet.
+          type: integer
+        lapsed_member_count:
+          description: Members past theirs, who stay out.
+          type: integer
+        members:
+          description: The members the counts count, the freed first, then the unlinked and the lapsed, each the earliest deadline first.
+          type: array
+          items:
+            $ref: "#/components/schemas/RemoveNetworkIdpMember"
+        more_members:
+          description: The counts hold more members than `members` names. The team's log names each one freed.
+          type: boolean
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+
     NetworkSsoCallbackResult:
       type: object
       properties:
@@ -48812,6 +49551,13 @@ components:
           items:
             $ref: "#/components/schemas/MailRecord"
 
+    MailDisableResult:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+          description: Always false.
     MailEnableResult:
       type: object
       required: [enabled_time]
@@ -48924,6 +49670,21 @@ components:
       properties:
         received:
           description: Always true, whether or not the report named a URnetwork name.
+          type: boolean
+    AbuseMailReportArgs:
+      type: object
+      required: [headers]
+      properties:
+        headers:
+          description: The message's header block as received, through its blank line. Never its body.
+          type: string
+          format: byte
+    AbuseMailReportResult:
+      type: object
+      required: [received]
+      properties:
+        received:
+          description: Always true, whether or not the headers named a send.
           type: boolean
     AbuseNetworkCasesResult:
       type: object
@@ -50409,10 +51170,225 @@ components:
             - message
           properties:
             code:
-              description: "`not_team`, `already_subscribed`, `plan_unavailable`, `checkout_unavailable`, `invalid_request` or `start_failed`."
+              description: "`not_team`, `already_subscribed`, `plan_unavailable`, `checkout_unavailable`, `invalid_request` or `start_failed`, and the codes `POST /network/team-seat-checkout` lists."
               type: string
             message:
               type: string
+
+    NetworkTeamSeatsResult:
+      type: object
+      required:
+        - seats
+        - sold
+        - may_approve
+        - approver_roles
+      properties:
+        seats:
+          $ref: "#/components/schemas/NetworkTeamSeatsState"
+        seat_usd:
+          description: What one further seat costs, in USD a month.
+          type: number
+        sold:
+          description: The team can add a seat here now.
+          type: boolean
+        checkout:
+          description: The next seat is bought by `POST /network/team-seat-checkout`, not by a quote's approval.
+          type: boolean
+        may_approve:
+          description: The caller may add and remove seats.
+          type: boolean
+        approver_roles:
+          description: The roles that may, `owner` and `billing_admin`.
+          type: array
+          items:
+            type: string
+
+    NetworkTeamSeatsState:
+      type: object
+      required:
+        - paid
+        - renews
+        - used
+        - included
+        - further
+        - waiting_count
+      properties:
+        paid:
+          description: The seats paid now. 0 for a team granted by hand, which is held to none.
+          type: integer
+          format: int64
+        renews:
+          description: Those that stay past the period's end.
+          type: integer
+          format: int64
+        used:
+          description: The members holding one, Auditors and Billing admins aside.
+          type: integer
+          format: int64
+        included:
+          description: Of `paid`, the seats the plan's base includes.
+          type: integer
+          format: int64
+        further:
+          description: Of `paid`, the seats bought past the base's.
+          type: integer
+          format: int64
+        period_end_time:
+          description: The end of the period the further seats are paid to.
+          type: string
+          format: date-time
+        waiting_count:
+          description: The joins that wait for a seat.
+          type: integer
+          format: int64
+        waiting:
+          description: Who waits, oldest first, for a caller that sees the team's members.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamSeatWait"
+        more_waiting:
+          description: More joins wait than are listed.
+          type: boolean
+
+    NetworkTeamSeatWait:
+      type: object
+      required:
+        - member_id
+        - create_time
+      properties:
+        member_id:
+          description: udid
+          type: string
+        email:
+          type: string
+        inviter_user_id:
+          description: udid. Who invited the person, none for a sign-in through the identity provider.
+          type: string
+        needs_admission:
+          description: An admin still admits and invites the person once a seat is free.
+          type: boolean
+        create_time:
+          type: string
+          format: date-time
+
+    NetworkTeamSeatError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    NetworkTeamSeatQuoteArgs:
+      type: object
+      required:
+        - seats
+      properties:
+        seats:
+          description: The seats to add, 1 to 100.
+          type: integer
+          format: int64
+
+    NetworkTeamSeatQuoteResult:
+      type: object
+      required:
+        - amount_cents
+        - renew_cents
+      properties:
+        order_id:
+          description: udid. What `POST /network/team-seat-approve` names.
+          type: string
+        expire_time:
+          description: Until when it may.
+          type: string
+          format: date-time
+        seats:
+          type: integer
+          format: int64
+        amount_cents:
+          description: Charged at the approval, in US cents, prorated to `period_end_time`; 0 for seats already paid to it.
+          type: integer
+          format: int64
+        renew_cents:
+          description: What the seats add to each renewal, in US cents.
+          type: integer
+          format: int64
+        period_end_time:
+          type: string
+          format: date-time
+        error:
+          $ref: "#/components/schemas/NetworkTeamSeatError"
+
+    NetworkTeamSeatCheckoutArgs:
+      type: object
+      required:
+        - seats
+      properties:
+        seats:
+          description: The further seats to buy, 1 or more.
+          type: integer
+          format: int64
+        ui_mode:
+          description: "`hosted` (the default) or `embedded`."
+          type: string
+        redirect_on_completion:
+          description: "`never` keeps an embedded checkout inline. Only with `ui_mode` `embedded`."
+          type: string
+
+    NetworkTeamSeatApproveArgs:
+      type: object
+      required:
+        - order_id
+      properties:
+        order_id:
+          description: udid. The quote's.
+          type: string
+
+    NetworkTeamSeatApproveResult:
+      type: object
+      required:
+        - paid
+      properties:
+        paid:
+          description: The seats are the team's.
+          type: boolean
+        seats:
+          $ref: "#/components/schemas/NetworkTeamSeatsState"
+        let_in_count:
+          description: The waiting joins it let in.
+          type: integer
+        error:
+          $ref: "#/components/schemas/NetworkTeamSeatError"
+
+    NetworkTeamSeatRemoveArgs:
+      type: object
+      required:
+        - seats
+        - renews
+      properties:
+        seats:
+          description: The further seats that stop renewing, 1 or more.
+          type: integer
+          format: int64
+        renews:
+          description: The renewing seats the caller read, `NetworkTeamSeatsState`'s `renews`.
+          type: integer
+          format: int64
+
+    NetworkTeamSeatRemoveResult:
+      type: object
+      required:
+        - removed
+      properties:
+        removed:
+          type: boolean
+        seats:
+          $ref: "#/components/schemas/NetworkTeamSeatsState"
+        error:
+          $ref: "#/components/schemas/NetworkTeamSeatError"
 
     NetworkMember:
       type: object
@@ -50531,6 +51507,30 @@ components:
           type: boolean
         removed:
           description: This call turned SCIM off; false when it was off already.
+          type: boolean
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+    NetworkSsoRequiredArgs:
+      type: object
+      required:
+        - required
+      properties:
+        required:
+          description: The team refuses every sign-in but its identity provider's. False takes the others again.
+          type: boolean
+    NetworkSsoRequiredResult:
+      type: object
+      required:
+        - sso_required
+      properties:
+        sso_required:
+          description: The rule after the call.
+          type: boolean
+        changed:
+          description: This call changed the rule; false when it stood so already.
           type: boolean
         error:
           type: object
@@ -50675,6 +51675,14 @@ components:
         expire_time:
           type: string
           format: date-time
+        seats_full:
+          description: Every seat the team bought is taken, so the person will wait for one more.
+          type: boolean
+        approver_roles:
+          description: With `seats_full`, the roles that add a seat.
+          type: array
+          items:
+            type: string
         error:
           type: object
           properties:
@@ -50700,6 +51708,14 @@ components:
         invited_role:
           description: The role the invite names, which the admitting device signs; the membership holds member until then.
           type: string
+        waiting_for_seat:
+          description: Every seat the team bought is taken. The membership is pending and reaches nothing until one is added or freed.
+          type: boolean
+        approver_roles:
+          description: With `waiting_for_seat`, the roles that add a seat.
+          type: array
+          items:
+            type: string
         error:
           type: object
           properties:
@@ -50904,11 +51920,11 @@ components:
         - used
       properties:
         paid:
-          description: The seats the team's live subscription includes, 0 while none is live.
+          description: The seats the team bought, paid now. 0 for a team granted by hand, which is held to none.
           type: integer
           format: int64
         used:
-          description: The seats the server bills now, members with a device signed in within 30 days, Auditors and Billing admins aside.
+          description: The members holding one, Auditors and Billing admins aside.
           type: integer
           format: int64
 

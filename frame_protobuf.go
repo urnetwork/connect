@@ -171,7 +171,10 @@ type sendPackFrame struct {
 	contractAhead         bool
 	connectRace           bool
 	queuedOpeningFeedback bool
-	deliverImmediately    bool
+	// plaintextHeard is Pack field 17, zero for none: the sender has read
+	// the receiver's Ack.plaintext_sequence_ranges below this number.
+	plaintextHeard     uint32
+	deliverImmediately bool
 }
 
 // sizePack returns the encoded size of the Pack submessage body.
@@ -226,6 +229,9 @@ func (m *sendPackFrame) sizePack() int {
 	}
 	if m.queuedOpeningFeedback {
 		n += protoSizeTag(16) + 1
+	}
+	if m.plaintextHeard != 0 {
+		n += protoSizeTag(17) + protoSizeVarint(uint64(m.plaintextHeard))
 	}
 	return n
 }
@@ -296,6 +302,10 @@ func (m *sendPackFrame) appendPack(b []byte) []byte {
 	if m.queuedOpeningFeedback {
 		b = protoAppendTag(b, 16, protoWireVarint)
 		b = append(b, 1)
+	}
+	if m.plaintextHeard != 0 {
+		b = protoAppendTag(b, 17, protoWireVarint)
+		b = protoAppendVarint(b, uint64(m.plaintextHeard))
 	}
 	return b
 }
@@ -402,6 +412,9 @@ type sendAckFrame struct {
 	// the sequence (QD-1232). Emitted only when true; absent is every other
 	// acknowledgement.
 	nothingDelivered bool
+	// plaintextSequenceRanges is Ack field 20: pairs of a first number and a
+	// count of what the receiver went past without a sealed Pack.
+	plaintextSequenceRanges []uint64
 }
 
 func (m *sendAckFrame) sizeAck() int {
@@ -464,6 +477,10 @@ func (m *sendAckFrame) sizeAck() int {
 	}
 	if m.nothingDelivered {
 		n += protoSizeTag(19) + 1
+	}
+	if 0 < len(m.plaintextSequenceRanges) {
+		body := sizeVarints(m.plaintextSequenceRanges)
+		n += protoSizeTag(20) + protoSizeVarint(uint64(body)) + body
 	}
 	return n
 }
@@ -549,7 +566,23 @@ func (m *sendAckFrame) appendAck(b []byte) []byte {
 		b = protoAppendTag(b, 19, protoWireVarint)
 		b = append(b, 1)
 	}
+	if 0 < len(m.plaintextSequenceRanges) {
+		b = protoAppendTag(b, 20, protoWireBytes)
+		b = protoAppendVarint(b, uint64(sizeVarints(m.plaintextSequenceRanges)))
+		for _, value := range m.plaintextSequenceRanges {
+			b = protoAppendVarint(b, value)
+		}
+	}
 	return b
+}
+
+// The encoded body of a packed repeated varint field.
+func sizeVarints(values []uint64) int {
+	n := 0
+	for _, value := range values {
+		n += protoSizeVarint(value)
+	}
+	return n
 }
 
 func (m *sendAckFrame) size() int {
@@ -1343,6 +1376,16 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 			} else {
 				pack.QueuedOpeningFeedback = value == 1
 			}
+		case 17: // plaintext_heard
+			if typ != protowire.VarintType {
+				return nil, false
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return nil, false
+			}
+			b = b[vn:]
+			pack.PlaintextHeard = uint32(v)
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1506,6 +1549,16 @@ func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPack
 			} else {
 				pack.QueuedOpeningFeedback = value == 1
 			}
+		case 17: // plaintext_heard
+			if typ != protowire.VarintType {
+				return nil, false
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return nil, false
+			}
+			b = b[vn:]
+			pack.PlaintextHeard = uint32(v)
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -1792,6 +1845,23 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			}
 			b = b[vn:]
 			ack.NothingDelivered = protowire.DecodeBool(v)
+		case 20: // plaintext_sequence_ranges, packed varints
+			if typ != protowire.BytesType {
+				return nil, false
+			}
+			body, bn := protowire.ConsumeBytes(b)
+			if bn < 0 {
+				return nil, false
+			}
+			b = b[bn:]
+			for 0 < len(body) {
+				v, vn := protowire.ConsumeVarint(body)
+				if vn < 0 {
+					return nil, false
+				}
+				body = body[vn:]
+				ack.PlaintextSequenceRanges = append(ack.PlaintextSequenceRanges, v)
+			}
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -2016,6 +2086,23 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			}
 			b = b[vn:]
 			ack.NothingDelivered = protowire.DecodeBool(v)
+		case 20: // plaintext_sequence_ranges, packed varints
+			if typ != protowire.BytesType {
+				return false
+			}
+			body, bn := protowire.ConsumeBytes(b)
+			if bn < 0 {
+				return false
+			}
+			b = b[bn:]
+			for 0 < len(body) {
+				v, vn := protowire.ConsumeVarint(body)
+				if vn < 0 {
+					return false
+				}
+				body = body[vn:]
+				ack.PlaintextSequenceRanges = append(ack.PlaintextSequenceRanges, v)
+			}
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {

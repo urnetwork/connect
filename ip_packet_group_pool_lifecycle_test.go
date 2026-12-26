@@ -67,7 +67,7 @@ func testNativeBatchColdPoolLifecycle(t *testing.T, testName string) {
 			bytes.Count(data, []byte("--- FAIL: "+testName+" (")) == 1 &&
 			bytes.Contains(data, []byte("panic: deadlock: main bubble goroutine has exited but blocked goroutines remain")) &&
 			bytes.Contains(data, []byte("github.com/urnetwork/connect.poolStats(")) &&
-			bytes.Contains(data, []byte("/message_pool.go:493")) {
+			bytes.Contains(data, []byte("/message_pool.go:")) {
 			// Keep child panic output out of the parent Go JSON stream.
 			t.Fatal("cold pool diagnostics worker escaped its synctest bubble")
 		}

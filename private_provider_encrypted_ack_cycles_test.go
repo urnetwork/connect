@@ -237,7 +237,7 @@ func (self *privateProviderEncryptedAckFixture) capture(wire []byte, receiver *C
 		if err != nil {
 			self.t.Fatal(err)
 		}
-		inner, _, _, _, err := receiver.unwrapFrame(path.SourceId, outer.GetSessionRole(), outer.SessionCompanion, outer.EncryptedTransferFrame)
+		inner, _, _, _, _, err := receiver.unwrapFrame(path.SourceId, outer.GetSessionRole(), outer.SessionCompanion, outer.EncryptedTransferFrame)
 		if err != nil {
 			self.t.Fatalf("actual established recipient could not decrypt its carrier: %v", err)
 		}

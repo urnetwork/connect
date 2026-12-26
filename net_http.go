@@ -5393,7 +5393,7 @@ func httpPostStreamRaw(
 	client := &http.Client{Transport: transport}
 	release := ownOneRequestHttpClient(client)
 	defer release()
-	res, err := client.Do(req)
+	res, err := httpClientForRequest(client, req).Do(req)
 	if err != nil {
 		return nil, err
 	}

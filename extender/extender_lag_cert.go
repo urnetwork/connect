@@ -415,17 +415,32 @@ func (self *ExtenderMeasurementCert) dropOffer() {
 }
 
 // Installs a checked certificate, replacing the one installed (C4, C6).
-// Reports whether it was new.
+// Reports whether it was new. While the owner has opted out nothing is
+// installed: a read that was under way as measurement was turned off would
+// otherwise leave a certificate from before for the moment it is turned back
+// on, by when the operator may have withdrawn it (SetEnabled).
 func (self *ExtenderMeasurementCert) install(installed *extenderMeasurementInstalled) bool {
-	current := self.installed.Load()
-	if current != nil && slices.Equal(current.certificate.Certificate[0], installed.certificate.Certificate[0]) {
-		return false
+	stored := func() bool {
+		// SetEnabled turns measurement off, takes this lock and then drops what
+		// is installed, so an install either sees that it is off or is dropped
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.disabled.Load() {
+			return false
+		}
+		current := self.installed.Load()
+		if current != nil && slices.Equal(current.certificate.Certificate[0], installed.certificate.Certificate[0]) {
+			return false
+		}
+		self.installed.Store(installed)
+		return true
+	}()
+	if stored {
+		self.installMonitor.Update(func(version uint64) uint64 {
+			return version + 1
+		})
 	}
-	self.installed.Store(installed)
-	self.installMonitor.Update(func(version uint64) uint64 {
-		return version + 1
-	})
-	return true
+	return stored
 }
 
 // The installed certificate, nil when none is.
@@ -944,7 +959,9 @@ func (self *extenderLagLifecycle) poll(now time.Time, backoff time.Duration) (ti
 				installed.notAfter.Format(time.RFC3339),
 			)
 		}
-		nextPollTime := self.installedPollTime(self.certificate.installedCertificate(), now)
+		// by the certificate just read, not by what is installed now: the owner
+		// may have opted out since, which leaves none installed
+		nextPollTime := self.installedPollTime(installed, now)
 		if self.certificate.offered() {
 			// a request for other names is out: keep reading for it, serving
 			// this certificate meanwhile

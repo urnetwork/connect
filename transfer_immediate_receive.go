@@ -32,8 +32,10 @@ type receiveImmediateRange struct {
 // never evicted while replay authority remains live. Saturation refuses new
 // early admission; it grants neither byte permission nor cumulative progress.
 type receiveImmediateHistory struct {
-	stateLock     sync.Mutex
-	sequenceId    Id
+	stateLock  sync.Mutex
+	sequenceId Id
+	// what the lane keeps of that sequence, guarded by the buffer's mutex
+	laneSequence  *laneSequence
 	maxRanges     int
 	ranges        [receiveImmediateRangeCapacity]*receiveImmediateRange
 	nextToken     uint64
@@ -43,6 +45,10 @@ type receiveImmediateHistory struct {
 	cumulative    sequenceAck
 	hasCumulative bool
 	everSecured   bool
+	// The sequence's current contract, by id alone: what a recreated worker
+	// asks the sender to prove again (ReceiveSequence.receiveLostContract). It
+	// authorizes nothing.
+	contractId Id
 }
 
 func (self *ReceiveSequence) immediateHeadKey() receiveSequenceHeadKey {
@@ -67,18 +73,27 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 	if history := buffer.immediateHistories[key]; history != nil {
 		history.stateLock.Lock()
 		if history.sequenceId != self.sequenceId {
-			if self.sequenceId.LessThan(history.sequenceId) || history.pendingCount != 0 {
+			// a restarted client's sequences read older than the dead process's, which the lane keeps as such
+			// (transfer_receive_set_back.go)
+			older := self.sequenceId.LessThan(history.sequenceId) && !buffer.receiveSequenceDeadWithLock(key, history.sequenceId)
+			if older || history.pendingCount != 0 {
 				history.stateLock.Unlock()
 				return nil
 			}
-			history.sequenceId = self.sequenceId
 			for _, span := range history.ranges {
 				if span != nil {
+					if span.secured && history.laneSequence != nil {
+						// nothing else says what it delivered ahead of its order
+						history.laneSequence.dead = true
+					}
 					*span = receiveImmediateRange{}
 				}
 			}
+			history.sequenceId = self.sequenceId
+			history.laneSequence = self.laneSequence
 			history.cumulative = sequenceAck{}
 			history.hasCumulative = false
+			history.contractId = Id{}
 			if !history.everSecured {
 				history.noExpiry = false
 				history.expires = time.Time{}
@@ -106,7 +121,7 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 	if buffer.immediateHistories == nil {
 		buffer.immediateHistories = map[receiveSequenceHeadKey]*receiveImmediateHistory{}
 	}
-	history := &receiveImmediateHistory{sequenceId: self.sequenceId,
+	history := &receiveImmediateHistory{sequenceId: self.sequenceId, laneSequence: self.laneSequence,
 		maxRanges: min(receiveImmediateRangeCapacity, max(1, self.receiveBufferSettings.SequenceBufferSize))}
 	buffer.immediateHistories[key] = history
 	self.publishImmediateHistory(history)
@@ -119,10 +134,13 @@ func (self *ReceiveSequence) publishImmediateHistory(history *receiveImmediateHi
 	self.ackWindow.ackLock.Lock()
 	self.immediateHistory = history
 	self.immediateDeliveryHistory.Store(history)
-	if self.ackWindow.hasHeadAck {
+	if self.ackWindow.hasHeadAck && self.numberStands(self.ackWindow.headAck.sequenceNumber) {
 		history.noteCumulative(self.ackWindow.headAck)
 	}
 	self.ackWindow.ackLock.Unlock()
+	if self.receiveContract != nil {
+		history.noteContract(self.receiveContract.contractId)
+	}
 }
 
 // No new proof is registered and no current-contract pointer is changed here.
@@ -208,7 +226,8 @@ func (self *receiveImmediateHistory) complete(span *receiveImmediateRange, token
 		merged := false
 		for index := range self.maxRanges {
 			other := self.ranges[index]
-			if other == nil || other == span || !other.secured || other.contractId != span.contractId {
+			if other == nil || other == span || !other.secured || other.contractId != span.contractId ||
+				other.unwrapped != span.unwrapped {
 				continue
 			}
 			if other.last != math.MaxUint64 && other.last+1 == span.first {
@@ -218,7 +237,6 @@ func (self *receiveImmediateHistory) complete(span *receiveImmediateRange, token
 			} else {
 				continue
 			}
-			span.unwrapped = span.unwrapped || other.unwrapped
 			if other.received.Before(span.received) {
 				span.received = other.received
 			}
@@ -267,6 +285,38 @@ func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, 
 	return next, found
 }
 
+// The first run of numbers at floor or after it whose Packs came sealed and were handed over ahead of their order, false for
+// none or where the history is of another sequence by now.
+func (self *receiveImmediateHistory) nextSealed(sequenceId Id, floor uint64) (sequenceNumberRange, bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	var next sequenceNumberRange
+	found := false
+	if self.sequenceId != sequenceId {
+		return next, false
+	}
+	for index := range self.maxRanges {
+		span := self.ranges[index]
+		// no Pack handed over so has the last number there is (tryReceiveImmediate)
+		if span == nil || span.unwrapped || !span.pending && !span.secured || span.last < floor {
+			continue
+		}
+		if !found || span.first < next.first {
+			next, found = sequenceNumberRange{first: span.first, end: span.last + 1}, true
+		}
+	}
+	return next, found
+}
+
+func (self *receiveImmediateHistory) noteContract(contractId Id) {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.contractId = contractId
+}
+
 // Only an actually secured cumulative receipt may prune replay ranges. The
 // saved exact boundary also lets a recreated worker answer a past retry safely.
 func (self *receiveImmediateHistory) noteCumulative(ack sequenceAck) {
@@ -311,10 +361,21 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	if item.sequenceNumber == math.MaxUint64 || item.messageId != immediateMessageId(self.source.SourceId, self.sequenceId, item.sequenceNumber) {
 		return true, false
 	}
-	if self.session != nil && (item.unwrapped && self.session.RequireEncryption() || !self.session.admitInboundApplication()) {
+	if self.session != nil && item.unwrapped && self.session.RequireEncryption() {
+		// Takes its place in the order as any other Pack in plaintext does: receiveHead delivers none of its application
+		// frames and acknowledges it, and then reads what comes after it in the sequence, the handshake included.
+		item.deliverImmediately = false
+		return false, false
+	}
+	if self.session != nil && !self.session.admitInboundApplication() {
 		return true, false
 	}
 	if item.sequenceNumber < self.nextSequenceNumber {
+		if self.receiptsSealed.Load() {
+			// by its own id, with what the lane lists of the numbers that no sealed Pack came under
+			self.sendDeliveredDuplicateAck(item.sequenceNumber, item.messageId, sequenceTag{}, item.unwrapped, item.transportType)
+			return true, false
+		}
 		self.ackWindow.ackLock.Lock()
 		ack, known := self.ackWindow.headAck, self.ackWindow.hasHeadAck
 		self.ackWindow.ackLock.Unlock()
@@ -347,6 +408,12 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 			}
 			return true, false
 		}
+	}
+	if self.deliveredEarlier(item) {
+		// A worker before this one went past the number, and may have done so without this Pack. Only the receipt that the Pack
+		// has in its order says which (plaintextSequenceRanges): one of a delivery ahead of the order says that it arrived.
+		item.deliverImmediately = false
+		return false, false
 	}
 	if item.head && item.sequenceNumber > self.nextSequenceNumber {
 		return false, false
@@ -484,6 +551,9 @@ func (self *ReceiveSequence) drainImmediateRanges() {
 		if !ok || !span.secured || span.first > self.nextSequenceNumber || span.last == math.MaxUint64 {
 			return
 		}
+		if span.unwrapped && !self.plaintextNumberFits(self.nextSequenceNumber) {
+			return
+		}
 		// Register every older buffered DATA receipt before this range can
 		// become a cumulative boundary. Worker floor alone is not delivery.
 		self.flushDeliver()
@@ -501,6 +571,9 @@ func (self *ReceiveSequence) drainImmediateRanges() {
 				sequenceNumber: span.last, messageId: immediateMessageId(self.source.SourceId, self.sequenceId, span.last),
 				unwrapped: span.unwrapped, immediateSequenceNumber: span.last, immediateSequenceNumberSet: true}}
 		q.items = append(q.items, r)
+		if span.unwrapped {
+			self.notePlaintextNumbers(self.nextSequenceNumber, span.last+1)
+		}
 		self.nextSequenceNumber = span.last + 1
 		returns := q.advanceLocked(r)
 		q.mutex.Unlock()

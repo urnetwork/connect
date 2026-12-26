@@ -176,8 +176,12 @@ func newRestartedResponderPair(
 	pair.responderSend = make(chan []byte)
 	_, conditioned := newConditioner(ctx, initiatorSend)
 	_, initiatorReceive := newConditioner(ctx, pair.responderSend)
-	// the tap owns each frame it takes until it forwards or returns it
+	// The tap owns each frame it takes until it forwards or returns it. It inspects each as it comes, also while no
+	// responder runs to take the ones before it: an acknowledgement on its way as the responder stops would otherwise keep
+	// what the initiator sends next from inspect.
+	inspected := make(chan []byte, 1024)
 	go func() {
+		defer close(inspected)
 		for {
 			select {
 			case <-ctx.Done():
@@ -187,10 +191,16 @@ func newRestartedResponderPair(
 					MessagePoolReturn(message)
 					continue
 				}
-				if !forwardOwnedTestWire(ctx, pair.responderReceive, message) {
+				if !forwardOwnedTestWire(ctx, inspected, message) {
 					return
 				}
 			}
+		}
+	}()
+	go func() {
+		for message := range inspected {
+			// returns the message itself once ctx is done
+			forwardOwnedTestWire(ctx, pair.responderReceive, message)
 		}
 	}()
 

@@ -172,7 +172,7 @@ func TestRequiredSignedHistoryBlocksInboundCipherCandidates(t *testing.T) {
 					{role: protocol.SequenceRole_SequenceRoleClient},
 					{role: protocol.SequenceRole_SequenceRoleUnknown},
 				} {
-					opened, _, _, _, err := f.client.unwrapFrame(f.peerId, hint.role, hint.companion, outer.EncryptedTransferFrame)
+					opened, _, _, _, _, err := f.client.unwrapFrame(f.peerId, hint.role, hint.companion, outer.EncryptedTransferFrame)
 					MessagePoolReturn(opened)
 					if !errors.Is(err, errInboundKeyHistoryBlocked) {
 						t.Errorf("state=%s role=%s: encrypted application admission returned %v", state, hint.role, err)

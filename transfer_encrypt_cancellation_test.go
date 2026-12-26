@@ -6,6 +6,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -45,7 +48,8 @@ func newTlsCancellationFixture(t *testing.T, parent context.Context) *tlsCancell
 	return &tlsCancellationFixture{session: session, epoch: epoch, events: events, log: log}
 }
 
-// The existing event and error remain identical apart from the bounded owner field.
+// The event is that of any failure, apart from the bounded owner field. The one line is an error's, or, where whoever
+// wanted the handshake ended it, names who did.
 func (f *tlsCancellationFixture) confirm(t *testing.T, err error, source string) {
 	t.Helper()
 	readCount := func() uint64 {
@@ -69,10 +73,14 @@ func (f *tlsCancellationFixture) confirm(t *testing.T, err error, source string)
 	if source != "" && readCount() != before+1 {
 		t.Fatal("published cohort did not count the event")
 	}
-	if logger := f.log.Logger.(*captureLogger); len(logger.info) != 0 {
-		t.Fatal("cancellation diagnostic added a logger call")
+	wantErrors, wantInfo := []string{fmt.Sprintf("[tls]%s completeHandshake failed: %s\n", f.session.logTag, err)}, []string(nil)
+	if slices.Contains([]string{"parent_lifetime", "manager_retired", "session_retired", "epoch_retired"}, source) {
+		wantErrors, wantInfo = nil, []string{fmt.Sprintf("[tls]%s handshake ended before it was complete: %s\n", f.session.logTag, source)}
 	}
-	if logs := f.log.messages(); len(logs) != 1 || logs[0] != fmt.Sprintf("[tls]%s completeHandshake failed: %s\n", f.session.logTag, err) {
+	if info := f.log.Logger.(*captureLogger).info; !slices.Equal(info, wantInfo) {
+		t.Fatalf("logged %q, want %q", info, wantInfo)
+	}
+	if logs := f.log.messages(); !slices.Equal(logs, wantErrors) {
 		t.Fatal("the existing failure log changed")
 	}
 }
@@ -192,7 +200,7 @@ func TestTlsHandshakeCancellationWorkerWinsBeforeTimeout(t *testing.T) {
 	f.session.close()
 	f.confirm(t, context.Canceled, "session_retired")
 	f.session.establishmentTimeoutWatcher(f.epoch)
-	if len(f.events) != 0 || len(f.log.messages()) != 1 {
+	if len(f.events) != 0 || len(f.log.messages()) != 0 || len(f.log.Logger.(*captureLogger).info) != 1 {
 		t.Fatal("late timeout published a second outcome")
 	}
 }
@@ -225,6 +233,74 @@ func TestTlsHandshakeCancellationPreservesCoalescing(t *testing.T) {
 	f.session.completeHandshake(next, context.Canceled)
 	if len(f.events) != 0 || len(f.log.messages()) != 1 {
 		t.Fatal("another owner split the existing cancellation streak")
+	}
+}
+
+// A handshake its session no longer wanted is no error, and hides none: the next
+// epoch, whose worker failed, reports the same context error and is logged.
+func TestTlsHandshakeCancellationEndedStreakHidesNoFailure(t *testing.T) {
+	f := newTlsCancellationFixture(t, t.Context())
+	epochOf := func(owner *tlsCancellationOwner) *tlsHandshakeEpoch {
+		ctx, cancel := context.WithCancelCause(f.session.ctx)
+		cancel(owner)
+		return &tlsHandshakeEpoch{ctx: ctx, cancel: func() {}, handshakeDone: make(chan struct{}), establishmentDone: make(chan struct{})}
+	}
+	f.epoch = epochOf(tlsEpochRetired)
+	f.session.epoch = f.epoch
+	f.confirm(t, context.Canceled, "epoch_retired")
+	for range 2 {
+		failed := epochOf(tlsWorkerRecovery)
+		f.session.epoch = failed
+		f.session.completeHandshake(failed, context.Canceled)
+	}
+	if logs := f.log.messages(); len(f.events) != 1 || len(logs) != 1 {
+		t.Fatalf("two failures after an ended handshake made %d events and logged %q", len(f.events), logs)
+	}
+}
+
+// `HandshakeContext` reports whichever it sees first, its context's end or the
+// transport's. These handshakes hold no context, so the transport's end is all
+// they can see: the owner's cancellation must be reported all the same.
+func TestTlsHandshakeCancellationSeenThroughTransport(t *testing.T) {
+	for _, reads := range []bool{true, false} {
+		f := newTlsCancellationFixture(t, t.Context())
+		transport := newSequenceTlsTransport(f.epoch.ctx)
+		f.epoch.transport = transport
+		// a server's handshake waits in a read, a client's begins with a write
+		conn := tls.Server(transport, &tls.Config{})
+		if !reads {
+			conn = tls.Client(transport, &tls.Config{ServerName: "peer.example"})
+		}
+		f.session.close()
+		err := conn.Handshake()
+		if err != context.Canceled {
+			t.Fatalf("a handshake its owner ended reports %v", err)
+		}
+		f.confirm(t, err, "session_retired")
+	}
+}
+
+// A transport that ends under a live owner is a fault of the handshake, which
+// keeps its error and names no cancellation.
+func TestTlsHandshakeTransportEndUnderLiveOwner(t *testing.T) {
+	for _, test := range []struct {
+		conn func(transport *sequenceTlsTransport) *tls.Conn
+		want error
+	}{
+		{func(transport *sequenceTlsTransport) *tls.Conn { return tls.Server(transport, &tls.Config{}) }, io.EOF},
+		{func(transport *sequenceTlsTransport) *tls.Conn {
+			return tls.Client(transport, &tls.Config{ServerName: "peer.example"})
+		}, net.ErrClosed},
+	} {
+		f := newTlsCancellationFixture(t, t.Context())
+		transport := newSequenceTlsTransport(f.epoch.ctx)
+		f.epoch.transport = transport
+		transport.Close()
+		err := test.conn(transport).Handshake()
+		if !errors.Is(err, test.want) || errors.Is(err, context.Canceled) || f.epoch.ctx.Err() != nil {
+			t.Fatalf("a transport that ended alone reports %v, not %v", err, test.want)
+		}
+		f.confirm(t, err, "")
 	}
 }
 

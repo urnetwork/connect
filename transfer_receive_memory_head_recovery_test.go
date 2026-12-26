@@ -493,7 +493,7 @@ func TestReceiveMemoryHeadRecoveryEncryptedInnerKeepsScratchSeparate(t *testing.
 		t.Fatal("opaque outer acquired a consumer child")
 	}
 	companion := false
-	inner, role, _, _, err := client.unwrapFrame(path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
+	inner, role, _, _, _, err := client.unwrapFrame(path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
 	if err != nil || role != sequenceTlsRoleServer || !bytes.Equal(inner, f.wire) {
 		t.Fatal("actual encrypted consumer unwrap failed")
 	}
@@ -569,7 +569,7 @@ func TestReceiveMemoryHeadRecoveryEncryptedExcludedFramesRefuse(t *testing.T) {
 				t.Fatal("excluded outer could not be inspected")
 			}
 			companion := false
-			inner, role, _, _, err := client.unwrapFrame(f.scan.path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
+			inner, role, _, _, _, err := client.unwrapFrame(f.scan.path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -9,16 +9,20 @@ import (
 // A private context cause carries one fixed owner. Counters span the process
 // and retain only the wire role and companion flag, never peers or epochs.
 type tlsCancellationOwner struct {
-	name   string
-	counts [2][2]atomic.Uint64
+	name string
+	// Whoever wanted the handshake ended it: its client, manager or session
+	// closed, or a newer epoch took its place. That is no failure of the
+	// handshake, and is not logged as an error.
+	unwanted bool
+	counts   [2][2]atomic.Uint64
 }
 
 var (
-	tlsParentLifetime         = &tlsCancellationOwner{name: "parent_lifetime"}
-	tlsManagerRetired         = &tlsCancellationOwner{name: "manager_retired"}
-	tlsSessionRetired         = &tlsCancellationOwner{name: "session_retired"}
+	tlsParentLifetime         = &tlsCancellationOwner{name: "parent_lifetime", unwanted: true}
+	tlsManagerRetired         = &tlsCancellationOwner{name: "manager_retired", unwanted: true}
+	tlsSessionRetired         = &tlsCancellationOwner{name: "session_retired", unwanted: true}
 	tlsControlEnqueueRejected = &tlsCancellationOwner{name: "control_enqueue_rejected"}
-	tlsEpochRetired           = &tlsCancellationOwner{name: "epoch_retired"}
+	tlsEpochRetired           = &tlsCancellationOwner{name: "epoch_retired", unwanted: true}
 	tlsWorkerRecovery         = &tlsCancellationOwner{name: "worker_recovery"}
 	tlsCancellationUnknown    = &tlsCancellationOwner{name: "unknown"}
 
@@ -27,6 +31,10 @@ var (
 		tlsEpochRetired, tlsWorkerRecovery, tlsCancellationUnknown,
 	}
 )
+
+// The log streak of handshakes that whoever wanted them ended, apart from the
+// streak of any failure.
+const tlsHandshakeEndedLogKey = "handshake ended by its owner"
 
 // Keep cancellation text stable for callers inspecting the cause.
 func (self *tlsCancellationOwner) Error() string { return context.Canceled.Error() }

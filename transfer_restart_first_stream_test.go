@@ -44,6 +44,10 @@ type replacementFixture struct {
 	delivered chan string
 	// the receiving client's writes, its acks among them
 	output Route
+	// what remembers the key that the Packs are handed over as sealed under, nil for plaintext
+	sealedUnder *sealedLanes
+	// opens an acknowledgement that the receiving client sealed, nil where it seals none
+	openAck func([]byte) ([]byte, error)
 
 	stateLock sync.Mutex
 	// a sequence id whose worker's exit waits for its release
@@ -54,14 +58,14 @@ type replacementFixture struct {
 	onDeliver func(string)
 }
 
-func newReplacementFixture(t *testing.T) *replacementFixture {
+func newReplacementFixture(t *testing.T, mutate ...func(*ClientSettings)) *replacementFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &replacementFixture{
 		t:         t,
 		ctx:       ctx,
 		source:    SourceId(NewId()),
-		delivered: make(chan string, 16),
+		delivered: make(chan string, 256),
 		holds:     map[Id]chan struct{}{},
 		waiting:   map[Id]bool{},
 	}
@@ -84,6 +88,9 @@ func newReplacementFixture(t *testing.T) *replacementFixture {
 		f.stateLock.Lock()
 		defer f.stateLock.Unlock()
 		f.waiting[id.SequenceId] = true
+	}
+	for _, mutateSettings := range mutate {
+		mutateSettings(settings)
 	}
 	f.client = NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	f.client.ContractManager().AddNoContractPeer(f.source.SourceId)
@@ -124,6 +131,10 @@ type replacementFixtureAck struct {
 	selective        bool
 	contractMissing  bool
 	nothingDelivered bool
+	// the receipt is of a delivery ahead of the order
+	deliveredImmediately bool
+	// the numbers that the receiver went past without a sealed Pack
+	plaintextNumbers []uint64
 }
 
 // Reads every acknowledgement written so far, in order.
@@ -135,6 +146,14 @@ func (self *replacementFixture) takeAcks() []replacementFixtureAck {
 		case wire := <-self.output:
 			var frame protocol.TransferFrame
 			err := ProtoUnmarshal(wire, &frame)
+			if err == nil && self.openAck != nil && 0 < len(frame.EncryptedTransferFrame) {
+				var opened []byte
+				if opened, err = self.openAck(frame.EncryptedTransferFrame); err == nil {
+					frame = protocol.TransferFrame{}
+					err = ProtoUnmarshal(opened, &frame)
+					MessagePoolReturn(opened)
+				}
+			}
 			MessagePoolReturn(wire)
 			if err != nil {
 				self.t.Fatalf("a written frame does not decode: %v", err)
@@ -151,6 +170,9 @@ func (self *replacementFixture) takeAcks() []replacementFixtureAck {
 				selective:        frame.Ack.Selective,
 				contractMissing:  0 < len(frame.Ack.MissingContractId),
 				nothingDelivered: frame.Ack.NothingDelivered,
+
+				deliveredImmediately: frame.Ack.DeliveredImmediately,
+				plaintextNumbers:     frame.Ack.PlaintextSequenceRanges,
 			})
 		default:
 			return acks
@@ -193,6 +215,15 @@ func (self *replacementFixture) reachedWait(sequenceId Id) bool {
 // timeout, and fails unless the buffer took it.
 func (self *replacementFixture) handOff(pack *protocol.Pack, byteCount ByteCount, what string) {
 	self.t.Helper()
+	if err := self.tryHandOff(pack, byteCount, what); err != nil {
+		self.t.Fatalf("the shared pump's handoff of %s: %v", what, err)
+	}
+}
+
+// As handOff, but answers the error of a worker that closed as the Pack came. The pump drops such a Pack, and its sender sends
+// it again.
+func (self *replacementFixture) tryHandOff(pack *protocol.Pack, byteCount ByteCount, what string) error {
+	self.t.Helper()
 	wire, err := ProtoMarshal(&protocol.TransferFrame{
 		TransferPath: sendTransferPath(self.source.SourceId, DestinationId(self.client.ClientId())).ToProtobuf(),
 		Pack:         pack,
@@ -212,16 +243,17 @@ func (self *replacementFixture) handOff(pack *protocol.Pack, byteCount ByteCount
 		TransferFrameBytes: wire,
 		TransportType:      TransportTypeH1,
 		Ctx:                self.ctx,
-		Unwrapped:          true,
+		Unwrapped:          self.sealedUnder == nil,
 		EncryptionRole:     sequenceTlsRoleServer,
 	}
-	accepted, err := self.client.receiveBuffer.Pack(receivePack, 0)
+	accepted, err := self.client.receiveBuffer.packSealedUnder(receivePack, self.sealedUnder, 0)
 	if !accepted {
 		receivePack.messagePoolReturn()
 	}
-	if !accepted || err != nil {
-		self.t.Fatalf("the shared pump's handoff of %s: accepted=%t err=%v", what, accepted, err)
+	if !accepted && err == nil {
+		self.t.Fatalf("the shared pump's handoff of %s: not accepted", what)
 	}
+	return err
 }
 
 // Offers one Pack of sequenceId and answers its message id.
@@ -419,7 +451,7 @@ func TestReceiveBufferReplacementOfAWaitingReplacementWaitsForTheRunningWorker(t
 
 // A sequence that supersedes its lane's head while that is live, as a client
 // restarted in place supersedes its previous process's, says so
-// (replacedLivePredecessor), which its first handshake control tells the
+// (handshakeCarrier.replacedLive), which its first handshake control tells the
 // session. A sequence that opens its lane does not, nor does one whose lane's
 // head ended by its idle timeout before it came, as a peer's sequence that
 // ended by its own idle timeout has here, the receive idle timeout being the
@@ -432,7 +464,7 @@ func TestReceiveBufferMarksASequenceThatReplacedALiveOne(t *testing.T) {
 		f.offer(firstSequenceId, 0, "first-0")
 		synctest.Wait()
 		f.takeDelivered()
-		if first := f.sequence(firstSequenceId); first == nil || first.replacedLivePredecessor {
+		if first := f.sequence(firstSequenceId); first == nil || first.carrier.replacedLive {
 			t.Fatal("the lane's first sequence says it replaced a live one")
 		}
 
@@ -442,7 +474,7 @@ func TestReceiveBufferMarksASequenceThatReplacedALiveOne(t *testing.T) {
 		if got := f.takeDelivered(); len(got) != 1 || got[0] != "second-0" {
 			t.Fatalf("the replacement delivered %v", got)
 		}
-		if second := f.sequence(secondSequenceId); second == nil || !second.replacedLivePredecessor {
+		if second := f.sequence(secondSequenceId); second == nil || !second.carrier.replacedLive {
 			t.Fatal("the sequence that replaced the live head does not say so")
 		}
 
@@ -455,7 +487,7 @@ func TestReceiveBufferMarksASequenceThatReplacedALiveOne(t *testing.T) {
 		f.offer(thirdSequenceId, 0, "third-0")
 		synctest.Wait()
 		f.takeDelivered()
-		if third := f.sequence(thirdSequenceId); third == nil || third.replacedLivePredecessor {
+		if third := f.sequence(thirdSequenceId); third == nil || third.carrier.replacedLive {
 			t.Fatal("a sequence on a lane whose head had ended says it replaced a live one")
 		}
 	})
@@ -559,6 +591,9 @@ type restartFirstStreamPair struct {
 	edgeId     Id
 	// adjusts the edge's settings at each start, nil for none
 	mutateEdge func(*ClientSettings)
+	// while set, the edge starts with its keys and without its mode, which the
+	// test provides
+	edgeProvidesLater bool
 
 	stateLock sync.Mutex
 	edge      *Client
@@ -723,7 +758,9 @@ func (self *restartFirstStreamPair) startEdge(identity *restartedResponderIdenti
 		edge.ContractManager().LoadProvideSecretKeys(identity.provideSecretKeys)
 	}
 	blackholeControlId(self.ctx, edge.RouteManager())
-	edge.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true})
+	if !self.edgeProvidesLater {
+		edge.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true})
+	}
 	edge.AddReceiveCallback(restartFirstStreamCollect(self.edgeGot))
 	kept := &restartedResponderIdentity{
 		clientKeySeed:     edge.ClientKeyManager().Seed(),
@@ -1095,6 +1132,7 @@ func TestSenderWritesEveryPackBelowANothingDeliveredAckAtOnce(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	now := base.Add(10 * time.Second)
 	sequence, items := newSelectiveAckRecoveryTestSequence(8, base)
+	sequence.nextSequenceNumber = 8
 	items[2].selectiveAcked = true
 	items[4].selectiveAcked = true
 	sequence.setResendTime(items[1], base.Add(time.Second))
@@ -1149,6 +1187,98 @@ func TestSenderWritesEveryPackBelowANothingDeliveredAckAtOnce(t *testing.T) {
 	}
 	if items[5].resendTime != later || items[7].resendTime != originalDue[7] {
 		t.Fatal("the later ack did not make only the Packs above the first due")
+	}
+}
+
+// A nothing-delivered ack of a Pack first written after the last rewrite says
+// that the rewritten head did not reach the receiver, or was refused there with
+// what the receiver had held: a client restarted in place that did not provide
+// the contract's mode yet. So everything below goes again, the Packs it had
+// acknowledged selectively among them, and once for that ack. A request for a
+// contract, which bounds with everything sent, says nothing of the kind.
+func TestSenderWritesEverythingAgainForAReceiverThatRefusedTheRewrittenHead(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	now := base.Add(time.Second)
+	sequence, items := newSelectiveAckRecoveryTestSequence(4, base)
+	// the first two were written before the restart, and the receiver holds the second
+	sequence.nextSequenceNumber = 2
+	items[1].selectiveAcked = true
+	sequence.rewriteForLostReceiver(1, now)
+	if items[0].resendTime != now || items[1].resendTime == now {
+		t.Fatal("the first ack did not make the head alone due")
+	}
+	for _, item := range items {
+		item.resendTime, item.recoveryKind = base.Add(time.Minute), sendRecoveryNone
+	}
+
+	// the restarted client dials: the answer is written, and the receiver holds its second Pack
+	dialed := base.Add(50 * time.Second)
+	sequence.nextSequenceNumber = 4
+	items[3].selectiveAcked = true
+	sequence.rewriteForLostReceiver(3, dialed)
+	for index, item := range items[:3] {
+		if item.resendTime != dialed || item.recoveryKind != sendRecoveryReceiverLost {
+			t.Errorf("Pack %d is due %s after the dial, kind %d", index, item.resendTime.Sub(dialed), item.recoveryKind)
+		}
+	}
+	if items[3].resendTime == dialed || !sequence.receiverLostContract {
+		t.Error("the acknowledged Pack goes again, or the head goes without its contract")
+	}
+
+	for _, item := range items {
+		item.resendTime, item.recoveryKind = base.Add(time.Minute), sendRecoveryNone
+	}
+	sequence.rewriteForLostReceiver(3, dialed)
+	sequence.rewriteForLostReceiver(sequence.nextSequenceNumber, dialed)
+	for index, item := range items {
+		if item.recoveryKind != sendRecoveryNone {
+			t.Errorf("a repeated ack or a request for a contract wrote Pack %d again", index)
+		}
+	}
+}
+
+// The same where the last rewrite came from a request for the contract, which
+// bounds with everything sent: the first Pack after it takes that bound as its
+// number, and is all the listener writes until the dialing client has read it.
+// The receiver's ack of that Pack alone brings the refused head again, once.
+func TestSenderWritesTheRefusedHeadAgainAfterARequestForItsContract(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	now := base.Add(time.Second)
+	sequence, items := newSelectiveAckRecoveryTestSequence(4, base)
+	sequence.nextSequenceNumber = 3
+	sequence.rewriteForLostReceiver(sequence.nextSequenceNumber, now)
+	for index, item := range items[:3] {
+		if item.resendTime != now || item.recoveryKind != sendRecoveryReceiverLost {
+			t.Fatalf("the request for the contract did not make Pack %d due", index)
+		}
+	}
+	for _, item := range items {
+		item.resendTime, item.recoveryKind = base.Add(time.Minute), sendRecoveryNone
+	}
+
+	// the client refused the rebuilt head, dials, and holds the answer behind the gap
+	dialed := base.Add(50 * time.Second)
+	sequence.nextSequenceNumber = 4
+	items[3].selectiveAcked = true
+	sequence.rewriteForLostReceiver(3, dialed)
+	for index, item := range items[:3] {
+		if item.resendTime != dialed || item.recoveryKind != sendRecoveryReceiverLost {
+			t.Errorf("Pack %d is due %s after the dial, kind %d", index, item.resendTime.Sub(dialed), item.recoveryKind)
+		}
+	}
+	if items[3].resendTime == dialed || !sequence.receiverLostContract {
+		t.Error("the acknowledged Pack goes again, or the head goes without its contract")
+	}
+
+	for _, item := range items {
+		item.resendTime, item.recoveryKind = base.Add(time.Minute), sendRecoveryNone
+	}
+	sequence.rewriteForLostReceiver(3, dialed)
+	sequence.rewriteForLostReceiver(sequence.nextSequenceNumber, dialed)
+	for index, item := range items[:3] {
+		if item.recoveryKind != sendRecoveryNone {
+			t.Errorf("a repeated ack or a request for a contract wrote Pack %d again", index)
+		}
 	}
 }
 
@@ -1512,6 +1642,86 @@ func TestReceiveBufferHearsAContractAgainOnceItProvidesTheContractsMode(t *testi
 	}
 	if tombstoned() {
 		t.Fatal("the tombstone outlived the change to what the client provides")
+	}
+}
+
+// What a listener sends an edge while the edge is away arrives once when the
+// edge, restarted in place, provides its mode only after the listener's kept
+// contract has reached it: the edge refuses the contract with no error in its
+// log, the listener hears of no receipt, and once the edge provides the mode
+// the message is delivered, then acknowledged, and comes no second time.
+func TestRestartedClientThatProvidesItsModeLaterGetsWhatItMissedOnce(t *testing.T) {
+	settings := defaultRestartFirstStreamTestSettings()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*settings.StepTimeout)
+	defer cancel()
+
+	edgeLog := &contractFailureLogger{}
+	refused := make(chan struct{}, 1)
+	restarted := false
+	pair := newRestartFirstStreamPair(t, ctx, settings, nil, func(s *ClientSettings) {
+		if !restarted {
+			return
+		}
+		s.Log = edgeLog
+		s.ReceiveBufferSettings.afterRunReceiveSequenceForTest = func(receiveSequenceId) {
+			select {
+			case refused <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer pair.close()
+
+	kept, key := pair.runToRestart()
+	acked := pair.listenerSends("while the edge was away", key)
+	restarted = true
+	pair.edgeProvidesLater = true
+	pair.startEdge(kept)
+	select {
+	case <-refused:
+	case <-time.After(settings.StepTimeout):
+		t.Fatal("the restarted edge refused no sequence before it provided its mode")
+	}
+	if lines := edgeLog.verboseLinesContaining(" exit contract for a mode this client does not provide now (Network)"); len(lines) == 0 {
+		t.Error("the restarted edge does not say which mode it does not provide")
+	}
+	select {
+	case <-acked:
+		t.Fatal("the listener heard a receipt for what the edge refused")
+	case message := <-pair.edgeGot:
+		t.Fatalf("the edge delivered %q under a mode it does not provide", message.content)
+	default:
+	}
+
+	pair.currentEdge().ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true})
+	select {
+	case <-acked:
+	case <-time.After(settings.StepTimeout):
+		t.Fatal("once the edge provides its mode it does not acknowledge what it missed")
+	}
+	lastAcked := pair.listenerSends("after", key)
+	select {
+	case <-lastAcked:
+	case <-time.After(settings.StepTimeout):
+		t.Fatal("the edge does not acknowledge a later message")
+	}
+	for _, content := range []string{"while the edge was away", "after"} {
+		select {
+		case message := <-pair.edgeGot:
+			if message.content != content {
+				t.Fatalf("the edge delivered %q, not %q", message.content, content)
+			}
+		case <-time.After(settings.StepTimeout):
+			t.Fatalf("the edge acknowledged %q and did not deliver it", content)
+		}
+	}
+	select {
+	case message := <-pair.edgeGot:
+		t.Fatalf("the edge delivered %q once more", message.content)
+	default:
+	}
+	if lines := edgeLog.errorLinesContaining(""); len(lines) != 0 {
+		t.Errorf("the restarted edge logs errors: %q", lines)
 	}
 }
 

@@ -540,6 +540,9 @@ type RouteManager struct {
 	// while it is empty (CarrierUpSince). Written in the same critical section
 	// as activeTransport; an atomic so the exit timers read it lock-free.
 	carrierUpSinceNanos atomic.Int64
+	// how often the set turned non-empty, for an order that no change of the
+	// clock disturbs. Written before activeTransport tells it
+	carrierUpCount atomic.Uint64
 	// When a carrier last read anything from the platform, its heartbeats
 	// included, and when its current run of reads began, in unix nanos
 	// (transfer_route_carrier_receive.go). Zero until a carrier reads.
@@ -1293,12 +1296,14 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	pendingSnapshots := self.pendingWriterSnapshotsForTransportWithLock(transport)
 	// notifies only when the set turns empty or non-empty
 	active := self.hasActiveTransportWithLock()
-	self.activeTransport.Set(active)
+	// before the notice, so that whoever it wakes reads the new time
 	if !active {
 		self.carrierUpSinceNanos.Store(0)
 	} else if self.carrierUpSinceNanos.Load() == 0 {
 		self.carrierUpSinceNanos.Store(time.Now().UnixNano())
+		self.carrierUpCount.Add(1)
 	}
+	self.activeTransport.Set(active)
 	self.mutex.Unlock()
 	self.transportUpdateLock.Unlock()
 

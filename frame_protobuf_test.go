@@ -13,6 +13,7 @@ import (
 	"crypto/cipher"
 	"math"
 	mathrandv2 "math/rand/v2"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -37,6 +38,7 @@ func buildEquivalentTransferFrame(m *sendPackFrame) *protocol.TransferFrame {
 		CompanionContract: m.companionContract,
 		LogicalLane:       m.logicalLane,
 		ContractAhead:     m.contractAhead,
+		PlaintextHeard:    m.plaintextHeard,
 	}
 	if m.contractId != nil {
 		pack.ContractId = m.contractId.Bytes()
@@ -263,6 +265,9 @@ func TestFrameCodecRandomized(t *testing.T) {
 		// THROUGHPUTFIX §39.1: the announcement flag, randomized with the
 		// other Pack discriminators
 		m.contractAhead = mathrandv2.IntN(2) == 0
+		if mathrandv2.IntN(2) == 0 {
+			m.plaintextHeard = mathrandv2.Uint32()
+		}
 
 		assertCodecMatches(t, m)
 	}
@@ -315,6 +320,7 @@ func buildEquivalentAckFrame(m *sendAckFrame) *protocol.TransferFrame {
 		ContractAhead:              m.contractAhead,
 		ReceiveWindowByteCount:     receiveWindowByteCount,
 		EvictedSequenceNumbers:     m.evictedSequenceNumbers,
+		PlaintextSequenceRanges:    m.plaintextSequenceRanges,
 		NothingDelivered:           m.nothingDelivered,
 	}
 	if m.immediateSequenceNumberSet {
@@ -539,6 +545,29 @@ func TestAckCodecEdgeCases(t *testing.T) {
 	}
 }
 
+// Both ways the numbers a receiver went past without a sealed Pack, and what answers them, in the hand-rolled codec.
+func TestThePlaintextNumbersCodecRoundTrips(t *testing.T) {
+	path := TransferPath{DestinationId: NewId(), SourceId: NewId()}
+	ranges := []uint64{0, 3, 7, 1, 300, 1 << 40}
+	ackBytes := marshalSendAckTransferFrame(&sendAckFrame{path: path, messageId: NewId(), sequenceId: NewId(), plaintextSequenceRanges: ranges})
+	defer MessagePoolReturn(ackBytes)
+	var ackFrame protocol.TransferFrame
+	if !unmarshalTransferFrame(ackBytes, &ackFrame, true) || !slices.Equal(ackFrame.GetAck().GetPlaintextSequenceRanges(), ranges) {
+		t.Fatalf("the receipt reads %v", ackFrame.GetAck())
+	}
+	if ack, err := receiveAckMessageFromProtocol(ackFrame.Ack); err != nil || ack.details == nil || !slices.Equal(ack.details.plaintextSequenceRanges, ranges) {
+		t.Fatalf("the receipt is handed on as %+v, %v", ack, err)
+	}
+	for _, heard := range []uint32{1, 200, math.MaxUint32} {
+		packBytes := marshalSendPackTransferFrame(&sendPackFrame{path: path, messageId: NewId(), sequenceId: NewId(), sequenceNumber: 9, plaintextHeard: heard})
+		var packFrame protocol.TransferFrame
+		if !unmarshalTransferFrame(packBytes, &packFrame, true) || packFrame.GetPack().GetPlaintextHeard() != heard {
+			t.Fatalf("the Pack reads %v for %d", packFrame.GetPack(), heard)
+		}
+		MessagePoolReturn(packBytes)
+	}
+}
+
 func TestAckCodecRandomized(t *testing.T) {
 	randId := func() Id {
 		var id Id
@@ -570,6 +599,9 @@ func TestAckCodecRandomized(t *testing.T) {
 		// THROUGHPUTFIX §39.1's capability bit, randomized with the others so
 		// the hand-rolled codec is held to the library's bytes for it too
 		m.contractAhead = mathrandv2.IntN(2) == 0
+		for range mathrandv2.IntN(4) {
+			m.plaintextSequenceRanges = append(m.plaintextSequenceRanges, mathrandv2.Uint64(), mathrandv2.Uint64N(300))
+		}
 		switch mathrandv2.IntN(3) {
 		case 0:
 			m.tagSendTime = mathrandv2.Uint64()
@@ -1328,6 +1360,9 @@ func TestDecodeTransferFrameRandomized(t *testing.T) {
 			if mathrandv2.IntN(3) == 0 {
 				pack.ContractId = randId().Bytes()
 			}
+			if mathrandv2.IntN(3) == 0 {
+				pack.PlaintextHeard = mathrandv2.Uint32()
+			}
 			ref.Pack = pack
 		case 1: // ack
 			mt := protocol.MessageType_TransferAck
@@ -1341,6 +1376,9 @@ func TestDecodeTransferFrameRandomized(t *testing.T) {
 			}
 			if mathrandv2.IntN(3) == 0 {
 				ref.Ack.MissingContractId = randId().Bytes()
+			}
+			for n := mathrandv2.IntN(3); 0 < n; n-- {
+				ref.Ack.PlaintextSequenceRanges = append(ref.Ack.PlaintextSequenceRanges, mathrandv2.Uint64(), mathrandv2.Uint64N(300))
 			}
 		case 2: // encrypted
 			ref.EncryptedTransferFrame = randBytes(64)
@@ -1637,7 +1675,8 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	// The ACK's optional fixed-bounded predecessor field adds one generated
 	// byte-slice descriptor. Both the 704-byte cap and pool count stay fixed.
 	// Queued opening feedback adds only the optional generated message pointer.
-	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
+	// The ACK's list of numbers without a sealed Pack adds one slice descriptor.
+	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
 		t.Fatalf("decoded TransferFrame owner=%d expected=%d, header-inclusive limit704, fixed pool256", size, want)
 	}
 	t.Logf(

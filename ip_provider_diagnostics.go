@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"reflect"
 
@@ -240,8 +241,26 @@ func (self *RemoteUserNatProvider) markProviderDiagnosticsPublished(sourceId Id,
 	}
 }
 
+// Takes back a publication that did not reach the peer, so the next Pack from
+// the source publishes it again, unless a later one was published since.
+func (self *RemoteUserNatProvider) unmarkProviderDiagnosticsPublished(sourceId Id, sequence uint64) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if state := self.sourceDiagnostics[sourceId]; state != nil && state.publishedSequence == sequence {
+		state.publishedSequence = 0
+	}
+}
+
 // publishProviderDiagnostics is deliberately nonblocking. Identity publishes
 // once per source; counters republish only after a block changes them.
+//
+// They describe the provider and what it dropped of the peer's traffic, so they
+// go sealed wherever the peer's session forms or has formed
+// (`withholdReadableOption`). The first Pack of a peer that seals can reach here
+// before this side seals: this side's epoch establishes at the peer's identity
+// proof, and seals only once the send path has reported this side's own proof
+// taken, which the peer can have verified, and answered, first. Nothing goes in
+// that moment, and the peer's next Pack publishes again.
 func (self *RemoteUserNatProvider) publishProviderDiagnostics(
 	source TransferPath,
 	transferKey TransferKey,
@@ -271,17 +290,23 @@ func (self *RemoteUserNatProvider) publishProviderDiagnostics(
 		returnProvideMode,
 		returnTransferKey,
 	)
-	if self.client.SendWithTimeout(
+	// marked first, since the acknowledgement can run before the send returns
+	self.markProviderDiagnosticsPublished(source.SourceId, message.Sequence)
+	if !self.client.SendWithTimeout(
 		frame,
 		source.SourceId,
-		func(error) {},
+		func(err error) {
+			if errors.Is(err, errSendPackReadableWithheld) {
+				self.unmarkProviderDiagnosticsPublished(source.SourceId, message.Sequence)
+			}
+		},
 		0,
 		returnOptions,
 		returnTransferKey,
 		Ctx(self.ctx),
+		withholdReadableOption{},
 	) {
-		self.markProviderDiagnosticsPublished(source.SourceId, message.Sequence)
-		return
+		self.unmarkProviderDiagnosticsPublished(source.SourceId, message.Sequence)
 	}
 }
 

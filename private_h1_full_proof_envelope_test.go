@@ -1220,6 +1220,77 @@ func TestCanonicalH1FullProofOversizeRefusesWithoutRetiringResident(t *testing.T
 	})
 }
 
+// A contract that seals a share's double-signed window delegation leaves an H1 message no room for a post-quantum
+// identity proof beside it. The proof goes in a Pack of its own without an acknowledgement, naming the contract its
+// receiver holds, and takes no number of the sequence. Handshake bytes that large are refused, since nothing sends them
+// again.
+func TestCanonicalH1FullProofLeavesTheIdentityProofItsOwnPack(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		fixture := privateH1NewFixture(t, 2, mib(1), false, TransportTypeH1, nil)
+		exchange := func(wantAckedCount int) *windowRoundFrame {
+			t.Helper()
+			if admitted, err := fixture.send(64); !admitted || err != nil {
+				t.Fatalf("admission=%t/%v", admitted, err)
+			}
+			frame := fixture.data()
+			fixture.forward(frame, fixture.receiverIn)
+			fixture.acknowledge()
+			if fixture.ackedCount != wantAckedCount {
+				t.Fatalf("%d Packs acknowledged, want %d", fixture.ackedCount, wantAckedCount)
+			}
+			return frame
+		}
+		exchange(1)
+		sequence := fixture.sequence()
+		contract, nextNumber := sequence.sendContract, sequence.nextSequenceNumber
+		send := func(controlType protocol.EncryptedControlType) {
+			t.Helper()
+			if !fixture.sender.sendBuffer.SendEncryptedControl(
+				t.Context(),
+				fixture.receiver.ClientId(),
+				sequenceTlsRoleClient,
+				&protocol.EncryptedControl{
+					ControlType: controlType,
+					SessionRole: sequenceTlsRoleClient.toProtobuf(),
+					// beside the contract this passes the limit, and alone it does not
+					Payload: make([]byte, 16*1024-proto.Size(contract.contract)),
+				},
+				false,
+				false,
+				fixture.sender.settings.DefaultTransferOpts.ForceStream,
+				false,
+			) {
+				t.Fatalf("%s was not admitted", controlType)
+			}
+			synctest.Wait()
+		}
+
+		send(protocol.EncryptedControlType_EncryptedControlHandshake)
+		if len(fixture.senderOut) != 0 {
+			t.Fatal("handshake bytes with no room beside the contract were written")
+		}
+		send(protocol.EncryptedControlType_EncryptedControlIdentityProof)
+		proof := fixture.data()
+		if !proof.pack.Nack || proof.pack.Head || proof.pack.ContractFrame != nil ||
+			!bytes.Equal(proof.pack.ContractId, contract.contractId.Bytes()) {
+			t.Fatalf("the proof's Pack: nack %t, head %t, contract frame %t, contract %x, want one that names contract %s without an acknowledgement",
+				proof.pack.Nack, proof.pack.Head, proof.pack.ContractFrame != nil, proof.pack.ContractId, contract.contractId)
+		}
+		if 16*1024 < len(proof.bytes) {
+			t.Fatalf("the proof's Pack takes %d bytes", len(proof.bytes))
+		}
+		fixture.forward(proof, fixture.receiverIn)
+		fixture.acknowledge()
+		if fixture.sequence() != sequence || sequence.nextSequenceNumber != nextNumber || sequence.resendQueue.Len() != 0 {
+			t.Fatal("the proof took a number of the sequence, or was kept to be written again")
+		}
+		if later := exchange(2); !bytes.Equal(later.pack.SequenceId, proof.pack.SequenceId) || later.pack.SequenceNumber != nextNumber {
+			t.Fatal("the sequence did not go on after the proof")
+		}
+	})
+}
+
 // A supported large proof first uses conservative H3 chunks. The exact retained
 // identity then moves to H1 and repairs with its original full signed proof.
 func TestCanonicalH1FullProofSupportedCarrierPromotion(t *testing.T) {

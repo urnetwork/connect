@@ -120,6 +120,10 @@ func TestMain(m *testing.M) {
 	// no read of the interface table is shared across synctest bubbles
 	// (testingControlFamilyProbeSettings)
 	swapControlFamilyProbeSettings(testingControlFamilyProbeSettings())
+	// The pools print their statistics from a goroutine that starts with their
+	// first use and lives as long as the process. It starts here, so that no
+	// test's synctest bubble holds it, whichever test comes first.
+	orderedMessagePools()
 	code := m.Run()
 	violationCount := MessagePoolViolationCount()
 	expectedCount := expectedMessagePoolViolationCount.Load()

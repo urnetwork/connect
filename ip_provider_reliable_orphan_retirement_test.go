@@ -322,8 +322,10 @@ func TestProviderReliableGenerationOwnerFitsRetainedMetadata(t *testing.T) {
 		before := item.queueByteCount
 		sequence.prepareReceiveDeliveryCredit(item)
 		metadata := item.queueByteCount - before - item.deliveryPrepaid
-		if ownerBytes := ByteCount(unsafe.Sizeof(providerReliablePacket{})); ownerBytes > 320 {
-			t.Fatalf("generation owner exceeds its NAT metadata reservation: bytes=%d reserved=320", ownerBytes)
+		root := max(ByteCount(cap(packet)), retainedMessageCapacity(ByteCount(len(packet))))
+		reserved := item.deliveryPrepaid - root - ByteCount(unsafe.Sizeof(TcpSendItem{})) - 128
+		if ownerBytes := ByteCount(unsafe.Sizeof(providerReliablePacket{})); ownerBytes > reserved {
+			t.Fatalf("generation owner exceeds its NAT metadata reservation: bytes=%d reserved=%d", ownerBytes, reserved)
 		}
 		required := ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})+unsafe.Sizeof(receiveDeliveryOperation{})+
 			unsafe.Sizeof(receiveDeliveryClaim{})+unsafe.Sizeof(providerReliablePacket{})) + 128

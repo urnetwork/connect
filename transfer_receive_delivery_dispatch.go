@@ -39,7 +39,7 @@ func (self *ReceiveSequence) prepareReceiveDeliveryCredit(item *receiveItem) boo
 		// Normalized legacy/control roots cannot exceed this rounded size;
 		// raw data may retain a larger borrowed root, so charge the maximum.
 		root := max(ByteCount(cap(packet)), retainedMessageCapacity(ByteCount(len(packet))))
-		prepaid += 320 + root + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
+		prepaid += providerReliablePacketByteCount + root + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
 		metadata += ByteCount(unsafe.Sizeof(receiveDeliveryOperation{})+unsafe.Sizeof(receiveDeliveryClaim{})+
 			unsafe.Sizeof(providerReliablePacket{})) + 512
 	}
@@ -261,6 +261,7 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 				itemPeer.delivery = receipt
 			}
 			if len(appFrames) != 0 {
+				self.offerPlaintext(item)
 				item.receiveCallback(self.source, appFrames, itemPeer)
 			}
 		}()
@@ -289,6 +290,11 @@ func (self *ReceiveSequence) sendDeliveredDuplicateAck(number uint64, id Id, tag
 			return
 		}
 		selective = known
+	}
+	if !selective && !unwrapped && !self.receiptsSealed.Load() && !self.numberStands(number) && !self.ackWindow.reaches(number) {
+		// A Pack in plaintext went past this number just now, and no sealed one at or after it was delivered. So this one
+		// was not, and its sender must not hear by its own id that it arrived.
+		return
 	}
 	self.sendAck(number, id, selective, tag, unwrapped, transport)
 }

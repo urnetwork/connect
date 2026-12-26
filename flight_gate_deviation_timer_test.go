@@ -160,7 +160,7 @@ func TestDeviationTimerDoesNotCoverAnUnsampledStall(t *testing.T) {
 			slowQueueFrames:            1024,
 			directLaneDisabled:         true,
 			deferTimeoutResend:         true,
-			slowStallAfter:             1500 * time.Millisecond,
+			slowStallAfterFrames:       300,
 			slowStallFor:               2750 * time.Millisecond,
 			reliableTimerUsesDeviation: deviation,
 		})

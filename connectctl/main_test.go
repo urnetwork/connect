@@ -2,11 +2,50 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/docopt/docopt-go"
 	"github.com/urnetwork/connect"
 	"github.com/urnetwork/connect/protocol"
 )
+
+// A password and a jwt go to the api the command names alone: a redirect of any command's request is its answer.
+func TestApiCommandsFollowNoRedirect(t *testing.T) {
+	var asked, followed atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Add(1)
+		w.Write([]byte("{}"))
+	}))
+	defer target.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+	opts := docopt.Opts{
+		"--api_url": api.URL, "--network_name": "synthetic", "--user_name": "synthetic", "--user_auth": "person@mail.example",
+		"--password": "synthetic password", "--code": "000000", "--jwt": "synthetic jwt",
+	}
+	commands := []func(docopt.Opts){createNetwork, verifySend, verifyNetwork, loginNetwork, clientId}
+	for _, command := range commands {
+		func() {
+			// a command ends with a panic at an answer that is not the api's, which says what the person can do
+			defer func() {
+				if told := fmt.Sprint(recover()); !strings.Contains(told, "--api_url") {
+					t.Errorf("a redirected command ended with: %s", told)
+				}
+			}()
+			command(opts)
+		}()
+	}
+	if asked.Load() != int64(len(commands)) || followed.Load() != 0 {
+		t.Fatalf("%d of %d commands asked, and %d went on to the redirect's target", asked.Load(), len(commands), followed.Load())
+	}
+}
 
 func TestSnapshotSinkReceiveDoesNotRetainBorrowedFrames(t *testing.T) {
 	frame := &protocol.Frame{

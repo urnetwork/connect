@@ -31,7 +31,7 @@ func h1FullHeadEnvelopeByteCount(frameWireByteCount int, contractByteCount int, 
 		path:               path, sequenceNumber: ^uint64(0), head: true, nack: true,
 		tagSendTime: ^uint64(0), contractId: &contractId,
 		forceStream: true, companionContract: true, logicalLane: 8,
-		contractAhead: true,
+		contractAhead: true, plaintextHeard: ^uint32(0),
 	}
 	packByteCount := pack.sizePack() + frameWireByteCount
 	if hasContract {
@@ -87,6 +87,25 @@ func (self *SendSequence) h1FramesEnvelopeFits(frames []*protocol.Frame, maxWire
 	}
 	return h1FullHeadEnvelopeByteCount(h1FrameWireByteCount(frames), proto.Size(contract), contract != nil,
 		self.sendBufferSettings.ProtocolVersion < 2) <= maxWireByteCount
+}
+
+// Whether sendPack, a control with no room beside the full contract, goes without an acknowledgement. The contract alone
+// can take most of an H1 message: one that seals a share's double-signed window delegation is over 14 KiB, which leaves
+// no room for a post-quantum identity proof, and without the proof the peer opens nothing this side seals. An
+// acknowledged Pack must fit beside the contract, since repair can make it a head that carries it. One without an
+// acknowledgement is never a head or written again: it names its contract, so the receiver must hold that already. The
+// receiver reads the control as it arrives, and its owner sends a lost one again (SendPack.ownerResends).
+func (self *SendSequence) h1ControlGoesWithoutAck(sendPack *SendPack, frames []*protocol.Frame, maxWireByteCount int) bool {
+	if !sendPack.ownerResends || !sendPack.ForceUnwrapped || self.sendContract == nil || !self.sendContractAcked ||
+		maxWireByteCount < h1FullHeadEnvelopeByteCount(h1FrameWireByteCount(frames), 0, false,
+			self.sendBufferSettings.ProtocolVersion < 2) {
+		return false
+	}
+	if self.sendContractFrameDue {
+		// the switch's frame rides an acknowledged Pack, which this one no longer is
+		self.sendContractActivationDue = true
+	}
+	return true
 }
 
 // Finds a payload limit whose worst frame-entry overhead still fits. The

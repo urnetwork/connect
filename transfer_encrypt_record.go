@@ -46,6 +46,10 @@ type sequenceCipher struct {
 	// A wrap of the peer's has opened under this cipher (`observePeerSealed`).
 	// Set once and never cleared.
 	peerSealed atomic.Bool
+	// The latest sequence of each lane that this cipher opened a Pack of, nil
+	// for a cipher that no TLS epoch derived. Not the cipher's own lock's, the
+	// receive buffer's.
+	receivedLanes *sealedLanes
 }
 
 // The seal generation a write sealed under this cipher now records
@@ -79,6 +83,7 @@ func deriveSequenceSecrets(state tls.ConnectionState) (*sequenceCipher, []byte, 
 	if err != nil {
 		return nil, nil, err
 	}
+	record.receivedLanes.receiptsSealed = state.NegotiatedProtocol == sequenceTlsProtocolSealedReceipts
 	return record, proof, nil
 }
 
@@ -95,7 +100,7 @@ func newSequenceRecordCipher(key []byte) (*sequenceCipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sequenceCipher{aead: aead}, nil
+	return &sequenceCipher{aead: aead, receivedLanes: &sealedLanes{}}, nil
 }
 
 // Seal one record using the nonce already appended at the end of dst.

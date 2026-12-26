@@ -11,8 +11,10 @@ package connect
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -79,7 +81,7 @@ func newEarlyHelloSession(t *testing.T, settings *ClientSettings) (*peerEncrypti
 // it opened the attempt's epoch and answered its ClientHello.
 func earlyHelloSend(sess *peerEncryptionSession, variant byte) (Id, bool) {
 	attemptId := NewId()
-	sess.optimisticallyDeliverClientHelloForEpoch(testAttemptClientHello(variant), attemptId)
+	sess.optimisticallyDeliverClientHelloForEpoch(testAttemptClientHello(variant), attemptId, controlPlace{})
 	_, currentId, answered := testCurrentAttempt(sess)
 	return attemptId, currentId == attemptId && answered
 }
@@ -150,10 +152,10 @@ func TestEarlyClientHelloRetransmitsSpendNothing(t *testing.T) {
 	first, retry := testAttemptClientHello(1), testAttemptClientHello(2)
 	e := injectTestAttemptEpoch(sess, attemptId, first, false, nil)
 	for i := 0; i < 3; i++ {
-		sess.optimisticallyDeliverClientHelloForEpoch(first, attemptId)
+		sess.optimisticallyDeliverClientHelloForEpoch(first, attemptId, controlPlace{})
 	}
-	sess.optimisticallyDeliverClientHelloForEpoch(retry, attemptId)
-	sess.optimisticallyDeliverClientHelloForEpoch(retry, attemptId)
+	sess.optimisticallyDeliverClientHelloForEpoch(retry, attemptId, controlPlace{})
+	sess.optimisticallyDeliverClientHelloForEpoch(retry, attemptId, controlPlace{})
 	if n := testInboxByteCount(e); n != len(retry) {
 		t.Fatalf("the answered attempt was fed %d bytes, want its retry ClientHello's %d", n, len(retry))
 	}
@@ -175,7 +177,7 @@ func TestEarlyClientHelloRetransmitsSpendNothing(t *testing.T) {
 	established.establishedEpoch = epoch
 	established.stateLock.Unlock()
 	for i := 0; i < 3; i++ {
-		established.optimisticallyDeliverClientHelloForEpoch(testAttemptClientHello(5), NewId())
+		established.optimisticallyDeliverClientHelloForEpoch(testAttemptClientHello(5), NewId(), controlPlace{})
 	}
 	established.stateLock.Lock()
 	establishedWholeTime := established.earlyClientHelloWholeTime
@@ -199,7 +201,7 @@ func TestEarlyClientHelloOverThePaceOpensItsAttemptInOrder(t *testing.T) {
 	}
 	overId := NewId()
 	overClientHello := testAttemptClientHello(2)
-	sess.optimisticallyDeliverClientHelloForEpoch(overClientHello, overId)
+	sess.optimisticallyDeliverClientHelloForEpoch(overClientHello, overId, controlPlace{})
 	if _, currentId, _ := testCurrentAttempt(sess); currentId != takenId {
 		t.Fatalf("an early ClientHello over the pace opened %s, want the session still on %s", currentId, takenId)
 	}
@@ -449,5 +451,102 @@ func TestEarlyClientHellosOfASourceTakeABurstThenOneAnInterval(t *testing.T) {
 	}
 	if _, currentId, answered := testCurrentAttempt(session); currentId != lastTakenId || !answered {
 		t.Fatalf("the source's session holds attempt %s (answered=%t), want the last one taken, %s", currentId, answered, lastTakenId)
+	}
+}
+
+// A provider answers in Opportunistic and restarts while an initiator that requires encryption waits for a receipt. Its new
+// process takes the next ClientHello though a Pack that it cannot open goes before it in the sequence, so the message does
+// not wait until that sequence has ended.
+func TestRestartedOpportunisticResponderTakesTheClientHelloEarly(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			if side == 1 {
+				settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
+			}
+		})
+		defer pair.close()
+		pair.requireReaches(0, "before")
+		pair.setWirePolicy(func(side int, _ []byte) bool { return side == 0 })
+		pair.send("across the restart")
+		pair.await("the message at the first process", func() bool {
+			return slices.Contains(pair.deliveries(1), "across the restart")
+		})
+		if err := pair.clients[1].CloseAndWait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		heard := len(pair.deliveries(1))
+		pair.start(1)
+		pair.setWirePolicy(nil)
+		pair.await("the message at the next process", func() bool {
+			return slices.Contains(pair.deliveries(1)[heard:], "across the restart")
+		})
+	})
+}
+
+// A client restarts while a peer that answers on the session the client began waits for a receipt. The answer to its next
+// handshake goes behind that message, which only the former process could open, and is taken all the same: messages arrive
+// both ways, the one that waited sealed for the new process.
+func TestRestartedClientTakesTheAnswerToItsHandshakeEarly(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		defer pair.close()
+		pair.requireReaches(0, "before")
+		pair.setWirePolicy(func(int, []byte) bool { return false })
+		pair.sendFrom(1, "for the next process", TransferKey{EncryptionRole: sequenceTlsRoleServer.toProtobuf()})
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if err := pair.clients[0].CloseAndWait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		pair.start(0)
+		pair.setWirePolicy(nil)
+		pair.send("of the next process")
+		// well before the attempt runs out, and the peer's sequence ends for its silence
+		time.Sleep(pair.clients[0].settings.EncryptionSettings.TlsTimeout / 2)
+		synctest.Wait()
+		if to, from := pair.deliveries(1), pair.deliveries(0); !slices.Contains(to, "of the next process") || !slices.Contains(from, "for the next process") {
+			t.Fatalf("the peer delivered %q, the restarted client %q", to, from)
+		}
+	})
+}
+
+// Each server flight, a HelloRetryRequest and the one after it, is fed to the attempt it names once, by the receive loop or in
+// order. The receive loop feeds none to an initiator that holds an established epoch.
+func TestInitiatorIsFedAServerFlightOnce(t *testing.T) {
+	flights := [][]byte{{22, 3, 3, 0, 100, 2, 0, 0, 96, 1}, {22, 3, 3, 0, 100, 2, 0, 0, 96, 2}}
+	for _, early := range []bool{true, false} {
+		sess, cleanup := newTestEncryptionSessionWithMode(t, sequenceTlsRoleClient, EncryptionModeRequired)
+		defer cleanup()
+		attemptId := NewId()
+		e := injectTestAttemptEpoch(sess, attemptId, nil, false, nil)
+		sess.optimisticallyDeliverServerFlightForEpoch(flights[0], NewId(), controlPlace{})
+		if n := testInboxByteCount(e); n != 0 {
+			t.Fatalf("early %t: the answer to another attempt was fed (%d bytes)", early, n)
+		}
+		for i, flight := range flights {
+			for range 2 {
+				if early {
+					sess.optimisticallyDeliverServerFlightForEpoch(flight, attemptId, controlPlace{})
+				}
+				sess.deliverHandshake(flight, attemptId)
+			}
+			if n, want := testInboxByteCount(e), (i+1)*len(flight); n != want {
+				t.Fatalf("early %t: %d bytes after %d flights, want %d", early, n, i+1, want)
+			}
+		}
+	}
+
+	sess, cleanup := newTestEncryptionSessionWithMode(t, sequenceTlsRoleClient, EncryptionModeRequired)
+	defer cleanup()
+	attemptId := NewId()
+	e := injectTestAttemptEpoch(sess, attemptId, nil, false, nil)
+	sess.stateLock.Lock()
+	sess.establishedEpoch = &tlsHandshakeEpoch{epochId: NewId(), cancel: func() {}}
+	sess.stateLock.Unlock()
+	sess.optimisticallyDeliverServerFlightForEpoch(flights[0], attemptId, controlPlace{})
+	if n := testInboxByteCount(e); n != 0 {
+		t.Fatalf("an initiator with an established epoch was fed %d bytes early", n)
 	}
 }
