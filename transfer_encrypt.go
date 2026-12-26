@@ -3522,6 +3522,8 @@ func (self *peerEncryptionSession) receivePeerIdentityProofControlForEpoch(
 // another generation than e's, or for an epoch no longer current, is foreign
 // and judges nothing.
 func (self *peerEncryptionSession) bufferPeerIdentityProof(e *tlsHandshakeEpoch, payload []byte, postQuantumProof *protocol.PostQuantumIdentityProof, epochId Id) {
+	// the one skip that has the proof held checked again, below
+	const skipProofHeld = "another proof already buffered"
 	stored, identityFailed, skipReason := func() (bool, bool, string) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -3546,7 +3548,7 @@ func (self *peerEncryptionSession) bufferPeerIdentityProof(e *tlsHandshakeEpoch,
 			e.identityFailed = false
 		}
 		if len(e.pendingPeerIdentityProof) != 0 {
-			return false, false, "another proof already buffered"
+			return false, false, skipProofHeld
 		}
 		if len(payload) != ed25519.SignatureSize {
 			// invalid shape; record as failed to keep the session
@@ -3584,6 +3586,14 @@ func (self *peerEncryptionSession) bufferPeerIdentityProof(e *tlsHandshakeEpoch,
 		// failure because the payload was malformed.
 		if self.client.log.V(1).Enabled() {
 			self.client.log.Infof("[tls]%s receivePeerIdentityProof skipped: %s\n", self.logTag, skipReason)
+		}
+		if skipReason == skipProofHeld {
+			// a resend, while the proof held still waits for what checks it:
+			// check that one again. A peer that came online a moment ago can
+			// prove itself before the platform answers for its key, and then
+			// only this has the key read again
+			// (`maybeFetchPeerClientPublicKeyForIdentity`).
+			self.maybeVerifyPendingPeerIdentityProof(e)
 		}
 		return
 	}
