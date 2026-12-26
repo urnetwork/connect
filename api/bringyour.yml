@@ -784,7 +784,7 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
 
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/wallet-challenge:
     post:
@@ -887,7 +887,7 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
 
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/verify:
     post:
@@ -912,7 +912,8 @@ paths:
 
         A person whose network became a team signs in to that team. While the
         team takes only its own identity provider's sign-ins, a new session is
-        refused with 403 `team_sso_required`, the code left unused.
+        refused with 403 `team_sso_required`, the code left unused. A `repair`
+        in the refusal spends the code.
       operationId: authVerify
       # optional auth: anonymous callers sign in, a signed-in caller's own session is renewed
       security:
@@ -932,7 +933,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/AuthVerifyResult"
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/refresh:
     get:
@@ -979,6 +980,10 @@ paths:
         every switch, "This team signs in only through its IdP.", since no
         credential of another network came through that IdP. A network the
         person has no sign-in to, or its current one, is refused in `error`.
+        An Owner whom the team's IdP keeps out reads `can_repair` there, and
+        asks again with `repair`: the answer is then no credential but a
+        `repair` for `POST /auth/team-repair`, which a limited sign-in is
+        refused, 403 `sign_in_again`.
       operationId: authNetworkSwitch
       security:
         - BearerAuth: []
@@ -1013,7 +1018,9 @@ paths:
         the network's `tier`. A network converted into a team in place is
         listed once, the person its first Owner. Nothing about anyone else is
         answered: no member, email, client or count. The server keeps nothing
-        new for this read.
+        new for this read. `closed` lists the teams the person belongs to and
+        does not sign in to now. A sign-in through a team's IdP reads that
+        team alone.
 
         The answer is the same from each of the person's networks. The
         person's personal networks come first, then its teams, each in
@@ -1051,6 +1058,42 @@ paths:
           description: The intended network does not match the bearer credential.
         "503":
           description: Authentication or storage is unavailable.
+
+  /account/removal-teams:
+    get:
+      tags: [Network]
+      summary: List what a person's teams need before their account is deleted
+      description: |
+        The teams that would be left with too few admins to sign a change of
+        their admins once the signed-in person's account is deleted. The
+        deletion goes on either way, and what the person can still sign can
+        not be signed afterwards, so every app shows this first.
+
+        `admins_unsigned`: the end of an earlier Owner or Admin still needs
+        this person's signature, with whose in `unsigned_member_ids`.
+        `too_few_admins`: nothing is owed, and somebody else becomes an Owner
+        or Admin first, or the team lowers its number of signatures.
+        `log_unread`: the team's log could not be read, so nothing is known of
+        it now. A team whose last Owner the person is does not stand here,
+        since `POST /auth/network-delete` refuses that.
+
+        A personal sign-in reads all of the person's teams and a team's
+        sign-in that team alone. The sign-in is the one the deletion takes: a
+        client token, an API key and a delegated credential are refused.
+      operationId: accountRemovalTeams
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: The teams, none where nothing is needed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountRemovalTeamsResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Storage is unavailable.
 
   /auth/network-refresh:
     post:
@@ -3818,12 +3861,38 @@ paths:
         whether to offer credits. Older clients can read the legacy status
         in `auto_renew`. Read metered usage from `GET /compute/paygo`.
 
+        With `with=period` the answer also has `period` for a role that sees
+        the network's spend, and lacks it for a Member and for a device that
+        counts to nobody: `start_time_ms`, midnight UTC of the first day,
+        which is that of the compute plan's last renewal where `plan` is
+        true and else 29 days before today; `used_nano_usd`, what was charged
+        since then net of refunds; and `set_aside_nano_usd`, the holds and
+        reserves together. With `available_nano_usd` these are all the credit
+        there was to use in the period. A server from before the period
+        refuses the parameter with 400.
+
+        With `with=period` the answer also has `storage` where the
+        network's plan includes storage with URnetwork and the network can
+        use it: `included_byte_count`, what the plan includes, a Team's as
+        one pool; `held_byte_count`, what is stored of it now, which can be
+        more; and `month_nano_usd`, what the included bytes would cost a
+        month from the balance. It is used before the balance: only the
+        bytes held above the included ones are charged.
+
         Takes a client JWT bound to an admitted sidecar or the network's
         own credential. Rights come from the verified network state.
         The route returns 503 while that state is unavailable.
       operationId: computeBalance
       security:
         - BearerAuth: []
+      parameters:
+        - name: with
+          in: query
+          required: false
+          description: What to answer beside the balance.
+          schema:
+            type: string
+            enum: [period]
       responses:
         "200":
           description: The balance, as the sidecar's compute client reads it (`ComputeBalance`, sidecar/compute_client_api.go).
@@ -4557,6 +4626,17 @@ paths:
         lots bought or redeemed, and what of a promotion lapsed (§9.13), to
         the callers `GET /compute/charges` takes. The handler is
         BAL-M12-15's; until it lands the route answers `501` `not_built`.
+
+        With `part=lots` the answer has no rows, and in `lots` those made up
+        to the month's end, newest first: whole months back until they are
+        at least 20, or all there are. `previous_lot_month`, YYYY-MM, is the
+        month to go on with, empty after the first lot. A Member, who sees
+        no lot, is then refused with `may_not_see`. A lot has
+        `refunded_nano_usd` where part of it was paid back. An Owner, a
+        Billing admin and the network's own sign-in are told of a lot bought
+        by card what `POST /compute/refund` would return of it now,
+        `refundable_nano_usd`, and until when it can be asked for,
+        `refund_until_ms`; both are absent where nothing can go back.
       operationId: computeStatement
       security:
         - BearerAuth: []
@@ -4568,6 +4648,13 @@ paths:
           schema:
             type: string
             pattern: "^[0-9]{4}-[0-9]{2}$"
+        - name: part
+          in: query
+          required: false
+          description: The part of the statement to answer alone.
+          schema:
+            type: string
+            enum: [lots]
       responses:
         "200":
           description: The month's statement (`ComputeStatement`, sidecar/compute_client_api.go).
@@ -4655,7 +4742,10 @@ paths:
         §9.12's refund of a Stripe lot's unspent part, within 30 days of its
         purchase, by an Owner or a Billing admin from a person's surface. The
         body is a JSON object of at most 64 KiB naming the lot, with no
-        query. The handler is BAL-M12-14's; until it lands the route answers
+        query. It returns whole cents, once a lot, and no more than is
+        available. With `amount_nano_usd`, the amount the person confirmed,
+        it returns that or answers `409` `refund_changed`. A lot refunded
+        before answers its first refund. The handler is BAL-M12-14's; until it lands the route answers
         `501` `not_built`.
       operationId: computeRefund
       security:
@@ -4665,7 +4755,7 @@ paths:
         content:
           application/json:
             schema:
-              description: The lot, `{"lot_id"}`.
+              description: The lot, and the amount confirmed where one was, `{"lot_id", "amount_nano_usd"}`.
               type: object
       responses:
         "200":
@@ -23401,23 +23491,187 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/idp-secret:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Give a team's IdP a new client secret
+      description: |
+        Replaces the client secret of a `client_secret` IdP, sealed at once and
+        never answered back. The team's Owner, signed in lately. Records an admin
+        event and sends the Owners and Admins a security notice.
+      operationId: networkIdpSecret
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpSecretArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-remove:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Remove a team's IdP
+      description: |
+        Removes an IdP and every identity linked to it. The next one the team
+        added, if any, signs its people in from then on (`used`). A member whom
+        only this IdP signed in needs no new sign-in through it: a
+        `reauth_deadline` still ahead goes. One that has passed stays, and
+        `late_members` names who is kept out by it, with the day their access
+        ended: nobody comes back because an IdP went. `POST
+        /network/member-readmit` lets those the team chooses in again. The Owner
+        who removes the IdP is let in again by it. With its last IdP a team stops
+        requiring one. The team's Owner, signed in lately. Records an admin event
+        and sends the Owners and Admins a security notice.
+      operationId: networkIdpRemove
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpRemoveArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/sso-required:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Set whether a team takes its IdP's sign-ins alone
+      description: |
+        While it does, every other sign-in to the team is refused 403
+        `team_sso_required`. It starts only for an Owner who signed in through the
+        team's IdP themselves within seven days, else `error`, so nobody requires
+        an IdP that does not work. The team's Owner, signed in lately. Records an
+        admin event and sends the Owners and Admins a security notice.
+      operationId: networkSsoRequired
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkSsoRequiredArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-readmit:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Let members in again whose IdP is gone
+      description: |
+        Lets the named members in again whose access ended because they had not
+        signed in through an IdP that the team no longer has. A member who was not
+        kept out, who has an identity at an IdP of the team, or whom the caller
+        could not invite, is left as they are; `member_ids` names whom this let in.
+        The team's Owners and Admins, signed in lately. Records an admin event for
+        each member and sends the Owners and Admins a security notice.
+      operationId: networkMemberReadmit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberReadmitArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberReadmitResult"
+        "400":
+          description: No member, or more than 1000.
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
   /auth/sso/callback:
     get:
       x-internal: true
       tags: [Authentication]
-      summary: Finish a sign-in through a team's IdP
+      summary: Return from a team's IdP
       description: |
         The redirect a team's IdP sends the browser back to. `state` names the
         sign-in flow, which is taken once, so a replayed state is refused. The
         server redeems `code` with the flow's PKCE verifier and verifies the
         ID token, its issuer, audience, expiry and the flow's `nonce`, under
-        the IdP's keys. An identity the server has not seen links only to the
-        user whose own sign-in began the flow, never by its email; one with
-        no such user is refused with `error`. A first sign-in to the team makes
-        a pending member, answered `pending` with no credential until an admin
-        device admits it; a live member gets `by_jwt`, a network credential
-        for the IdP's team alone, and its access lasts 7 days past its newest
-        IdP sign-in. 503 while sign-in through an IdP is not available.
+        the IdP's keys. It signs nobody in and links nothing: it answers `302`
+        to the app that began the flow, by the `platform` in that app's state,
+        with a sign-in code or with why there is none:
+
+        ```
+        <scheme>://oauth/sso?state=…&code=…
+        <scheme>://oauth/sso?state=…&error=…
+        https://ur.io/auth/sso/callback#state=…&code=…
+        ```
+
+        The app checks `state` and redeems `code` with `POST
+        /auth/sso-sign-in`. `error` is one of `cancelled`, `not_verified` and
+        `provider_gone`, never the IdP's own words.
       operationId: authSsoCallback
       security: []
       parameters:
@@ -23437,12 +23691,12 @@ paths:
           schema:
             type: string
       responses:
-        "200":
-          description: OK, or `error`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/NetworkSsoCallbackResult"
+        "302":
+          description: Redirect to the app that began the sign-in.
+        "400":
+          description: No such flow. It ended, or was finished already.
+        "405":
+          description: Not a `GET`.
         "503":
           description: Sign-in through an IdP is not available.
 
@@ -23940,22 +24194,28 @@ paths:
         Takes the address a person signs in with. When its domain is one a
         team holds verified and the team has an IdP, the server begins a
         sign-in through that IdP and answers `authorization_url`, where the
-        browser goes next; the sign-in ends at `GET /auth/sso/callback`.
+        browser goes next. The IdP returns it to `GET /auth/sso/callback`,
+        which returns it to the app.
+
+        The app makes a `state`, unpadded base64url of `{"platform": …,
+        "token": …}` with `platform` one of `android`, `ios`, `macos`,
+        `windows`, `linux` and `web`, and a PKCE verifier of its own, and sends
+        the verifier's S256 `code_challenge`. It keeps both until the browser
+        returns. An unknown platform is refused, 400.
 
         Only the address's domain is read, never a user, so the answer says
         nothing of whether the address exists. Every address that routes
         nowhere answers alike, an empty object: one that does not parse, a
         domain no network added, one added and not verified, one dropped, and
-        a verified one whose team has no IdP.
+        a verified one whose team has no IdP. An IdP that does not answer is
+        told as `error` with the code `provider_unavailable`.
 
-        A request may carry the caller's own network credential. An IdP
-        identity the server has not seen links only to that user, never by its
-        email. A caller address makes at most 30 discoveries in 10 minutes
-        (429). 503 while sign-in through an IdP is not available.
+        No credential is read. A caller address makes at most 1000 discoveries
+        in 10 minutes, and asks about at most 200 different domains in a day
+        (429), so a whole office behind one address signs in. 503 while
+        sign-in through an IdP is not available.
       operationId: authSsoDiscover
-      security:
-        - {}
-        - BearerAuth: []
+      security: []
       requestBody:
         required: true
         content:
@@ -23969,10 +24229,108 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkSsoDiscoverResult"
+        "400":
+          description: A missing or malformed `state` or `code_challenge`.
         "429":
-          description: Too many discoveries from the caller's address.
-        "502":
-          description: The IdP is unavailable.
+          description: Too many discoveries, or different domains, from the caller's address.
+        "503":
+          description: Sign-in through an IdP is not available.
+
+  /auth/team-repair:
+    post:
+      x-internal: true
+      tags: [Authentication]
+      summary: Repair a team's IdP that keeps its Owner out
+      description: |
+        What an Owner does whom the team's own IdP keeps out: the team requires it,
+        or their last sign-in through it is more than seven days ago. Signing in
+        their own way is refused 403 `team_sso_required`, and that answer, or
+        `POST /auth/network-switch` with `repair`, holds a `repair`: a word that
+        this route alone takes, in its body, for ten minutes. It is no sign-in to
+        the team: no other route takes it.
+
+        `action` is `read`, which answers the team's IdPs; `secret`, with `idp_id`
+        and `client_secret`; `remove`, with `idp_id`; or `not_require`, which ends
+        the requirement. `remove` and `not_require` are refused `other_owner`
+        while another Owner of the team can sign in to it, who does them there;
+        `open` names what is not refused now. Each change happens once for one
+        repair, and the answer
+        names nobody of the team. The Owner is checked again each time: one who is
+        no longer an Owner, or whose removal or change of role waits for
+        signatures, is answered `expired`. The team's Owners and Admins are told of
+        each repair and each change, and both are admin events.
+
+        Every refusal has a `code`: `expired` and `used`, which a new sign-in
+        lifts, `other_owner`, and `refused`, which `message` explains.
+      operationId: authTeamRepair
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamRepairArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamRepairResult"
+        "400":
+          description: An unknown action, or an action that names no IdP.
+        "503":
+          description: Teams are not available.
+
+  /auth/sso-sign-in:
+    post:
+      x-internal: true
+      tags: [Authentication]
+      summary: Finish a sign-in through a team's IdP
+      description: |
+        Redeems the code `GET /auth/sso/callback` returned to the app, with the
+        verifier of the `code_challenge` the app sent with `POST
+        /auth/sso-discover`. A code is redeemed once and lives 10 minutes.
+
+        A live member of the team gets `by_jwt`, a network credential for that
+        team alone, and its access lasts 7 days past its newest IdP sign-in. A
+        first sign-in to the team makes a pending member, answered `pending`
+        with no credential until an admin device admits it.
+
+        An identity the server has not seen belongs to nobody by itself, never
+        by its email. The answer is then `link_required` with `link_code`: the
+        person signs in to their own account, or makes one, and the app sends
+        `link_code` with the same verifier, `link` and that sign-in's
+        credential. `link_code` ends when the first code would have. A
+        credential that is not the person's own sign-in is refused with the
+        code `own_sign_in`, one from a team's IdP among them; a limited
+        sign-in is answered 403 `sign_in_again` before the code is taken, so
+        the same request may be sent again. Without `link` no credential is
+        read.
+
+        Every refusal has a `code`: `expired`, `provider_gone`, `own_sign_in`,
+        `other_account`, `other_address` (an identity that belongs to nobody
+        yet, whose address is in none of the team's verified domains) and
+        `no_access`.
+      operationId: authSsoSignIn
+      security:
+        - {}
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkSsoSignInArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkSsoSignInResult"
+        "403":
+          description: 'With `link`, a limited sign-in: `{"error": …, "code": "sign_in_again"}`. The code still stands.'
         "503":
           description: Sign-in through an IdP is not available.
 
@@ -24430,6 +24788,57 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/member-leave:
+    post:
+      tags: [Network]
+      summary: Leave a team
+      description: |
+        The signed-in person ends their own membership of the team, whatever
+        their role. The request names the team, its exact name and the
+        person's own `member_id`, as they confirmed them. It never names
+        another member. A client token, an API key and a delegated credential
+        are refused, and a sign-in that is not recent is asked for a new one.
+        `ur team leave` sends the same request as its one consented command.
+
+        What ends and what stays is as in `/network/member-remove`: every
+        credential of the membership ends at once, the person's untagged
+        clients are deactivated, and the team keeps its data, its tagged
+        agents and its cloud computers. The person's own account stays, and
+        one left without a network of their own receives a new personal
+        network. `signature_owed` is always set: the team's keys change once
+        an admin's device signs the end of the membership.
+
+        A refusal in `error` changes nothing. `last_owner`: the team's last
+        Owner makes somebody else an Owner first, or deletes the team.
+        `admins_unsigned`: without this person too few admins are left to
+        sign a change of the team's admins, and the others have yet to
+        confirm that an earlier one left. `too_few_admins`: the same, with
+        nobody to confirm. `changed`: the team or the person's place in it is
+        not what the request names. The team's log records `member.leave`.
+
+        The sign-in ends with the membership, so there is no answer to ask
+        for again: whoever lost it reads their networks.
+      operationId: networkMemberLeave
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberLeaveArgs"
+      responses:
+        "200":
+          description: The person left, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberLeaveResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available, or the team's log could not be read. Nothing changed.
+
   /network/member-remove:
     post:
       tags: [Network]
@@ -24493,6 +24902,15 @@ paths:
         once: a retry of the same token answers the first result. A network
         outside the team tier is refused 402 with a `QuotaRefusal` whose
         `limit_key` is `team`. 503 while teams are not available.
+
+        The removal of an Owner or Admin waits where too few would be left to
+        sign a change of the team's admins. `error` carries why:
+        `admins_unsigned` where the end of an earlier one is not signed yet,
+        with whose in `unsigned_member_ids`, `too_few_admins` where nothing is
+        owed and another Owner or Admin is needed first, or fewer signatures,
+        and `log_unread` where the team's log could not be read. Nothing
+        changed then. With `can_suspend` the caller may end the person's access
+        at once with `/network/member-suspend`.
       operationId: networkMemberRemove
       security:
         - BearerAuth: []
@@ -24515,6 +24933,90 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-suspend:
+    post:
+      tags: [Network]
+      summary: End a member's access and keep the membership
+      description: |
+        Ends a member's access to the team at once while they stay a member.
+        It can be taken back. It is what a removal that has to wait offers
+        (`can_suspend` of `/network/member-remove`), so nobody who was let go
+        keeps their access.
+
+        From the commit on no sign-in, device, API key or auth key of the
+        membership reaches anything, and its devices' open contracts are
+        closed. The applications the member approved and the charges they let
+        the team pay for end for good. Their role, seat, devices and keys
+        stay, and work again once `/network/member-restore` brings them
+        back. Until then the server takes no statement of the team's log that
+        rests on the member's signature.
+
+        The callers are those of `/network/member-remove`, for the members
+        they may remove. A refusal in `error` changes nothing: `self` for the
+        caller's own membership, `last_owner` for the team's last Owner, and
+        `not_admitted` for a person who has no access yet. For a member
+        suspended already the answer is the same again. A one-command admin
+        token with the `all` scope reaches it once
+        (`ur admin members suspend`). The team's log records
+        `member.suspend`.
+      operationId: networkMemberSuspend
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberSuspendArgs"
+      responses:
+        "200":
+          description: The member stands as asked, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberSuspendResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-restore:
+    post:
+      tags: [Network]
+      summary: Give a suspended member their access back
+      description: |
+        Ends the suspension of a member, whether a person of the team or the
+        team's identity provider made it, so that a removal that waited for
+        the team's admins is taken back too. A provider that still has the
+        person as inactive asks for it again at its next change.
+
+        The callers are those of `/network/member-suspend`. While the team
+        has no live Owner, an Admin brings an Owner back too. For a member
+        who is not suspended the answer is the same and nothing changes. A
+        one-command admin token with the `all` scope reaches it once
+        (`ur admin members restore`). The team's log records
+        `member.restore`.
+      operationId: networkMemberRestore
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberSuspendArgs"
+      responses:
+        "200":
+          description: The member stands as asked, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberSuspendResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
@@ -25941,19 +26443,26 @@ paths:
     post:
       x-internal: true
       tags: [Other]
-      summary: Claim or complete a cross-network share invite
+      summary: Look at, claim or complete a cross-network share invite
       description: |
-        The invited network's side, in two calls. A claim names the code's hash
-        alone: it takes one of the invite's uses and binds the caller's network
-        to a share, the invite's own for its first claim and a new one of the
-        same targets for each later claim, and answers the share with the
-        sharing network's sealed targets; a network claiming again is answered
-        the share it holds and takes no use. The invite's row goes once its uses
-        run out or its window closes. A completion names that share with the
-        invited network's aliases, sealed, and the accept status: stored once,
-        a retry of the same bytes answering as the first did. A sidecar's client
-        token only, on the sidecar allowlist; the claiming network's plan must
-        include network shares.
+        The invited network's side, in three calls. A look names the code's hash
+        with `look`, and nothing else: it answers who shares and the sealed
+        targets a claim would bind, takes no use, binds nobody, writes nothing
+        and tells the sharing network nothing. A code that is unknown, spent,
+        expired or withdrawn, and one whose sharing network may not share
+        outbound now, all answer the same 404. A claim names the code's hash
+        alone, or with the SHA-256 of the target table that was looked at, which
+        refuses any other table with 409 and takes no use: it takes one of the
+        invite's uses and binds the caller's network to a share, the invite's
+        own for its first claim and a new one of the same targets for each later
+        claim, and answers the share with the sharing network's sealed targets.
+        While its share stands and the window is open, a network that claimed is
+        answered again by a look and a claim, with no use taken, also once the
+        uses run out. A completion names that share with the invited network's
+        aliases, sealed, and the accept status: stored once, a retry of the same
+        bytes answering as the first did. A sidecar's client token only, on the
+        sidecar allowlist; the calling network's plan must include network
+        shares.
       operationId: aclAcceptInvite
       security:
         - BearerAuth: []
@@ -25965,24 +26474,26 @@ paths:
               $ref: "#/components/schemas/AclAcceptInviteArgs"
       responses:
         "200":
-          description: The share as it now stands.
+          description: The share as it now stands, or for a look what the invite offers.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/NetworkBridgeShareResult"
+                oneOf:
+                  - $ref: "#/components/schemas/NetworkBridgeShareResult"
+                  - $ref: "#/components/schemas/AclLookInviteResult"
         "400":
-          description: A code hash that is not 32 bytes, a network claiming its own invite, or a completion with no table, version or status.
+          description: A code or table hash that is not 32 bytes, a network looking at or claiming its own invite, a look with any other field, or a completion with no table, version or status.
         "403":
           description: |
-            Not a sidecar's client token, a plan without network shares, or a
-            sharing network whose standing allows no outbound share.
+            Not a sidecar's client token, a plan without network shares, or, for
+            a claim, a sharing network whose standing allows no outbound share.
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
         "404":
-          description: No such invite, its uses run out or its window closed; or a share the caller's network did not claim.
+          description: No such invite, its uses run out, its window closed or its share withdrawn; or a share the caller's network did not claim.
         "409":
-          description: The share was completed with other tables.
+          description: The share was completed with other tables, or the invite's target table is not the one a claim named.
         "503":
           description: Network shares are not available on this server yet.
 
@@ -26026,15 +26537,14 @@ paths:
     put:
       x-internal: true
       tags: [Other]
-      summary: Replace the caller's own side of a cross-network share
+      summary: Replace the invited network's aliases of a cross-network share
       description: |
-        Replaces the sealed table of the caller's own network, the targets of the
-        sharing network or the aliases of the invited one, at a version above
-        the stored one; the other side's table is untouched. The invited side may
-        carry a new accept status with its aliases. A lower or equal version is
-        refused, so an older table is never replayed. A sharing network whose
-        standing gives it no outbound share is refused. A sidecar's client token
-        only, on the sidecar allowlist.
+        Replaces the invited network's sealed aliases at a version above the
+        stored one, with a new accept status or none; the sharing network's
+        targets are untouched. A lower or equal version is refused, so an older
+        table is never replayed. The sharing network is refused: a share's
+        targets never change, and other targets are another share. A sidecar's
+        client token only, on the sidecar allowlist.
       operationId: putNetworkBridgeShare
       security:
         - BearerAuth: []
@@ -26054,11 +26564,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkBridgeShareResult"
         "400":
-          description: An empty or oversized table, a version below 1, or a status the caller's side cannot set.
+          description: An empty or oversized table, a version below 1, an unknown status, or a write by the sharing network.
         "403":
           description: |
-            Not a sidecar's client token, or the sharing network may not share
-            outbound.
+            Not a sidecar's client token.
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
@@ -26066,6 +26575,70 @@ paths:
           description: No such share, or none of the caller's network.
         "409":
           description: The version is not above the stored one.
+        "503":
+          description: Shares are not available on this server yet.
+    delete:
+      x-internal: true
+      tags: [Other]
+      summary: End a cross-network share
+      description: |
+        Either network of a share ends it, and it is gone for both. From the
+        sharing network it also withdraws the invite the share came of, so the
+        code serves nobody after. From the invited one the code still serves the
+        other networks it was given to. A share neither of the caller's networks
+        is a side of, and one that ended before, answer 404. Only a device of an
+        Owner or Admin of the caller's network, never an agent's or a worker's.
+        A sidecar's client token only, on the sidecar allowlist.
+      operationId: endNetworkBridgeShare
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/NetworkBridgeShareId"
+      responses:
+        "200":
+          description: The share ended.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndNetworkBridgeShareResult"
+        "400":
+          description: The share id is invalid.
+        "403":
+          description: |
+            Not a sidecar's client token, or not a device of an Owner or Admin.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
+        "404":
+          description: No such share, or none of the caller's network.
+        "503":
+          description: Shares are not available on this server yet, or the network's verified state is not loaded; ask again.
+
+  /network/bridge/shares:
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: List the network's cross-network shares
+      description: |
+        Every share the caller's network is a side of, in share id order and with
+        no table: the first 1000, `cut` telling there are more. A sidecar's
+        client token only, on the sidecar allowlist.
+      operationId: getNetworkBridgeShares
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkBridgeSharesResult"
+        "403":
+          description: |
+            Not a sidecar's client token.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Shares are not available on this server yet.
 
@@ -30784,6 +31357,15 @@ components:
         person has signed in again, send the same request with the new JWT,
         with the same idempotency key if it has one. The server can count a
         sign-in made long ago as a limited one too. An API key is never one.
+
+        A sign-in through a team's own identity provider (`POST
+        /auth/sso-sign-in`) serves that team alone. What belongs to the
+        person beside the team answers it with 403 and the JSON body
+        `{"error": "Sign in to your own URnetwork account to do this.",
+        "code": "own_sign_in"}`: their ways to sign in, their address and
+        recovery words, sign-in codes, the applications they approved, a
+        switch to another network, making or joining another team, and
+        deleting the account. The sign-in stays good.
 
         API key: `POST /account/api-key`, called with a JWT, returns a
         long-lived key beginning `urn_` in `api_key`, shown only in that
@@ -48467,8 +49049,9 @@ components:
         status:
           description: |
             `credited`, `already_credited`, `wrong_network` and `invalid` are
-            terminal -- stop retrying and finalize with the store. `pending`
-            is retryable.
+            terminal -- stop retrying and finalize with the store, but a
+            compute or a Team purchase's `wrong_network` only with `held`.
+            `pending` is retryable.
           type: string
           enum: [credited, already_credited, pending, invalid, wrong_network]
         expiry_time:
@@ -48498,6 +49081,16 @@ components:
           type: string
           pattern: "^in_[A-Za-z0-9_]+$"
           maxLength: 255
+        held:
+          description: |
+            Beside status `wrong_network`, for a compute or a Team store
+            purchase: the network the purchase belongs to was credited for
+            it, so the app can finish with the store. Without it the store's
+            proof is all there is of the payment: leave the App Store's
+            transaction open, or the Play purchase unacknowledged, and
+            report it again. Absent on every other answer and from older
+            servers.
+          type: boolean
 
     # ----- x402 -----
 
@@ -50784,26 +51377,59 @@ components:
             message:
               type: string
 
-    NetworkSsoCallbackResult:
+    NetworkSsoError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          enum: [cancelled, provider_unavailable, not_verified, provider_gone, expired, own_sign_in, other_account, other_address, no_access]
+        message:
+          type: string
+
+    NetworkSsoSignInArgs:
+      type: object
+      required:
+        - code
+        - code_verifier
+      properties:
+        code:
+          description: The `code` the browser returned with, or an answer's `link_code`.
+          type: string
+        code_verifier:
+          description: The verifier of the `code_challenge` that began the sign-in.
+          type: string
+        link:
+          description: Links the identity to the account of the request's credential.
+          type: boolean
+
+    NetworkSsoSignInResult:
       type: object
       properties:
         by_jwt:
           description: A live member's network credential for the IdP's team; absent for a pending member.
           type: string
         network_id:
-          description: udid
+          description: udid. The team.
+          type: string
+        network_name:
+          description: The team's name.
           type: string
         pending:
           description: The member awaits an admin device's admission.
           type: boolean
         linked:
-          description: This sign-in linked the IdP identity to the user that began it.
+          description: This sign-in linked the IdP identity to the caller's account.
           type: boolean
+        link_required:
+          description: The identity belongs to no account yet. Send `link_code` with `link` and the person's own sign-in.
+          type: boolean
+        link_code:
+          type: string
         error:
-          type: object
-          properties:
-            message:
-              type: string
+          $ref: "#/components/schemas/NetworkSsoError"
 
     NetworkDomainArgs:
       type: object
@@ -50860,9 +51486,17 @@ components:
       type: object
       required:
         - email
+        - state
+        - code_challenge
       properties:
         email:
           description: The address the person signs in with. Only its domain is read.
+          type: string
+        state:
+          description: The app's state, at most 400 characters. Its `platform` names where the browser returns.
+          type: string
+        code_challenge:
+          description: The S256 challenge of the app's verifier, 43 characters of base64url.
           type: string
 
     NetworkSsoDiscoverResult:
@@ -50871,6 +51505,8 @@ components:
         authorization_url:
           description: The IdP's authorization request to send the browser to. Absent when the address's domain routes to no IdP.
           type: string
+        error:
+          $ref: "#/components/schemas/NetworkSsoError"
 
     NetworkAdminEvent:
       type: object
@@ -53452,10 +54088,79 @@ components:
         waiting_for_seat:
           description: The member joined while every paid seat was taken, and waits for one.
           type: boolean
+        suspended:
+          description: |
+            The member's access is ended and can be given back
+            (`/network/member-suspend`). `pending` is set then too.
+          type: boolean
+        removal_waits:
+          description: |
+            Set with `suspended` where the team's identity provider ended the
+            membership and the end waits, since it would leave too few admins
+            to change the team's admins. It goes on by itself.
+          type: boolean
         reauth_deadline:
           description: datetime. When the member's access ends unless its IdP signs it in again.
           type: string
 
+    NetworkMemberLeaveArgs:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - member_id
+      properties:
+        network_id:
+          description: udid. The team of the sign-in.
+          type: string
+        network_name:
+          description: The team's exact name, as the person confirmed it.
+          type: string
+        member_id:
+          description: udid. The person's own membership.
+          type: string
+    NetworkMemberLeaveResult:
+      type: object
+      properties:
+        left:
+          description: The membership ended, and every credential of it.
+          type: boolean
+        signature_owed:
+          description: Set on every leaving. The team's keys change once an admin device signs the member's MemberRevoke.
+          type: boolean
+        error:
+          type: object
+          properties:
+            code:
+              description: One of `last_owner`, `admins_unsigned`, `too_few_admins` and `changed`.
+              type: string
+            message:
+              type: string
+    NetworkMemberSuspendArgs:
+      type: object
+      required:
+        - member_id
+      properties:
+        member_id:
+          description: udid
+          type: string
+    NetworkMemberSuspendResult:
+      type: object
+      properties:
+        member_id:
+          description: udid
+          type: string
+        suspended:
+          description: The member's access is ended now.
+          type: boolean
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+            code:
+              description: One of `self`, `last_owner`, `not_admitted` and `target_holds_rights`. Absent for any other refusal.
+              type: string
     NetworkMemberRemoveArgs:
       type: object
       required:
@@ -53505,9 +54210,18 @@ components:
             code:
               description: |
                 `target_holds_rights` where the caller holds `people` alone and
-                the member has another role than `member`, or a right. Absent
-                for any other refusal.
+                the member has another role than `member`, or a right.
+                `admins_unsigned`, `too_few_admins` or `log_unread` where the
+                removal waits. Absent for any other refusal.
               type: string
+            can_suspend:
+              description: The removal waits, and the caller may end the person's access at once.
+              type: boolean
+            unsigned_member_ids:
+              description: With `admins_unsigned`, whose ends the other admins sign first.
+              type: array
+              items:
+                type: string
     NetworkScimChangesResult:
       type: object
       properties:
@@ -53804,6 +54518,9 @@ components:
         network_id:
           description: udid
           type: string
+        repair:
+          description: An Owner whom the team's IdP keeps out asks for the repair of it.
+          type: boolean
     NetworkSwitchResult:
       type: object
       properties:
@@ -53826,11 +54543,19 @@ components:
           items:
             type: string
             enum: [read, policy, devices, people, keys, billing]
+        repair:
+          $ref: "#/components/schemas/NetworkTeamRepair"
         error:
           type: object
           properties:
+            code:
+              type: string
+              enum: [team_sso_required, no_access]
             message:
               type: string
+            can_repair:
+              description: The caller is an Owner of the team and may ask again with `repair`.
+              type: boolean
     NetworkConfigReseedArgs:
       type: object
       properties:
@@ -53877,6 +54602,16 @@ components:
       required:
         - members
       properties:
+        admins_standing:
+          description: |
+            On the first page. `one_left`: an Owner or Admin is gone whose end
+            is not signed, and if one more goes before that, too few are left
+            to change the team's admins. `short`: too few are left already.
+            The team, its data and its members go on then, while its admins,
+            their number of signatures and the ends that are owed can't be
+            changed. Absent otherwise.
+          type: string
+          enum: [one_left, short]
         members:
           type: array
           items:
@@ -53885,6 +54620,29 @@ components:
           description: Members follow the last one.
           type: boolean
 
+    AccountRemovalTeamsResult:
+      type: object
+      required:
+        - teams
+      properties:
+        teams:
+          type: array
+          items:
+            type: object
+            properties:
+              network_id:
+                description: udid
+                type: string
+              network_name:
+                type: string
+              code:
+                description: One of `admins_unsigned`, `too_few_admins` and `log_unread`.
+                type: string
+              unsigned_member_ids:
+                description: With `admins_unsigned`, whose ends the person can still sign.
+                type: array
+                items:
+                  type: string
     AccountNetworksResult:
       type: object
       required:
@@ -53897,6 +54655,31 @@ components:
         more:
           description: The person signs in to more networks than one answer lists.
           type: boolean
+        closed:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClosedNetwork"
+
+    ClosedNetwork:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - role
+        - reason
+      properties:
+        network_id:
+          description: udid
+          type: string
+        network_name:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        reason:
+          description: An admin has not let the person in yet, every paid seat is taken, or the person has to sign in through the team's IdP again.
+          type: string
+          enum: [awaits_admin, awaits_seat, sign_in_due]
 
     AccountNetwork:
       type: object
@@ -53969,6 +54752,13 @@ components:
       properties:
         idp:
           $ref: "#/components/schemas/NetworkTeamIdpState"
+        late_members:
+          description: The members whose access ended with an identity provider that the team removed since, the longest first (`POST /network/member-readmit`).
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkIdpLateMember"
+        more_late_members:
+          type: boolean
         scim:
           $ref: "#/components/schemas/NetworkTeamScimState"
         domains:
@@ -53988,6 +54778,7 @@ components:
         - connected
         - sso_required
         - providers
+        - access_days
       properties:
         connected:
           description: The team has at least one identity provider.
@@ -54002,6 +54793,9 @@ components:
         more:
           description: Identity providers follow the last one listed.
           type: boolean
+        access_days:
+          description: For how many days a sign-in through the provider gives access. Somebody whom the provider turned off may keep it that long, unless they are removed here or SCIM says so.
+          type: integer
 
     NetworkTeamIdpProvider:
       type: object
@@ -54024,6 +54818,176 @@ components:
           description: How the server authenticates at the provider's token endpoint. A client secret is never answered.
           type: string
           enum: [private_key_jwt, client_secret]
+        used:
+          description: The team's sign-ins go to this one, the first it added that it still has.
+          type: boolean
+
+    NetworkIdpChangeError:
+      type: object
+      required:
+        - message
+      properties:
+        code:
+          description: For an app's own words, where there are some.
+          type: string
+          enum: [provider_gone, own_sign_in_first, no_provider]
+        message:
+          type: string
+
+    NetworkIdpSecretArgs:
+      type: object
+      required:
+        - idp_id
+        - client_secret
+      properties:
+        idp_id:
+          description: udid
+          type: string
+        client_secret:
+          type: string
+
+    NetworkIdpRemoveArgs:
+      type: object
+      required:
+        - idp_id
+      properties:
+        idp_id:
+          description: udid
+          type: string
+
+    NetworkSsoRequiredArgs:
+      type: object
+      required:
+        - required
+      properties:
+        required:
+          type: boolean
+
+    NetworkIdpChangeResult:
+      type: object
+      properties:
+        idp:
+          $ref: "#/components/schemas/NetworkTeamIdpState"
+        late_members:
+          description: After a removal, the members it leaves outside, the longest first.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkIdpLateMember"
+        more_late_members:
+          type: boolean
+        error:
+          $ref: "#/components/schemas/NetworkIdpChangeError"
+
+    NetworkIdpLateMember:
+      type: object
+      required:
+        - member_id
+        - role
+        - reauth_deadline
+      properties:
+        member_id:
+          description: udid
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        reauth_deadline:
+          description: When their access ended.
+          type: string
+          format: date-time
+
+    NetworkMemberReadmitArgs:
+      type: object
+      required:
+        - member_ids
+      properties:
+        member_ids:
+          description: udid. Between 1 and 1000.
+          type: array
+          items:
+            type: string
+
+    NetworkMemberReadmitResult:
+      type: object
+      required:
+        - member_ids
+      properties:
+        member_ids:
+          description: udid. Whom this let in again.
+          type: array
+          items:
+            type: string
+        error:
+          $ref: "#/components/schemas/NetworkIdpChangeError"
+
+    NetworkTeamRepair:
+      type: object
+      required:
+        - token
+        - network_id
+        - network_name
+        - expire_time
+      properties:
+        token:
+          description: For the body of `POST /auth/team-repair` alone. No sign-in.
+          type: string
+        network_id:
+          description: udid
+          type: string
+        network_name:
+          type: string
+        expire_time:
+          type: string
+          format: date-time
+
+    NetworkTeamRepairArgs:
+      type: object
+      required:
+        - token
+        - action
+      properties:
+        token:
+          type: string
+        action:
+          type: string
+          enum: [read, secret, remove, not_require]
+        idp_id:
+          description: udid. With `secret` and `remove`.
+          type: string
+        client_secret:
+          description: With `secret`.
+          type: string
+
+    NetworkTeamRepairResult:
+      type: object
+      properties:
+        idp:
+          $ref: "#/components/schemas/NetworkTeamIdpState"
+        done:
+          description: The changes this repair has made, none of which it makes again.
+          type: array
+          items:
+            type: string
+            enum: [secret, remove, not_require]
+        open:
+          description: The changes it can still make now. An app offers no other.
+          type: array
+          items:
+            type: string
+            enum: [secret, remove, not_require]
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              enum: [expired, used, other_owner, refused]
+            message:
+              type: string
 
     NetworkTeamScimState:
       type: object
@@ -54491,7 +55455,14 @@ components:
       type: object
       properties:
         code_hash:
-          description: A claim's SHA-256 of the invite's code; base64.
+          description: A look's or a claim's SHA-256 of the invite's code; base64.
+          type: string
+          format: byte
+        look:
+          description: Show what the code offers and take nothing.
+          type: boolean
+        target_table_sha256:
+          description: A claim's SHA-256 of the sealed target table a look answered; base64. An invite of any other table is refused.
           type: string
           format: byte
         share_id:
@@ -54511,11 +55482,133 @@ components:
           type: string
           enum: [active, refused_too_large, refused_no_space]
 
+    AclLookInviteResult:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - target_table
+        - target_table_version
+        - expire_time
+      properties:
+        network_id:
+          description: The network that shares.
+          type: string
+          format: uuid
+        network_name:
+          type: string
+        target_table:
+          description: Its targets, sealed, as a claim binds them; base64.
+          type: string
+          format: byte
+        target_table_version:
+          type: integer
+          format: int64
+        expire_time:
+          description: When the invite's window closes.
+          type: string
+          format: date-time
+
+    EndNetworkBridgeShareResult:
+      type: object
+      required:
+        - share_id
+      properties:
+        share_id:
+          type: string
+          format: uuid
+
+    NetworkBridgeSharesResult:
+      type: object
+      required:
+        - shares
+        - cut
+      properties:
+        shares:
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkBridgeShareListItem"
+        cut:
+          description: There are more shares, or more granted hosts of one network, than an answer holds.
+          type: boolean
+
+    NetworkBridgeShareListItem:
+      type: object
+      required:
+        - share_id
+        - network_id
+        - network_name
+        - target_table_version
+        - alias_table_version
+      properties:
+        share_id:
+          type: string
+          format: uuid
+        network_id:
+          description: The sharing network.
+          type: string
+          format: uuid
+        network_name:
+          type: string
+        invited_network_id:
+          description: The invited network, once it has claimed the share.
+          type: string
+          format: uuid
+        invited_network_name:
+          type: string
+        accept_status:
+          description: Absent before the invited network accepts.
+          type: string
+          enum: [active, refused_too_large, refused_no_space]
+        target_table_version:
+          type: integer
+          format: int64
+        alias_table_version:
+          description: 0 before the invited network accepts.
+          type: integer
+          format: int64
+        expire_time:
+          description: To the sharing network, of an invite with uses left, when its window closes.
+          type: string
+          format: date-time
+        use_count:
+          description: To the sharing network, the uses left of an open invite.
+          type: integer
+        granted:
+          description: |
+            To the invited network, the sharing network's hosts that let it in
+            now, empty for none. Absent while that is not known.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkBridgeShareGrantedHost"
+        paused:
+          description: |
+            Why the share carries nothing now, though it stands: the caller's own
+            plan, its own standing, or the other network, whose reason is not
+            told. Absent while it is not paused.
+          type: string
+          enum: [own_plan, own_standing, other_network]
+
+    NetworkBridgeShareGrantedHost:
+      type: object
+      required:
+        - sidecar_id
+        - expires_ms
+      properties:
+        sidecar_id:
+          type: string
+          format: uuid
+        expires_ms:
+          description: When its access ends, in milliseconds since the epoch; 0 for never.
+          type: integer
+          format: int64
+
     NetworkBridgeShareResult:
       type: object
       required:
         - share_id
         - network_id
+        - network_name
         - target_table
         - target_table_version
         - alias_table_version
@@ -54527,10 +55620,14 @@ components:
           description: The sharing network, whose targets the share names.
           type: string
           format: uuid
+        network_name:
+          type: string
         invited_network_id:
-          description: The invited network, once it has accepted.
+          description: The invited network, once it has claimed the share.
           type: string
           format: uuid
+        invited_network_name:
+          type: string
         target_table:
           description: The sharing network's targets, sealed; base64.
           type: string
@@ -54558,7 +55655,7 @@ components:
         - version
       properties:
         table:
-          description: The caller's own side's table, sealed; base64.
+          description: The invited network's aliases, sealed; base64.
           type: string
           format: byte
         version:
@@ -54566,7 +55663,7 @@ components:
           type: integer
           format: int64
         accept_status:
-          description: The invited side only, with its aliases.
+          description: A new status with the aliases, or none to keep the one stored.
           type: string
           enum: [active, refused_too_large, refused_no_space]
 

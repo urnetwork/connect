@@ -511,6 +511,9 @@ func (self *parsedPacketGroup) observeCollapseAdmissionWithLock(sourceOrdered bo
 	if self.completionFlags.Or(groupCompletionObserved)&groupCompletionObserved != 0 {
 		return
 	}
+	if self.collapseAdmission.epoch == update.sequenceAdmissionEpoch {
+		update.downloadStartWindow = max(update.downloadStartWindow, self.downloadStartWindow)
+	}
 	for index := range self.packets {
 		path := self.packets[index].ipPath
 		if dialProbePacket(path) && self.completionFlags.Load()&groupCompletionAbandoned == 0 {

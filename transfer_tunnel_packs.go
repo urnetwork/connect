@@ -95,6 +95,33 @@ func (self *tunnelPackQueue) take() []*SendPack {
 	return packs
 }
 
+// Gives up what waits in the channel, and then every Pack that waits beside it: those
+// came after what the channel holds of their connections. Nothing joins them
+// meanwhile, so none leaves before an earlier one that came into the channel as it
+// was read. Also returns whether the channel is closed. between is for a test, nil
+// otherwise, and runs between the two reads.
+func (self *tunnelPackQueue) takeAfter(channel <-chan *SendPack, between func()) (packs []*SendPack, closed bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for waiting := true; waiting && !closed; {
+		select {
+		case sendPack, ok := <-channel:
+			if closed = !ok; ok {
+				packs = append(packs, sendPack)
+			}
+		default:
+			waiting = false
+		}
+	}
+	if between != nil {
+		between()
+	}
+	packs = append(packs, self.packs...)
+	self.packs = nil
+	self.count.Store(0)
+	return packs, closed
+}
+
 func (self *tunnelPackQueue) Len() int {
 	return int(self.count.Load())
 }
