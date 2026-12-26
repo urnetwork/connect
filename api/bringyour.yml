@@ -26377,10 +26377,73 @@ paths:
       - name: expect
         in: query
         required: true
-        description: The mover's digest of the migration, frozen source Genesis, ref heads and signed destination GroupForm, in hex.
+        description: |
+          The mover's digest of the migration, frozen source Genesis, ref heads and signed destination GroupForm, in hex.
+          `POST` alone also takes `held`, the digest that the copy's own device filed by `PUT`, from an Owner's own device
+          that made no copy itself.
         schema:
           type: string
-          pattern: '^[0-9a-fA-F]{64}$'
+          pattern: '^([0-9a-fA-F]{64}|held)$'
+    put:
+      x-internal: true
+      tags: [Other]
+      summary: File what a cross-log arrival is expected to hold
+      description: |
+        Needs `admin`, from the device that brings the copy. evs checks the arrival's
+        refs, signed boundaries and carried group against the digest, as the
+        activation will, and then keeps it: the copy opens only as what was filed
+        here. It comes before the network's log says that the source was given
+        over, so it asks for no entry there. Filing the same digest again changes
+        nothing; another one replaces it until the activation began. An active
+        repo answers 200 when its receipt matches.
+      operationId: evsMergeExpect
+      security:
+        - ServiceTokenAuth: []
+      responses:
+        "200":
+          description: The digest is held for this arrival. No body.
+        "400":
+          description: An invalid migration identifier or digest.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The service token did not authenticate.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "403":
+          description: Out of scope, or not the device that brings the copy.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "404":
+          description: No repository stands at the requested placement.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "409":
+          description: The repo is no arrival of this migration, its refs or carried group do not match the digest, or it is being opened by another one.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "429":
+          description: The write budget cannot admit the operation or the repo is busy.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: The holder cannot answer now.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
     post:
       x-internal: true
       tags: [Other]
@@ -28124,6 +28187,56 @@ paths:
             application/x-protobuf:
               schema:
                 $ref: "#/components/schemas/EvsDropsReply"
+
+  /evs/v1/active-repos:
+    servers:
+      - url: https://evs.bringyour.com
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Which of the network's repos this store serves
+      description: |
+        A device of a network whose storage is moving here asks it at each start:
+        a repo that is active here is here, and any other is still on the device it
+        comes from. The caller names the repos, 1 to 256 of them, and the reply
+        holds those of its own network that were activated here and have not moved
+        away, in the request's order. One left out is not here yet or never was, or
+        is no repo of the caller's network, which the reply does not tell apart.
+        A retry is harmless.
+      operationId: evsActiveRepos
+      security:
+        - ServiceTokenAuth: []
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema:
+              $ref: "#/components/schemas/EvsActiveReposRequest"
+      responses:
+        "200":
+          description: The repos this store serves.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsActiveReposReply"
+        "400":
+          description: "`INVALID`: a body out of shape, no repo or more than 256, or an id that is none."
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "401":
+          description: The token does not verify for `evs`, or a revocation voids it.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
+        "503":
+          description: Unavailable, with `Retry-After`. One repo's record did not read, so no reply says which are here.
+          content:
+            application/x-protobuf:
+              schema:
+                $ref: "#/components/schemas/EvsRefusalReply"
 
   /evs/v1/store/objects:
     servers:
@@ -54541,6 +54654,20 @@ components:
         sidecar protocol/evs.proto's `EvsMoveRequest`: the migration's id, the
         state `to`, `MOVING`, `MOVED` or `ACTIVE`, and for `MOVED` alone
         `moved_to`, the destination's mode.
+      type: string
+      format: binary
+
+    EvsActiveReposRequest:
+      description: |
+        sidecar protocol/evs.proto's `EvsActiveReposRequest`: `repo_ids`, 1 to 256
+        of the caller's network's repos.
+      type: string
+      format: binary
+
+    EvsActiveReposReply:
+      description: |
+        sidecar protocol/evs.proto's `EvsActiveReposReply`: `repo_ids`, those of the
+        request that this store serves, in its order.
       type: string
       format: binary
 
