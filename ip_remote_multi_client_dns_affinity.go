@@ -229,7 +229,7 @@ func (self *RemoteUserNatMultiClient) siteExitWithLock(
 				continue
 			}
 			path := &IpPath{Version: ipVersionOf(addr), Protocol: IpProtocolTcp, DestinationIp: addr.AsSlice(), DestinationPort: 443}
-			var pathArray [4]IpPath
+			var pathArray [4]affinityGroupPath
 			for _, group := range self.appendAffinityIpPathsWithLock(pathArray[:0], path) {
 				open.noteNameWithLock(group.ServerName)
 			}
@@ -243,7 +243,7 @@ func (self *RemoteUserNatMultiClient) siteExitWithLock(
 		// as when a connection is placed: a hint gives way to what is known of
 		// the site's rejecting the exit, an open connection does not
 		return hint.selection != nil && usable(hint.selection) &&
-			!clientFailsAffinityPathReputation(hint.client, []IpPath{{ServerName: affinityName}})
+			!clientFailsAffinityPathReputation(hint.client, []affinityGroupPath{{ServerName: affinityName}})
 	}
 	if hint, ok := self.dnsExitHints[affinityName]; ok && usableHint(hint) {
 		return hint.selection
@@ -266,7 +266,7 @@ func (self *RemoteUserNatMultiClient) siteExitWithLock(
 func (self *RemoteUserNatMultiClient) inheritOpenSiteExitWithLock(
 	update *multiClientChannelUpdate,
 	ipPath *IpPath,
-	affinityPaths []IpPath,
+	affinityPaths []affinityGroupPath,
 	now time.Time,
 ) bool {
 	reliabilitySettings := self.reliabilitySettings()
@@ -333,7 +333,7 @@ func (self *siteConnectionSearch) noteNameWithLock(name string) {
 //
 // called with the parent's stateLock
 func (self *siteConnectionSearch) noteAddressWithLock(ipPath *IpPath) {
-	var pathArray [2]IpPath
+	var pathArray [2]affinityGroupPath
 	for _, group := range self.multiClient.appendAffinityFallbackIpPathsWithLock(pathArray[:0], ipPath) {
 		// the group of addresses that are used together holds others too
 		if ipPath.Version == 4 {
@@ -442,7 +442,7 @@ func (self *RemoteUserNatMultiClient) forgetDnsExitHintsWithLock(client *multiCl
 func (self *RemoteUserNatMultiClient) inheritDnsExitHintWithLock(
 	update *multiClientChannelUpdate,
 	ipPath *IpPath,
-	affinityPaths []IpPath,
+	affinityPaths []affinityGroupPath,
 ) bool {
 	if update == nil || update.client.Load() != nil || ipPath == nil {
 		return false

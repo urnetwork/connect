@@ -167,13 +167,13 @@ func (self *multiClientAffinityTransition) admit() {
 // It deliberately performs no inheritance: its fresh race creates its origin.
 func (self *RemoteUserNatMultiClient) joinRenewedAffinityWithLock(update *multiClientChannelUpdate) {
 	// the keys are values in an array of this stack (see sendUpdate)
-	var pathArray [4]IpPath
-	var paths []IpPath
+	var pathArray [4]affinityGroupPath
+	var paths []affinityGroupPath
 	if self.settings.DestinationAffinity {
 		paths = self.appendAffinityIpPathsWithLock(pathArray[:0], update.ipPath)
 	}
 	if update.pinAppId != "" {
-		paths = append(pathArray[:0], IpPath{ServerName: appAffinityName(update.pinAppId)})
+		paths = append(pathArray[:0], affinityGroupPath{ServerName: appAffinityName(update.pinAppId)})
 	}
 	self.countFlowGroupsWithLock(update, len(paths))
 	hardAffinity := update.pinned || self.reliabilitySettings().AffinityMaxTime > 0
