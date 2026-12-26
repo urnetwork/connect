@@ -296,6 +296,13 @@ func (self *sendPackAdmission) waitPack(sendPack *SendPack, follows bool) (waits
 	return true, false
 }
 
+// Whether half of the places that are not for uploads are taken, or more.
+func (self *sendPackAdmission) halfTaken() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.capacity-self.capacity/2 <= self.count-self.uploadCount
+}
+
 // Whether a Pack of the connection waits in line.
 func (self *sendPackAdmission) packWaits(key sendSchedulingKey) bool {
 	self.mutex.Lock()

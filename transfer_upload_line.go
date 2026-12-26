@@ -26,6 +26,13 @@
 // (sendPackAdmission). What waited, and all data of a connection that uploads, takes
 // only those.
 //
+// A connection counts as an upload only once it has sent something. Until then its data
+// takes the places for other packets, as a short request does, which would wait behind
+// the whole line otherwise. Many uploads that start at once would fill those places, and
+// a call would find none. So such data takes them only until half of them are taken, and
+// the places of uploads after that. A connection whose start the device didn't see never
+// counts as an upload, and keeps to the places for other packets.
+//
 // The messages count in the memory budget as every waiting one does (countQueued). A
 // close or a new connect stays behind what waits of its connection; an
 // acknowledgement without data may pass it, as it may everywhere.
@@ -138,15 +145,18 @@ func (self *SendPack) uploadPromise(admission *sendPackAdmission, group *parsedP
 }
 
 // Whether the Pack takes one of the places that uploads have of their own: it has data
-// of a connection that uploads, or an earlier one of its connection waits in line,
-// which it must not pass.
+// of a connection that uploads, or of one that may come to and half of the other places
+// are taken, or an earlier one of its connection waits in line, which it must not pass.
 func (self *SendPack) takesUploadPlace(admission *sendPackAdmission) bool {
 	group, ok := self.ackTarget.(*parsedPacketGroup)
 	if !ok || self.NoBudget || admission.uploadRoom == nil || !group.hasTcpData() {
 		return false
 	}
 	update := group.collapseAdmission.update
-	return update != nil && update.uploads(time.Now()) || admission.packWaits(self.schedulingKey)
+	if update != nil && (update.uploads(time.Now()) || admission.halfTaken() && update.mayUpload()) {
+		return true
+	}
+	return admission.packWaits(self.schedulingKey)
 }
 
 // Whether a full window takes the Pack all the same, because the app was told that

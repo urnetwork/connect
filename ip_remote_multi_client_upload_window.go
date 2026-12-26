@@ -238,6 +238,13 @@ func (self *multiClientChannelUpdate) uploads(now time.Time) bool {
 	return upload != nil && upload.room != nil && upload.room.uploads.counts(upload.laneCounted, now)
 }
 
+// Whether the connection can come to count as an upload: the device saw it start.
+func (self *multiClientChannelUpdate) mayUpload() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.synGenerationSeen
+}
+
 // The most packets one of uploads connections may have on the way in a room of
 // total bytes.
 func uploadPartPacketCount(total int64, packetByteCount int64, uploads int) int64 {

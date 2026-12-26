@@ -1151,6 +1151,24 @@ func TestCallKeepsItsRoomBesideUploads(t *testing.T) {
 	}
 }
 
+// Many uploads start at the same moment beside another app's call, and none counts as one
+// yet. The device has room for each of the call's datagrams, also in the first second.
+func TestCallKeepsItsRoomWhenManyUploadsStart(t *testing.T) {
+	for _, isolation := range []bool{false, true} {
+		for _, uploads := range []int{16, 64} {
+			result := runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: (2 << 20) / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
+				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute, datagramEvery: 20 * time.Millisecond})
+			t.Logf("%d uploads, connections kept apart %t: no room for %d of %d datagrams, %d of the uploads' packets sent again", uploads, isolation, result.refused, result.datagrams, result.again)
+			if result.datagrams < 100 || 0 < result.refused {
+				t.Errorf("the device had no room for %d of %d datagrams beside %d uploads that start", result.refused, result.datagrams, uploads)
+			}
+			if 0 < result.datagramsPassed {
+				t.Errorf("%d of %d datagrams arrived after a later one", result.datagramsPassed, result.datagrams)
+			}
+		}
+	}
+}
+
 // A third app's steady stream of datagrams beside the uploads and the call, on a slow line
 // that has room for the two of them. Nobody sends a datagram again, so the uploads take
 // what those leave.

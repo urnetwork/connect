@@ -88,6 +88,39 @@ func (self *tunnelFullLane) call(count int) [][]byte {
 	return packets
 }
 
+// Offers the first packet of count more connections of apps, and returns those the lane
+// took. The device saw each start, and none has sent enough to count as an upload.
+func (self *tunnelFullLane) start(count int) [][]byte {
+	self.t.Helper()
+	updates := map[int]*multiClientChannelUpdate{}
+	others := self.parent.sendClientPathForTest
+	self.parent.sendClientPathForTest = func(ipPath *IpPath, pin flowPin, callback func(*multiClientChannelUpdate, *multiClientChannel)) {
+		update, ok := updates[ipPath.SourcePort]
+		if !ok || ipPath.Protocol != IpProtocolTcp {
+			others(ipPath, pin, callback)
+			return
+		}
+		update.ipPath = ipPath
+		callback(update, self.selected)
+	}
+	packets := [][]byte{}
+	for index := range count {
+		path := &IpPath{Version: 4, Protocol: IpProtocolTcp, SourcePort: 46000 + index, DestinationPort: 443,
+			SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 94)}
+		update := newMultiClientChannelUpdate(self.parent.ctx, nil)
+		update.client.Store(self.selected)
+		update.synGenerationSeen, update.synGenerationNumber = true, 999
+		update.sequenceRecovery = tcpCollapseRecovery{client: self.selected, ack: 1000, seen: true, peerSeen: true, windowScaleEnabled: true}
+		self.t.Cleanup(update.Close)
+		updates[path.SourcePort] = update
+		packet := ipOosTcpPacketSequence(path, tcpFlagAck, 1000, bytes.Repeat([]byte{byte(index)}, 1000))
+		if self.offer(packet) == 1 {
+			packets = append(packets, packet)
+		}
+	}
+	return packets
+}
+
 // Lets the lane go on, and requires that everything leaves: the upload's packets in
 // their order, and another connection's in theirs, behind no more of the upload's than
 // the lane has places, two of each kind.
@@ -405,6 +438,41 @@ func TestAppsCallHasItsPlacesBesideAnUpload(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Many uploads start at once, and none has sent enough yet to count as one. They leave
+// another app's datagram a place, and none of their own packets is refused.
+func TestAppsCallHasAPlaceWhenManyUploadsStart(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLane(t, nil)
+		uploads := lane.start(8)
+		call := lane.call(1)
+		if len(uploads) != 8 || len(call) != 1 {
+			t.Errorf("the lane took %d first packets of uploads, want 8, and %d datagrams of the call, want 1", len(uploads), len(call))
+		}
+		lane.requireLeave(uploads, call)
+	})
+}
+
+// A short request beside an upload whose messages wait in line passes them all: it takes
+// a place that uploads don't have.
+func TestAppsRequestPassesTheUploadInLine(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLane(t, nil)
+		lane.allowUpload(1000 + 1000*100)
+		lane.countUpload()
+		upload := lane.upload(3000, 3000+1000*40)
+		if len(upload) != 40 {
+			t.Fatalf("premise: the lane took %d packets of the upload, want 40", len(upload))
+		}
+		request := lane.start(1)
+		if len(request) != 1 {
+			t.Fatal("the lane had no place for a request")
+		}
+		lane.requireLeave(upload, request)
+	})
 }
 
 // A connection that no longer counts as an upload keeps its order: while its packets
