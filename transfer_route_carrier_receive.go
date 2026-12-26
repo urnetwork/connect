@@ -32,6 +32,7 @@ package connect
 // exit.
 
 import (
+	"runtime"
 	"time"
 )
 
@@ -96,6 +97,41 @@ func (self *RouteManager) carrierSlept(now time.Time, awakeTimeout time.Duration
 	return read.sleep
 }
 
+// How long the host slept at now since the carrier last showed that it lives: since
+// it read something or the newest one came up, or right before its only read since
+// then. What it read first after a sleep may have waited in the system all along, so it
+// shows nothing once carrierReadOnTimeout passed without another read. Zero for no such
+// sleep, for a carrier that read on after it, when a new one came up after it, also
+// beside the old one, and while none is up or none has read anything. Lock-free.
+func (self *RouteManager) carrierSleptUnheard(now time.Time) time.Duration {
+	if self == nil {
+		return 0
+	}
+	heardAt := self.carrierReceivedTime.Load()
+	if self.carrierUpSinceTime.Load().IsZero() || heardAt.IsZero() {
+		return 0
+	}
+	registeredAt := self.carrierRegisteredTime.Load()
+	if heardAt.time().Before(registeredAt.time()) {
+		heardAt = registeredAt
+	}
+	if sleep := heardAt.slept(now); carrierMinSleep <= sleep {
+		return sleep
+	}
+	if registeredAt.slept(now) < carrierMinSleep {
+		// nothing waited for a carrier that came up after the sleep
+		return 0
+	}
+	read := self.carrierReadAfterSleep.Load()
+	if read == nil || hostTimeOf(read.readTime) != heardAt || now.Sub(read.readTime) < carrierReadOnTimeout {
+		return 0
+	}
+	return read.sleep
+}
+
+// How soon a carrier that lives and is used reads again after its first read.
+const carrierReadOnTimeout = 500 * time.Millisecond
+
 // One wait for an app to send something, shared by everything that waits.
 type appSendWait struct {
 	notify chan struct{}
@@ -105,7 +141,9 @@ type appSendWait struct {
 
 // Records that an app sends something for the carrier, at most once per
 // uplinkStampCoarseness. The first time after a sleep of the host ends the waits for
-// it. Lock-free, and without an allocation.
+// it. Without a lock and without an allocation. Of two packets that apps send at the
+// same moment the later one's time stands, for which one of them may wait for the few
+// steps of the other's store.
 func (self *RouteManager) noteAppSend(now time.Time) {
 	if self == nil {
 		return
@@ -115,7 +153,15 @@ func (self *RouteManager) noteAppSend(now time.Time) {
 	if awake && sentAt.elapsed(now) < uplinkStampCoarseness {
 		return
 	}
-	self.appSentTime.Store(now)
+	for {
+		if self.appSendStoreForTest != nil {
+			self.appSendStoreForTest(now)
+		}
+		if self.appSentTime.storeLatest(now) {
+			break
+		}
+		runtime.Gosched()
+	}
 	if awake {
 		return
 	}

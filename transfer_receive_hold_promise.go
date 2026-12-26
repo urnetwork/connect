@@ -45,11 +45,12 @@ type receiveHoldPromise struct {
 	// Set once the worker has an opening that only carries the contract
 	// (noteOpeningWaits). It counts until the worker has advanced ingressFloor.
 	openingWaits bool
-	// What live owners of the head run hold past a root cut: each admitted
-	// above ingressFloor only because the root's nominal total, not its live
-	// limit, had room. At most ReceiveHeadRunMaxByteCount, which admission
+	// What live owners of the head run took above ingressFloor: each of the run only
+	// because the root's nominal total, not its live limit, had room, and each that
+	// its sender marked as its next (receivesNextWithLock) all that it holds of the
+	// recovery budget. At most ReceiveHeadRunMaxByteCount, which admission
 	// caps at 4 GiB, so it fits the flags' padding; each owner
-	// (receiveItem.headRun) returns its claim when it unlinks.
+	// (receiveItem.headRun) returns its part when it unlinks.
 	headRunByteCount uint32
 }
 

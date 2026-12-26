@@ -21,13 +21,14 @@ func (self *ReceiveSequence) receiveMemoryPrefixCreditWithLock(number uint64) By
 	return promise.reservedByteCount
 }
 
-// Only the current head may protect prefix credit. A later target must leave
-// earlier originals free to verify a new proof using their existing promise.
-func (self *ReceiveSequence) receiveMemoryPressurePrefixCreditWithLock(number uint64) ByteCount {
-	if number != self.holdPromise.ingressFloor {
+// Only the exact next message may protect prefix credit, the one where the sequence
+// started over included. A later target must leave earlier originals free to verify a
+// new proof using their existing promise.
+func (self *ReceiveSequence) receiveMemoryPressurePrefixCreditWithLock(request receiveMemoryPressureRequest) ByteCount {
+	if !self.receivesNextWithLock(request.sequenceNumber, request.head) {
 		return 0
 	}
-	return self.receiveMemoryPrefixCreditWithLock(number)
+	return self.receiveMemoryPrefixCreditWithLock(request.sequenceNumber)
 }
 
 // Keep the exact head's still-missing portion in its original promise. This
@@ -42,7 +43,7 @@ func (self *ReceiveSequence) receiveMemoryPressureProtectedPrefixWithLock() Byte
 	if state.owner != nil {
 		paid = addReceiveQueueByteCount(paid, state.owner.receivePack.ingressLoanByteCount)
 	}
-	return min(self.receiveMemoryPressurePrefixCreditWithLock(state.active.sequenceNumber), max(0, state.active.queueByteCount-paid))
+	return min(self.receiveMemoryPressurePrefixCreditWithLock(state.active), max(0, state.active.queueByteCount-paid))
 }
 
 // Root lock held. Until reclaimed roots return, even the exact target cannot
@@ -294,11 +295,7 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 					self.ack && !self.committed && !self.deliveryPrepared &&
 					!sequence.holdPromise.closed && sequence.ctx.Err() == nil && pack.ingressLoanByteCount == 0 &&
 					budget.totalByteCount.Load() <= sequence.receiveQueue.budget.totalByteCount.Load() &&
-					receiveProviderHeadRecoveryFrames(self.frames) && (budget.tryReserveWithLock(byteCount) ||
-					// the exact head of a held sequence prepays past a root cut, as it decoded
-					sequence.receivesNextWithLock(self.sequenceNumber, self.head) &&
-						sequence.receiveWaitsForWithLock(self.sequenceNumber) &&
-						sequence.tryReserveHeadWithLock(budget, self.messageId, self.sequenceNumber, byteCount)) {
+					receiveProviderHeadRecoveryFrames(self.frames) && sequence.growHeadRecoveryWithLock(self, byteCount) {
 					self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)
 					root.admissionLock.Unlock()
 					return true
@@ -384,8 +381,8 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 		}
 		promise.ingressLoanByteCount -= loan
 		if item.headRun {
-			promise.headRunByteCount -= uint32(item.queueByteCount)
-			item.headRun = false
+			promise.headRunByteCount -= item.countedByteCount
+			item.headRun, item.countedByteCount = false, 0
 		}
 		if loan != 0 && !promise.closed && promise.set &&
 			promise.ingressFloor <= item.sequenceNumber && item.sequenceNumber < promise.boundary {
@@ -394,6 +391,7 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 		}
 		if budget == sequence.receiveQueue.budget {
 			byteCount -= sequence.returnReceiveMemoryPressureWithLock(self, byteCount)
+			byteCount = sequence.repayReceiveHeldHeadRepairWithLock(byteCount)
 		}
 		if sequence.memoryPressure.pendingSet {
 			pressureWake = sequence

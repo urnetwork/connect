@@ -49,6 +49,16 @@ func (nat *LocalUserNat) prepareUdpReturnRead(sequence *UdpSequence, readBytes i
 	return fanout, true
 }
 
+// With more than one consumer, or a public one, the datagram holds back the next
+// read until each of them is done with it.
+func (fanout *providerDatagramFanout) leased(lease *udpReturnReadLease) {
+	if len(fanout.consumers) == 1 && len(fanout.publicCallbacks) == 0 {
+		if placing, ok := fanout.consumers[0].(udpReturnReadPlacingConsumer); ok {
+			placing.leased(lease)
+		}
+	}
+}
+
 func (fanout *providerDatagramFanout) childReleased() {
 	if fanout.remaining.Add(-1) == 0 {
 		fanout.released()

@@ -3184,7 +3184,12 @@ type UdpBuffer[BufferId comparable] struct {
 	sharedLifecycleOnce            sync.Once
 	sharedLifecycleWake            chan struct{}
 	sharedLifecycleWaitGroup       sync.WaitGroup
-	sequenceWaitGroup              sync.WaitGroup
+	// each flow's own work: its socket's opener, or its reader and send loop
+	sequenceWaitGroup sync.WaitGroup
+	// each flow on its own reader until the last of its operations has
+	// finished, its queued packets among them. Joined after the
+	// receiveDispatcher, whose final drain finishes those left in its queues.
+	sequenceRetirementWaitGroup sync.WaitGroup
 	// the owning NAT's kernel receive-drop counter, handed to each sequence
 	// for its socket close; nil leaves the drops uncounted
 	kernelReceiveDropCount *atomic.Uint64
@@ -3424,13 +3429,16 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		} else {
 			sequence.ensureSendItems()
 			self.sequenceWaitGroup.Add(1)
+			self.sequenceRetirementWaitGroup.Add(1)
 			go HandleError(func() {
-				defer self.sequenceWaitGroup.Done()
+				defer self.sequenceRetirementWaitGroup.Done()
 				defer func() {
 					sequence.Close()
 					<-sequence.retirementOperations.Done()
 					close(sequence.retirementDone)
 				}()
+				// the flow publishes no packet from here
+				defer self.sequenceWaitGroup.Done()
 				defer func() {
 					self.mutex.Lock()
 					defer self.mutex.Unlock()
@@ -3525,6 +3533,12 @@ func (self *UdpBuffer[BufferId]) udpSend(
 // receive-dispatch shard has released its queued packet owners. The local NAT
 // joins its send dispatcher before calling this method, so sequence admission
 // is already terminal.
+//
+// A flow finishes only with the last of its queued packets, and a packet its
+// reader queued as the dispatch shard's worker ended waits for the
+// dispatcher's final drain. So the readers are joined first, then the
+// dispatcher, and the flows last: joined before that drain, such a flow and
+// the drain waited for each other, and the local NAT never finished closing.
 func (self *UdpBuffer[BufferId]) waitForLifecycle() {
 	self.sequenceWaitGroup.Wait()
 	self.sharedLifecycleWaitGroup.Wait()
@@ -3532,6 +3546,7 @@ func (self *UdpBuffer[BufferId]) waitForLifecycle() {
 		self.socketReadPoller.waitForLifecycle()
 	}
 	self.receiveDispatcher.waitForLifecycle()
+	self.sequenceRetirementWaitGroup.Wait()
 }
 
 // removeSequenceWithLock removes a UDP sequence from both indexes before
@@ -3672,7 +3687,9 @@ type UdpSequence struct {
 	receiveTransferPacketsCallback receiveTransferPacketsBatchFunction
 	prepareReturnReadCallback      udpReturnReadPrepare
 	providerReturnCapacity         *receiveCapacitySignal
-	returnReadPending              atomic.Bool
+	returnReadPending              atomic.Bool                            // a read, or a datagram without a place in the send queue yet
+	returnReadPlacedCount          atomic.Int32                           // the datagrams that have one and are not written
+	returnReadLast                 atomic.Pointer[providerDatagramReturn] // the last one that came to its sender, until it is done
 	returnReadCapacity             receiveCapacitySignal
 	receiveDispatcher              *udpReceiveDispatcher
 	receiveShard                   int
@@ -5018,6 +5035,13 @@ type TcpBufferSettings struct {
 	// itself, isolated from origin and upstream network variability. False
 	// refuses those flows; they are never dialed either way.
 	EnableSyntheticSpeed bool
+	// FlowClosedObserver is a nil-by-default integration seam that learns of
+	// each flow whose two directions have both closed, before the flow's
+	// context ends. The key is that of the flow's returns
+	// (RemoteUserNatProviderSettings.ReturnSendObserver). A flow that ends in
+	// any other way is not reported. It must not block; a panic is recovered
+	// and logged.
+	FlowClosedObserver func(RemoteUserNatProviderReturnFlowKey)
 	// Tests may hold a newly admitted sequence before it can consume its first
 	// pooled packet. Nil is a production no-op.
 	beforeSequenceRunForTest func()
@@ -6863,6 +6887,11 @@ func (self *TcpSequence) Run() {
 	var closedDirectionCount atomic.Int32
 	closeDirection := func() {
 		if closedDirectionCount.Add(1) == 2 {
+			if observer := self.tcpBufferSettings.FlowClosedObserver; observer != nil {
+				HandleError(func() {
+					observer(remoteUserNatProviderReturnFlowKey(self.source.SourceId, self.ipPath.Reverse()))
+				})
+			}
 			self.cancel()
 		}
 	}
@@ -8621,6 +8650,23 @@ type RemoteUserNatProviderReturnSendObservation struct {
 	PacketCount     int
 	PacketByteCount ByteCount
 	Sent            bool
+	// Whether a TCP flow's own worker returns the item, and so offers it until
+	// it is sent, or until the flow, its source or the provider ends. Any other
+	// item is refused as soon as there is no room for it. Started only.
+	Retained bool
+	// What the item's first packet carries when it is TCP. Started only.
+	Tcp RemoteUserNatProviderReturnTcp
+}
+
+// RemoteUserNatProviderReturnTcp is what one TCP segment asks and
+// acknowledges. Zero for a packet that is not TCP.
+type RemoteUserNatProviderReturnTcp struct {
+	Syn               bool
+	Ack               bool
+	Fin               bool
+	Rst               bool
+	AckSequenceNumber uint32
+	PayloadByteCount  int
 }
 
 // Cumulative admission and downstream-capacity failures remain separate from
@@ -8744,15 +8790,15 @@ func (self *RemoteUserNatProvider) nextReturnSendToken() uint64 {
 	}
 }
 
-// Observer-only parsing normalizes IPv4 into the first four address bytes and
-// IPv6 into all sixteen. The IP version keeps those representations distinct.
+// Observers only. Normalizes IPv4 into the first four address bytes and IPv6
+// into all sixteen. The IP version keeps those representations distinct. A nil
+// path is a packet that could not be parsed.
 func remoteUserNatProviderReturnFlowKey(
 	destinationId Id,
-	packet []byte,
+	ipPath *IpPath,
 ) RemoteUserNatProviderReturnFlowKey {
 	key := RemoteUserNatProviderReturnFlowKey{DestinationId: destinationId}
-	ipPath, err := ParseIpPath(packet)
-	if err != nil || ipPath == nil || destinationId == (Id{}) ||
+	if ipPath == nil || destinationId == (Id{}) ||
 		ipPath.SourcePort < 0 || 65535 < ipPath.SourcePort ||
 		ipPath.DestinationPort < 0 || 65535 < ipPath.DestinationPort {
 		return key
@@ -8790,17 +8836,27 @@ func (self *RemoteUserNatProvider) beginReturnSendObservation(item *providerRetu
 	}
 	item.observer = observer
 	item.observerToken = self.nextReturnSendToken()
-	item.observerFlowKey = remoteUserNatProviderReturnFlowKey(
-		item.source.SourceId,
-		item.firstPacket(),
-	)
-	safeReturnSendObserve(observer, RemoteUserNatProviderReturnSendObservation{
+	ipPath, _ := ParseIpPath(item.firstPacket())
+	item.observerFlowKey = remoteUserNatProviderReturnFlowKey(item.source.SourceId, ipPath)
+	observation := RemoteUserNatProviderReturnSendObservation{
 		Phase:           RemoteUserNatProviderReturnSendPhaseStarted,
 		Token:           item.observerToken,
 		FlowKey:         item.observerFlowKey,
 		PacketCount:     item.packetCount(),
 		PacketByteCount: item.packetByteCount,
-	})
+		Retained:        item.recoveryMode.waitsForProviderReturnAdmission(),
+	}
+	if ipPath != nil && ipPath.Protocol == IpProtocolTcp {
+		observation.Tcp = RemoteUserNatProviderReturnTcp{
+			Syn:               ipPath.Syn,
+			Ack:               ipPath.Ack,
+			Fin:               ipPath.Fin,
+			Rst:               ipPath.Rst,
+			AckSequenceNumber: ipPath.AckSequenceNumber,
+			PayloadByteCount:  ipPath.TcpPayloadByteCount,
+		}
+	}
+	safeReturnSendObserve(observer, observation)
 }
 
 // Completion is the final exported observer publication for one admitted item.

@@ -118,12 +118,18 @@ func newTcpHalfCloseFixture(t *testing.T, halfClosable bool, ackCompressTimeout 
 // the flow's end first.
 func newTcpHalfCloseFixtureWithSocketPair(t *testing.T, socketPair func() (net.Conn, net.Conn), ackCompressTimeout time.Duration) *tcpHalfCloseFixture {
 	t.Helper()
-	fixture := &tcpHalfCloseFixture{base: newTcpProviderRetirementFixtureWithOptions(t, tcpProviderRetirementOptions{
+	return newTcpHalfCloseFixtureWithOptions(t, tcpProviderRetirementOptions{
 		socketPair: socketPair,
 		configureNat: func(settings *LocalUserNatSettings) {
 			settings.TcpBufferSettings.AckCompressTimeout = ackCompressTimeout
 		},
-	})}
+	})
+}
+
+// As newTcpHalfCloseFixture, over the test's own options.
+func newTcpHalfCloseFixtureWithOptions(t *testing.T, options tcpProviderRetirementOptions) *tcpHalfCloseFixture {
+	t.Helper()
+	fixture := &tcpHalfCloseFixture{base: newTcpProviderRetirementFixtureWithOptions(t, options)}
 	fixture.base.send(tcpFlagSyn, tcpHalfCloseSyn, 0, nil)
 	fixture.flow = fixture.base.nextSequence(tcpHalfCloseSyn)
 	fixture.upstream = fixture.base.upstreams[0]

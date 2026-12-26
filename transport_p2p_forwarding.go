@@ -5,6 +5,7 @@ package connect
 import (
 	"context"
 	"net"
+	"slices"
 	"sync/atomic"
 
 	"github.com/pion/webrtc/v4"
@@ -111,6 +112,27 @@ type streamForwardingWrite struct {
 	goesFirst bool
 	// one that is not written unless it goes before them
 	passes bool
+	// The connection that took this message last and is silent. Another one of
+	// the same kind is tried before it.
+	silentRoute Route
+}
+
+// The last route of the same kind changes places with the silent one. The order
+// between different kinds stays: an H1 write that times out prefers H3 already.
+func (self *routeSnapshot) silentRouteBehindItsKind(routes []Route, silentRoute Route) []Route {
+	index := slices.Index(routes, silentRoute)
+	if index < 0 {
+		return routes
+	}
+	for last := len(routes) - 1; index < last; last -= 1 {
+		if self.transportType(routes[last]) == self.transportType(silentRoute) {
+			// the order can belong to the published snapshot
+			routes = slices.Clone(routes)
+			routes[index], routes[last] = routes[last], routes[index]
+			return routes
+		}
+	}
+	return routes
 }
 
 // A plaintext Pack or native Ack has to belong to the same live association
@@ -134,6 +156,9 @@ func (self streamForwardingWrite) matches(binding *streamForwardingBinding) bool
 // keeps its existing backpressure.
 func (self *routeSnapshot) forwardingWriteRoutes(preferred TransportType, reliableOnly bool, scope streamForwardingWrite, wireByteCount int) ([]Route, bool) {
 	routes := self.writeRoutesFor(preferred, reliableOnly)
+	if scope.silentRoute != nil {
+		routes = self.silentRouteBehindItsKind(routes, scope.silentRoute)
+	}
 	if !self.hasForwardingRoute {
 		return routes, true
 	}

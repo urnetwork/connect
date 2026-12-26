@@ -87,7 +87,7 @@ func TestMultiClientAutoWindowSizeIgnored(t *testing.T) {
 	ipPath := &IpPath{
 		Version:         4,
 		Protocol:        IpProtocolTcp,
-		DestinationIp:   net.ParseIP("93.184.216.34"),
+		DestinationIp:   net.ParseIP("93.184.216.34").To4(),
 		DestinationPort: 443,
 	}
 	singleIpWindowSize := DefaultWindowSizeSettings()
