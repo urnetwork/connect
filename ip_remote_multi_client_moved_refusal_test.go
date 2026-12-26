@@ -139,6 +139,12 @@ func (self *movedRefusalTest) carrierOf(flow *IpPath) string {
 	return ""
 }
 
+// From here on no packet of a connection that waits for its new exit is kept, since
+// the kept packets are at their limit.
+func (self *movedRefusalTest) keepNoPackets() {
+	self.multiClient.movedPacketsByteCount.Add(int64(movedPacketsMaxByteCount))
+}
+
 // Counts packets from here on.
 func (self *movedRefusalTest) mark() {
 	self.settle()
@@ -265,60 +271,78 @@ func (self *movedRefusalTest) owners() []*multiClientChannel {
 }
 
 // An exit goes away and its QUIC connection is moved to a second one, which
-// refuses it. The app's next packet reaches the third exit, and the app hears
-// nothing of the refusal.
+// refuses it. The packet that it refused reaches the third exit, or the app's next one
+// if none could be kept, and the app hears nothing of the refusal.
 func TestMovedConnectionLeavesTheExitThatRefusesIt(t *testing.T) {
 	for _, version := range []int{4, 6} {
-		t.Run(map[int]string{4: "ipv4", 6: "ipv6"}[version], func(t *testing.T) {
-			runMovedRefusalTest(t, func(t *testing.T) {
-				f := newMovedRefusalTest(t, version, 3, nil)
-				f.open()
-				f.exits.refuseNext(1)
-				second := f.loseExit()
-				f.mark()
+		for _, keeps := range []bool{true, false} {
+			t.Run(map[int]string{4: "ipv4", 6: "ipv6"}[version]+map[bool]string{true: "/keeps its packet", false: "/keeps none"}[keeps], func(t *testing.T) {
+				runMovedRefusalTest(t, func(t *testing.T) {
+					f := newMovedRefusalTest(t, version, 3, nil)
+					f.open()
+					f.exits.refuseNext(1)
+					second := f.loseExit()
+					// the answer to the refused packet comes from the third exit
+					wantAnswerCount := 2
+					if !keeps {
+						f.keepNoPackets()
+						wantAnswerCount = 1
+					}
+					f.mark()
 
-				f.sendDatagram()
-				if counts := f.askedCounts(); counts[second] != 1 {
-					t.Fatalf("premise: the exits were asked %v times, want %s once", counts, second)
-				}
-				third := f.carrier()
-				if third == "" || third == second {
-					t.Errorf("after %s refused the connection it is with %q, want another exit", second, third)
-				}
-				f.sleep(time.Second)
-				f.sendDatagram()
-				if counts := f.askedCounts(); counts[second] != 1 {
-					t.Errorf("%s refused the connection and was asked %d times, want once", second, counts[second])
-				}
-				if answerCount, errorCount := f.appCounts(); answerCount != 1 || errorCount != 0 {
-					t.Errorf("the app received %d answers and %d errors, want the second packet's answer alone", answerCount, errorCount)
-				}
-				// one connection, counted by the exit that has it alone, and
-				// recovered once
-				if owners := f.owners(); len(owners) != 1 || owners[0] != f.boundTo(f.flow) || owners[0].flowCount() != 1 {
-					t.Errorf("%d exits count the connection, want the one that has it, once", len(owners))
-				}
-				if metrics := f.metrics(); metrics.FlowsRebound != 1 || metrics.RebindsAccepted != 1 || metrics.FlowsReraced != 1 || metrics.FlowsLostToExit != 0 {
-					t.Errorf("rebound %d, accepted %d, reraced %d, lost %d, want one connection recovered once after one refusal",
-						metrics.FlowsRebound, metrics.RebindsAccepted, metrics.FlowsReraced, metrics.FlowsLostToExit)
-				}
-				// the refusal is no strike: the exit may carry everything else
-				if count := f.channel(second).dialFailureCount(); count != 0 {
-					t.Errorf("%s has %d strikes for a connection it was handed, want none", second, count)
-				}
-				if clients := []*multiClientChannel{f.channel(second)}; !f.multiClient.destinationServiceFailurePresent(clients, f.flow) {
-					t.Errorf("the refusal of %s is not remembered for the destination", second)
-				}
+					f.sendDatagram()
+					if counts := f.askedCounts(); counts[second] != 1 {
+						t.Fatalf("premise: the exits were asked %v times, want %s once", counts, second)
+					}
+					third := f.carrier()
+					if third == "" || third == second {
+						t.Errorf("after %s refused the connection it is with %q, want another exit", second, third)
+					}
+					f.sleep(time.Second)
+					f.sendDatagram()
+					if counts := f.askedCounts(); counts[second] != 1 {
+						t.Errorf("%s refused the connection and was asked %d times, want once", second, counts[second])
+					}
+					if answerCount, errorCount := f.appCounts(); answerCount != wantAnswerCount || errorCount != 0 {
+						t.Errorf("the app received %d answers and %d errors, want %d and none", answerCount, errorCount, wantAnswerCount)
+					}
+					// one connection, counted by the exit that has it alone, and
+					// recovered once
+					if owners := f.owners(); len(owners) != 1 || owners[0] != f.boundTo(f.flow) || owners[0].flowCount() != 1 {
+						t.Errorf("%d exits count the connection, want the one that has it, once", len(owners))
+					}
+					if metrics := f.metrics(); metrics.FlowsRebound != 1 || metrics.RebindsAccepted != 1 || metrics.FlowsReraced != 1 || metrics.FlowsLostToExit != 0 {
+						t.Errorf("rebound %d, accepted %d, reraced %d, lost %d, want one connection recovered once after one refusal",
+							metrics.FlowsRebound, metrics.RebindsAccepted, metrics.FlowsReraced, metrics.FlowsLostToExit)
+					}
+					// the refusal is no strike: the exit may carry everything else
+					if count := f.channel(second).dialFailureCount(); count != 0 {
+						t.Errorf("%s has %d strikes for a connection it was handed, want none", second, count)
+					}
+					if clients := []*multiClientChannel{f.channel(second)}; !f.multiClient.destinationServiceFailurePresent(clients, f.flow) {
+						t.Errorf("the refusal of %s is not remembered for the destination", second)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
 // Every exit refuses the moved connection. It asks three exits, each once, and
 // then ends: the app hears once that the destination is unreachable, and no
 // exit counts the connection any more. The next packet from the same port is a
-// new connection, which an exit that accepts it carries.
+// new connection, which an exit that accepts it carries. One packet of the app is
+// enough for that, or one for each exit if none could be kept.
 func TestMovedConnectionEndsAfterThreeRefusals(t *testing.T) {
+	for _, packetCount := range []int{1, movedRefusalTestExitCount} {
+		t.Run(map[bool]string{true: "keeps its packet", false: "keeps none"}[packetCount == 1], func(t *testing.T) {
+			testMovedConnectionEndsAfterThreeRefusals(t, packetCount)
+		})
+	}
+}
+
+func testMovedConnectionEndsAfterThreeRefusals(t *testing.T, packetCount int) {
+	t.Helper()
 	runMovedRefusalTest(t, func(t *testing.T) {
 		f := newMovedRefusalTest(t, 4, 5, nil)
 		f.open()
@@ -326,9 +350,12 @@ func TestMovedConnectionEndsAfterThreeRefusals(t *testing.T) {
 		f.loseExit()
 		moved := f.update(f.flow)
 		f.waitForExits(5)
+		if packetCount != 1 {
+			f.keepNoPackets()
+		}
 		f.mark()
 
-		for range movedRefusalTestExitCount {
+		for range packetCount {
 			f.sendDatagram()
 			f.sleep(time.Second)
 		}
