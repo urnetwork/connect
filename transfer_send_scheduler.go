@@ -3,6 +3,7 @@ package connect
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -63,6 +64,8 @@ type sendPackAdmission struct {
 	// Packs that wait for the sequence without a slot (enterBeyond). They keep
 	// none from another sender.
 	beyondCount int
+	// The most slots of one flow while positive (limitFlows).
+	flowCapacity atomic.Int64
 	// The ledger the admitted Packs count in while they wait for the sequence
 	// (SendPack.countQueued). nil counts nothing.
 	memoryBudget *TransferMemoryBudget
@@ -174,6 +177,9 @@ func (self *sendPackAdmission) fitsWithLock(key sendSchedulingKey) bool {
 	keyLimit := self.capacity
 	if key.valid && 1 < keyLimit {
 		keyLimit -= 1
+		if flowCapacity := int(self.flowCapacity.Load()); 0 < flowCapacity {
+			keyLimit = min(keyLimit, flowCapacity)
+		}
 	}
 	return self.count < self.capacity && self.byKey[key] < keyLimit
 }
@@ -187,6 +193,25 @@ func (self *sendPackAdmission) tryTakeWithLock(key sendSchedulingKey) bool {
 	self.byKey[key] += 1
 	self.publishProtocolReadinessWithLock()
 	return true
+}
+
+// Leaves each flow at most count slots, or as many as otherwise for zero. What
+// a flow has beyond them stays its own until it is released. Only the sequence's
+// goroutine calls it.
+func (self *sendPackAdmission) limitFlows(count int) {
+	if self == nil || self.flowCapacity.Load() == int64(count) {
+		return
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.flowCapacity.Store(int64(count))
+	// with more slots for a flow, several waiters may fit at once
+	for self.grantNextWithLock() {
+	}
+}
+
+func (self *sendPackAdmission) limitsFlows() bool {
+	return 0 < self.flowCapacity.Load()
 }
 
 // A protocol Pack has no per-flow slot restriction. Its refused native SYN
@@ -379,15 +404,23 @@ func (self *sendPackAdmission) releaseWithLock(key sendSchedulingKey) {
 	if self.byKey[key] == 0 {
 		delete(self.byKey, key)
 	}
-	if index := self.nextWaiterWithLock(); 0 <= index {
-		waiter := self.waiters[index]
-		self.tryTakeWithLock(waiter.key)
-		self.datagramNext = waiter.wake == nil
-		waiter.endWithLock(true)
-		self.removeWaiterWithLock(index)
-		return
+	if !self.grantNextWithLock() {
+		self.publishProtocolReadinessWithLock()
 	}
-	self.publishProtocolReadinessWithLock()
+}
+
+// Grants a free slot to the next waiter. False when it fits none.
+func (self *sendPackAdmission) grantNextWithLock() bool {
+	index := self.nextWaiterWithLock()
+	if index < 0 {
+		return false
+	}
+	waiter := self.waiters[index]
+	self.tryTakeWithLock(waiter.key)
+	self.datagramNext = waiter.wake == nil
+	waiter.endWithLock(true)
+	self.removeWaiterWithLock(index)
+	return true
 }
 
 // The index of the waiter that a free slot goes to, negative for none: the oldest
