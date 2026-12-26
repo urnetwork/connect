@@ -216,7 +216,7 @@ func (self *multiClientWindow) returnStrictPassCandidate(owner *multiClientEvalu
 // through its own path.
 func strictHandoverCauseEligible(cause windowWarningCause) bool {
 	switch cause {
-	case windowWarningDrain, windowWarningSilent, windowWarningQuarantine, windowWarningStarved, windowWarningUnhealthy:
+	case windowWarningDrain, windowWarningSilent, windowWarningQuarantine, windowWarningStarved, windowWarningUnhealthy, windowWarningRetire:
 		return true
 	default:
 		return false

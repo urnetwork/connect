@@ -12587,13 +12587,16 @@ type ExitInfo struct {
 	// them separately.
 	Quarantined bool
 	// WarningCause names WHY the resize pass warned this exit: "draining"
-	// (past lifetime, healthy, retiring), "starved" (its upstream failing
-	// dials), "unhealthy" (a verdict demoted or deferred against it), or ""
-	// when the warning is off (a quarantine alone reports "" here -- the
-	// Quarantined field is its name).
+	// (past lifetime, healthy, retiring), "retiring" (see Retiring), "starved"
+	// (its upstream failing dials), "unhealthy" (a verdict demoted or deferred
+	// against it), or "" when the warning is off (a quarantine alone reports ""
+	// here -- the Quarantined field is its name).
 	WarningCause string
-	Done         bool
-	P2pOnly      bool
+	// Retiring marks an exit RetireProvider took out of new-flow selection: it
+	// serves the connections it has and leaves once they ended.
+	Retiring bool
+	Done     bool
+	P2pOnly  bool
 	// FlowCount is how many live flows are currently pinned to this exit
 	FlowCount int
 	// DialFailureCount is how many upstream dials this exit has reported
@@ -12711,6 +12714,7 @@ func (self *RemoteUserNatMultiClient) Exits() []*ExitInfo {
 				// of this walk follows
 				Quarantined:      client.isQuarantined(),
 				WarningCause:     client.warningCause().String(),
+				Retiring:         !client.retiringSince().IsZero(),
 				Done:             client.IsDone(),
 				P2pOnly:          client.IsP2pOnly(),
 				FlowCount:        flowCounts[clientId],
@@ -12933,9 +12937,7 @@ func (self *RemoteUserNatMultiClient) Shuffle() {
 // call just drops the client and lets the window redial it.
 func (self *RemoteUserNatMultiClient) RemoveProvider(egressClientId Id) bool {
 	if _, fixed := self.generator.FixedDestinationSize(); !fixed {
-		if excluder, ok := self.generator.(MultiClientGeneratorExcluder); ok {
-			excluder.ExcludeClientId(egressClientId)
-		}
+		self.excludeProvider(egressClientId)
 	}
 	removed := false
 	for _, window := range self.windows {
@@ -12944,6 +12946,13 @@ func (self *RemoteUserNatMultiClient) RemoveProvider(egressClientId Id) bool {
 		}
 	}
 	return removed
+}
+
+// Excludes the provider from the generator's near-term discovery.
+func (self *RemoteUserNatMultiClient) excludeProvider(egressClientId Id) {
+	if excluder, ok := self.generator.(MultiClientGeneratorExcluder); ok {
+		excluder.ExcludeClientId(egressClientId)
+	}
 }
 
 // Cancels the client and releases local state. Concurrent callers that need
@@ -16924,6 +16933,13 @@ func (self *multiClientWindow) resize() {
 						previousCause, changed := client.setWarning(true, warnServiceRefresh)
 						self.logWarnTransition(client, previousCause, changed, stats)
 						warnClient(client, stats)
+					} else if !client.retiringSince().IsZero() {
+						// its flows stay where they are: moving one could end it
+						// (ip_remote_multi_client_retire.go)
+						previousCause, changed := client.setWarning(true, warnRetiring)
+						self.logWarnTransition(client, previousCause, changed, stats)
+						warnClient(client, stats)
+						durations[client] = client.retiringDuration(stats.clientDuration)
 					} else if lifetimeDrainDue(stats, startTime, stickyExit) {
 						printStats("client drain")
 						// a past-lifetime client always warns, regardless of
@@ -17670,6 +17686,7 @@ func (self *multiClientWindow) resize() {
 				warnedClients = slices.DeleteFunc(warnedClients, func(client *multiClientChannel) bool {
 					return client == strictHandover.victim
 				})
+				self.noteRetired(strictHandover.victim)
 			}
 			// a pass a profile change ended says nothing of the providers: it
 			// neither starts the expansion backoff nor clears it, and neither
@@ -17702,6 +17719,15 @@ func (self *multiClientWindow) resize() {
 		}
 		if refresh.owner != nil {
 			self.finishServiceRefresh(refresh.owner)
+		}
+		// a retired client leaves once it may, wherever the window has its
+		// target without it (ip_remote_multi_client_retire.go)
+		for _, client := range self.retiredClients(warnedClients, weights, durations, targetWindowSize <= len(clients)+addedCount) {
+			removeClient(client, windowRemovalRetired)
+			self.noteRetired(client)
+			warnedClients = slices.DeleteFunc(warnedClients, func(warnedClient *multiClientChannel) bool {
+				return warnedClient == client
+			})
 		}
 		// the capacity collapse sheds what exceeds the hard max, or the
 		// window's carrier share when that is less, to none when the share is
@@ -19634,20 +19660,7 @@ func (self *multiClientWindow) shuffle() {
 // clients are read, so either the read finds an installed candidate or its
 // install finds the removal.
 func (self *multiClientWindow) removeProvider(egressClientId Id) bool {
-	if self.generator != nil {
-		if _, fixed := self.generator.FixedDestinationSize(); !fixed {
-			self.removedProviders.remove(egressClientId, self.removedProviderMaxCount())
-		}
-	}
-	// the user removed this provider, so a loss of it is not asked for again
-	if self.recentExits.ForgetProvider(egressClientId) {
-		loggerOrDefault(self.log).Infof("%s\n", relEvent(
-			"recent_exit",
-			"provider", egressClientId,
-			"action", "drop",
-			"reason", "removed",
-		))
-	}
+	self.forgetProvider(egressClientId)
 	removed := false
 	for _, client := range self.unorderedClients() {
 		if client.Destination().Tail() == egressClientId {
@@ -19663,6 +19676,25 @@ func (self *multiClientWindow) removeProvider(egressClientId Id) bool {
 		self.resizeMonitor.NotifyAll()
 	}
 	return removed
+}
+
+// Keeps what the window already listed or remembers of a provider that is
+// removed or retired from bringing it back.
+func (self *multiClientWindow) forgetProvider(egressClientId Id) {
+	if self.generator != nil {
+		if _, fixed := self.generator.FixedDestinationSize(); !fixed {
+			self.removedProviders.remove(egressClientId, self.removedProviderMaxCount())
+		}
+	}
+	// the user removed this provider, so a loss of it is not asked for again
+	if self.recentExits.ForgetProvider(egressClientId) {
+		loggerOrDefault(self.log).Infof("%s\n", relEvent(
+			"recent_exit",
+			"provider", egressClientId,
+			"action", "drop",
+			"reason", "removed",
+		))
+	}
 }
 
 func (self *multiClientWindow) unorderedClients() []*multiClientChannel {
@@ -20620,6 +20652,11 @@ type multiClientChannel struct {
 	quarantined      bool
 	quarantineReason blackholeReason
 	quarantineStart  time.Time
+
+	// when the client was retired (RetireProvider), zero when it was not. As
+	// lasting as the quarantine, and kept beside `warning` for the same
+	// reason. Guarded by stateLock.
+	retireTime time.Time
 
 	// survived-quarantine memory: set on every quarantine lift (receive
 	// progress, or the bench-leak release), it keeps the effectiveTier
@@ -22409,6 +22446,9 @@ const (
 	warnFamilySwap
 	// An idle rotation for one exhausted service, independent of health.
 	warnServiceRefresh
+	// Retired by the caller (RetireProvider): it leaves once its connections
+	// ended.
+	warnRetiring
 )
 
 func (self warnCause) String() string {
@@ -22427,6 +22467,8 @@ func (self warnCause) String() string {
 		return "family-swap"
 	case warnServiceRefresh:
 		return "service-refresh"
+	case warnRetiring:
+		return "retiring"
 	default:
 		return ""
 	}
@@ -22524,7 +22566,7 @@ func (self *multiClientChannel) warningCause() warnCause {
 func (self *multiClientChannel) isWarning() bool {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return self.warning || self.quarantined || self.serviceRefreshReservation.Load() != nil
+	return self.warnedWithLock() || self.quarantined || self.serviceRefreshReservation.Load() != nil
 }
 
 // donorVerdict is affinityDonorEligible's answer, kept three-valued so the
@@ -22566,7 +22608,7 @@ func (self *multiClientChannel) affinityDonorEligible(followQuarantine bool, win
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.warning {
+	if self.warnedWithLock() {
 		return donorRefused
 	}
 	if self.quarantined {

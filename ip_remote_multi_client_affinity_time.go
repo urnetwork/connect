@@ -169,7 +169,7 @@ func (self *RemoteUserNatMultiClient) adoptAffinityClientWithLock(
 	}
 	client.stateLock.Lock()
 	defer client.stateLock.Unlock()
-	if client.IsDone() || client.serviceRefreshReservation.Load() != nil || !client.healthy || client.endErr != nil || client.warning || client.quarantined ||
+	if client.IsDone() || client.serviceRefreshReservation.Load() != nil || !client.healthy || client.endErr != nil || client.warnedWithLock() || client.quarantined ||
 		update.ipPath != nil && !client.supportsIpPath(update.ipPath) {
 		return false
 	}
