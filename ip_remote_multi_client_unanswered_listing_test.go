@@ -151,6 +151,9 @@ func checkUnansweredListingsArePaced(t *testing.T, generator *unansweredGenerato
 		time.Sleep(10*time.Minute - time.Since(start))
 		cancel()
 		loops.Wait()
+		// a listing in flight outlives the window that asked for it
+		time.Sleep(generator.delay)
+		synctest.Wait()
 
 		generator.stateLock.Lock()
 		listingCount := len(generator.listingTimes)
