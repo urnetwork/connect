@@ -30799,7 +30799,9 @@ paths:
         - `compute_suspend` {network_id, reason}: reviewer. Suspends the
           network's compute (DESIGN-COMPUTE §17.2, D-CABUSE-2): every remote
           call, search and enclave create and start is refused `suspended`
-          at the broker, and the network's enclaves are stopped. `reason` is
+          at the broker, and the network's enclaves are stopped, all but its
+          search and mail computer. Work an agent hasn't pushed is lost with
+          its machine, and `compute_resume` doesn't bring it back. `reason` is
           one class: `mining`, `scanning`, `spam`, `fraud`,
           `provider_complaint`, `harmful_content`, `terms` or `takedown`,
           kept with the reviewer's id and never shown to the network. The
