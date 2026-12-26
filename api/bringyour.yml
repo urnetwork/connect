@@ -2093,8 +2093,9 @@ paths:
         re-auth of a hosted proxy's own client is refused the same way. The
         refusal removes no proxy: those the network holds work again once it
         has Pro or an Embed plan's allowance. A free network created before
-        hosted proxies became part of Pro still has the free plan's, under
-        the limits below.
+        hosted proxies became part of Pro that had an email address or phone
+        number by then keeps the free plan's for 30 days, under the limits
+        below.
 
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
@@ -20346,11 +20347,20 @@ components:
               type: boolean
             hosted_proxies:
               description: |
-                `pro_required`: the network's plan has no hosted proxies. Its
-                proxies are refused, and so is a new one, until it has Pro or
-                an Embed plan's allowance. This removes none. Absent for a
-                network that has hosted proxies. More values may follow.
+                - `pro_required`: the network's plan has no hosted proxies.
+                  Its proxies are refused, and so is a new one, until it has
+                  Pro or an Embed plan's allowance. This removes none.
+                - `grace`: the network keeps the free plan's hosted proxy
+                  until `hosted_proxies_end_time`.
+                - `included`: the network's plan has hosted proxies.
+
+                More values may follow.
               type: string
+            hosted_proxies_end_time:
+              description: |
+                When a `grace` ends, in UTC. Absent for the other values.
+              type: string
+              format: date-time
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
