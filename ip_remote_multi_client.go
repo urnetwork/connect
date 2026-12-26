@@ -106,6 +106,9 @@ type DestinationStats struct {
 	// 1 for a tcp provider the server gave a dualproto request as overflow;
 	// its Tier already carries the overflow offset. Diagnostics only.
 	OverflowStep int
+	// A fixed or restored destination, which no answer ranked: its Tier says
+	// nothing of it (ip_remote_multi_client_answer_order.go).
+	undiscovered bool
 }
 
 type WindowType int
