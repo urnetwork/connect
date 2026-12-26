@@ -3828,6 +3828,14 @@ paths:
         there was to use in the period. A server from before the period
         refuses the parameter with 400.
 
+        With `with=period` the answer also has `storage` where the
+        network's plan includes storage with URnetwork and the network can
+        use it: `included_byte_count`, what the plan includes, a Team's as
+        one pool; `held_byte_count`, what is stored of it now, which can be
+        more; and `month_nano_usd`, what the included bytes would cost a
+        month from the balance. It is used before the balance: only the
+        bytes held above the included ones are charged.
+
         Takes a client JWT bound to an admitted sidecar or the network's
         own credential. Rights come from the verified network state.
         The route returns 503 while that state is unavailable.
