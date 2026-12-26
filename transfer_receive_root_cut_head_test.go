@@ -308,7 +308,7 @@ func TestReceiveRootCutAdmitsTheNextMessageAfterARestart(t *testing.T) {
 						acknowledgedCount[held.committed]++
 
 						refusals := f.refusals()
-						// without the contract the first copy only asks for it
+						// without the contract the first copy asks for it, and is kept where there is room for it
 						copyCount := 1
 						if startOver {
 							copyCount = 2
@@ -316,6 +316,9 @@ func TestReceiveRootCutAdmitsTheNextMessageAfterARestart(t *testing.T) {
 						for range copyCount {
 							f.forward(f.naturalRetry(lost), f.receiverIn)
 							f.acknowledge()
+							if f.deliveredCount == 1+packetCount+1 {
+								break
+							}
 						}
 						if f.refusals() != refusals || f.deliveredCount != 1+packetCount+1 || f.root.UsedByteCount() != 0 {
 							t.Fatalf("the next message was refused %d times: delivered %d of %d, held %d, root %d of %d",
