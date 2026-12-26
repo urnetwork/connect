@@ -26,6 +26,12 @@ const (
 	heldCountTestPinnedCount = 40
 	// the destinations of the connections that race while an exit fails
 	heldCountTestRacedIndex = 180
+	// The most that a lane's scheduler may keep here, for 8 flows with packets
+	// waiting at once: the index of the flows 576 (8 slots of 64 bytes and 8 control
+	// bytes, as the heap sizes them), 8 queues of 80 with room for 8 packets each
+	// 1152, and three lists of 16 pointers 384. The connections send one after the
+	// other, so one flow waits at a time, and a lane keeps less than half of it.
+	heldCountTestSchedulerMaxByteCount = ByteCount(576 + 1152 + 384)
 )
 
 // Carries the frames of one direction between an exit and its source clients,
@@ -164,16 +170,17 @@ func (self *heldCountTest) eachLane(each func(*SendSequence)) {
 }
 
 // What the ledger holds for packets: all but what each lane keeps until it
-// closes, for itself, for the index of its resend queue and for the
-// acknowledgements that came out of order. The last two follow the most there
-// ever were.
+// closes: for itself, for the index of its resend queue, for the queues and lists
+// of its scheduler, and for the acknowledgements that came out of order. The last
+// three follow the most there ever were, the scheduler's the most flows that had
+// packets waiting at once (requireNothingHeld limits it).
 func (self *heldCountTest) packetByteCount() ByteCount {
 	synctest.Wait()
 	keptByteCount := ByteCount(self.root.sendSequences.byteCount.Load())
 	self.eachLane(func(sequence *SendSequence) {
 		sequence.ackWindow.ackLock.Lock()
 		defer sequence.ackWindow.ackLock.Unlock()
-		keptByteCount += sequence.resendQueue.indexByteCount + sequence.ackWindow.countedByteCount
+		keptByteCount += sequence.resendQueue.indexByteCount + sequence.packScheduler.indexByteCount + sequence.ackWindow.countedByteCount
 	})
 	return self.root.HeldByteCount() - keptByteCount
 }
@@ -203,6 +210,13 @@ func (self *heldCountTest) requireNothingHeld(after string) {
 			self.t.Fatalf("premise: %d messages are not acknowledged %s", underWayCount(), after)
 		}
 	}
+	self.eachLane(func(sequence *SendSequence) {
+		scheduler := sequence.packScheduler
+		if waiting, kept := scheduler.Len(), scheduler.indexByteCount; waiting != 0 || heldCountTestSchedulerMaxByteCount < kept {
+			self.t.Errorf("%s, with everything acknowledged, a lane's scheduler has %d messages and keeps %d bytes, want none and at most %d",
+				after, waiting, kept, heldCountTestSchedulerMaxByteCount)
+		}
+	})
 	if held := self.packetByteCount(); held != self.startByteCount {
 		self.t.Errorf("%s, with everything acknowledged, the ledger holds %d bytes for packets, want the %d it began with",
 			after, held, self.startByteCount)
