@@ -19,7 +19,10 @@
 // of ours, says nothing of the providers and changes nothing here. Neither does
 // a request for one kind of provider alone, as a probe's or a waiting flow's.
 //
-// This only changes what the window reports. It searches on as before.
+// This only changes what the window reports. It searches on as before, but for
+// one thing: a pass that nobody else is offered to ends once an exit of the
+// window has ended (searchLeftWithEndedExit), so that the next asks for the
+// provider of that exit too.
 package connect
 
 // What a discovery window's searches found. Guarded by the window stateLock.
@@ -91,6 +94,30 @@ func (self *multiClientWindow) settleSearch(triedCount int, providerFailedCount 
 	}
 	self.settlePoolWithLock(triedCount, admittedCount)
 	return self.search.addedNone
+}
+
+// Whether nobody else is on offer to the current pass, whose requests leave out
+// the provider of an exit that has ended (discoveryRoundExclusions). The window
+// clears such an exit away between passes, so a pass that waited out its time
+// here would keep a window that has lost its exits without any, though their
+// providers are there to be had. The next pass asks for them, unless they are
+// left out for a reason of their own (ip_remote_multi_client_cooloff.go).
+//
+// An exit that ended ends one pass at most: between passes the window lets it
+// go, or keeps it warned while many fail at once (verdictRemovalAllowed), and
+// the requests of a pass name no warned exit.
+func (self *multiClientWindow) searchLeftWithEndedExit() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.search.answeredEmpty {
+		return false
+	}
+	for _, client := range self.clients {
+		if client.IsDone() && !client.isWarning() {
+			return true
+		}
+	}
+	return false
 }
 
 // Notifies the pass of its next empty answer.

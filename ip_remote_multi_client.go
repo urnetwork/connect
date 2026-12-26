@@ -18394,6 +18394,14 @@ func (self *multiClientWindow) expand(
 		defer mutex.Unlock()
 		return self.settleSearch(tried, providerFailed, admitted)
 	}
+	searchLeftWithEndedExit := func() bool {
+		if fixedDestination {
+			return false
+		}
+		mutex.Lock()
+		defer mutex.Unlock()
+		return tried == providerFailed+admitted && self.searchLeftWithEndedExit()
+	}
 	// registered before the cleanup below, so every candidate ended by then
 	defer func() {
 		settleSearch()
@@ -18561,6 +18569,11 @@ requestCandidates:
 		searchChanged := self.searchNotify()
 		if settleSearch() && pass.publish != nil {
 			pass.publish()
+		}
+		// but not where all it could still find is the provider of an exit that
+		// has ended: the next pass asks for that one
+		if searchLeftWithEndedExit() {
+			break requestCandidates
 		}
 		select {
 		case <-self.ctx.Done():
