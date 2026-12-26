@@ -14250,9 +14250,10 @@ func (self *SendSequence) logicalLaneOpeningHoldApplies() bool {
 // contract therefore holds the class's data lanes closed, and every flow
 // rides lane zero, until the pair shows that lanes pay: its flows offer a
 // transfer's worth (the lane gate, SendBuffer.selectLogicalLane), lane zero
-// loses a Pack (releaseLogicalLaneOpeningHold from the resend), or lane zero
-// moves off its opening contract (`rolled`). A pair that takes no contract
-// never holds. Called by the send worker each time it sets a contract.
+// loses a Pack once they ride it (releaseLogicalLaneOpeningHold from the
+// resend), or lane zero moves off its opening contract (`rolled`). A pair that
+// takes no contract never holds. Called by the send worker each time it sets a
+// contract.
 func (self *SendSequence) holdLogicalLanesBehindOpeningContract(rolled bool) {
 	if self.logicalLaneOpeningHold != nil {
 		if rolled {

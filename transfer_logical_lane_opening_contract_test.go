@@ -561,6 +561,39 @@ func TestLogicalLanesOpenOnLaneZeroLossResend(t *testing.T) {
 	})
 }
 
+// The first Pack of a pair is written again, on a slow link or after a loss, before any
+// other flow has come. None waited for it that a lane of its own would have spared the
+// wait, so a page's flows still ride lane zero's opening contract.
+func TestLogicalLanesStayClosedAfterTheFirstPackIsWrittenAgain(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		var dropped atomic.Bool
+		pair := newLaneContractPair(t, laneContractPairSettings{
+			drop: func(pack *protocol.Pack) bool {
+				return slices.ContainsFunc(pack.Frames, func(frame *protocol.Frame) bool {
+					return frame.MessageType == protocol.MessageType_TestSimpleMessage
+				}) && !dropped.Swap(true)
+			},
+		})
+		defer pair.close()
+
+		pair.send("bootstrap", laneContractFlowKeyForLane(t, 1, 40000))
+		pair.waitForAcks(1, time.Minute)
+		if laneContractResendCount(pair.sender) == 0 {
+			t.Fatal("premise: the first Pack was not written again")
+		}
+		requireLaneContractLanes(t, pair.receivedLanes(), []string{"bootstrap"}, true)
+
+		contents := pair.sendFlowPerLane("page", 42000)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		requireLaneContractLanes(t, pair.receivedLanes(), contents, true)
+		if got := pair.oob.openingRequestCount(pair.receiver.ClientId(), pair.openingByteCount); got != 1 {
+			t.Fatalf("opening contract requests = %d, want 1", got)
+		}
+	})
+}
+
 // A pair that takes no contract has nothing to hold: its flows take their
 // lanes as soon as the receiver's capability arrives, as before the hold.
 func TestLogicalLanesOpenAtOnceWithoutContracts(t *testing.T) {
