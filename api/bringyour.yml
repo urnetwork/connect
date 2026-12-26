@@ -6852,7 +6852,9 @@ paths:
         for this account. The purchase spends the account's deposit, so an
         Embed network's client JWT, which its operator hands to the users of
         its app, is refused (403); a network JWT or an API key is served, and
-        so is a client JWT of any other network. The same hotkey serves
+        so is a client JWT of any other network, except for a balance code
+        (delivery `code`): a device's client JWT buys none
+        (`sign_in_required`). The same hotkey serves
         every later purchase; each purchase has its own 32-byte
         `reference`, which names it here and in
         its status (a spend on chain carries none).
@@ -6912,9 +6914,10 @@ paths:
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
         says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
-        `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
-        account belongs to another coldkey), `rate_limited` or
-        `start_failed`.
+        `invalid_email`, `sign_in_required` (a client JWT asked for delivery
+        `code`; ask with a network JWT or an API key),
+        `deposit_coldkey_mismatch` (every hotkey of the account belongs to
+        another coldkey), `rate_limited` or `start_failed`.
 
         Gift codes (a year of Pro each) are bought from the same deposit with
         /pay/gift/gamma-intent.
@@ -11144,8 +11147,9 @@ paths:
         Buy gift codes with Gamma: makes the order and a Gamma purchase for
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
-        the same bearer (a network JWT or an API key; an Embed network's
-        client JWT is refused with 403, as there). The request is that of
+        a network JWT or an API key. An Embed network's client JWT is refused
+        with 403, as there, and any other client JWT with `sign_in_required`,
+        as there for a balance code. The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
         cards and the friend emails; plus `coldkey`, as /pay/gamma/intent
@@ -11218,7 +11222,8 @@ paths:
         minting is off while the deposit cannot already pay:
         `mint_unavailable_reason` says why), `item_unavailable` (gift orders
         cannot be paid with Gamma now, or the order is over the cap),
-        `deposit_coldkey_mismatch` (every hotkey of the account belongs to
+        `sign_in_required` (a client JWT; ask with a network JWT or an API
+        key), `deposit_coldkey_mismatch` (every hotkey of the account belongs to
         another coldkey; ask again with `coldkey`), `rate_limited` (too many
         attempts from this address or this account, or too many open Gamma
         purchases), `payment_in_progress` (without an idempotency key, or with
@@ -35601,6 +35606,9 @@ components:
             to `mint_liquidity_exceeded`, `SlippageTooHigh` (less than the
             mint's minimum) to `mint_slippage`, `TaoUsdPriceUnavailable` and
             `GammaDisabled` to `asset_unavailable`.
+            /pay/gamma/intent for delivery `code`, and /pay/gift/gamma-intent:
+            `sign_in_required`, a device's client JWT buys no codes and no
+            gifts; ask with a network JWT or an API key.
             /pay/gamma/status, and /pay/gift/gamma-intent for a gift asked for
             again: `payment_in_progress`, an earlier Gamma payment of the
             account is still being processed. In a status, this purchase
@@ -35609,6 +35617,6 @@ components:
             describes each: `gift_sales_closed`, `invalid_quantity`,
             `invalid_recipients`, `invalid_send_on`, `message_too_long`,
             `gift_note_has_link` and `gift_daily_limit`.
-          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
+          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress, sign_in_required]
         message:
           type: string
