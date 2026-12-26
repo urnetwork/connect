@@ -5935,6 +5935,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerAnswered := false
 	winnerVerdict, scattered := donorRefused, false
 	// see inheritAffinityGroupClient4WithLock; the early return above leaves
 	// AffinityMaxTime positive for an unpinned placement
@@ -5962,12 +5963,19 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
+		// one that waits for its exit's answer may be one that the exit cannot
+		// reach: it donates only while none that is answered can
+		answered := copyUpdate.receivedInbound.byCurrentExit()
+		if winnerAnswered && !answered {
+			continue
+		}
+		outranks := winnerClient != nil && answered && !winnerAnswered
 		// off: the legacy short-circuit, preserved exactly -- a donor no more
 		// recent than the current best is never even asked for its verdict.
 		// On, every candidate must be evaluated to be ranked, which is the one
 		// documented behavior difference (see ScoredAffinityDonor): quarantined
 		// donors the legacy scan skipped now report their scatter.
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		if !scored && !outranks && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -5986,7 +5994,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !outranks && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -5996,6 +6004,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerAnswered = answered
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
@@ -6055,6 +6064,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerAnswered := false
 	winnerVerdict, scattered := donorRefused, false
 	passExpired := indexed && !update.pinned
 	members := affinityDonorMembers(group, stalePaths, !passExpired, now, reliabilitySettings.AffinityMaxTime)
@@ -6078,7 +6088,13 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		// see the v4 twin for a connection that waits
+		answered := copyUpdate.receivedInbound.byCurrentExit()
+		if winnerAnswered && !answered {
+			continue
+		}
+		outranks := winnerClient != nil && answered && !winnerAnswered
+		if !scored && !outranks && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -6095,7 +6111,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !outranks && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -6105,6 +6121,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerAnswered = answered
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
@@ -7176,9 +7193,10 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 			// established (receivedInbound) is load-bearing twice over: it
 			// is the proof there is a connection to migrate, and it is the
 			// guard that exempts the flow from the dial-failure inference --
-			// so a flow rebound onto a dead replacement has no fast escape,
+			// so a flow rebound onto a silent replacement has no fast escape,
 			// which is why the candidate gather prefers demonstrably-alive
-			// exits and the blackhole detector remains the backstop.
+			// exits and the blackhole detector remains the backstop. One that
+			// refuses the flow is left at once (movedFlowRefused).
 			if 0 < len(candidates) &&
 				update.ipPath.Protocol == IpProtocolUdp &&
 				update.ipPath.DestinationPort == 443 &&
@@ -7697,35 +7715,19 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	//
 	// The cap keeps its meaning for the ordinary case: it is consulted
 	// first, and only a group that cannot be placed under it falls through.
-	lastResort := false
+	now := time.Now()
+	candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *multiClientChannel) bool {
+		return c == dying
+	})
 	usable := func(c *multiClientChannel) bool {
-		if c == dying || c.IsDone() {
-			return false
-		}
-		if c.serviceRefreshReservation.Load() == &serviceRefreshRetiringOwner {
-			return false
-		}
-		if lastResort {
-			if !c.preemptServiceRefresh() {
-				return false
-			}
-			// still never a DRAINING or unhealthy-warned exit's own
-			// death-in-progress: IsDone above covers that. Quarantine and
-			// warning are soft, and a soft-suspect live exit beats a
-			// guaranteed teardown.
-			return true
-		}
-		// a moved flow is a new flow to its replacement: never one that has
-		// stopped making progress (ip_remote_multi_client_exit_stall.go)
-		return !c.isWarning() && !self.clientAtFlowCapWithLock(c) && !c.placementStalled(time.Now())
+		return self.rebindUsableWithLock(c, false, false, now)
 	}
 	// headroom is how many more flows a candidate may take; negative means
-	// unbounded (the cap is off, or this is the last-resort pass where the
-	// alternative to over-filling is destroying the flows). recomputed per
-	// read because assignments below grow clientUpdates as they go, which
-	// keeps the cap honest across groups.
+	// unbounded (the cap is off). recomputed per read because assignments
+	// below grow clientUpdates as they go, which keeps the cap honest across
+	// groups.
 	headroom := func(c *multiClientChannel) int {
-		if maxFlows <= 0 || lastResort {
+		if maxFlows <= 0 {
 			return -1
 		}
 		return maxFlows - len(self.clientUpdates[c])
@@ -7736,7 +7738,9 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	// this rebind; see the record in assign
 	rebindRecordedPins := map[string]bool{}
 	assign := func(update *multiClientChannelUpdate, replacement *multiClientChannel) {
-		update.selectAffinityClient(replacement)
+		update.stateLock.Lock()
+		update.startMoveWithLock(replacement)
+		update.stateLock.Unlock()
 		updates, ok := self.clientUpdates[replacement]
 		if !ok {
 			updates = map[*multiClientChannelUpdate]bool{}
@@ -7834,6 +7838,7 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 				groupCandidates = append(groupCandidates, c)
 			}
 		}
+		self.sortRebindCandidatesWithLock(groupCandidates, remaining, now)
 		// first choice: the most-preferred candidate that holds the WHOLE
 		// group, so the site sees one egress ip
 		for _, c := range groupCandidates {
@@ -7872,17 +7877,7 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	// ungrouped flows go least-loaded among the usable candidates, ties
 	// broken by candidate preference order
 	for _, update := range ungrouped {
-		var best *multiClientChannel
-		bestCount := 0
-		for _, c := range candidates {
-			if !usable(c) || !carriesUpdates(c, []*multiClientChannelUpdate{update}) {
-				continue
-			}
-			if count := len(self.clientUpdates[c]); best == nil || count < bestCount {
-				best = c
-				bestCount = count
-			}
-		}
+		best := self.rebindExitWithLock(update, candidates, false, now)
 		if best == nil {
 			unplaced = append(unplaced, update)
 			continue
@@ -7898,20 +7893,9 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	// cohesion is deliberately not attempted here -- by this point the
 	// choice is placement or nothing.
 	if 0 < len(unplaced) {
-		lastResort = true
 		stillUnplaced := []*multiClientChannelUpdate{}
 		for _, update := range unplaced {
-			var best *multiClientChannel
-			bestCount := 0
-			for _, c := range candidates {
-				if !usable(c) || !carriesUpdates(c, []*multiClientChannelUpdate{update}) {
-					continue
-				}
-				if count := len(self.clientUpdates[c]); best == nil || count < bestCount {
-					best = c
-					bestCount = count
-				}
-			}
+			best := self.rebindExitWithLock(update, candidates, true, now)
 			if best == nil {
 				stillUnplaced = append(stillUnplaced, update)
 				continue
@@ -7919,7 +7903,6 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			assign(update, best)
 		}
 		unplaced = stillUnplaced
-		lastResort = false
 	}
 
 	return
@@ -11964,7 +11947,8 @@ func (self *RemoteUserNatMultiClient) clientDialFailureSignal(sourceClient *mult
 // It acts only on a flow that is (a) still known, (b) still pinned to the very
 // client that reported the failure, and (c) has never received inbound data --
 // a flow still waiting on its first upstream connect, not an established one a
-// late or stale signal happens to name. When those hold and DialFailureRerace
+// late or stale signal happens to name. (An established flow that was moved to
+// the client that refuses it is movedFlowRefused's.) When those hold and DialFailureRerace
 // is on, it unbinds the flow (the removeClient per-update idiom, minus teardown
 // and minus cancelling the update). A credited unanswered TCP SYN can then
 // retry on the existing parent worker; later native traffic remains the fallback.
@@ -12030,6 +12014,9 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 	}
 
 	rerace := self.reliabilitySettings().DialFailureRerace
+	if rerace && signaled && self.movedFlowRefused(sourceClient, egressIpPath) {
+		return true
+	}
 
 	standing := dialFailureStale
 	var signaledUpdate *multiClientChannelUpdate
@@ -13211,8 +13198,10 @@ type multiClientChannelUpdate struct {
 	// It marks the flow established, which gates the dial-failure re-race: a
 	// late or stale dial-failure signal must never unbind a flow that is
 	// already carrying data. New-SYN generation commit and its first response
-	// are serialized by stateLock; established ingress remains lock-free.
-	receivedInbound atomic.Bool
+	// are serialized by stateLock; established ingress remains lock-free. It
+	// stays true when the flow is moved, and also knows whether the exit that
+	// has the flow now has answered it (ip_remote_multi_client_moved_flow.go).
+	receivedInbound flowAnswer
 	// An ahead-of-gap first response establishes protocol ownership while its
 	// one health receipt waits for ordered progress. Guarded by stateLock.
 	deferredInboundHealth bool
