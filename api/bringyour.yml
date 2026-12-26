@@ -30846,6 +30846,15 @@ components:
         with the same idempotency key if it has one. The server can count a
         sign-in made long ago as a limited one too. An API key is never one.
 
+        A sign-in through a team's own identity provider (`POST
+        /auth/sso-sign-in`) serves that team alone. What belongs to the
+        person beside the team answers it with 403 and the JSON body
+        `{"error": "Sign in to your own URnetwork account to do this.",
+        "code": "own_sign_in"}`: their ways to sign in, their address and
+        recovery words, sign-in codes, the applications they approved, a
+        switch to another network, making or joining another team, and
+        deleting the account. The sign-in stays good.
+
         API key: `POST /account/api-key`, called with a JWT, returns a
         long-lived key beginning `urn_` in `api_key`, shown only in that
         response. Send it the same way, `Authorization: Bearer urn_...`. It
