@@ -2083,6 +2083,19 @@ paths:
         https://ur.io. The messages quoted below are the ones people's
         clients get.
 
+        Hosted proxies are part of Pro. A network that has none in its plan
+        (`plan.hosted_proxies` on `/network/proxies` is `pro_required`) is
+        refused a new one: 200 with `error.reason` `proxy_pro_required`,
+        `error.upgrade_required`, `error.client_limit_exceeded` false and the
+        message "Hosted proxies, including the browser extension, are part of
+        Pro. Get Pro at ur.io. Running many proxies? Ask about the Embed plan:
+        ur.io/embed". Nothing is created, and neither limit below is spent. A
+        re-auth of a hosted proxy's own client is refused the same way. The
+        refusal removes no proxy: those the network holds work again once it
+        has Pro or an Embed plan's allowance. A free network created before
+        hosted proxies became part of Pro still has the free plan's, under
+        the limits below.
+
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
         enforced, whether or not the deployment enforces concurrent clients:
@@ -3600,6 +3613,9 @@ paths:
         the public fields and `has_preshared_key`; `client_private_key` and
         `config` are empty and `preshared_key` is absent. To download a
         config again, make a new one with `/network/proxy/wg-config`.
+
+        `plan.hosted_proxies` is `pro_required` for a network whose plan has
+        no hosted proxies. The list shows the proxies it holds all the same.
 
         SOCKS, WireGuard and OpenVPN are part of Pro. Each proxy's
         `pro_features` lists the Pro-only features it used in the last 14 days
@@ -18673,8 +18689,20 @@ components:
             - message
           properties:
             client_limit_exceeded:
-              description: A hard cap or a rate limit was hit.
+              description: |
+                A hard cap or a rate limit was hit. False when `reason` is
+                `proxy_pro_required`.
               type: boolean
+            reason:
+              description: |
+                Which plan rule refused, for the refusals a client tells
+                apart. Decide on it first, then on `upgrade_required`.
+                - `proxy_pro_required`: hosted proxies are part of Pro, and
+                  the network has neither Pro nor an Embed plan's allowance.
+                  Offer Pro, and keep the network's proxies: they work again
+                  once it has Pro.
+                Absent for every other refusal. More values may follow.
+              type: string
             upgrade_required:
               description: |
                 A plan limit that UR Pro lifts refused the request: the free
@@ -20304,6 +20332,13 @@ components:
                 issued, and the credentials a proxy already holds stop
                 working at the proxy. While false, every plan uses them.
               type: boolean
+            hosted_proxies:
+              description: |
+                `pro_required`: the network's plan has no hosted proxies. Its
+                proxies are refused, and so is a new one, until it has Pro or
+                an Embed plan's allowance. This removes none. Absent for a
+                network that has hosted proxies. More values may follow.
+              type: string
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
@@ -33057,6 +33092,13 @@ components:
           type: boolean
         byte_count:
           type: integer
+        note:
+          description: |
+            What the sku leaves out that its buyer may expect: a data pack or
+            compute credit adds no hosted proxy, and what does. The terms of
+            these skus say the same in `error` before anything is paid.
+            Absent otherwise.
+          type: string
 
     X402SkusResult:
       type: object
@@ -33148,6 +33190,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/X402Accept"
+        reason:
+          description: |
+            Which plan rule asks for the payment, as `error.reason` names it
+            in the JSON refusal (`proxy_pro_required`). Absent for a limit.
+          type: string
 
     X402ResourceInfo:
       type: object
