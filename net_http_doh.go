@@ -2450,7 +2450,7 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 	return dohCacheEntryBaseByteCount +
 		ByteCount(len(key.RecordType)+len(key.Domain)) +
 		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
-		dohCacheKeptByteCount*ByteCount(len(result.kept)+len(result.failed)) +
+		dohCacheKeptAddressByteCount*ByteCount(len(result.kept)+len(result.failed)) +
 		ByteCount(cap(result.Response))
 }
 
@@ -2459,9 +2459,9 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 // entry (a netip.Addr, a time.Time and the map's per-entry slack), and one
 // address of DohResult.kept or DohResult.failed.
 const (
-	dohCacheEntryBaseByteCount ByteCount = 256
-	dohCacheAddressByteCount   ByteCount = 64
-	dohCacheKeptByteCount      ByteCount = 24
+	dohCacheEntryBaseByteCount   ByteCount = 256
+	dohCacheAddressByteCount     ByteCount = 64
+	dohCacheKeptAddressByteCount ByteCount = 24
 )
 
 func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
