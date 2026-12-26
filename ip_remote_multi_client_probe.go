@@ -812,7 +812,7 @@ waiting:
 	// and it is deliberately downstream of the pass/fail recording above: the
 	// streak is a placement input, never a qualification one. A silence the
 	// device's own link explains is neither: it records nothing.
-	linkHeard := client.probeSilenceIsEvidence(askedSince)
+	linkHeard := client.probeSilenceIsEvidence(askedSince, time.Now())
 	if result.Answered != 0 || result.Resolved != 0 {
 		client.recordProbeLife()
 	} else if linkHeard {
@@ -862,7 +862,7 @@ waiting:
 		"flows", client.flowCount(),
 		// 1 on a failing pass means the tunnel as a whole was silent
 		"uplinkstale", uplinkStale,
-		// whether the device's link delivered while the pass was out; a silent
+		// whether the exit's carrier delivered for the whole pass; a silent
 		// pass counts toward the streak only then
 		"linkheard", linkHeard,
 		// consecutive all-silent passes; at ProbeSilenceWarnStreak the resize

@@ -195,82 +195,86 @@ func TestResizeWarnsOnProbeSilence(t *testing.T) {
 	}
 }
 
-// A pass without an answer is a strike only if the device's link delivered
-// while its questions were out: the exit's carrier was up throughout, and that
-// carrier read something or some exit's traffic returned.
-func TestProbeSilenceCountsOnlyWhileTheDeviceLinkDelivers(t *testing.T) {
+// A pass without an answer is a strike only if the exit's carrier delivered for
+// the whole of it: in one run of reads from before the first question until
+// after it. A carrier that records no reads leaves it to the other exits' return
+// traffic.
+func TestProbeSilenceCountsOnlyWhileTheCarrierDelivers(t *testing.T) {
 	const passTimeout = 4 * time.Second
 	carrier := NewSendGatewayTransport()
 	up := func(routeManager *RouteManager) {
 		routeManager.UpdateTransport(carrier, []Route{make(chan []byte)})
 	}
+	read := func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {
+		routeManager.noteCarrierReceive()
+	}
+	otherExit := func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {
+		parent.stampUplinkIngress()
+	}
+	nothing := func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {}
 	for _, c := range []struct {
 		name string
+		// whether the carrier records its reads, as a platform transport does
+		recordsReads bool
+		// how long nothing arrives before each pass
+		quiet time.Duration
 		// runs halfway into each pass
 		during func(parent *RemoteUserNatMultiClient, routeManager *RouteManager)
-		// whether the carrier is up when the passes start
-		carrierUp bool
-		want      int
+		want   int
 	}{
+		{name: "the carrier reads on", recordsReads: true, quiet: time.Second, during: read, want: 2},
+		{name: "nothing arrives", recordsReads: true, quiet: time.Second, during: nothing},
 		{
-			name: "the carrier reads a heartbeat",
-			during: func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {
-				routeManager.noteCarrierReceive()
-			},
-			carrierUp: true,
-			want:      2,
+			name:         "another exit's traffic returns and the carrier reads nothing",
+			recordsReads: true,
+			quiet:        time.Second,
+			during:       otherExit,
 		},
 		{
-			name: "another exit's traffic returns",
-			during: func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {
-				parent.stampUplinkIngress()
-			},
-			carrierUp: true,
-			want:      2,
+			name:         "the carrier stays registered, dead, and reads again during the pass",
+			recordsReads: true,
+			quiet:        DefaultMultiClientSettings().CarrierReceiveRunBreak + time.Second,
+			during:       read,
 		},
 		{
-			name:      "nothing arrives",
-			during:    func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {},
-			carrierUp: true,
-		},
-		{
-			name:   "the carrier is down while another exit's traffic returns",
-			during: func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) { parent.stampUplinkIngress() },
-		},
-		{
-			name: "the carrier comes up during the pass and reads",
+			name:         "the carrier is re-dialed during the pass and reads",
+			recordsReads: true,
+			quiet:        time.Second,
 			during: func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {
 				routeManager.RemoveTransport(carrier)
 				up(routeManager)
 				routeManager.noteCarrierReceive()
 			},
-			carrierUp: true,
 		},
 		{
-			name: "the carrier reads and then goes down",
+			name:         "the carrier reads and then goes down",
+			recordsReads: true,
+			quiet:        time.Second,
 			during: func(parent *RemoteUserNatMultiClient, routeManager *RouteManager) {
 				routeManager.noteCarrierReceive()
 				routeManager.RemoveTransport(carrier)
 				time.AfterFunc(passTimeout, func() { up(routeManager) })
 			},
-			carrierUp: true,
 		},
+		{name: "a carrier without a record, another exit's traffic returns", quiet: time.Second, during: otherExit, want: 2},
+		{name: "a carrier without a record, nothing arrives", quiet: time.Second, during: nothing},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				parent, client, _ := probeTestParent(t)
 				routeManager := NewRouteManager(t.Context(), "probe-silence-test")
+				routeManager.carrierReceiveRunBreak = parent.settings.CarrierReceiveRunBreak
 				client.client = &Client{settings: DefaultClientSettings(), routeManager: routeManager}
 				client.uplinkLastIngressFunc = parent.uplinkLastIngress
-				if c.carrierUp {
-					up(routeManager)
+				up(routeManager)
+				time.Sleep(time.Second)
+				if c.recordsReads {
+					routeManager.noteCarrierReceive()
 				}
-				// both read before the first pass, and nothing since
-				routeManager.noteCarrierReceive()
 				parent.stampUplinkIngress()
 
 				for range 2 {
-					time.Sleep(time.Second)
+					time.Sleep(c.quiet)
 					halfway := time.AfterFunc(passTimeout/2, func() { c.during(parent, routeManager) })
 					result := parent.probeExit(client, []probeTarget{probeTestTarget()}, passTimeout, 0)
 					halfway.Stop()

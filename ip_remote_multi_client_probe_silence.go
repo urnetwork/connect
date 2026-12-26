@@ -14,15 +14,13 @@ package connect
 // wrong with, and kept warning them after the link was back until a later pass
 // reached them.
 //
-// So a silent pass counts only when the device's link delivered while the
-// questions were out:
-//   - the exit's carrier was up for all of that time, and
-//   - after the first question something arrived: a read on that carrier, the
-//     platform's heartbeats included, which arrive on an idle tunnel too
-//     (transfer_route_carrier_receive.go), or return traffic from any exit.
-// Any other silent pass records nothing, neither silence nor life, and the
-// next pass asks again. An exit that is gone while the link works is warned as
-// before.
+// So a silent pass counts only when the exit's own carrier delivered for the
+// whole of it: it was reading when the first question went out, and has read
+// again since, in one run (transfer_route_carrier_receive.go). The platform's
+// heartbeats are reads, so an idle tunnel shows this too, and a carrier that
+// comes back during a pass does not. Any other silent pass records nothing,
+// neither silence nor life, and the next pass asks again. An exit that is gone
+// while the link works is warned as before.
 
 import (
 	"time"
@@ -30,9 +28,10 @@ import (
 
 // Whether a pass that asked this exit from askedSince until now, and got no
 // answer, is evidence about the exit rather than about the device's own link.
-// A channel without a client, as a bare fixture is, has no carrier to ask and
-// counts every silence. Lock-free.
-func (self *multiClientChannel) probeSilenceIsEvidence(askedSince time.Time) bool {
+// A carrier that records no reads cannot say; there the return traffic of any
+// exit since askedSince does. A channel without a client, as a bare fixture is,
+// has no carrier to ask and counts every silence. Lock-free.
+func (self *multiClientChannel) probeSilenceIsEvidence(askedSince time.Time, now time.Time) bool {
 	if self.client == nil {
 		return true
 	}
@@ -40,12 +39,12 @@ func (self *multiClientChannel) probeSilenceIsEvidence(askedSince time.Time) boo
 	if routeManager == nil {
 		return true
 	}
+	receivedAt := routeManager.carrierReceivedTime.Load()
+	if !receivedAt.IsZero() && 0 < routeManager.carrierReceiveRunBreak {
+		receiving, receivingSince := routeManager.carrierReceiving(now)
+		return receiving && !askedSince.Before(receivingSince) && askedSince.Before(receivedAt.time())
+	}
 	carrierUpSince := routeManager.CarrierUpSince()
-	if carrierUpSince.IsZero() || askedSince.Before(carrierUpSince) {
-		return false
-	}
-	if askedSince.Before(routeManager.carrierReceivedTime.Load().time()) {
-		return true
-	}
-	return self.uplinkLastIngressFunc != nil && askedSince.Before(self.uplinkLastIngressFunc().time())
+	return !carrierUpSince.IsZero() && !askedSince.Before(carrierUpSince) &&
+		self.uplinkLastIngressFunc != nil && askedSince.Before(self.uplinkLastIngressFunc().time())
 }
