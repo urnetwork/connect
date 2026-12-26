@@ -231,15 +231,14 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 							properties.h1ReceiveRetained = &owner.receive
 							properties.h1ReceiveDone = ctx.Done()
 							queueByteCount := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
-							expectedPriorityBytes, ackByteCount := ByteCount(0), ByteCount(0)
-							if priority {
-								expectedPriorityBytes = settings.h1RetainedQueueByteCount(settings.H1AckPriorityBufferSize)
-								ackByteCount = ByteCount(settings.H1AckPriorityBufferSize) * (packetPoolSize + MessagePoolMetaByteCount)
-							}
-							// ordinary messages, acknowledgements and datagrams share two lanes' bytes
-							if owner.send.byteLimit+owner.datagrams.byteLimit+ackByteCount != queueByteCount+expectedPriorityBytes ||
+							// datagrams have a part of what ordinary messages had
+							if owner.send.byteLimit+owner.datagrams.byteLimit != queueByteCount ||
 								owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
 								b.Fatal("lane ceilings are not derived from the actual profile")
+							}
+							expectedPriorityBytes := ByteCount(0)
+							if priority {
+								expectedPriorityBytes = settings.h1RetainedQueueByteCount(settings.H1AckPriorityBufferSize)
 							}
 							if owner.priority.byteLimit != expectedPriorityBytes {
 								b.Fatal("priority lane ceiling differs from the explicit opt-in")

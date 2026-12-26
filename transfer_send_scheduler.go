@@ -368,7 +368,8 @@ func (self *sendPackAdmission) tryAcquireEmpty(key sendSchedulingKey) bool {
 }
 
 // tryAcquireEmpty for a datagram that passes the Packs of other kinds. Only one with the
-// same key that came before it holds it back.
+// same key that came before it holds it back. One of the tunnel's own that waits without a
+// slot (enterBeyond) doesn't, so those may change their order.
 func (self *sendPackAdmission) tryAcquirePassing(key sendSchedulingKey) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()

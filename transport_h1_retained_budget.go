@@ -140,9 +140,8 @@ type platformH1RetainedBudget struct {
 	receive  platformH1RetainedLane
 	control  platformH1RetainedLane
 	priority platformH1RetainedLane
-	// What the acknowledgements leave of priority, and a part of what ordinary messages
-	// had (h1DatagramQueue). The root of an acknowledgement is at most a packet's, so
-	// the three never hold more than the two did.
+	// a part of what ordinary messages had (h1DatagramQueue), so that the two together
+	// hold no more than those did
 	datagrams platformH1RetainedLane
 }
 
@@ -224,9 +223,8 @@ func newPlatformH1RetainedBudget(settings *PlatformTransportSettings) *platformH
 	if count := min(max(0, settings.H1AckPriorityBufferSize), max(0, settings.TransportBufferSize)); 0 < count {
 		priority = settings.h1RetainedQueueByteCount(count)
 		// an ordinary message of any size still fits
-		part := min(queue/4, queue-settings.h1RetainedQueueByteCount(0))
-		send -= part
-		datagrams = priority - ByteCount(count)*(packetPoolSize+MessagePoolMetaByteCount) + part
+		datagrams = min(queue*3/8, queue-settings.h1RetainedQueueByteCount(0))
+		send -= datagrams
 	}
 	return &platformH1RetainedBudget{
 		send:      platformH1RetainedLane{byteLimit: send},
