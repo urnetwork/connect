@@ -19,10 +19,11 @@ import (
 // sends anyway.
 //
 // It follows from the acknowledgement number, so there is nothing to measure, and
-// it never falls, so the edge that was announced never moves back. The first
-// number and the unit of the window come from the connection's two SYNs. A
-// connection whose SYNs were not seen, or that has no window scale, keeps the
-// app's window.
+// it never falls, so the edge that was announced never moves back. Only a group
+// that left announces: every group is limited by what left before it, so one that
+// did not leave changes nothing for the next. The first number and the unit of the
+// window come from the connection's two SYNs. A connection whose SYNs were not
+// seen, or that has no window scale, keeps the app's window.
 //
 // The exit takes an acknowledgement for a repeat when it has the number and the
 // window of the one before, and sends again what it takes for lost after three. A
@@ -30,9 +31,16 @@ import (
 // window for the same number, and where both would be lowered to one, the new one
 // leaves one unit larger.
 
+// The limit that a group is offered with, and its connection.
+type downloadStartOffer struct {
+	window    uint16
+	synNumber uint32
+}
+
 // Lowers the windows of a group that is about to leave. The packets' ipPath
-// keeps what the app said.
-func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSettings, sendPacketGroup *parsedPacketGroup) {
+// keeps what the app said. commitLimitedGroup makes the offer the connection's
+// limit once the group has left.
+func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSettings, sendPacketGroup *parsedPacketGroup) (offer downloadStartOffer) {
 	if settings == nil || settings.DownloadStartWindowByteCount <= 0 || sendPacketGroup.ipPath.Protocol != IpProtocolTcp {
 		return
 	}
@@ -42,6 +50,7 @@ func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSe
 	if self.downloadStartWindow == 0xffff || !recovery.peerSeen || !recovery.windowScaleEnabled {
 		return
 	}
+	offer = downloadStartOffer{window: self.downloadStartWindow, synNumber: self.synGenerationNumber}
 	// what the app said last, as far as it left
 	said, saidAck, saidWindow := self.sequenceAdmissionStateSeen, self.sequenceAdmissionAck, self.sequenceAdmissionWindow
 	for index := range sendPacketGroup.packets {
@@ -57,14 +66,14 @@ func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSe
 		// up to the next whole unit, so that it is never zero
 		allowed := max(int64(settings.DownloadStartWindowByteCount), received)
 		window := uint16(min(0xffff, (allowed+1<<recovery.windowScale-1)>>recovery.windowScale))
-		window = max(window, self.downloadStartWindow)
-		if window == self.downloadStartWindow && sendPacket.pureTcpAck() &&
+		window = max(window, offer.window)
+		if window == offer.window && sendPacket.pureTcpAck() &&
 			said && saidAck == path.AckSequenceNumber && saidWindow != path.TcpWindowSize &&
 			window <= saidWindow && window < path.TcpWindowSize {
 			window++
 		}
 		said, saidAck, saidWindow = true, path.AckSequenceNumber, path.TcpWindowSize
-		self.downloadStartWindow = window
+		offer.window = window
 		if window == 0xffff {
 			// the app can say no more, and the number may come round to the first
 			return
@@ -73,6 +82,19 @@ func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSe
 			setTcpWindow(sendPacket.packet, window)
 		}
 	}
+	return
+}
+
+// commitSequenceGroupForClient for a group that limitDownloadStart prepared. A
+// later group may have left before it, and a new connection may have taken its
+// addresses.
+func (self *multiClientChannelUpdate) commitLimitedGroup(offer downloadStartOffer, sendPacketGroup *parsedPacketGroup, client *multiClientChannel, selection *multiClientAffinitySelection) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if offer.synNumber == self.synGenerationNumber {
+		self.downloadStartWindow = max(self.downloadStartWindow, offer.window)
+	}
+	self.commitSequenceGroupForClientWithLock(sendPacketGroup, client, selection)
 }
 
 // Gives a group that did not leave the app's windows back: its caller may keep

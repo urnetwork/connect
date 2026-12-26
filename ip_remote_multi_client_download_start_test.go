@@ -428,12 +428,12 @@ func TestDownloadStartOnlyEverLowersTheAppsWindow(t *testing.T) {
 				group.packets = append(group.packets, parsedPacket{packet: packet, ipPath: packetPath})
 			}
 			group.ipPath = group.packets[0].ipPath
-			update.limitDownloadStart(settings, group)
+			offer := update.limitDownloadStart(settings, group)
 			for index := range group.packets {
 				said = append(said, binary.BigEndian.Uint16(group.packets[index].packet[Ipv4HeaderSizeWithoutExtensions+14:]))
 			}
 			// it left
-			update.sequenceAdmissionStateSeen, update.sequenceAdmissionAck, update.sequenceAdmissionWindow = true, ack, appWindow
+			update.commitLimitedGroup(offer, group, nil, nil)
 			return
 		}
 		received, edge, appEdge := int64(0), int64(0), int64(0)
@@ -630,21 +630,228 @@ func TestDownloadStartGivesARefusedPacketBackAsItWas(t *testing.T) {
 		defer makeRoom()
 		want := groupRecoveryPacket(f.initial+1, base, 9000, tcpFlagAck, nil)
 		packet := MessagePoolCopy(want)
+		offered := uint16(0)
+		f.selected.beforeGroupCompletionForTest = func() {
+			offered = binary.BigEndian.Uint16(packet[Ipv4HeaderSizeWithoutExtensions+14:])
+		}
 		f.laneFull.Store(true)
 		if f.parent.SendPacket(SourceId(f.sender.ClientId()), protocol.ProvideMode_Network, packet, 0) {
 			t.Fatal("the packet found room in a full lane")
 		}
 		f.laneFull.Store(false)
-		f.update.stateLock.Lock()
-		window := f.update.downloadStartWindow
-		f.update.stateLock.Unlock()
-		if window != 8 {
-			t.Fatalf("the refused packet was offered with a window of %d, want 8", window)
+		if offered != 8 {
+			t.Fatalf("the refused packet was offered with a window of %d, want 8", offered)
 		}
 		if string(packet) != string(want) {
 			t.Fatal("the packet that was not sent differs from the app's")
 		}
 		MessagePoolReturn(packet)
+	})
+}
+
+// The exit never saw a packet that the device had no room for, so that packet
+// does not change what the app's next repeat looks like there. Real native entry,
+// Transfer and exit: the exit has two repeats, the device refuses one or two new
+// windows and then the third repeat, and that one leaves when there is room. The
+// exit takes it for the third and sends the lost segment at once, as without the
+// limit.
+func TestDownloadStartRepeatAfterARefusedWindowIsStillARepeat(t *testing.T) {
+	const (
+		windowScale = 2
+		appWindow   = 4096
+		want        = "abcdefghijklmnop"
+	)
+	for _, c := range []struct {
+		startByteCount ByteCount
+		refused        []uint16
+	}{
+		{0, []uint16{2 * appWindow}},
+		{ByteCount(len(want)), []uint16{2 * appWindow}},
+		{ByteCount(len(want)), []uint16{2 * appWindow, 2 * appWindow}},
+		{ByteCount(len(want)), []uint16{2 * appWindow, 3 * appWindow}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newNativeDuplicateAckFixtureWithWindow(t, true, appWindow)
+			defer f.close()
+			f.parent.settings.DownloadStartWindowByteCount = c.startByteCount
+			f.update.stateLock.Lock()
+			f.update.sequenceRecovery.windowScale, f.update.sequenceRecovery.windowScaleEnabled = windowScale, true
+			f.update.stateLock.Unlock()
+			sequence := f.providerSequence.Load()
+			sequence.mutex.Lock()
+			sequence.receiveWindowScale = windowScale
+			sequence.mutex.Unlock()
+			f.consumer.stateLock.Lock()
+			base := f.consumer.base
+			f.consumer.stateLock.Unlock()
+			say := func(window uint16, taken bool) {
+				if f.offer(groupRecoveryPacket(f.initial+1, base, window, tcpFlagAck, nil)) != taken {
+					t.Fatalf("the window of %d: taken is not %t", window, taken)
+				}
+				synctest.Wait()
+			}
+			// the first one with the scale
+			say(appWindow, true)
+			if _, err := f.origin.Write([]byte(want)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			lostTime := time.Now()
+			say(appWindow, true)
+			say(appWindow, true)
+			makeRoom := fillNativeAckLane(f)
+			f.laneFull.Store(true)
+			for _, window := range c.refused {
+				say(window, false)
+			}
+			say(appWindow, false)
+			f.laneFull.Store(false)
+			makeRoom()
+			synctest.Wait()
+			f.consumer.stateLock.Lock()
+			received := f.consumer.received
+			f.consumer.stateLock.Unlock()
+			if received != want || !time.Now().Equal(lostTime) {
+				sequence.mutex.Lock()
+				repeats, window := sequence.returnDuplicateAcks, sequence.returnAckWindow
+				sequence.mutex.Unlock()
+				t.Errorf("limit %d, refused %v: the app has %q after its third repeat, want %q: the exit counts %d repeats, the last window is %d", c.startByteCount, c.refused, received, want, repeats, window)
+			}
+		})
+	}
+}
+
+// Only what left moves the limit, and never back, in whatever order the offers of
+// a connection leave: the app's sends and the retry of a refused acknowledgement
+// can be under way at the same time.
+func TestDownloadStartLimitIsTheLargestThatLeft(t *testing.T) {
+	const (
+		windowScale = 2
+		startWindow = 4 // in units
+		first       = 900
+	)
+	settings := DefaultMultiClientSettings()
+	settings.DownloadStartWindowByteCount = startWindow << windowScale
+	type offered struct {
+		ack       uint32
+		appWindow uint16
+		window    uint16 // that it is offered with
+	}
+	for _, test := range []struct {
+		name   string
+		offers []offered
+		left   []int // indexes into offers, in their order
+		want   uint16
+	}{
+		{"a new window is refused", []offered{{0, 8192, 5}}, nil, 4},
+		{"a new window left", []offered{{0, 8192, 5}}, []int{0}, 5},
+		{"more data is refused", []offered{{40, 4096, 10}}, nil, 4},
+		{"all are refused", []offered{{0, 8192, 5}, {40, 4096, 10}, {80, 4096, 20}}, nil, 4},
+		{"the end of the limit is refused", []offered{{1 << 20, 0xffff, 0xffff}}, nil, 4},
+		{"the larger one is refused", []offered{{0, 8192, 5}, {40, 4096, 10}}, []int{0}, 5},
+		{"the smaller one is refused", []offered{{0, 8192, 5}, {40, 4096, 10}}, []int{1}, 10},
+		{"the smaller one left last", []offered{{0, 8192, 5}, {40, 4096, 10}}, []int{1, 0}, 10},
+		{"one new window is offered twice", []offered{{0, 8192, 5}, {0, 8192, 5}}, []int{0, 1}, 5},
+	} {
+		update := &multiClientChannelUpdate{sequenceRecovery: tcpCollapseRecovery{peerSeen: true, peerSynSequence: first - 1, windowScale: windowScale, windowScaleEnabled: true}}
+		limit := func(ack uint32, appWindow uint16) (downloadStartOffer, *parsedPacketGroup, uint16) {
+			packet := groupRecoveryParsed(t, groupRecoveryPacket(2001, first+ack, appWindow, tcpFlagAck, nil))
+			group := &parsedPacketGroup{ipPath: packet.ipPath, packets: []parsedPacket{*packet}}
+			offer := update.limitDownloadStart(settings, group)
+			return offer, group, binary.BigEndian.Uint16(packet.packet[Ipv4HeaderSizeWithoutExtensions+14:])
+		}
+		offer, group, window := limit(0, 4096)
+		if window != startWindow {
+			t.Fatalf("%s: the first window is %d, want %d", test.name, window, startWindow)
+		}
+		update.commitLimitedGroup(offer, group, nil, nil)
+		offers, groups := []downloadStartOffer{}, []*parsedPacketGroup{}
+		for index, o := range test.offers {
+			offer, group, window := limit(o.ack, o.appWindow)
+			if window != o.window {
+				t.Fatalf("%s: offer %d has a window of %d, want %d", test.name, index, window, o.window)
+			}
+			offers, groups = append(offers, offer), append(groups, group)
+		}
+		for _, index := range test.left {
+			update.commitLimitedGroup(offers[index], groups[index], nil, nil)
+		}
+		if update.downloadStartWindow != test.want {
+			t.Fatalf("%s: the limit is %d, want %d", test.name, update.downloadStartWindow, test.want)
+		}
+	}
+}
+
+// A connection with the addresses of an earlier one starts at its own limit, also
+// when a packet of the earlier one leaves meanwhile.
+func TestDownloadStartOfferOfAnEarlierConnectionLeavesNoLimit(t *testing.T) {
+	settings := DefaultMultiClientSettings()
+	settings.DownloadStartWindowByteCount = 16
+	update := &multiClientChannelUpdate{synGenerationSeen: true, synGenerationNumber: 2000,
+		sequenceRecovery: tcpCollapseRecovery{peerSeen: true, peerSynSequence: 899, windowScale: 2, windowScaleEnabled: true}}
+	packet := groupRecoveryParsed(t, groupRecoveryPacket(2001, 1300, 4096, tcpFlagAck, nil))
+	group := &parsedPacketGroup{ipPath: packet.ipPath, packets: []parsedPacket{*packet}}
+	offer := update.limitDownloadStart(settings, group)
+	update.stateLock.Lock()
+	update.resetSynGenerationWithLock(3000)
+	update.stateLock.Unlock()
+	update.commitLimitedGroup(offer, group, nil, nil)
+	if offer.window != 100 || update.downloadStartWindow != 0 {
+		t.Fatalf("the earlier connection's packet has %d, and the new one starts with %d", offer.window, update.downloadStartWindow)
+	}
+}
+
+// Of the groups of one call only the first leaves. The limit is that group's, and
+// a repeat of its last acknowledgement leaves with the window that it had.
+func TestDownloadStartLimitOfACallThatLeftInPart(t *testing.T) {
+	const windowScale, segmentCount = 2, 8
+	synctest.Test(t, func(t *testing.T) {
+		f := newNativeDuplicateAckFixture(t, false)
+		defer f.close()
+		f.parent.settings.DownloadStartWindowByteCount = 16
+		f.parent.settings.PacketGroupMaxPacketCount = segmentCount / 2
+		f.update.stateLock.Lock()
+		f.update.sequenceRecovery.windowScale, f.update.sequenceRecovery.windowScaleEnabled = windowScale, true
+		f.update.stateLock.Unlock()
+		f.consumer.stateLock.Lock()
+		base := f.consumer.base
+		f.consumer.stateLock.Unlock()
+		full, calls := false, 0
+		lastAck, lastWindow := uint32(0), uint16(0)
+		f.selected.sendGroupForTest = func(group *parsedPacketGroup, _ time.Duration, _ bool) (bool, error) {
+			calls++
+			if full {
+				return false, nil
+			}
+			full = true
+			for index := range group.packets {
+				packet := group.packets[index].packet
+				lastAck = group.packets[index].ipPath.AckSequenceNumber
+				lastWindow = binary.BigEndian.Uint16(packet[Ipv4HeaderSizeWithoutExtensions+14:])
+				MessagePoolReturn(packet)
+			}
+			return true, nil
+		}
+		packets := [][]byte{}
+		for index := range uint32(segmentCount) {
+			packets = append(packets, MessagePoolCopy(groupRecoveryPacket(f.initial+1, base+40*(index+1), 4096, tcpFlagAck, nil)))
+		}
+		count := f.parent.SendNativePacketBatch(SourceId(f.sender.ClientId()), protocol.ProvideMode_Network, packets, 0)
+		if count != segmentCount/2 || calls != 2 {
+			t.Fatalf("%d of %d packets left and %d groups were offered, want half and 2", count, segmentCount, calls)
+		}
+		left := lastWindow
+		f.update.stateLock.Lock()
+		limit := f.update.downloadStartWindow
+		f.update.invalidateNativeAckRetryWithLock()
+		f.update.stateLock.Unlock()
+		if limit != left {
+			t.Fatalf("the limit is %d, the last packet that left had %d", limit, left)
+		}
+		full = false
+		if !f.offer(groupRecoveryPacket(f.initial+1, lastAck, 4096, tcpFlagAck, nil)) || lastWindow != left {
+			t.Fatalf("a repeat leaves with a window of %d, want %d", lastWindow, left)
+		}
 	})
 }
 
@@ -948,12 +1155,12 @@ func TestDownloadStartSaysEveryLargerWindowOfTheAppAsLarger(t *testing.T) {
 							group.packets = append(group.packets, parsedPacket{packet: packet, ipPath: packetPath})
 						}
 						group.ipPath = group.packets[0].ipPath
-						update.limitDownloadStart(settings, group)
+						offer := update.limitDownloadStart(settings, group)
 						for index := range group.packets {
 							said = append(said, binary.BigEndian.Uint16(group.packets[index].packet[Ipv4HeaderSizeWithoutExtensions+14:]))
 						}
 						// it left
-						update.sequenceAdmissionStateSeen, update.sequenceAdmissionAck, update.sequenceAdmissionWindow = true, 1000, appWindows[len(appWindows)-1]
+						update.commitLimitedGroup(offer, group, nil, nil)
 						return
 					}
 					var said []uint16

@@ -559,7 +559,7 @@ func (self *RemoteUserNatMultiClient) processNativeAckRetry(owner *tcpNativeAckR
 			if retry.current() && group.prepareCollapseAdmissionWithRefusal(update, &admission, self) {
 				group.completionSelection = retry.selection
 				group.prepareAdmissionObservations(retry.selection.client, true)
-				update.limitDownloadStart(retry.selection.client.settings, group)
+				startOffer := update.limitDownloadStart(retry.selection.client.settings, group)
 				accepted, err = retry.selection.client.SendGroupDetailed(group, 0)
 				if group.admissionObservations != nil {
 					group.admissionObservations.complete(accepted && err == nil)
@@ -567,7 +567,7 @@ func (self *RemoteUserNatMultiClient) processNativeAckRetry(owner *tcpNativeAckR
 				if !accepted || err != nil {
 					group.collapseAdmission.releaseTcpRecovery()
 				} else {
-					update.commitSequenceGroupForClient(group, retry.selection.client, retry.selection)
+					update.commitLimitedGroup(startOffer, group, retry.selection.client, retry.selection)
 				}
 			}
 		}

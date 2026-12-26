@@ -9496,7 +9496,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			client = selection.client
 			sendPacketGroup.completionSelection = selection
 			sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
-			update.limitDownloadStart(client.settings, sendPacketGroup)
+			startOffer := update.limitDownloadStart(client.settings, sendPacketGroup)
 			var err error
 			success, err = client.SendGroupDetailed(sendPacketGroup, sendTimeout)
 			if !success {
@@ -9516,7 +9516,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			}
 			if success {
 				// sequence state is guarded by the per-flow `stateLock`
-				update.commitSequenceGroupForClient(sendPacketGroup, client, selection)
+				update.commitLimitedGroup(startOffer, sendPacketGroup, client, selection)
 				if dialProbePacket(ipPath) && sendPacketGroup.completionFlags.Load()&groupCompletionAdmitted != 0 {
 					update.startSynWait(client, selection, ipPath)
 				}
@@ -13345,8 +13345,8 @@ type multiClientChannelUpdate struct {
 	sequenceResetOrder         uint64
 	sequenceMetricSynNumber    uint32
 	sequenceMetricSynSeen      bool
-	// The largest window field that limitDownloadStart let pass, 0xffff once it
-	// limits no more. Two bytes that alignment leaves behind the flag above.
+	// The largest window field that left through limitDownloadStart, 0xffff once
+	// it limits no more. Two bytes that alignment leaves behind the flag above.
 	downloadStartWindow uint16
 
 	// TCP close observations let the shared reaper retire a completed flow
@@ -13692,6 +13692,11 @@ func (self *multiClientChannelUpdate) commitSequenceGroup(sendPacketGroup *parse
 func (self *multiClientChannelUpdate) commitSequenceGroupForClient(sendPacketGroup *parsedPacketGroup, client *multiClientChannel, selections ...*multiClientAffinitySelection) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	self.commitSequenceGroupForClientWithLock(sendPacketGroup, client, selections...)
+}
+
+// Must be called with stateLock.
+func (self *multiClientChannelUpdate) commitSequenceGroupForClientWithLock(sendPacketGroup *parsedPacketGroup, client *multiClientChannel, selections ...*multiClientAffinitySelection) {
 	if sendPacketGroup.completionFlags.Load()&groupCompletionTracked != 0 {
 		return
 	}
