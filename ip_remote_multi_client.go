@@ -2804,6 +2804,9 @@ type RemoteUserNatMultiClient struct {
 	// See demotionObserve and demotionKey's own doc for the keying rationale.
 	demotionStates map[demotionKey]*demotionState
 
+	// what the kept packets of the moved connections hold together (movedPacket)
+	movedPacketsByteCount atomic.Int64
+
 	// affinityPerformance is the bounded session-local per-(site/IP,provider)
 	// completed TCP ACK-rate evidence used to weight a fresh provider race (and
 	// to veto a materially slower age-eligible donor). Its leaf lock is never held
@@ -7235,6 +7238,7 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 			update.invalidateNativeAckRetryWithLock()
 			update.clearSynRetryWithLock()
 			update.client.Store(nil)
+			update.movedPacket.put(nil)
 			update.releaseServiceRefreshBindingWithLock()
 			if update.synRetryReleased.Load() != nil {
 				synRetryReleases = append(synRetryReleases, update)
@@ -9531,6 +9535,10 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			sendPacketGroup.completionSelection = selection
 			sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
 			startOffer := update.limitDownloadStart(client.settings, sendPacketGroup)
+			if update.receivedInbound.waitsForNewExit() {
+				// before the send, which takes the group's packets
+				self.keepMovedPacket(update, client, sendPacketGroup)
+			}
 			var err error
 			success, err = client.SendGroupDetailed(sendPacketGroup, sendTimeout)
 			if !success {
@@ -13290,6 +13298,10 @@ type multiClientChannelUpdate struct {
 	// under the window of its first exit, so a re-raced flow counts once.
 	// Guarded by the parent stateLock, which bindClientFlow holds.
 	windowFlowCounted bool
+	// An ahead-of-gap first response establishes protocol ownership while its
+	// one health receipt waits for ordered progress. Guarded by stateLock.
+	// Beside the flag above for the generation's size (serviceRefreshRequested).
+	deferredInboundHealth bool
 
 	// receivedInbound is set true the first time an inbound (non-icmp) packet
 	// resolves this flow to its committed client (the receiveClientPath path).
@@ -13300,27 +13312,26 @@ type multiClientChannelUpdate struct {
 	// stays true when the flow is moved, and also knows whether the exit that
 	// has the flow now has answered it (ip_remote_multi_client_moved_flow.go).
 	receivedInbound flowAnswer
-	// An ahead-of-gap first response establishes protocol ownership while its
-	// one health receipt waits for ordered progress. Guarded by stateLock.
-	deferredInboundHealth bool
+	// the app's latest packet, for the exit after the one that has the flow
+	movedPacket movedPacketSlot
 	// Set by cancel (see parentCtx).
-	canceled         atomic.Bool
-	connectSynReturn tcpConnectSynReturn
+	canceled atomic.Bool
 	// Set once the flow was torn down by removeClient, a send error or
 	// quarantine, each of which offers its source a reset. The connect
 	// attempt is then dead to the app, so later inbound for it is never
 	// adopted (adoptableInboundWithLock). The app's next SYN generation on the
 	// tuple clears it (resetSynGenerationWithLock).
-	sourceReset atomic.Bool
+	sourceReset      atomic.Bool
+	connectSynReturn tcpConnectSynReturn
 	// Identity is independent of collapse coverage: an unwritten expiry or
 	// provider rebind must not turn a same-ISN retry into a new generation.
 	// The transient list has one inline numeric receipt per live new-SYN send,
 	// never packet storage or persistent history. All guarded by stateLock.
-	synGenerationNumber   uint32
-	synGenerationEnd      uint32
-	synGenerationSeen     bool
-	synGenerationAwaiting bool
-	synAdmissions         *tcpSynAdmission
+	// synGenerationSeen and synGenerationAwaiting are below, packed beside the
+	// dial failure flags.
+	synGenerationNumber uint32
+	synGenerationEnd    uint32
+	synAdmissions       *tcpSynAdmission
 
 	// synWaitStart is when synWaitClient first accepted custody of this flow's
 	// dial probe (tcp syn, or quic/dns udp: see dialProbePacket) while
@@ -13366,7 +13377,10 @@ type multiClientChannelUpdate struct {
 	// size. One byte more costs every flow 128. The generation's times are
 	// monotonicTime for the same reason.
 	serviceRefreshRequested bool
-	synWaitSynNumber        uint32
+	// Flags of the SYN generation (synGenerationNumber). Guarded by stateLock.
+	synGenerationSeen     bool
+	synGenerationAwaiting bool
+	synWaitSynNumber      uint32
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted monotonicTime
 	discoveryAttemptStamp   atomic.Uint64
