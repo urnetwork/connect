@@ -6,8 +6,10 @@ package connect
 // target, so the limit counts what tells a walk over an address range from a
 // person's pings: the number of different targets. A source starts with
 // TargetBurst of them and gains one every TargetInterval. A target it pinged
-// before is free, so a monitor that repeats its hosts never runs out. All of a
-// source's echoes together are held to a rate as well, which a flood reaches
+// before is free while it is remembered, so a monitor that repeats up to
+// TargetMemoryCount hosts never runs out. Over more hosts than that in turn,
+// each is forgotten by the time it comes round and counts as new again. All of
+// a source's echoes together are held to a rate as well, which a flood reaches
 // and a ping command does not.
 //
 // Only targets on the public internet count (isPublicUnicast). A private
@@ -50,8 +52,8 @@ func DefaultIcmpEchoLimitSettings() *IcmpEchoLimitSettings {
 }
 
 // No ledger charges what the limit remembers, so both counts bound it: with
-// every source at all its targets, 192 KiB at the low-memory tier and 768 KiB
-// at 64 MiB and above.
+// every source at all its targets, about 200 KiB at the low-memory tier and
+// 800 KiB at 64 MiB and above.
 func defaultIcmpEchoLimitSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) *IcmpEchoLimitSettings {
 	return &IcmpEchoLimitSettings{
 		TargetBurst:       64,
