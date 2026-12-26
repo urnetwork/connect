@@ -188,6 +188,27 @@ func (self *tcpReturnHoldFixture) refused() []tcpReturnCompletion {
 	return refused
 }
 
+// How often each packet is reported as queued.
+func (self *tcpReturnHoldFixture) reportedQueued() map[RemoteUserNatProviderReturnTcp]int {
+	synctest.Wait()
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	reported := map[RemoteUserNatProviderReturnTcp]int{}
+	for _, completion := range self.completed {
+		if completion.sent {
+			reported[completion.tcp] += 1
+		}
+	}
+	return reported
+}
+
+// Whether the connection is reported closed in both directions.
+func (self *tcpReturnHoldFixture) reportedClosed() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return len(self.closed) != 0
+}
+
 const tcpReturnHoldRequested = tcpHalfCloseSyn + 1 + uint32(len("request"))
 
 // The returns of a connection that carries one request and one answer, and
@@ -249,6 +270,9 @@ func TestProviderReturnHeldAtConnectionEnd(t *testing.T) {
 			if ended := fixture.flow.ctx.Err() != nil; ended != outlived {
 				t.Fatalf("%s held: connection ended=%t, want %t", held.name, ended, outlived)
 			}
+			if closed := fixture.reportedClosed(); closed != outlived {
+				t.Errorf("%s held: reported closed=%t, want %t", held.name, closed, outlived)
+			}
 			fixture.release(index + 1)
 
 			want := tcpReturnHoldAllQueued()
@@ -286,6 +310,9 @@ func TestProviderReturnHeldAtSendSequenceClose(t *testing.T) {
 			want := tcpReturnHoldAllQueued()
 			if queued := fixture.queued(); !closed || !maps.Equal(queued, want) {
 				t.Errorf("%s held: send sequence closed=%t, queued for the source=%+v, want %+v", held.name, closed, queued, want)
+			}
+			if reported := fixture.reportedQueued(); !maps.Equal(reported, want) {
+				t.Errorf("%s held: reported queued=%+v, want %+v", held.name, reported, want)
 			}
 			if refused := fixture.refused(); len(refused) != 0 {
 				t.Errorf("%s held: refused=%+v", held.name, refused)
