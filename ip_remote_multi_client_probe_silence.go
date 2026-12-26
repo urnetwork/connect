@@ -19,8 +19,13 @@ package connect
 // again since, in one run (transfer_route_carrier_receive.go). The platform's
 // heartbeats are reads, so an idle tunnel shows this too, and a carrier that
 // comes back during a pass does not. Any other silent pass records nothing,
-// neither silence nor life, and the next pass asks again. An exit that is gone
-// while the link works is warned as before.
+// neither silence nor life, and the next pass asks again.
+//
+// An exit that is gone while the link works is warned as before: a pass with
+// names to resolve lasts two ProbeTimeouts, longer than the 5 s between two
+// heartbeats, so it always holds a read. A pass with none to resolve lasts one,
+// shorter than that, so a few of those hold no read and record nothing, which
+// puts the warning off by a pass.
 
 import (
 	"time"
