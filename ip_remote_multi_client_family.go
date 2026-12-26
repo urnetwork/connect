@@ -515,15 +515,12 @@ func (self *multiClientWindow) discoverDestinations(excludeDestinations []MultiH
 	}
 	seen := map[MultiHopId]bool{}
 	appendAll := func(destinations map[MultiHopId]DestinationStats) {
-		for destination, stats := range destinations {
-			if seen[destination] {
+		for _, enumerated := range self.answerOrder(false).destinations(destinations) {
+			if seen[enumerated.destination] {
 				continue
 			}
-			seen[destination] = true
-			ordered = append(ordered, enumeratedDestination{
-				destination: destination,
-				stats:       stats,
-			})
+			seen[enumerated.destination] = true
+			ordered = append(ordered, enumerated)
 		}
 	}
 

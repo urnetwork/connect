@@ -2457,7 +2457,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		// dohStaleServeBound) so a resolution failure during that window can fall back to it.
 		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
 		// evict oldest-first over ALL entries, fresh and stale alike.
-		if !now.Before(result.pruneTime(self.settings.MissExpiration)) {
+		if !hostBefore(now, result.pruneTime(self.settings.MissExpiration)) {
 			self.removeLocked(key)
 		} else {
 			byteCount += dohCacheEntryByteCount(key, result)
@@ -6264,18 +6264,21 @@ type DohResult struct {
 	cacheChargeByteCount ByteCount
 }
 
+// Whether the answer is still fresh at now. The lifetime its server gave it runs
+// on while the host sleeps, so it is over once either of the host's clocks has
+// passed it.
 func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
 	if self.Response != nil && !self.Miss {
-		return !self.Expiration.Before(now)
+		return !hostPast(now, self.Expiration)
 	}
 	if len(self.AddrExpirations) == 0 {
 		if 0 < self.MissExpiration && self.MissExpiration < missExpiration {
 			missExpiration = self.MissExpiration
 		}
-		return self.Miss && !self.Time.Add(missExpiration).Before(now)
+		return self.Miss && !hostPast(now, self.Time.Add(missExpiration))
 	}
 	for _, expireTime := range self.AddrExpirations {
-		if expireTime.Before(now) {
+		if hostPast(now, expireTime) {
 			return false
 		}
 	}
@@ -6293,7 +6296,7 @@ func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
 // answers is stale-usable on the same bound past its Expiration.
 func (self *DohResult) staleUsable(now time.Time) bool {
 	if self.Response != nil {
-		return !self.Miss && now.Before(self.Expiration.Add(dohStaleServeBound))
+		return !self.Miss && hostBefore(now, self.Expiration.Add(dohStaleServeBound))
 	}
 	if len(self.AddrExpirations) == 0 {
 		return false
@@ -6304,7 +6307,7 @@ func (self *DohResult) staleUsable(now time.Time) bool {
 			latest = expireTime
 		}
 	}
-	return now.Before(latest.Add(dohStaleServeBound))
+	return hostBefore(now, latest.Add(dohStaleServeBound))
 }
 
 func (self *DohResult) Addrs() []netip.Addr {
@@ -6328,7 +6331,8 @@ func (self *DohResult) remainingTtl(now time.Time) uint32 {
 	if earliest.IsZero() {
 		return 0
 	}
-	return dohTtlSeconds(earliest.Sub(now))
+	// the shorter of what the host's two clocks leave (Valid)
+	return dohTtlSeconds(min(earliest.Sub(now), earliest.Round(0).Sub(now.Round(0))))
 }
 
 func Punycode(domain string) (string, error) {

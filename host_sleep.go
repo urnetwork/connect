@@ -47,6 +47,20 @@ func hostElapsed(t time.Time, now time.Time) time.Duration {
 	return now.Sub(t) + max(0, hostSlept(now, t))
 }
 
+// Whether `now` is before `t` by both of the host's clocks. What was set to
+// last until `t` has lapsed once either clock reaches it: a sleep counts, and a
+// wall clock set back does not make it last longer. A time with no monotonic
+// reading is compared by the wall clock alone.
+func hostBefore(now time.Time, t time.Time) bool {
+	return now.Before(t) && now.Round(0).Before(t.Round(0))
+}
+
+// Whether `now` is past `t` by either of the host's clocks: hostBefore's
+// opposite, but for `now` at `t` itself, which is neither.
+func hostPast(now time.Time, t time.Time) bool {
+	return t.Before(now) || t.Round(0).Before(now.Round(0))
+}
+
 // Tells a resume from the readings of the host clock a loop takes at the
 // wakeups of its wait.
 //
