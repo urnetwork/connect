@@ -150,10 +150,6 @@ func checkProberConnectDuringDns(t *testing.T, appConnect, sameProvider bool) {
 				[]dnsTestRecord{dnsTestARecord(net.IPv4(203, 0, 113, byte(10+i)))})
 			receive(channel, ipOosUdpPacket(probe.ipPath.Reverse(), payload))
 		}
-		if appConnect {
-			// the check steps aside for the app's connection first
-			time.Sleep(parent.settings.ProberAppQuietTimeout)
-		}
 		moreDns, tcpSent := drain()
 		tcp := probeFlowsOfProtocol(parent, IpProtocolTcp)
 		if moreDns != 0 || len(tcp) != tcpSent || !parent.providerQualified(channel.probeDestination()) {

@@ -274,40 +274,6 @@ func (self *receiveImmediateHistory) replay(number uint64, contractId Id) (seque
 	return sequenceAck{}, false, false
 }
 
-// Whether the message of number was delivered immediately and lies past the
-// cumulative receipt. Its contract was checked when it was delivered, and a copy
-// only asks for the receipt again. Nil has none.
-func (self *receiveImmediateHistory) secures(number uint64) bool {
-	if self == nil {
-		return false
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	for index := range self.maxRanges {
-		if span := self.ranges[index]; span != nil && span.secured && span.first <= number && number <= span.last {
-			return true
-		}
-	}
-	return false
-}
-
-// Whether the ranges held take a part of the history's places, 1/divisor of them
-// or more. Nil holds none.
-func (self *receiveImmediateHistory) filled(divisor int) bool {
-	if self == nil {
-		return false
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	count := 0
-	for index := range self.maxRanges {
-		if span := self.ranges[index]; span != nil && (span.pending || span.secured) {
-			count++
-		}
-	}
-	return self.maxRanges <= count*divisor
-}
-
 func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -384,13 +350,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 			ack, known = self.immediateHistory.cumulative, self.immediateHistory.hasCumulative
 			self.immediateHistory.stateLock.Unlock()
 		}
-		if (!known || ack.sequenceNumber < item.sequenceNumber) && self.immediateHistory.secures(item.sequenceNumber) {
-			// An older message is still open at its owner, so the cumulative
-			// answer does not reach this one. Its own receipt does.
-			self.sendImmediateDeliveryAck(sequenceAck{sequenceNumber: item.sequenceNumber,
-				messageId: item.messageId, tag: item.receiveTag(), receivedAtNanos: item.receivedAtNanos,
-				unwrapped: item.unwrapped, transportType: item.transportType})
-		} else if known {
+		if known {
 			self.ackWindow.Update(ack)
 		}
 		return true, false

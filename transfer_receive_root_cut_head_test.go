@@ -7,7 +7,6 @@ package connect
 
 import (
 	"bytes"
-	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -275,60 +274,6 @@ func (self *receiveRootCutFixture) writtenRetry(frame *windowRoundFrame) *window
 		}
 	}
 	return nil
-}
-
-// A message is lost, the receiver holds a later one, and the root is cut to what that
-// takes and a little more. The lost one is the next message and passes the cut. That
-// the receiver started over in between doesn't change it, though it then expects the
-// first message of all: the sender's head tells which one comes next. Before, every
-// copy was refused there, and the later message waited behind it for good.
-func TestReceiveRootCutAdmitsTheNextMessageAfterARestart(t *testing.T) {
-	GetMessagePoolAggregateStats()
-	for _, startOver := range []bool{false, true} {
-		for _, packetCount := range []int{1, 8} {
-			acknowledgedCount := map[bool]int{}
-			for more := ByteCount(0); more <= kib(32); more += 1024 {
-				t.Run(fmt.Sprintf("started over %t, %d packets with room for the later message and %d more", startOver, packetCount, more), func(t *testing.T) {
-					synctest.Test(t, func(t *testing.T) {
-						assertMessagePoolOwnership(t)
-						f := newReceiveRootCutFixture(t)
-						lost, later := f.send(1, packetCount), f.send(2, 1)
-						f.drop(lost)
-						if startOver {
-							f.receiveSequence().Cancel()
-							synctest.Wait()
-						}
-						f.root.SetTotalByteCount(f.root.UsedByteCount() + f.cost(later) + more)
-						f.forward(later, f.receiverIn)
-						f.acknowledge()
-						held := f.receiveSequence().receiveQueue.GetByMessageId(RequireIdFromBytes(later.pack.MessageId))
-						if held == nil || f.deliveredCount != 1 {
-							t.Fatalf("premise: the later message is not held, delivered %d", f.deliveredCount)
-						}
-						acknowledgedCount[held.committed]++
-
-						refusals := f.refusals()
-						// without the contract the first copy only asks for it
-						copyCount := 1
-						if startOver {
-							copyCount = 2
-						}
-						for range copyCount {
-							f.forward(f.naturalRetry(lost), f.receiverIn)
-							f.acknowledge()
-						}
-						if f.refusals() != refusals || f.deliveredCount != 1+packetCount+1 || f.root.UsedByteCount() != 0 {
-							t.Fatalf("the next message was refused %d times: delivered %d of %d, held %d, root %d of %d",
-								f.refusals()-refusals, f.deliveredCount, 1+packetCount+1, f.receiveSequence().receiveQueue.Len(), f.root.UsedByteCount(), f.root.TotalByteCount())
-						}
-					})
-				})
-			}
-			if acknowledgedCount[true] == 0 || acknowledgedCount[false] == 0 {
-				t.Errorf("started over %t, %d packets: the later message was acknowledged %d times and only held %d times, want both", startOver, packetCount, acknowledgedCount[true], acknowledgedCount[false])
-			}
-		}
-	}
 }
 
 // Under a full root a sequence's head is late, the three Packs after it are

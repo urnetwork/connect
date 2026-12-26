@@ -4248,11 +4248,6 @@ contract a candidate must satisfy, not a suite anyone runs.
 (3), `flight_gate_next_fallback_test.go` (3),
 `flight_gate_lane_clock_test.go` (2),
 `flight_gate_lane_classification_test.go` (1).
-Two of the 26 hold on the shipped tree and are regular tests since
-2026-12-25: `TestMixedLaneCampaignRegimeCompletes`, in
-`flight_gate_mixed_lane_campaign_test.go`, and
-`TestUnreliableItemTimerIsTheSequenceClock`, in
-`flight_gate_item_clock_test.go`.
 
 Negative findings, kept so they are not silently retried. Each asserts that
 a rejected mechanism stays rejected and records why.

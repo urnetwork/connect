@@ -552,7 +552,7 @@ func TestBackendDegraded_DialFailureBesideAConnectionDoesNotCount(t *testing.T) 
 	connected := newTransport()
 	connected.setRegistered(true)
 	for i := 0; i < backendDegradedFailThreshold+5; i++ {
-		transport.noteDialFailure(TransportModeH1, errors.New("synthetic dial failure"))
+		transport.noteDialFailure(errors.New("synthetic dial failure"))
 	}
 	if got := consecutiveBackendFails.Load(); got != 0 || isBackendDegraded() {
 		t.Fatalf("dials failing beside a connection counted %d backend failures, degraded=%t", got, isBackendDegraded())
@@ -562,7 +562,7 @@ func TestBackendDegraded_DialFailureBesideAConnectionDoesNotCount(t *testing.T) 
 	}
 	connected.setRegistered(false)
 	for i := 0; i < backendDegradedFailThreshold; i++ {
-		transport.noteDialFailure(TransportModeH1, errors.New("synthetic dial failure"))
+		transport.noteDialFailure(errors.New("synthetic dial failure"))
 	}
 	if !isBackendDegraded() {
 		t.Fatal("dials failing with no connection left did not count")

@@ -1,7 +1,6 @@
 package connect
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -64,16 +63,6 @@ func reserveNatFlowMemory(budget *TransferMemoryBudget, bytes ByteCount, room na
 		return natMemoryReservation{}, false
 	}
 	return natMemoryReservation{budget: budget, bytes: bytes}, true
-}
-
-// Whether reserveNatFlowMemory has room for the claim now, by a look that takes
-// no lock.
-func natFlowMemoryFits(budget *TransferMemoryBudget, bytes ByteCount, room natFlowRoom) bool {
-	if budget == nil {
-		return true
-	}
-	own := budget.liveTotalByteCount() - budget.usedByteCount.Load() - budget.quotaByteCount.Load()
-	return bytes+room.progressByteCount <= budget.Available() && bytes+room.ledgerByteCount() <= own
 }
 
 // The mtu of a nat's TCP flows, 0 without their settings.
@@ -188,20 +177,6 @@ type natFlowRoom struct {
 // What the flow's own ledger keeps free in all.
 func (r natFlowRoom) ledgerByteCount() ByteCount {
 	return r.progressByteCount + r.dataByteCount
-}
-
-// The ledger a flow's lifetime claim is taken from: the flows' own
-// (LocalUserNatSettings.FlowMemoryBudget), or without one the nat's.
-func (s *UdpBufferSettings) flowLedger() *TransferMemoryBudget {
-	return cmp.Or(s.flowMemoryBudget, s.MemoryBudget)
-}
-
-func (s *TcpBufferSettings) flowLedger() *TransferMemoryBudget {
-	return cmp.Or(s.flowMemoryBudget, s.MemoryBudget)
-}
-
-func (s *IcmpBufferSettings) flowLedger() *TransferMemoryBudget {
-	return cmp.Or(s.flowMemoryBudget, s.MemoryBudget)
 }
 
 func (s *UdpBufferSettings) flowRoom() natFlowRoom {
@@ -450,14 +425,9 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	copy := *settings
 	copy.SendShardCount = 1
 	copy.SequenceBufferSize = min(max(1, copy.SequenceBufferSize), 16)
-	flowDataRoomByteCount := natFlowDataRoomBytes
-	if copy.FlowMemoryBudget != nil {
-		// no data in the flows' own ledger
-		flowDataRoomByteCount = 0
-	}
 	udp := *copy.UdpBufferSettings
 	udp.MemoryBudget = copy.MemoryBudget
-	udp.flowMemoryBudget, udp.flowDataRoomByteCount = copy.FlowMemoryBudget, flowDataRoomByteCount
+	udp.flowDataRoomByteCount = natFlowDataRoomBytes
 	udp.SequenceBufferSize = min(max(1, udp.SequenceBufferSize), 16)
 	udp.WriteBatchSize = min(max(1, udp.WriteBatchSize), natMemoryBatchCount)
 	udp.ReadBufferByteCount = min(max(1, udp.ReadBufferByteCount), natMemoryReadBytes)
@@ -467,7 +437,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	copy.UdpBufferSettings = &udp
 	tcp := *copy.TcpBufferSettings
 	tcp.MemoryBudget = copy.MemoryBudget
-	tcp.flowMemoryBudget, tcp.flowDataRoomByteCount = copy.FlowMemoryBudget, flowDataRoomByteCount
+	tcp.flowDataRoomByteCount = natFlowDataRoomBytes
 	tcp.ReturnQueueBudget = copy.MemoryBudget
 	tcp.SequenceBufferSize = min(max(1, tcp.SequenceBufferSize), 16)
 	tcp.ReadBufferByteCount = min(max(1, tcp.ReadBufferByteCount), natMemoryReadBytes)
@@ -475,7 +445,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	copy.TcpBufferSettings = boundedNatTcpMemorySettings(&tcp, copy.MemoryBudget)
 	icmp := *copy.IcmpBufferSettings
 	icmp.MemoryBudget = copy.MemoryBudget
-	icmp.flowMemoryBudget, icmp.flowDataRoomByteCount = copy.FlowMemoryBudget, flowDataRoomByteCount
+	icmp.flowDataRoomByteCount = natFlowDataRoomBytes
 	icmp.SequenceBufferSize = min(max(1, icmp.SequenceBufferSize), 8)
 	icmp.ReadBufferByteCount = min(max(1, icmp.ReadBufferByteCount), natMemoryReadBytes)
 	icmp.OutstandingLimit = min(max(1, icmp.OutstandingLimit), 2)

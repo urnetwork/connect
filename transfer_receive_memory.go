@@ -117,8 +117,7 @@ func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, mes
 	if sequence != nil && sequence.receiveQueue.budget == budget {
 		loan, pressureLoan = sequence.receiveMemoryLoansWithLock(messageId, number, byteCount)
 	}
-	if remainder := byteCount - loan - pressureLoan; remainder > 0 &&
-		(sequence != nil && !sequence.leavesGapFreeRoomWithLock(root, number, remainder) || !budget.tryReserveWithLock(remainder)) {
+	if remainder := byteCount - loan - pressureLoan; remainder > 0 && !budget.tryReserveWithLock(remainder) {
 		root.admissionLock.Unlock()
 		return nil
 	}
@@ -295,7 +294,7 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 					budget.totalByteCount.Load() <= sequence.receiveQueue.budget.totalByteCount.Load() &&
 					receiveProviderHeadRecoveryFrames(self.frames) && (budget.tryReserveWithLock(byteCount) ||
 					// the exact head of a held sequence prepays past a root cut, as it decoded
-					sequence.receivesNextWithLock(self.sequenceNumber, self.head) &&
+					self.sequenceNumber == sequence.holdPromise.ingressFloor &&
 						sequence.receiveHoldsBeyondWithLock(self.sequenceNumber) &&
 						budget.tryReserveHeadRecoveryWithLock(byteCount)) {
 					self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)

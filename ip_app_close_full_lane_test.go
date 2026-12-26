@@ -318,12 +318,12 @@ func TestAppsClosesAtAFullLaneAreBoundedAndCounted(t *testing.T) {
 			sent = append(sent, tunnelClosing)
 		}
 		lane.unpark()
-		lane.acknowledgeConnections(lane.packetsByConnection(sent)...)
+		lane.acknowledgeAll(sent...)
 		if closes, tunnel := lane.parent.closePackBound.count.Load(), lane.parent.tunnelPackBound.count.Load(); closes != 0 || tunnel != 0 {
 			t.Errorf("%d closes and %d of the tunnel's packets still count as waiting", closes, tunnel)
 		}
 		// the lane keeps the index of its resend queue, which grew with them
-		if counted, index := budget.CountedByteCount(), lane.indexByteCount(); counted != index {
+		if counted, index := budget.CountedByteCount(), lane.resendIndexByteCount(); counted != index {
 			t.Errorf("the lane's ledger still counts %d bytes, want the %d of the resend queue's index", counted, index)
 		}
 	})
