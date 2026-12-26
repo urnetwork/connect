@@ -3882,6 +3882,12 @@ paths:
         Takes a client JWT bound to an admitted sidecar or the network's
         own credential. Rights come from the verified network state.
         The route returns 503 while that state is unavailable.
+
+        On a network that keeps its files on its own devices the server
+        can't tell whose device asks, so `may_buy` is false for every
+        device's client JWT. The answer to an untagged device then has
+        `buys_signed_in: true`: a person at it buys with their own account
+        sign-in in place of the device's token.
       operationId: computeBalance
       security:
         - BearerAuth: []
@@ -3937,7 +3943,9 @@ paths:
 
         An Owner, a Billing admin or a member granted `compute:buy` may use
         the network credential or an untagged member device's sidecar.
-        Agents, tagged sidecars and enclaves may not buy. Send one JSON
+        Agents, tagged sidecars and enclaves may not buy. On a network that
+        keeps its files on its own devices only the person's own account
+        sign-in buys: no client JWT and no API key does. Send one JSON
         object of at most 64 KiB and no query parameters.
       operationId: computeCheckout
       security:
@@ -4217,7 +4225,9 @@ paths:
       summary: Show the device an invoice for compute credits
       description: |
         An untagged member device with current purchase permission may
-        ask for a quote for its own network. The usual guest, sales,
+        ask for a quote for its own network. On a network that keeps its
+        files on its own devices the person's own account sign-in asks in
+        its place, and no client JWT or API key. The usual guest, sales,
         account and rate checks apply. Send only the asset and number
         of five-dollar steps, once each. The server fixes the item and
         destination. This call does not send a payment or grant credits.
@@ -4300,6 +4310,13 @@ paths:
                       threshold_max_nano_usd:
                         type: integer
                         format: int64
+                      buys_signed_in:
+                        description: |
+                          True for a device of a network that keeps its files
+                          on its own devices: a person at it changes pay as
+                          you go with their own account sign-in. Absent
+                          otherwise.
+                        type: boolean
         "400":
           $ref: "#/components/responses/ComputeApiBadRequest"
         "401":
@@ -12881,7 +12898,10 @@ paths:
         for $5 to $100 per invoice in any enabled asset. The credits go to
         the signed-in network. Crypto invoices cannot buy a recurring
         compute tier. For other items and plans omit `quantity` or send
-        zero. A compute credit invoice requires a positive quantity.
+        zero. A compute credit invoice requires a positive quantity. On a
+        network that keeps its files on its own devices compute credits take
+        the person's own account sign-in: a client JWT and an API key are
+        refused with `may_not_buy`.
 
         A Team buys its own plan (/network/team-checkout) and no Pro
         (`team_plan`); data packs and compute credits are sold to it. For a
@@ -44801,6 +44821,12 @@ components:
             before paying.
           type: boolean
         may_buy:
+          type: boolean
+        buys_signed_in:
+          description: |
+            True for a device of a network that keeps its files on its own
+            devices: a person at it buys with their own account sign-in.
+            Absent otherwise.
           type: boolean
         paygo:
           $ref: "#/components/schemas/ComputePaygoStatus"
