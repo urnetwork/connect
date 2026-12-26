@@ -26032,19 +26032,26 @@ paths:
     post:
       x-internal: true
       tags: [Other]
-      summary: Claim or complete a cross-network share invite
+      summary: Look at, claim or complete a cross-network share invite
       description: |
-        The invited network's side, in two calls. A claim names the code's hash
-        alone: it takes one of the invite's uses and binds the caller's network
-        to a share, the invite's own for its first claim and a new one of the
-        same targets for each later claim, and answers the share with the
-        sharing network's sealed targets; a network claiming again is answered
-        the share it holds and takes no use. The invite's row goes once its uses
-        run out or its window closes. A completion names that share with the
-        invited network's aliases, sealed, and the accept status: stored once,
-        a retry of the same bytes answering as the first did. A sidecar's client
-        token only, on the sidecar allowlist; the claiming network's plan must
-        include network shares.
+        The invited network's side, in three calls. A look names the code's hash
+        with `look`, and nothing else: it answers who shares and the sealed
+        targets a claim would bind, takes no use, binds nobody, writes nothing
+        and tells the sharing network nothing. A code that is unknown, spent,
+        expired or withdrawn, and one whose sharing network may not share
+        outbound now, all answer the same 404. A claim names the code's hash
+        alone, or with the SHA-256 of the target table that was looked at, which
+        refuses any other table with 409 and takes no use: it takes one of the
+        invite's uses and binds the caller's network to a share, the invite's
+        own for its first claim and a new one of the same targets for each later
+        claim, and answers the share with the sharing network's sealed targets.
+        While its share stands and the window is open, a network that claimed is
+        answered again by a look and a claim, with no use taken, also once the
+        uses run out. A completion names that share with the invited network's
+        aliases, sealed, and the accept status: stored once, a retry of the same
+        bytes answering as the first did. A sidecar's client token only, on the
+        sidecar allowlist; the calling network's plan must include network
+        shares.
       operationId: aclAcceptInvite
       security:
         - BearerAuth: []
@@ -26056,24 +26063,26 @@ paths:
               $ref: "#/components/schemas/AclAcceptInviteArgs"
       responses:
         "200":
-          description: The share as it now stands.
+          description: The share as it now stands, or for a look what the invite offers.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/NetworkBridgeShareResult"
+                oneOf:
+                  - $ref: "#/components/schemas/NetworkBridgeShareResult"
+                  - $ref: "#/components/schemas/AclLookInviteResult"
         "400":
-          description: A code hash that is not 32 bytes, a network claiming its own invite, or a completion with no table, version or status.
+          description: A code or table hash that is not 32 bytes, a network looking at or claiming its own invite, a look with any other field, or a completion with no table, version or status.
         "403":
           description: |
-            Not a sidecar's client token, a plan without network shares, or a
-            sharing network whose standing allows no outbound share.
+            Not a sidecar's client token, a plan without network shares, or, for
+            a claim, a sharing network whose standing allows no outbound share.
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
         "404":
-          description: No such invite, its uses run out or its window closed; or a share the caller's network did not claim.
+          description: No such invite, its uses run out, its window closed or its share withdrawn; or a share the caller's network did not claim.
         "409":
-          description: The share was completed with other tables.
+          description: The share was completed with other tables, or the invite's target table is not the one a claim named.
         "503":
           description: Network shares are not available on this server yet.
 
@@ -26117,15 +26126,14 @@ paths:
     put:
       x-internal: true
       tags: [Other]
-      summary: Replace the caller's own side of a cross-network share
+      summary: Replace the invited network's aliases of a cross-network share
       description: |
-        Replaces the sealed table of the caller's own network, the targets of the
-        sharing network or the aliases of the invited one, at a version above
-        the stored one; the other side's table is untouched. The invited side may
-        carry a new accept status with its aliases. A lower or equal version is
-        refused, so an older table is never replayed. A sharing network whose
-        standing gives it no outbound share is refused. A sidecar's client token
-        only, on the sidecar allowlist.
+        Replaces the invited network's sealed aliases at a version above the
+        stored one, with a new accept status or none; the sharing network's
+        targets are untouched. A lower or equal version is refused, so an older
+        table is never replayed. The sharing network is refused: a share's
+        targets never change, and other targets are another share. A sidecar's
+        client token only, on the sidecar allowlist.
       operationId: putNetworkBridgeShare
       security:
         - BearerAuth: []
@@ -26145,11 +26153,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/NetworkBridgeShareResult"
         "400":
-          description: An empty or oversized table, a version below 1, or a status the caller's side cannot set.
+          description: An empty or oversized table, a version below 1, an unknown status, or a write by the sharing network.
         "403":
           description: |
-            Not a sidecar's client token, or the sharing network may not share
-            outbound.
+            Not a sidecar's client token.
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
@@ -26157,6 +26164,70 @@ paths:
           description: No such share, or none of the caller's network.
         "409":
           description: The version is not above the stored one.
+        "503":
+          description: Shares are not available on this server yet.
+    delete:
+      x-internal: true
+      tags: [Other]
+      summary: End a cross-network share
+      description: |
+        Either network of a share ends it, and it is gone for both. From the
+        sharing network it also withdraws the invite the share came of, so the
+        code serves nobody after. From the invited one the code still serves the
+        other networks it was given to. A share neither of the caller's networks
+        is a side of, and one that ended before, answer 404. Only a device of an
+        Owner or Admin of the caller's network, never an agent's or a worker's.
+        A sidecar's client token only, on the sidecar allowlist.
+      operationId: endNetworkBridgeShare
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/NetworkBridgeShareId"
+      responses:
+        "200":
+          description: The share ended.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndNetworkBridgeShareResult"
+        "400":
+          description: The share id is invalid.
+        "403":
+          description: |
+            Not a sidecar's client token, or not a device of an Owner or Admin.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
+        "404":
+          description: No such share, or none of the caller's network.
+        "503":
+          description: Shares are not available on this server yet, or the network's verified state is not loaded; ask again.
+
+  /network/bridge/shares:
+    get:
+      x-internal: true
+      tags: [Other]
+      summary: List the network's cross-network shares
+      description: |
+        Every share the caller's network is a side of, in share id order and with
+        no table: the first 1000, `cut` telling there are more. A sidecar's
+        client token only, on the sidecar allowlist.
+      operationId: getNetworkBridgeShares
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkBridgeSharesResult"
+        "403":
+          description: |
+            Not a sidecar's client token.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "503":
           description: Shares are not available on this server yet.
 
@@ -54615,7 +54686,14 @@ components:
       type: object
       properties:
         code_hash:
-          description: A claim's SHA-256 of the invite's code; base64.
+          description: A look's or a claim's SHA-256 of the invite's code; base64.
+          type: string
+          format: byte
+        look:
+          description: Show what the code offers and take nothing.
+          type: boolean
+        target_table_sha256:
+          description: A claim's SHA-256 of the sealed target table a look answered; base64. An invite of any other table is refused.
           type: string
           format: byte
         share_id:
@@ -54635,11 +54713,133 @@ components:
           type: string
           enum: [active, refused_too_large, refused_no_space]
 
+    AclLookInviteResult:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - target_table
+        - target_table_version
+        - expire_time
+      properties:
+        network_id:
+          description: The network that shares.
+          type: string
+          format: uuid
+        network_name:
+          type: string
+        target_table:
+          description: Its targets, sealed, as a claim binds them; base64.
+          type: string
+          format: byte
+        target_table_version:
+          type: integer
+          format: int64
+        expire_time:
+          description: When the invite's window closes.
+          type: string
+          format: date-time
+
+    EndNetworkBridgeShareResult:
+      type: object
+      required:
+        - share_id
+      properties:
+        share_id:
+          type: string
+          format: uuid
+
+    NetworkBridgeSharesResult:
+      type: object
+      required:
+        - shares
+        - cut
+      properties:
+        shares:
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkBridgeShareListItem"
+        cut:
+          description: There are more shares, or more granted hosts of one network, than an answer holds.
+          type: boolean
+
+    NetworkBridgeShareListItem:
+      type: object
+      required:
+        - share_id
+        - network_id
+        - network_name
+        - target_table_version
+        - alias_table_version
+      properties:
+        share_id:
+          type: string
+          format: uuid
+        network_id:
+          description: The sharing network.
+          type: string
+          format: uuid
+        network_name:
+          type: string
+        invited_network_id:
+          description: The invited network, once it has claimed the share.
+          type: string
+          format: uuid
+        invited_network_name:
+          type: string
+        accept_status:
+          description: Absent before the invited network accepts.
+          type: string
+          enum: [active, refused_too_large, refused_no_space]
+        target_table_version:
+          type: integer
+          format: int64
+        alias_table_version:
+          description: 0 before the invited network accepts.
+          type: integer
+          format: int64
+        expire_time:
+          description: To the sharing network, of an invite with uses left, when its window closes.
+          type: string
+          format: date-time
+        use_count:
+          description: To the sharing network, the uses left of an open invite.
+          type: integer
+        granted:
+          description: |
+            To the invited network, the sharing network's hosts that let it in
+            now, empty for none. Absent while that is not known.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkBridgeShareGrantedHost"
+        paused:
+          description: |
+            Why the share carries nothing now, though it stands: the caller's own
+            plan, its own standing, or the other network, whose reason is not
+            told. Absent while it is not paused.
+          type: string
+          enum: [own_plan, own_standing, other_network]
+
+    NetworkBridgeShareGrantedHost:
+      type: object
+      required:
+        - sidecar_id
+        - expires_ms
+      properties:
+        sidecar_id:
+          type: string
+          format: uuid
+        expires_ms:
+          description: When its access ends, in milliseconds since the epoch; 0 for never.
+          type: integer
+          format: int64
+
     NetworkBridgeShareResult:
       type: object
       required:
         - share_id
         - network_id
+        - network_name
         - target_table
         - target_table_version
         - alias_table_version
@@ -54651,10 +54851,14 @@ components:
           description: The sharing network, whose targets the share names.
           type: string
           format: uuid
+        network_name:
+          type: string
         invited_network_id:
-          description: The invited network, once it has accepted.
+          description: The invited network, once it has claimed the share.
           type: string
           format: uuid
+        invited_network_name:
+          type: string
         target_table:
           description: The sharing network's targets, sealed; base64.
           type: string
@@ -54682,7 +54886,7 @@ components:
         - version
       properties:
         table:
-          description: The caller's own side's table, sealed; base64.
+          description: The invited network's aliases, sealed; base64.
           type: string
           format: byte
         version:
@@ -54690,7 +54894,7 @@ components:
           type: integer
           format: int64
         accept_status:
-          description: The invited side only, with its aliases.
+          description: A new status with the aliases, or none to keep the one stored.
           type: string
           enum: [active, refused_too_large, refused_no_space]
 
