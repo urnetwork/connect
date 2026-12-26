@@ -5899,6 +5899,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerAnswered := false
 	winnerVerdict, scattered := donorRefused, false
 	// see inheritAffinityGroupClient4WithLock; the early return above leaves
 	// AffinityMaxTime positive for an unpinned placement
@@ -5926,12 +5927,19 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
+		// one that waits for its exit's answer may be one that the exit cannot
+		// reach: it donates only while none that is answered can
+		answered := copyUpdate.receivedInbound.byCurrentExit()
+		if winnerAnswered && !answered {
+			continue
+		}
+		outranks := winnerClient != nil && answered && !winnerAnswered
 		// off: the legacy short-circuit, preserved exactly -- a donor no more
 		// recent than the current best is never even asked for its verdict.
 		// On, every candidate must be evaluated to be ranked, which is the one
 		// documented behavior difference (see ScoredAffinityDonor): quarantined
 		// donors the legacy scan skipped now report their scatter.
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		if !scored && !outranks && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -5950,7 +5958,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !outranks && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -5960,6 +5968,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerAnswered = answered
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
@@ -6019,6 +6028,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerAnswered := false
 	winnerVerdict, scattered := donorRefused, false
 	passExpired := indexed && !update.pinned
 	members := affinityDonorMembers(group, stalePaths, !passExpired, now, reliabilitySettings.AffinityMaxTime)
@@ -6042,7 +6052,13 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		// see the v4 twin for a connection that waits
+		answered := copyUpdate.receivedInbound.byCurrentExit()
+		if winnerAnswered && !answered {
+			continue
+		}
+		outranks := winnerClient != nil && answered && !winnerAnswered
+		if !scored && !outranks && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -6059,7 +6075,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !outranks && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -6069,6 +6085,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerAnswered = answered
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
