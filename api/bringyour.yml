@@ -4589,7 +4589,11 @@ paths:
         at least 20, or all there are. `previous_lot_month`, YYYY-MM, is the
         month to go on with, empty after the first lot. A Member, who sees
         no lot, is then refused with `may_not_see`. A lot has
-        `refunded_nano_usd` where part of it was paid back.
+        `refunded_nano_usd` where part of it was paid back. An Owner, a
+        Billing admin and the network's own sign-in are told of a lot bought
+        by card what `POST /compute/refund` would return of it now,
+        `refundable_nano_usd`, and until when it can be asked for,
+        `refund_until_ms`; both are absent where nothing can go back.
       operationId: computeStatement
       security:
         - BearerAuth: []
@@ -4695,7 +4699,10 @@ paths:
         §9.12's refund of a Stripe lot's unspent part, within 30 days of its
         purchase, by an Owner or a Billing admin from a person's surface. The
         body is a JSON object of at most 64 KiB naming the lot, with no
-        query. The handler is BAL-M12-14's; until it lands the route answers
+        query. It returns whole cents, once a lot, and no more than is
+        available. With `amount_nano_usd`, the amount the person confirmed,
+        it returns that or answers `409` `refund_changed`. A lot refunded
+        before answers its first refund. The handler is BAL-M12-14's; until it lands the route answers
         `501` `not_built`.
       operationId: computeRefund
       security:
@@ -4705,7 +4712,7 @@ paths:
         content:
           application/json:
             schema:
-              description: The lot, `{"lot_id"}`.
+              description: The lot, and the amount confirmed where one was, `{"lot_id", "amount_nano_usd"}`.
               type: object
       responses:
         "200":
