@@ -15,8 +15,10 @@ type receiveHeldHeadRepair struct {
 	reservedByteCount ByteCount
 	// what a refused message has of it
 	lentByteCount ByteCount
-	eligibleCount int
-	owner         *decodedPackOwner
+	// the next message whose copy was refused last: a further one may borrow
+	askedMessageId Id
+	eligibleCount  int
+	owner          *decodedPackOwner
 }
 
 // The construction policy is observable before traffic. No-contract peers
@@ -294,6 +296,7 @@ func (self *ReceiveSequence) repayReceiveHeldHeadRepairWithLock(byteCount ByteCo
 func (self *ReceiveSequence) releaseReceiveHeldHeadRepairWithLock() ByteCount {
 	reserved := self.heldHeadRepair.reservedByteCount
 	self.heldHeadRepair.reservedByteCount, self.heldHeadRepair.lentByteCount = 0, 0
+	self.heldHeadRepair.askedMessageId = Id{}
 	self.receiveQueue.budget.releaseWithLock(reserved)
 	return reserved
 }

@@ -25,6 +25,8 @@ type receiveMemoryPressureRequest struct {
 	opening bool
 	// queueByteCount is only what the message takes decoded, not its way on
 	part bool
+	// the next message, refused at an earlier copy already
+	again bool
 }
 
 // The RX root lock guards this state. The worker validates and installs active;
@@ -83,6 +85,7 @@ func (self *ReceiveSequence) requestReceiveMemoryPressure(scan receiveMemoryPack
 		root.admissionLock.Unlock()
 		return
 	}
+	self.noteReceiveMemoryPressureAgainWithLock(&request)
 	state.pending, state.pendingSet = request, true
 	root.admissionLock.Unlock()
 	// Reuse the existing worker-control edge. An empty close request does not
@@ -182,6 +185,7 @@ func (self *ReceiveSequence) requestReceiveMemoryGrowth(item *receiveItem, addit
 		state.part = true
 		self.countKeptRoomWithLock()
 	}
+	self.noteReceiveMemoryPressureAgainWithLock(&request)
 	state.pending, state.pendingSet = request, true
 	root.admissionLock.Unlock()
 	self.markPressureSince(request.messageId)
@@ -189,6 +193,15 @@ func (self *ReceiveSequence) requestReceiveMemoryGrowth(item *receiveItem, addit
 	case self.closeNotify <- struct{}{}:
 	default:
 	}
+}
+
+// Root admission lock held. Each refused copy of the next message asks once.
+func (self *ReceiveSequence) noteReceiveMemoryPressureAgainWithLock(request *receiveMemoryPressureRequest) {
+	if !self.receivesNextWithLock(request.sequenceNumber, request.head) {
+		return
+	}
+	request.again = self.heldHeadRepair.askedMessageId == request.messageId
+	self.heldHeadRepair.askedMessageId = request.messageId
 }
 
 func (self receiveMemoryPackScan) queueCostInvalid() bool {
@@ -250,8 +263,11 @@ func (self *ReceiveSequence) receiveMemoryPressureAuthorized(request receiveMemo
 // message it has none open before. While the exact next one is missing that happens
 // only when an earlier receiver took that one, and the held one takes the room back
 // then (takeReceiveHeldHeadRepairOwner).
+// The first copy that is refused borrows nothing: often others only pass their messages
+// on, and the next copy finds room without it. A connection that took all the room at
+// once kept the others waiting, which then got through one after the other.
 func (self *ReceiveSequence) receiveMemoryPressureContractCreditWithLock(request receiveMemoryPressureRequest) ByteCount {
-	if !self.receivesNextWithLock(request.sequenceNumber, request.head) {
+	if !request.again || !self.receivesNextWithLock(request.sequenceNumber, request.head) {
 		return 0
 	}
 	return self.heldHeadRepair.reservedByteCount

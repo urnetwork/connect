@@ -259,6 +259,19 @@ func (self *missingRoomFixture) again(original *windowRoundFrame) {
 	self.answer()
 }
 
+// Carries two copies of the missing message: the second one that is refused may borrow.
+// Returns whether both were refused.
+func (self *missingRoomFixture) refusedTwice() bool {
+	self.t.Helper()
+	for range 2 {
+		self.again(self.front)
+		if self.arrived() {
+			return false
+		}
+	}
+	return true
+}
+
 // Whether the connection has the message's packets.
 func (self *missingRoomFixture) arrived() bool {
 	self.t.Helper()
@@ -485,7 +498,9 @@ func TestProviderTakesARepeatedContractAfterALateAnswer(t *testing.T) {
 					if !f.acknowledged() {
 						return
 					}
-					f.again(f.front)
+					if !f.refusedTwice() {
+						return
+					}
 					room := f.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
 					borrowed := f.acknowledged() && f.receiveSequence().heldHeadRepair.reservedByteCount < room
 					if twice {
@@ -537,6 +552,42 @@ func TestProviderTakesARepeatedContractAfterALateAnswer(t *testing.T) {
 	}
 }
 
+// A large message is missing, and it is refused only for the moment, while others pass
+// their messages on. It leaves the room for a contract sent again where it is, and takes
+// no room that the others could use. Its next copy gets through once they are done.
+func TestProviderKeepsTheContractsRoomWhileOthersPassTheirMessagesOn(t *testing.T) {
+	refusedCount := 0
+	for more := ByteCount(2048); more <= kib(24); more += 1024 {
+		t.Run(fmt.Sprintf("with room for both and %d more", more), func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				f := newMissingRoomFixture(t, 8)
+				f.withHeadRecovery()
+				giveBack := f.leave(f.frontRoom + f.behindRoom + more)
+				f.forward(f.behind, f.receiverIn)
+				f.answer()
+				if !f.acknowledged() {
+					return
+				}
+				room := f.receiveSequence().heldHeadRepair.reservedByteCount
+				f.again(f.front)
+				if f.arrived() {
+					return
+				}
+				refusedCount++
+				if left := f.receiveSequence().heldHeadRepair.reservedByteCount; left != room {
+					t.Errorf("%d bytes are left for a contract sent again, want %d", left, room)
+				}
+				giveBack()
+				f.complete(1)
+			})
+		})
+	}
+	if refusedCount == 0 {
+		t.Error("the large message was never refused")
+	}
+}
+
 // A large message and a small one after it are missing, and what is behind both was
 // acknowledged by a provider that started over. The large one was refused, and room is
 // kept for it together with what is kept for the missing ones. The small one, which comes
@@ -560,8 +611,7 @@ func TestProviderKeepsTheRoomOfALargeMissingMessageFromAnotherMissingOne(t *test
 				f.forward(f.behind, f.receiverIn)
 				f.answer()
 				acknowledged := f.acknowledged()
-				f.again(f.front)
-				if !acknowledged || f.arrived() {
+				if !f.refusedTwice() || !acknowledged {
 					return
 				}
 				keptCount++
