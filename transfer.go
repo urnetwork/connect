@@ -10575,7 +10575,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 				threshold <= remainingSelectiveAckCount &&
 				self.laneLoneTail(item)
 		}
-		if laneLoneTail && item.ackTailProbeCount < self.sendBufferSettings.AckTailProbeLimit {
+		if laneLoneTail && int(item.ackTailProbeCount) < self.sendBufferSettings.AckTailProbeLimit {
 			probeTime := item.sendTime.Add(self.rttWindow.probeRtt(currentTime))
 			if probeTime.Before(currentTime) {
 				probeTime = currentTime
@@ -10638,7 +10638,7 @@ func (self *SendSequence) scheduleSelectiveAckRecovery(currentTime time.Time) bo
 
 	if firstItem == nil || !firstItem.selectiveAcked {
 		if !self.selectiveGapRecoveryActive || gapItem == nil ||
-			self.sendBufferSettings.AckTailProbeLimit <= gapItem.ackTailProbeCount {
+			self.sendBufferSettings.AckTailProbeLimit <= int(gapItem.ackTailProbeCount) {
 			return false
 		}
 		probeTime := currentTime.Add(self.rttWindow.probeRtt(currentTime))
@@ -10743,7 +10743,7 @@ func (self *SendSequence) scheduleGapRecoveryProbe(
 	ackDeadline time.Time,
 ) bool {
 	if item.gapFollowupScheduled ||
-		self.sendBufferSettings.AckTailProbeLimit <= item.ackTailProbeCount ||
+		self.sendBufferSettings.AckTailProbeLimit <= int(item.ackTailProbeCount) ||
 		!currentTime.Before(ackDeadline) {
 		return false
 	}
@@ -15241,6 +15241,7 @@ func (self *SendSequence) observeCarrierWrite(
 		item.carrierChanged = true
 	}
 	item.carrierRoute = disposition.route
+	item.lastWriteMillis = uint32(time.Now().UnixMilli())
 	self.observeLaneSend(item)
 	if departedLane != 0 {
 		self.promoteLaneHeads(departedLane, time.Now())
@@ -15302,6 +15303,22 @@ func (self *SendSequence) observeItemAck(item *sendItem) {
 	if item.unreliableCarrierObserved {
 		self.client.unreliableCarrierLastAckNanos.Store(time.Now().UnixNano())
 	}
+}
+
+// Whether the connection that took the item's newest write has been silent ever
+// since, and a copy has been waited for already. The first write doesn't count:
+// what is under way when a connection dies was written before its last answer.
+// One that answers, only slowly, keeps its share of the copies. False where that
+// can't be told.
+func (self *SendSequence) carrierSilentSinceWrite(item *sendItem) bool {
+	reader, ok := self.contractMultiRouteWriter.(transferRouteAckProgressReader)
+	if !ok || item.carrierRoute == nil || item.sendCount < 2 {
+		return false
+	}
+	age, answered := reader.RouteAckProgressAge(item.carrierRoute)
+	// sinceWrite counts whole milliseconds. An answer in the one of the write
+	// can't be an answer to it.
+	return !answered || item.sinceWrite(time.Now()) <= age+time.Millisecond
 }
 
 func (self *SendSequence) releaseUnreliableFlight(item *sendItem) {
@@ -16579,9 +16596,13 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	}
 
 	ackTime := time.Now()
+	previousAckTime := self.lastCumulativeAckTime
 	if !earlyAnswer {
 		self.lastCumulativeAckTime = ackTime
 	}
+	// The connection of the newest write among what is confirmed, and its age.
+	var confirmedRoute Route
+	confirmedAge := time.Duration(0)
 	// FLIGHTGATEFIX §22: what this lane delivered, the measure the reliable
 	// admission bound reads.
 	cumulativeByteCount := ByteCount(0)
@@ -16656,6 +16677,11 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			serviceCredit.add(self.takePacingServiceCredit(implicitItem))
 			implicitItem.deliveryObserved = true
 		}
+		if !implicitItem.selectiveAcked && implicitItem.reliableCarrierObserved && !implicitItem.carrierChanged {
+			if age := implicitItem.sinceWrite(ackTime); confirmedRoute == nil || age < confirmedAge {
+				confirmedRoute, confirmedAge = implicitItem.carrierRoute, age
+			}
+		}
 		self.observeLaneAck(implicitItem, ackTime)
 		self.observeReliableLaneAck(implicitItem, ackTime)
 		self.observeFifoRepairDelivery(implicitItem)
@@ -16723,6 +16749,9 @@ func (self *SendSequence) receiveAckFeedbackAt(
 			probeAt := at.Add(self.fifoRepairProbeInterval(head, at))
 			if head.sendCount > 1 && head.resendTime.Before(probeAt) {
 				probeAt = head.resendTime
+			}
+			if head.carrierRoute == confirmedRoute && head.lostInSilence(confirmedAge, previousAckTime, at) {
+				probeAt = at
 			}
 			if self.setResendTimeIfRetained(head, probeAt) {
 				// This ACK exposed the current owner. Its earlier or capped
@@ -16993,6 +17022,10 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 	forwarding := streamForwardingWrite{inner: transferFrameBytes}
 	if item != nil {
 		forwarding.contractId = item.contractId
+		if resend && self.carrierSilentSinceWrite(item) {
+			// It would keep this copy as well. Another connection may bring it.
+			forwarding.silentRoute = item.carrierRoute
+		}
 	}
 	writeWithLifetime := func(bytes []byte) (transferWriteDisposition, error) {
 		observed := false
@@ -17638,11 +17671,14 @@ type sendItem struct {
 	// (FLIGHTGATEFIX §23.2).
 	deferralOutstanding  bool
 	gapFollowupScheduled bool
-	ackTailProbeCount    int
-	recoveryKind         sendRecoveryKind
-	promotedHead         bool
-	head                 bool
-	hasContractFrame     bool
+	ackTailProbeCount    int32
+	// When carrierRoute took the newest write, in milliseconds. It wraps, so
+	// only the time since then can be read from it.
+	lastWriteMillis  uint32
+	recoveryKind     sendRecoveryKind
+	promotedHead     bool
+	head             bool
+	hasContractFrame bool
 	// forceUnwrapped pins this item to plaintext on every (re)send, so the
 	// outer wrap is skipped even if the per-peer cipher becomes available
 	// between the initial send and a retransmit.
@@ -17711,6 +17747,24 @@ type sendItem struct {
 	timeoutDeferAckTime time.Time
 
 	// messageType protocol.MessageType
+}
+
+// How long before at a connection took the item's newest write.
+func (self *sendItem) sinceWrite(at time.Time) time.Duration {
+	return time.Duration(uint32(at.UnixMilli())-self.lastWriteMillis) * time.Millisecond
+}
+
+// Whether the next missing item is written again at once, when an answer at the
+// time at confirms all before it. That is so for the first answer after a
+// silence, if the newest copy of the item is older than confirmedAge, the age of
+// what the same connection took last and is confirmed now. The copy is most
+// likely lost then, the receiver waits for it, and written after a wait it would
+// arrive behind all the new data that the window takes. Later answers don't
+// decide so: where everything is late and nothing is lost, each of them would
+// have one more item written again.
+func (self *sendItem) lostInSilence(confirmedAge time.Duration, previousAckTime time.Time, at time.Time) bool {
+	age := self.sinceWrite(at)
+	return 1 < self.sendCount && confirmedAge < age && age < at.Sub(previousAckTime)
 }
 
 // sendItem survives until the transfer acknowledgement, so it cannot be

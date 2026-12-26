@@ -512,6 +512,11 @@ type transferRouteAckProgressObserver interface {
 	observeRouteAckProgress(route Route)
 }
 
+// How long ago a route last answered. False where it never did.
+type transferRouteAckProgressReader interface {
+	RouteAckProgressAge(route Route) (time.Duration, bool)
+}
+
 type transferCarrierH1TimeoutFailoverProvider interface {
 	transferPreferH3AfterH1Timeout(route Route) bool
 }
