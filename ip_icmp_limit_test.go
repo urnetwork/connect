@@ -187,33 +187,35 @@ func TestIcmpEchoLimitStateFitsItsMemoryTarget(t *testing.T) {
 		// no target
 		{memoryTargetByteCount: 0, maxByteCount: mib(1)},
 	} {
-		synctest.Test(t, func(t *testing.T) {
-			settings := defaultIcmpEchoLimitSettingsWithMemoryTarget(c.memoryTargetByteCount)
-			if settings.TargetMemoryCount < 2*settings.TargetBurst {
-				t.Errorf("a source remembers %d targets, and may ping %d at once", settings.TargetMemoryCount, settings.TargetBurst)
-			}
-			limiter := newIcmpEchoLimiter(settings)
-			sourceIds := make([]Id, settings.SourceMemoryCount)
-			for i := range sourceIds {
-				sourceIds[i] = NewId()
-			}
-			for i := range settings.TargetMemoryCount {
-				for _, sourceId := range sourceIds {
-					if !limiter.allow(sourceId, icmpLimitTestTarget(i), 1) {
-						t.Fatalf("target %d was refused", i)
-					}
+		t.Run(fmt.Sprintf("%d MiB", c.memoryTargetByteCount/mib(1)), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				settings := defaultIcmpEchoLimitSettingsWithMemoryTarget(c.memoryTargetByteCount)
+				if settings.TargetMemoryCount < 2*settings.TargetBurst {
+					t.Errorf("a source remembers %d targets, and may ping %d at once", settings.TargetMemoryCount, settings.TargetBurst)
 				}
-				time.Sleep(settings.TargetInterval)
-			}
-			byteCount := ByteCount(0)
-			for _, source := range limiter.sources {
-				byteCount += ByteCount(unsafe.Sizeof(Id{})) + ByteCount(unsafe.Sizeof(*source)) +
-					ByteCount(cap(source.targets))*ByteCount(unsafe.Sizeof(icmpEchoTarget{}))
-			}
-			if len(limiter.sources) != settings.SourceMemoryCount || c.maxByteCount < byteCount {
-				t.Errorf("at a target of %d MiB, %d sources of %d targets hold %d bytes, want at most %d",
-					c.memoryTargetByteCount/mib(1), len(limiter.sources), settings.TargetMemoryCount, byteCount, c.maxByteCount)
-			}
+				limiter := newIcmpEchoLimiter(settings)
+				sourceIds := make([]Id, settings.SourceMemoryCount)
+				for i := range sourceIds {
+					sourceIds[i] = NewId()
+				}
+				for i := range settings.TargetMemoryCount {
+					for _, sourceId := range sourceIds {
+						if !limiter.allow(sourceId, icmpLimitTestTarget(i), 1) {
+							t.Fatalf("target %d was refused", i)
+						}
+					}
+					time.Sleep(settings.TargetInterval)
+				}
+				byteCount := ByteCount(0)
+				for _, source := range limiter.sources {
+					byteCount += ByteCount(unsafe.Sizeof(Id{})) + ByteCount(unsafe.Sizeof(*source)) +
+						ByteCount(cap(source.targets))*ByteCount(unsafe.Sizeof(icmpEchoTarget{}))
+				}
+				if len(limiter.sources) != settings.SourceMemoryCount || c.maxByteCount < byteCount {
+					t.Errorf("at a target of %d MiB, %d sources of %d targets hold %d bytes, want at most %d",
+						c.memoryTargetByteCount/mib(1), len(limiter.sources), settings.TargetMemoryCount, byteCount, c.maxByteCount)
+				}
+			})
 		})
 	}
 }
@@ -323,7 +325,12 @@ func TestMultiClientHoldsItselfToTheEchoLimit(t *testing.T) {
 			settings:        settings,
 			icmpEchoLimiter: newIcmpEchoLimiter(settings.IcmpEchoLimit),
 			securityPolicy:  &failingEgressSecurityPolicy{stats: DefaultSecurityPolicyStatsCollector()},
+			// what a group needs on its way to the policy, with the states below
+			blockActionCollector: newBlockActionCollector(16, NewNoopLogger()),
 		}
+		client.blockActionState.Store(&blockActionState{})
+		client.blockActionIgnoreState.Store(&blockActionIgnoreState{})
+		client.config.Store(&multiClientConfig{})
 		for i := range 254 {
 			packet := testingIcmp4EchoPacket("10.0.0.1", icmpLimitTestTarget(i).String(), 7, i, []byte("ping"))
 			client.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0)
@@ -336,7 +343,9 @@ func TestMultiClientHoldsItselfToTheEchoLimit(t *testing.T) {
 			t.Errorf("%d echoes counted as over the limit, want %d", count, 254-64)
 		}
 		group := requireGroupTestPacketGroup(t, testingIcmp4EchoPacket("10.0.0.1", icmpLimitTestTarget(300).String(), 7, 1, []byte("ping")))
-		if client.sendPacketGroup(TransferPath{}, protocol.ProvideMode_Network, group, 0) {
+		before := client.sendPolicyDropCount.Load()
+		client.sendPacketGroup(TransferPath{}, protocol.ProvideMode_Network, group, 0)
+		if client.sendPolicyDropCount.Load() != before {
 			t.Error("a group to a new target passed the limit")
 		}
 		if count := client.sendIcmpLimitDropCount.Load(); count != 254-64+1 {
