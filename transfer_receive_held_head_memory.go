@@ -7,12 +7,16 @@ import "github.com/urnetwork/connect/protocol"
 
 // The root admission lock guards every field. Eligible originals keep the
 // escrow until actual return, so proof verification and payload callbacks can
-// both finish without a release/reacquire gap. One active copy also serializes
-// a separately funded consumer-child repair; that copy cannot refund RX.
+// both finish without a release/reacquire gap. Only the exact next message borrows
+// from it when it lacks room (applyReceiveMemoryPressure), and what it borrowed comes
+// back before anything of this sequence is released. One active copy also serializes a
+// separately funded consumer-child repair; that copy cannot refund RX.
 type receiveHeldHeadRepair struct {
 	reservedByteCount ByteCount
-	eligibleCount     int
-	owner             *decodedPackOwner
+	// what a refused message has of it
+	lentByteCount ByteCount
+	eligibleCount int
+	owner         *decodedPackOwner
 }
 
 // The construction policy is observable before traffic. No-contract peers
@@ -127,7 +131,12 @@ func (self *ReceiveBuffer) takeReceiveHeldHeadRepairOwner(sequence *ReceiveSeque
 			byteCount = addReceiveQueueByteCount(byteCount, roots)
 		}
 	}
-	root := budget.admissionRoot()
+	root, released := budget.admissionRoot(), ByteCount(0)
+	defer func() {
+		if released != 0 {
+			root.notifyCapacityChanged()
+		}
+	}()
 	root.admissionLock.Lock()
 	defer root.admissionLock.Unlock()
 	state := &sequence.heldHeadRepair
@@ -161,6 +170,12 @@ func (self *ReceiveBuffer) takeReceiveHeldHeadRepairOwner(sequence *ReceiveSeque
 		return nil
 	}
 	if original.heldHeadRepairEligible {
+		// Its sender has none open before this one: an earlier receiver took the message
+		// that borrowed from the room, and no copy of that one comes any more.
+		if pressure := &sequence.memoryPressure; state.reservedByteCount < byteCount && pressure.activeSet &&
+			pressure.owner == nil && pressure.reclaimOwner == nil && pressure.active.sequenceNumber < scan.sequenceNumber {
+			released = sequence.clearActiveReceiveMemoryPressureWithLock()
+		}
 		if state.eligibleCount == 0 || state.reservedByteCount < byteCount {
 			return nil
 		}
@@ -255,17 +270,30 @@ func (self *ReceiveSequence) returnReceiveHeldHeadRepairWithLock(owner *decodedP
 		state.eligibleCount--
 		if state.eligibleCount == 0 {
 			byteCount += state.reservedByteCount
-			state.reservedByteCount = 0
+			state.reservedByteCount, state.lentByteCount = 0, 0
 		}
 	}
 	return byteCount
+}
+
+// Root lock held. Of byteCount that is about to be released, what a refused message
+// borrowed goes back to the room for a repeated contract. Returns the rest.
+func (self *ReceiveSequence) repayReceiveHeldHeadRepairWithLock(byteCount ByteCount) ByteCount {
+	state := &self.heldHeadRepair
+	if state.eligibleCount == 0 || self.holdPromise.closed || self.ctx.Err() != nil {
+		return byteCount
+	}
+	repaid := min(byteCount, state.lentByteCount)
+	state.lentByteCount -= repaid
+	state.reservedByteCount += repaid
+	return byteCount - repaid
 }
 
 // Sequence cancellation withdraws unused capacity. Any already-decoded repair
 // remains funded until its own queued/refused owner really returns.
 func (self *ReceiveSequence) releaseReceiveHeldHeadRepairWithLock() ByteCount {
 	reserved := self.heldHeadRepair.reservedByteCount
-	self.heldHeadRepair.reservedByteCount = 0
+	self.heldHeadRepair.reservedByteCount, self.heldHeadRepair.lentByteCount = 0, 0
 	self.receiveQueue.budget.releaseWithLock(reserved)
 	return reserved
 }

@@ -351,6 +351,235 @@ func TestProviderKeepsRoomForTheMissingPacket(t *testing.T) {
 	}
 }
 
+// A message with several packets is missing, and the small one behind it was
+// acknowledged. With room for both the missing one is taken: the room that is kept for
+// a contract sent again doesn't stay beside it. The same holds for a sequence that
+// started over.
+func TestProviderTakesALargeMissingMessageBeforeAnAcknowledgedOne(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		for _, packetCount := range []int{3, 8} {
+			acknowledgedCount := 0
+			for more := ByteCount(2048); more <= kib(24); more += 1024 {
+				t.Run(fmt.Sprintf("started over %t, %d packets with room for both and %d more", startOver, packetCount, more), func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						f := newMissingRoomFixture(t, packetCount)
+						f.withHeadRecovery()
+						if startOver {
+							f.receiveSequence().Cancel()
+							synctest.Wait()
+						}
+						f.leave(f.frontRoom + f.behindRoom + more)
+						f.forward(f.behind, f.receiverIn)
+						f.answer()
+						if f.acknowledged() {
+							acknowledgedCount++
+							f.complete(4)
+						}
+						if used, limit := f.root.UsedByteCount(), f.root.TotalByteCount(); limit < used {
+							t.Errorf("%d bytes are in use, the limit is %d", used, limit)
+						}
+					})
+				})
+			}
+			if acknowledgedCount == 0 {
+				t.Errorf("started over %t, %d packets: the message behind was never acknowledged first", startOver, packetCount)
+			}
+		}
+	}
+}
+
+// A message with eight packets is missing, the small one behind it was acknowledged,
+// and one with three packets after that is only held. The missing one doesn't fit with
+// both, and the held one gives way as far as the room kept for a contract sent again
+// isn't enough. It comes again, and all are delivered.
+func TestProviderTakesALargeMissingMessageBeforeAnAcknowledgedOneAndAHeldOne(t *testing.T) {
+	for _, startOver := range []bool{false, true} {
+		heldCount := 0
+		for more := ByteCount(2048); more <= kib(24); more += 1024 {
+			t.Run(fmt.Sprintf("started over %t with room for the missing and the small one and %d more", startOver, more), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					f := newMissingRoomFixture(t, 8)
+					f.withHeadRecovery()
+					frames, payloads := []*protocol.Frame{}, [][]byte{}
+					for i := range 3 {
+						payloads = append(payloads, bytes.Repeat([]byte{byte(107 + i)}, 1240))
+						frames = append(frames, f.packet(101+uint32((8+i)*1240), payloads[i]))
+					}
+					last := f.offered(frames...)
+					if startOver {
+						f.receiveSequence().Cancel()
+						synctest.Wait()
+					}
+					f.leave(f.frontRoom + f.behindRoom + more)
+					f.forward(f.behind, f.receiverIn)
+					f.answer()
+					f.forward(last, f.receiverIn)
+					f.answer()
+					held := f.receiveSequence().receiveQueue.GetByMessageId(RequireIdFromBytes(last.pack.MessageId))
+					if !f.acknowledged() || held == nil || held.committed {
+						return
+					}
+					heldCount++
+					for count := 0; !f.arrived(); count++ {
+						if count == 4 {
+							t.Fatalf("the missing message was refused at %d copies", count)
+						}
+						f.again(f.front)
+					}
+					f.payloads = payloads
+					for count := 0; !f.arrived(); count++ {
+						if count == 4 {
+							t.Fatalf("the message that gave way was refused at %d copies", count)
+						}
+						f.again(last)
+					}
+				})
+			})
+		}
+		if heldCount == 0 {
+			t.Errorf("started over %t: the last message was never only held", startOver)
+		}
+	}
+}
+
+// A large message was delivered, and the provider started over before its answer reached
+// the client. The small one behind it is held and acknowledged, and a copy of the large
+// one took the room that is kept for a contract sent again. Then the late answer comes,
+// and the client sends the held one again with its contract: that is taken at once, also
+// where the large one was delivered twice and a second one is what was answered late.
+func TestProviderTakesARepeatedContractAfterALateAnswer(t *testing.T) {
+	for _, twice := range []bool{false, true} {
+		borrowedCount := 0
+		for more := ByteCount(0); more <= kib(24); more += 512 {
+			t.Run(fmt.Sprintf("delivered twice %t, with room for both and %d more", twice, more), func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					f := openMissingRoomFixture(t, 8, NewTransferMemoryBudget(mib(4)))
+					f.withHeadRecovery()
+					f.loseAlone(8)
+					first := []*windowRoundFrame{f.naturalRetry(f.front)}
+					if twice {
+						first = append(first, f.offered())
+					}
+					f.behind = f.offered()
+					f.behindRoom = f.room(f.behind)
+					for _, frame := range first {
+						f.forward(frame, f.receiverIn)
+						synctest.Wait()
+					}
+					if !f.arrived() {
+						t.Fatal("premise: the large message was not delivered")
+					}
+					f.receiveSequence().Cancel()
+					synctest.Wait()
+					late := []*windowRoundFrame{}
+					for len(f.receiverOut) != 0 {
+						late = append(late, f.take(f.receiverOut))
+					}
+
+					giveBack := f.leave(f.frontRoom + f.behindRoom + more)
+					f.forward(f.behind, f.receiverIn)
+					f.answer()
+					if !f.acknowledged() {
+						return
+					}
+					f.again(f.front)
+					room := f.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
+					borrowed := f.acknowledged() && f.receiveSequence().heldHeadRepair.reservedByteCount < room
+					if twice {
+						for count := 0; !f.arrived(); count++ {
+							if count == 4 {
+								t.Fatalf("the large message was refused at %d copies", count)
+							}
+							f.again(f.front)
+						}
+					}
+					if !borrowed {
+						return
+					}
+					borrowedCount++
+					giveBack()
+					f.leave(0)
+
+					for _, frame := range late {
+						if frame.ack != nil {
+							f.forward(frame, f.senderIn)
+						} else {
+							f.drop(frame)
+						}
+					}
+					synctest.Wait()
+					for count := 0; f.ackedCount < f.sentCount; {
+						retry := f.naturalRetry(f.behind)
+						if !f.scanned(retry).head {
+							// sent before the answer came
+							f.drop(retry)
+							continue
+						}
+						if count == 1 {
+							t.Fatalf("the held message was refused with its contract at %d copies", count)
+						}
+						count++
+						f.forward(retry, f.receiverIn)
+						f.answer()
+					}
+					if used, limit := f.root.UsedByteCount(), f.root.TotalByteCount(); limit < used {
+						t.Errorf("%d bytes are in use, the limit is %d", used, limit)
+					}
+				})
+			})
+		}
+		if borrowedCount == 0 {
+			t.Errorf("delivered twice %t: the large message never took the contract's room", twice)
+		}
+	}
+}
+
+// A large message and a small one after it are missing, and what is behind both was
+// acknowledged by a provider that started over. The large one was refused, and room is
+// kept for it together with what is kept for the missing ones. The small one, which comes
+// first then, leaves it that room.
+func TestProviderKeepsTheRoomOfALargeMissingMessageFromAnotherMissingOne(t *testing.T) {
+	keptCount := 0
+	for more := ByteCount(0); more <= kib(24); more += 1024 {
+		t.Run(fmt.Sprintf("with room for the large and the last one and %d more", more), func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				f := openMissingRoomFixture(t, 8, NewTransferMemoryBudget(mib(4)))
+				f.withHeadRecovery()
+				f.loseAlone(8)
+				second := f.offered(f.packet(101+8*1240, bytes.Repeat([]byte{99}, 1240)))
+				f.drop(second)
+				f.behind = f.offered()
+				f.behindRoom = f.room(f.behind)
+				f.receiveSequence().Cancel()
+				synctest.Wait()
+				f.leave(f.frontRoom + f.behindRoom + more)
+				f.forward(f.behind, f.receiverIn)
+				f.answer()
+				acknowledged := f.acknowledged()
+				f.again(f.front)
+				if !acknowledged || f.arrived() {
+					return
+				}
+				keptCount++
+				f.again(second)
+				for count := 0; !f.arrived(); count++ {
+					if count == 4 {
+						t.Fatalf("the large message was refused at %d copies after the small one came", count)
+					}
+					f.again(f.front)
+				}
+			})
+		})
+	}
+	if keptCount == 0 {
+		t.Error("no room was ever kept for the large message")
+	}
+}
+
 // What a provider holds and hasn't acknowledged gives way to the missing packet
 // when the packet lacks a part of its room, also in a sequence that started over.
 func TestProviderMakesRoomForTheMissingPacket(t *testing.T) {

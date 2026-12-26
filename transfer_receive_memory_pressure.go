@@ -245,6 +245,18 @@ func (self *ReceiveSequence) receiveMemoryPressureAuthorized(request receiveMemo
 	return self.client.ContractManager().ReceiveNoContract(self.source.SourceId)
 }
 
+// Root admission lock held. The room for a contract that is repeated with a held
+// message, as far as the refused one can borrow it. Its sender repeats one only with a
+// message it has none open before. While the exact next one is missing that happens
+// only when an earlier receiver took that one, and the held one takes the room back
+// then (takeReceiveHeldHeadRepairOwner).
+func (self *ReceiveSequence) receiveMemoryPressureContractCreditWithLock(request receiveMemoryPressureRequest) ByteCount {
+	if !self.receivesNextWithLock(request.sequenceNumber, request.head) {
+		return 0
+	}
+	return self.heldHeadRepair.reservedByteCount
+}
+
 // Called only on the sequence's Run goroutine. Plan the complete replacement
 // before removing anything: an oversized request cannot discard a partial hold
 // and still fail funding. Committed/SACKed owners are never candidates.
@@ -267,7 +279,8 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 		root.admissionLock.Unlock()
 		return
 	}
-	credit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request.sequenceNumber))
+	credit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request))
+	credit = addReceiveQueueByteCount(credit, self.receiveMemoryPressureContractCreditWithLock(request))
 	// What is free counts too: held messages give only the part that lacks. One that
 	// was refused because it has to leave the other sequences their room doesn't get it
 	// this way.
@@ -328,8 +341,11 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 	}
 	// Another ingress may have borrowed unprotected prefix credit during the
 	// heap scan. Revalidate before publishing the protection or removing a tail.
-	currentCredit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request.sequenceNumber))
+	currentCredit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request))
 	free := max(0, request.queueByteCount-addReceiveQueueByteCount(currentCredit, reclaimByteCount))
+	// What is free goes first, then the room for a repeated contract.
+	contract := min(self.receiveMemoryPressureContractCreditWithLock(request), max(0, free-budget.Available()))
+	free -= contract
 	if 0 < free && (!request.head && !self.leavesGapFreeRoomWithLock(root, request.sequenceNumber, free) || !budget.tryReserveWithLock(free)) {
 		if !state.pendingSet || request.sequenceNumber < state.pending.sequenceNumber {
 			state.pending, state.pendingSet = request, true
@@ -337,7 +353,9 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 		root.admissionLock.Unlock()
 		return
 	}
-	state.reservedByteCount += free
+	self.heldHeadRepair.reservedByteCount -= contract
+	self.heldHeadRepair.lentByteCount += contract
+	state.reservedByteCount += free + contract
 	if 0 < removeCount {
 		self.gaveWayEnd = max(self.gaveWayEnd, gaveWayEnd)
 	}
@@ -428,7 +446,7 @@ func (self *ReceiveSequence) clearReceiveMemoryPressureWithLock() ByteCount {
 	if state.reclaimOwner != nil {
 		panic("pressure revoked during tentative return")
 	}
-	released := state.reservedByteCount
+	released := self.repayReceiveHeldHeadRepairWithLock(state.reservedByteCount)
 	part := state.part
 	*state = receiveMemoryPressure{}
 	if part {
@@ -457,7 +475,7 @@ func (self *ReceiveSequence) returnReceiveMemoryPressureWithLock(owner *decodedP
 	if state.reclaimOwner == owner {
 		state.reclaimOwner = nil
 		if state.activeSet && !self.holdPromise.closed {
-			prefixCredit := self.receiveMemoryPressurePrefixCreditWithLock(state.active.sequenceNumber)
+			prefixCredit := self.receiveMemoryPressurePrefixCreditWithLock(state.active)
 			retained = min(byteCount, max(0, state.active.queueByteCount-state.reservedByteCount-prefixCredit))
 			state.reservedByteCount += retained
 		}
