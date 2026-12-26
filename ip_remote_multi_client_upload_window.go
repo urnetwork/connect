@@ -29,13 +29,21 @@ import (
 // trip, the more of the room such packets take. It keeps at least half its part, so
 // that another sender without a window, such as a QUIC upload, can't take all of it.
 //
-// What was said once holds: the edge an app was told never moves back. So the edge
-// stays close to what the app has sent: a quarter of its part ahead, which is enough
-// for it to answer each acknowledgement, and for an upload alone as much ahead as it
-// has on the way, which is how fast a tcp's own start grows. A connection that
-// pauses keeps no more than that, so uploads that go on together don't promise the
-// same room as often as there are of them. A smaller part comes into force as the
-// acknowledgements reach the old edge.
+// What was said once holds: the edge an app was told never moves back. So the first
+// window, in the answer to the SYN, is a small one already. And the edge stays close
+// to what the app has sent: a quarter of its part ahead, which is enough for it to
+// answer each acknowledgement, and for an upload alone as much ahead as it has on the
+// way, which is how fast a tcp's own start grows. A connection that pauses keeps no
+// more than that, so uploads that go on together don't promise the same room as often
+// as there are of them. A smaller part comes into force as the acknowledgements reach
+// the old edge.
+//
+// What waits for a lane takes a place for each message, however small it is. An app
+// that sends a packet or two at each acknowledgement fills the places, and the line
+// before them (transfer_upload_line.go), long before the bytes would. So an upload's
+// room is also no more than what its lane has unconfirmed, what waits there, and as many
+// more messages of its size as may wait. This matters where the line is slow and uploads
+// start together.
 //
 // An app hears of a delivery later than the lane does. With no more than the lane's
 // window on the way it would leave a fast lane waiting for data. So where a lane has
@@ -48,8 +56,11 @@ import (
 // takes no part from the others.
 
 const (
-	// The most a window without a scale can say, as that of every SYN-ACK.
-	uploadStartWindowByteCount = 64 * 1024
+	// What a connection may send before anything is known of it. It is more than
+	// twice what a tcp begins with, so an upload alone grows as fast as its tcp lets
+	// it, and uploads that start together don't fill the lane before their parts
+	// come into force.
+	uploadStartWindowByteCount = 32 * 1024
 	// A connection that has sent less has no uploadWindow. It has no more on the
 	// way than a tcp begins with, so all it can lose is that it sends a packet
 	// twice when the exit says several windows for one number.
@@ -121,10 +132,12 @@ func (self *uploadCount) counts(counted int64, now time.Time) bool {
 // to the lane, which it may outlive.
 type uploadLaneRoom struct {
 	// what the lane may hold unconfirmed and what it holds, as its loop read it
-	// last, and what waits for that loop
+	// last, and what waits for that loop, in a place or in line
 	windowByteCount  atomic.Int64
 	usedByteCount    atomic.Int64
 	waitingByteCount atomic.Int64
+	// of what waits, the messages of uploads
+	waitingUploadCount atomic.Int64
 	// the window it is set up with, which it may fall below and rise above
 	fullWindowByteCount int64
 	// how many messages may wait for the loop
@@ -193,7 +206,8 @@ func (self *multiClientChannelUpdate) noteUploadWithLock(room *uploadLaneRoom, s
 			upload = &uploadWindow{}
 			self.upload = upload
 		}
-		*upload = uploadWindow{edge: recovery.ack + uploadStartWindowByteCount, ack: recovery.ack, sent: recovery.ack}
+		*upload = uploadWindow{edge: recovery.ack + uploadStartWindowByteCount, ack: recovery.ack, sent: recovery.ack,
+			messagePacketCount: int32(len(sendPacketGroup.packets)) * uploadMessageCount}
 	}
 	if 0 < int32(sent-upload.sent) {
 		upload.sent = sent
@@ -259,7 +273,12 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 	total := self.laneByteCount(lane, packetByteCount)
 	fit(total, total-lane.usedByteCount.Load()-lane.waitingByteCount.Load(), packetByteCount, lane.uploads.active(now))
 	if parent != nil {
-		uploads := parent.uploads.active(now)
+		laneUploads, uploads := lane.uploads.active(now), parent.uploads.active(now)
+		// how many more messages may wait, in the lane's places and in its part of the
+		// line that all lanes share
+		messages := lane.placeCount + int64(uploadLineMaxCount*min(laneUploads, uploads)/uploads) - lane.waitingUploadCount.Load()
+		free := max(0, messages) * int64(self.messagePacketCount) * packetByteCount / uploadMessageCount
+		fit(lane.usedByteCount.Load()+lane.waitingByteCount.Load()+free, free, packetByteCount, laneUploads)
 		if total := parent.settings.EgressMaxOutstandingByteCount; 0 < total {
 			fit(total, total-MessagePoolDeviceTunEgressOutstandingByteCount(), packetPoolSize, uploads)
 		}
@@ -273,7 +292,7 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 // Lowers the window of a packet from the exit that is about to reach the app.
 // control keeps what the exit said.
 func (self *multiClientChannelUpdate) limitUpload(client *multiClientChannel, control tcpControlObservation, packet []byte) {
-	if !control.valid || !control.ack || control.syn || control.rst {
+	if !control.valid || !control.ack || control.rst {
 		return
 	}
 	self.stateLock.Lock()
@@ -283,6 +302,13 @@ func (self *multiClientChannelUpdate) limitUpload(client *multiClientChannel, co
 		return
 	}
 	ack, said, scale := control.ackSequenceNumber, control.windowSize, recovery.peerWindowScale
+	if control.syn {
+		// its window has no scale
+		if uploadStartWindowByteCount < said {
+			setTcpWindow(packet, uploadStartWindowByteCount)
+		}
+		return
+	}
 	unit := int64(1) << scale
 	upload := self.upload
 	if upload == nil || upload.room == nil {

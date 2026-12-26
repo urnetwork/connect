@@ -891,6 +891,7 @@ func TestUploadWindowCountsThePlacesOfALaneWithMany(t *testing.T) {
 		}
 		room := newUploadLaneRoom(500*uploadUnitPacketByteCount, budget)
 		room.placeCount = c.places
+		room.usedByteCount.Store(500 * uploadUnitPacketByteCount)
 		flow := newUploadUnitFlow(t, &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}, 4, 1)
 		// it has more on the way than any room lets it
 		sent := uint32(0)
@@ -904,17 +905,60 @@ func TestUploadWindowCountsThePlacesOfALaneWithMany(t *testing.T) {
 	}
 }
 
+// Each message that waits takes a place, however small it is. So an app that sends a
+// packet or two at a time is promised no more than its lane has unconfirmed and as many
+// such messages as may wait, in the lane's places and in its part of the line.
+func TestUploadWindowCountsTheMessagesThatMayWait(t *testing.T) {
+	const places = 32
+	for _, c := range []struct {
+		messagePackets, used, waiting, waitingMessages int64
+		// on the way, and whether an upload on another lane shares the line
+		sent    int64
+		beside  bool
+		want    int64
+		comment string
+	}{
+		{1, 0, 0, 0, 1000, false, places + uploadLineMaxCount - 32, "one packet per message"},
+		{2, 0, 0, 0, 1000, false, 2*(places+uploadLineMaxCount) - 32, "two packets per message"},
+		{2, 100, 0, 0, 1000, false, 100 + 2*(places+uploadLineMaxCount) - 32, "100 packets unconfirmed"},
+		{20, 0, 0, 0, 1000, false, 468, "large messages, so the lane's window counts"},
+		{2, 0, 0, 0, 1000, true, 2*(places+uploadLineMaxCount/2) - 32, "half of the line"},
+		{2, 100, 100, 50, 100, false, 160, "places and the line partly taken"},
+		{2, 100, 90, 90, 100, false, 100, "smaller messages have taken most of them"},
+	} {
+		parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}
+		if c.beside {
+			newUploadUnitFlow(t, parent, 4, 1).send(newUploadUnitRoom(500), 0, 100)
+		}
+		room := newUploadUnitRoom(500)
+		room.placeCount = places
+		room.usedByteCount.Store(c.used * uploadUnitPacketByteCount)
+		room.waitingByteCount.Store(c.waiting * uploadUnitPacketByteCount)
+		room.waitingUploadCount.Store(c.waitingMessages)
+		flow := newUploadUnitFlow(t, parent, 4, 1)
+		for sent := int64(0); sent < 500+c.sent; sent += c.messagePackets {
+			flow.send(room, uint32(sent*uploadTestSegmentByteCount), int(c.messagePackets))
+		}
+		if read := flow.hear(500*uploadTestSegmentByteCount, 0xffff); read != uploadUnitWindow(c.want) {
+			t.Errorf("%s: window %d, want %d for %d packets", c.comment, read, uploadUnitWindow(c.want), c.want)
+		}
+	}
+}
+
 // The memory limit falls and rises in the middle of an upload. What was promised
 // stays, and new promises follow the limit.
 func TestUploadWindowFollowsTheMemoryLimit(t *testing.T) {
 	const retained = uploadTestSegmentByteCount + 52 + uploadPacketRetainedByteCount
 	budget := NewTransferMemoryBudget(1032 * retained)
 	room := newUploadLaneRoom(mib(64), budget)
+	room.placeCount = 32
 	parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}
 	flow := newUploadUnitFlow(t, parent, 4, 1)
-	// 900 packets are on the way whenever it hears of a new promise
+	// 900 packets are on the way whenever it hears of a new promise, in messages of
+	// four, and the lane holds them
+	room.usedByteCount.Store(900 * uploadUnitPacketByteCount)
 	acked := uint32(2000 * uploadTestSegmentByteCount)
-	flow.send(room, acked+899*uploadTestSegmentByteCount, 1)
+	flow.send(room, acked+896*uploadTestSegmentByteCount, 4)
 	if read := flow.hear(acked, 0xffff); read != uploadUnitWindow(1000) {
 		t.Fatalf("window %d, want %d", read, uploadUnitWindow(1000))
 	}
@@ -924,13 +968,13 @@ func TestUploadWindowFollowsTheMemoryLimit(t *testing.T) {
 		t.Fatalf("the promise ends at a window of %d, want %d", read, uploadUnitWindow(700))
 	}
 	acked += 700 * uploadTestSegmentByteCount
-	flow.send(room, acked+899*uploadTestSegmentByteCount, 1)
+	flow.send(room, acked+896*uploadTestSegmentByteCount, 4)
 	if read := flow.hear(acked, 0xffff); read != uploadUnitWindow(200) {
 		t.Fatalf("window %d under the lower limit, want %d", read, uploadUnitWindow(200))
 	}
 	budget.SetTotalByteCount(1032 * retained)
 	acked += 200 * uploadTestSegmentByteCount
-	flow.send(room, acked+899*uploadTestSegmentByteCount, 1)
+	flow.send(room, acked+896*uploadTestSegmentByteCount, 4)
 	if read := flow.hear(acked, 0xffff); read != uploadUnitWindow(1000) {
 		t.Fatalf("window %d after the limit rose, want %d", read, uploadUnitWindow(1000))
 	}
@@ -986,8 +1030,8 @@ func TestUploadWindowOfAConnectionWithSmallPackets(t *testing.T) {
 	})
 }
 
-// Nothing but a TCP packet of a connection that both ends scaled is touched, and
-// touching one takes no memory.
+// Nothing but a TCP packet of a connection that both ends scaled is touched, only its
+// window is, and touching one takes no memory.
 func TestUploadWindowLeavesOtherPacketsAsTheyAre(t *testing.T) {
 	flow := newUploadUnitFlow(t, nil, 4, 1000)
 	if read := flow.hear(0, 0xffff); read != uploadStartWindowByteCount>>uploadTestScale {
@@ -1010,7 +1054,20 @@ func TestUploadWindowLeavesOtherPacketsAsTheyAre(t *testing.T) {
 		}
 	}
 	back.Protocol = IpProtocolTcp
-	unchanged("the answer to a SYN", downloadStartTestPacket(back, 6, 1000, 0xffff, tcpFlagSyn|tcpFlagAck, uploadTestScale, nil))
+	// the first window an app hears has no scale, and it is no larger than the next
+	answer := func(window uint16) []byte {
+		return downloadStartTestPacket(back, 6, 1000, window, tcpFlagSyn|tcpFlagAck, uploadTestScale, nil)
+	}
+	first := answer(0xffff)
+	if path, err := ParseIpPath(first); err != nil {
+		t.Fatal(err)
+	} else if flow.update.limitUpload(flow.client, tcpControlFromIpPath(path), first); string(first) != string(answer(uploadStartWindowByteCount)) {
+		t.Error("the answer to a SYN differs in more than its window, or says another one than the start")
+	}
+	unchanged("the answer to a SYN with a small window", answer(1000))
+	flow.update.sequenceRecovery.windowScaleEnabled = false
+	unchanged("the answer to a SYN without a scale", answer(0xffff))
+	flow.update.sequenceRecovery.windowScaleEnabled = true
 	unchanged("a reset", downloadStartTestPacket(back, 7, 1000, 0xffff, tcpFlagRst|tcpFlagAck, -1, nil))
 	unchanged("a packet without an acknowledgement", downloadStartTestPacket(back, 7, 1000, 0xffff, 0, -1, nil))
 	udp := *back
@@ -1047,6 +1104,18 @@ func TestUploadsBesideEachOtherKeepGoing(t *testing.T) {
 	for _, uploads := range []int{2, 4, 8, 16} {
 		runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: (12 << 20) / uploads, bitRate: 100e6, oneWay: 50 * time.Millisecond,
 			windowByte: mib(2) / 3, gate: 512 * packetPoolSize, limit: 5 * time.Minute}).check(t, 4*time.Second)
+	}
+}
+
+// Uploads that start together on a slow line, where each acknowledgement lets an app
+// send a packet or two: the lane has a place for every message they send, over h1 and
+// over h3.
+func TestUploadsThatStartTogetherOnASlowLineKeepGoing(t *testing.T) {
+	for _, isolation := range []bool{false, true} {
+		for _, uploads := range []int{4, 8} {
+			runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: (2 << 20) / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
+				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute}).check(t, 5*time.Second)
+		}
 	}
 }
 

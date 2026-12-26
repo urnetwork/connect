@@ -1541,9 +1541,12 @@ func (self *SendPack) releaseAdmission() {
 	self.admissionKey = sendSchedulingKey{}
 	admission.memoryBudget.Uncount(self.queuedByteCount)
 	self.queuedByteCount = 0
-	if room := admission.uploadRoom; room != nil {
+	if room := admission.uploadRoom; room != nil && self.waitingByteCount != 0 {
 		room.waitingByteCount.Add(-int64(self.waitingByteCount))
 		self.waitingByteCount = 0
+		if admissionKey.upload {
+			room.waitingUploadCount.Add(-1)
+		}
 	}
 	self.nextMessageClaim.release()
 	if self.uploadLineBound != nil {
@@ -1585,6 +1588,9 @@ func (self *SendPack) countQueued() {
 		if room := self.admission.uploadRoom; room != nil {
 			self.waitingByteCount = int32(self.serializedMessageByteCount())
 			room.waitingByteCount.Add(int64(self.waitingByteCount))
+			if self.waitingByteCount != 0 && self.admissionKey.upload {
+				room.waitingUploadCount.Add(1)
+			}
 		}
 	}
 }
