@@ -23538,16 +23538,25 @@ paths:
         cannot take answers 200 with `error`. 503 while teams are not
         available.
 
-        A one-command admin token with the `all` scope adds a
-        `private_key_jwt` IdP once (`ur admin idp add`): a retry of the same
-        token answers the first result and adds nothing. It never adds a
-        `client_secret` IdP: ur-cli's authorization request carries the
-        command's body in the browser's URL and the consent page shows it, so
-        such a command is refused at the consent, and such a body answers 200
-        with `error`. A `client_secret` IdP is added from a signed-in session.
+        A one-command admin token with the `all` scope adds an IdP once
+        (`ur admin idp add`): a retry of the same token answers the first
+        result and adds nothing. Its command never carries `client_secret`:
+        ur-cli's authorization request holds the command's body in the
+        browser's URL and the consent page shows it, so such a command is
+        refused at the consent. It carries `client_secret_commitment`, and the
+        secret comes in the `X-UR-Command-Secret` header once the person
+        agreed. A secret that isn't the one the command commits to answers
+        200 with `error`, and adds nothing.
       operationId: networkIdpCreate
       security:
         - BearerAuth: []
+      parameters:
+        - name: X-UR-Command-Secret
+          in: header
+          required: false
+          description: The salt's 32 bytes, then the client secret, in unpadded base64url, with a one-command admin token alone.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -51563,6 +51572,9 @@ components:
           type: string
         client_secret:
           description: With `client_secret` only. Sealed at once, never answered back.
+          type: string
+        client_secret_commitment:
+          description: The HMAC-SHA-256 of the client secret under the salt in `X-UR-Command-Secret`, in lowercase hex, with an admin token alone.
           type: string
 
     CreateNetworkIdpResult:
