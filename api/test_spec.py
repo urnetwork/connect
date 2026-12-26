@@ -590,7 +590,7 @@ class SpecTest(unittest.TestCase):
         # decision 46)
         paths = self.spec["paths"]
         schemas = self.spec["components"]["schemas"]
-        for path, method in (("/network/team-create", "post"), ("/network/team-delete", "post"), ("/network/members", "get")):
+        for path, method in (("/network/team-create", "post"), ("/network/team-delete", "post"), ("/network/member-leave", "post"), ("/network/members", "get")):
             with self.subTest(path=path, method=method):
                 operation = paths[path][method]
                 self.assertNotIn("x-status", operation)
