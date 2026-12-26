@@ -937,10 +937,14 @@ func dialExtenderQuic(
 	// a platform connection carried by the extender leaves the device on this one
 	sendNoRoomHook, releaseSendRoom := releasableCarrierSendRoomHook(ctx)
 	policy.quicConfig.SendNoRoomHook = sendNoRoomHook
+	dialTime := time.Now()
 	quicConn, err := quicTransport.Dial(carrierCtx, udpAddr, quicTlsConfig, policy.quicConfig)
 	if err != nil {
 		return nil, nil, err
 	}
+	// an h1 handshake through this carrier has its line's round trips from here on,
+	// so before the request below reads the deadline
+	noteH1CarrierConnect(ctx, time.Since(dialTime))
 	closers = append(closers, func() { quicConn.CloseWithError(0, "") })
 	flight := quicSendFlightForConn(quicConn)
 	flight.bind(quicConn)
