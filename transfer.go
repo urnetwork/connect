@@ -1450,6 +1450,8 @@ type SendPack struct {
 	// pre-sequence slot, including while a logical group is between chunks.
 	admission    *sendPackAdmission
 	admissionKey sendSchedulingKey
+	// it holds that slot together with the other datagrams of its flow
+	sharesPlace bool
 	// what the Pack holds while it waits, counted in its admission's ledger
 	// while it holds the slot (countQueued)
 	queuedByteCount ByteCount
@@ -1536,6 +1538,11 @@ func (self *SendPack) releaseAdmission() {
 		self.tunnelPackBound = nil
 		admission.leaveBeyond()
 		bound.release()
+		return
+	}
+	if self.sharesPlace {
+		self.sharesPlace = false
+		admission.releaseShared(self.schedulingKey)
 		return
 	}
 	admission.release(admissionKey)
@@ -9496,7 +9503,8 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 	var acquired, closed bool
 	var waiter *sendPackAdmissionWaiter
 	if place := sendPack.place(); place != nil && timeout == 0 {
-		acquired, closed = admission.tryAcquireInPlace(admissionKey, place)
+		acquired, closed = admission.tryAcquireInPlace(admissionKey, sendPack.schedulingKey, place)
+		sendPack.sharesPlace = acquired && sendPack.schedulingKey.valid
 	} else {
 		acquired, closed, waiter = admission.tryAcquire(admissionKey, timeout != 0)
 	}
@@ -9799,7 +9807,10 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 	//   - a negative timeout writes at zero and admits with the negative
 	//     timeout, waiting on the queue rather than on a write.
 	if !sendPack.Ack {
-		snapshot := self.readNoAckFastPath(sendPack)
+		var snapshot *noAckFastPathSnapshot
+		if place := sendPack.place(); place == nil || !place.behind {
+			snapshot = self.readNoAckFastPath(sendPack)
+		}
 		attempted := snapshot != nil
 		written := attempted && self.writeNoAckFastPath(snapshot, sendPack)
 		if !written && 0 < timeout && !sendPack.deadline.IsZero() &&
@@ -11958,11 +11969,12 @@ sendSequenceLoop:
 			// Admission slots still bound every drained owner. Cancellation
 			// must reach a queued prepared Pack even behind a full flight window.
 			drainPacks()
-			drainPreparedCancellation = false
 		}
-		for {
+		// Only after a cancellation: many Packs may wait, and all would be asked.
+		for drainPreparedCancellation || scheduler.canceledArrived {
 			canceled := scheduler.TakeCanceled()
 			if canceled == nil {
+				drainPreparedCancellation, scheduler.canceledArrived = false, false
 				break
 			}
 			canceled.disposeUnsentGroup(errPreparedSendCanceled)
@@ -12477,9 +12489,15 @@ sendSequenceLoop:
 							// Charge the bounded callback overflow without allocating it.
 							probe.acks.overflow = &sendAckSetOverflow{}
 						}
-						compatible = probe.retainedMemoryByteCount(self.retainedSendFrameByteCount(
+						requiredByteCount := probe.retainedMemoryByteCount(self.retainedSendFrameByteCount(
 							nextMessageByteCount, frameCount+nextFrameCount), frameCount+nextFrameCount,
-							self.sendBufferSettings.ProtocolVersion < 2) <= self.resendQueue.budget.Available()+self.resendMemoryGrant
+							self.sendBufferSettings.ProtocolVersion < 2)
+						budget := self.resendQueue.budget
+						freeByteCount := budget.Available() + self.resendMemoryGrant
+						// what they have paid already counts too (reservePreparedMemory)
+						compatible = requiredByteCount <= freeByteCount ||
+							requiredByteCount <= freeByteCount+nextSendPack.preparedMemoryBytes(budget)+
+								preparedMemoryByteCount(sendPacks[:sendPackCount], budget)
 					}
 					if compatible {
 						if nextQueued {
@@ -12579,115 +12597,89 @@ sendSequenceLoop:
 					if bypassedRecoveryAdmission {
 						self.client.unreliableNoAckAdmissionBypassCount.Add(1)
 					}
-					if sendPack.Ack {
-						// Admitted reliable data keeps its original Packs until the
-						// post-contract aggregate reservation has actually succeeded.
-						// Control writes and requested NoAck retain their taking path.
-						var frameValues [sendPackH1GroupMaxFrames]*protocol.Frame
-						frames := sendPack.frameList()
-						if sendPackCount > 1 {
-							frames = frameValues[:0]
-							for packIndex := range sendPackCount {
-								frames = append(frames, sendPacks[packIndex].frameList()...)
-							}
-						}
-						var acks sendAckSet
-						var noAckSends noAckSendSet
+					// Admitted data keeps its original Packs until the post-contract
+					// aggregate reservation has actually succeeded.
+					var frameValues [sendPackH1GroupMaxFrames]*protocol.Frame
+					frames := sendPack.frameList()
+					if sendPackCount > 1 {
+						frames = frameValues[:0]
 						for packIndex := range sendPackCount {
-							acks.add(sendPacks[packIndex].ackRecord())
-							noAckSends.add(sendPacks[packIndex].noAckRecord())
+							frames = append(frames, sendPacks[packIndex].frameList()...)
 						}
-						ownRecords := true
-						defer func() {
-							if ownRecords {
-								returnSendAckSetOverflow(acks.overflow)
-								returnNoAckSendSetOverflow(noAckSends.overflow)
-							}
-						}()
-						item, effectiveAck, groupMemoryBytes, prepareErr := self.prepareSendItem(
-							frames, acks, true, nil, sendGroupDisposition{}, true,
-						)
-						if prepareErr != nil {
-							self.rollbackUnwrittenContractDebit(messageByteCount)
-							if self.ctx.Err() == nil && (errors.Is(prepareErr, ErrSendPackNotAdmitted) ||
-								errors.Is(prepareErr, errPreparedSendMemoryUnavailable)) {
-								// Each goes to the front: restore every original in
-								// reverse order so no same-flow member crosses its sibling.
-								for packIndex := sendPackCount - 1; packIndex >= 0; packIndex-- {
+					}
+					var acks sendAckSet
+					var noAckSends noAckSendSet
+					for packIndex := range sendPackCount {
+						acks.add(sendPacks[packIndex].ackRecord())
+						noAckSends.add(sendPacks[packIndex].noAckRecord())
+					}
+					ownRecords := true
+					defer func() {
+						if ownRecords {
+							returnSendAckSetOverflow(acks.overflow)
+							returnNoAckSendSetOverflow(noAckSends.overflow)
+						}
+					}()
+					item, effectiveAck, groupMemoryBytes, prepareErr := self.prepareSendItem(
+						frames, acks, sendPack.Ack, nil, sendGroupDisposition{}, true,
+					)
+					if prepareErr != nil {
+						self.rollbackUnwrittenContractDebit(messageByteCount)
+						if self.ctx.Err() == nil && (errors.Is(prepareErr, errPreparedSendCanceled) ||
+							errors.Is(prepareErr, errPreparedSendMemoryUnavailable) ||
+							sendPack.Ack && errors.Is(prepareErr, ErrSendPackNotAdmitted)) {
+							// Each goes to the front: restore every original in
+							// reverse order so no same-flow member crosses its sibling.
+							// Offered again by its sender instead, one would come behind
+							// those of its flow that wait here. Only a Pack whose sender
+							// canceled it ends.
+							for packIndex := sendPackCount - 1; packIndex >= 0; packIndex-- {
+								if sendPacks[packIndex].ackRecord().preparedHandoff().cancellationRequested() {
+									sendPacks[packIndex].disposeUnsentGroup(errPreparedSendCanceled)
+								} else {
 									putBack(sendPacks[packIndex])
-									processingPacks[packIndex] = nil
 								}
-								return !packsClosed
-							}
-							// Disposal ends these Packs only, as the taking serializer's
-							// refusal did. A canceled sequence still finishes this
-							// iteration, so its next drain cleanup-receives what is queued.
-							// None has a message number yet: each error says that its
-							// message never left, so its sender may send it again.
-							prepareErr = newUnwrittenSendPackError(prepareErr)
-							for packIndex := range sendPackCount {
-								sendPacks[packIndex].disposeUnsentGroup(prepareErr)
 								processingPacks[packIndex] = nil
 							}
 							return !packsClosed
 						}
-						ownPreparedItem := true
-						defer func() {
-							if ownPreparedItem {
-								item.acks = sendAckSet{}
-								self.returnSendItem(item)
-							}
-						}()
-						for packIndex := range sendPackCount {
-							sendPacks[packIndex].serialized = true
+						// Disposal ends these Packs only, as the taking serializer's
+						// refusal did. A canceled sequence still finishes this
+						// iteration, so its next drain cleanup-receives what is queued.
+						// None has a message number yet: each error says that its
+						// message never left, so its sender may send it again.
+						prepareErr = newUnwrittenSendPackError(prepareErr)
+						if !sendPack.Ack && self.client != nil {
+							self.client.sendNoAckDiscardCount.Add(uint64(noAckSends.count))
 						}
-						ownRecords, ownPreparedItem = false, false
-						self.sendPreparedWithSetContractDisposition(
-							frames, item, noAckSends, effectiveAck, false,
-							sendPack.ForceUnwrapped, schedulingKey, nil,
-							sendGroupDisposition{}, groupMemoryBytes,
-						)
 						for packIndex := range sendPackCount {
-							sendPacks[packIndex].releaseRaw()
+							sendPacks[packIndex].disposeUnsentGroup(prepareErr)
 							processingPacks[packIndex] = nil
 						}
 						return !packsClosed
 					}
+					ownPreparedItem := true
+					defer func() {
+						if ownPreparedItem {
+							item.acks = sendAckSet{}
+							self.returnSendItem(item)
+						}
+					}()
+					if !sendPack.Ack && self.client != nil {
+						self.client.sendNoAckWriteCount.Add(1)
+					}
 					// Serialization takes every frame and record at the call,
 					// on its refusal and an unwinding write too, so the slots
 					// keep only the Packs until their release below.
-					if sendPackCount == 1 {
-						sendPack.serialized = true
-						self.sendRecordForSchedulingKey(
-							sendPack.frameList(),
-							sendPack.ackRecord(),
-							sendPack.noAckRecord(),
-							sendPack.Ack,
-							sendPack.ForceUnwrapped,
-							schedulingKey,
-						)
-					} else {
-						var frameValues [sendPackH1GroupMaxFrames]*protocol.Frame
-						frames := frameValues[:0]
-						var acks sendAckSet
-						var noAckSends noAckSendSet
-						for packIndex := range sendPackCount {
-							frames = append(frames, sendPacks[packIndex].frameList()...)
-							acks.add(sendPacks[packIndex].ackRecord())
-							noAckSends.add(sendPacks[packIndex].noAckRecord())
-						}
-						for packIndex := range sendPackCount {
-							sendPacks[packIndex].serialized = true
-						}
-						self.sendRecordsForSchedulingKey(
-							frames,
-							acks,
-							noAckSends,
-							sendPack.Ack,
-							sendPack.ForceUnwrapped,
-							schedulingKey,
-						)
+					for packIndex := range sendPackCount {
+						sendPacks[packIndex].serialized = true
 					}
+					ownRecords, ownPreparedItem = false, false
+					self.sendPreparedWithSetContractDisposition(
+						frames, item, noAckSends, effectiveAck, false,
+						sendPack.ForceUnwrapped, schedulingKey, nil,
+						sendGroupDisposition{}, groupMemoryBytes,
+					)
 					for packIndex := range sendPackCount {
 						sendPacks[packIndex].releaseRaw()
 						processingPacks[packIndex] = nil
