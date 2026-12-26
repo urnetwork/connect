@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -61,6 +62,7 @@ type nativeWindowCadenceWitness struct {
 	openedAt                     atomic.Pointer[time.Time]
 	openedState                  atomic.Pointer[zeroWindowWaitSnapshot]
 	expectedOpen                 atomic.Pointer[[]byte]
+	laterOpens                   [][]byte
 	exactOpenWrites              atomic.Int32
 	targetResends                atomic.Int32
 	openAdmitted                 chan struct{}
@@ -96,7 +98,7 @@ func newNativeWindowCadenceWitness(t *testing.T, supersession nativeWindowSupers
 	t.Helper()
 	w := &nativeWindowCadenceWitness{openAdmitted: make(chan struct{}), retryEntered: make(chan struct{}), releaseRetry: make(chan struct{}), t: t, changed: make(chan struct{}, 1), cutRequest: make(chan chan nativeWindowCadenceCut, 1),
 		opened: make(chan struct{}), openAcked: make(chan struct{}), fourthEntered: make(chan struct{}), releaseFourth: make(chan struct{})}
-	w.f = newPersistNativeFixtureConfigured(t, true, func(settings *ClientSettings, source bool) {
+	w.f = newPersistNativeFixtureWithBridge(t, true, func(settings *ClientSettings, source bool) {
 		if !source {
 			return
 		}
@@ -179,6 +181,9 @@ func newNativeWindowCadenceWitness(t *testing.T, supersession nativeWindowSupers
 						return
 					}
 					packet, err := ipPacketToProviderBytes(pack.Frames[0])
+					if err == nil && 0 < w.exactOpenWrites.Load() && !bytes.Equal(packet, *expected) && w.isLaterOpen(packet) {
+						return
+					}
 					if err != nil || !bytes.Equal(packet, *expected) {
 						t.Error("reopening retry changed native TCP options or packet bytes")
 						return
@@ -340,7 +345,13 @@ func newNativeWindowCadenceWitness(t *testing.T, supersession nativeWindowSupers
 			}
 			prior(source, key, mode, recovery, path, packet)
 		}
-	})
+	}, &persistNativeBridgeHooks{beforeOffer: func(f *persistNativeFixture, packet []byte, header persistNativeHeader, _ bool) {
+		if zero := f.zero.Load(); zero != nil && header.opens(*zero) {
+			w.stateLock.Lock()
+			w.laterOpens = append(w.laterOpens, bytes.Clone(packet))
+			w.stateLock.Unlock()
+		}
+	}})
 	// This runs before the native fixture cleanup, releasing every explicit
 	// receipt/barrier even when a setup assertion aborts the root.
 	t.Cleanup(func() {
@@ -387,6 +398,18 @@ func newNativeWindowCadenceWitness(t *testing.T, supersession nativeWindowSupers
 		}
 	})
 	return w
+}
+
+// Whether packet is, byte for byte, another update that the application's own
+// stack sent. The resumed bridge offers what that stack sends, and it answers a
+// packet that comes late, as the provider's acknowledgement of the request can
+// behind its data, with the window as it is then.
+func (self *nativeWindowCadenceWitness) isLaterOpen(packet []byte) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return slices.ContainsFunc(self.laterOpens, func(open []byte) bool {
+		return bytes.Equal(open, packet)
+	})
 }
 
 func (self *nativeWindowCadenceWitness) releaseExtraClaims() {
