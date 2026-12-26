@@ -22708,6 +22708,57 @@ paths:
         "503":
           description: The network's state is not available.
 
+  /sidecar/waiting-refuse:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Refuse a device that waits to be let in
+      description: |
+        Takes a device that enrolled in the caller's network and that nobody
+        let in off the network's list, for a person who doesn't know it. Its
+        client is deactivated. Nothing is signed and nobody is banned: the
+        same person can sign in on the device again and ask once more.
+
+        The caller must be a sidecar's client whose device the network's
+        verified state holds admitted, neither revoked nor parked, untagged,
+        not ephemeral and not read-only. Any other caller is refused with
+        403. It refuses the waiting devices of its own member, those that ask
+        by an invite its member made, and, for an Owner, Admin or IT admin,
+        any.
+
+        The answer holds `error` with a `code`: `settled` where the network's
+        log names the device, or one that would lose its client with it,
+        which only a signed removal takes out; `gone` where it waits no more;
+        and `forbidden` where somebody else has to refuse it.
+      operationId: sidecarWaitingRefuse
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SidecarWaitingRefuseArgs"
+      responses:
+        "200":
+          description: The device is off the list, or `error` says why it isn't.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SidecarWaitingRefuseResult"
+        "400":
+          description: The body names no device, or the caller's own.
+        "401":
+          description: The caller is not a client, or its client is removed.
+        "403":
+          description: |
+            The caller is not an admitted device of a member.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
+        "503":
+          description: The network's state is not available.
+
   /sidecar/hint:
     post:
       x-internal: true
@@ -25314,6 +25365,103 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkOauthClientRevokeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-invites:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: List a team's open invites
+      description: |
+        The invites nobody accepted yet and that haven't ended, in
+        `invite_id` order, which is the order they were made in, at most 100
+        at a time, with `more` when others follow the last one: read again
+        with `after`, its `invite_id`. An invite's bearer is never answered
+        again.
+
+        An Owner reads all of them, an Admin those as any role but Owner and
+        Billing admin, and a member who only manages people those as a Member:
+        each caller reads the invites it may make itself. Every other caller,
+        an API key and a client among them, is refused 403. A network outside
+        the team tier is refused 402 with a `QuotaRefusal` whose `limit_key`
+        is `team`.
+
+        A one-command admin token with the `all` scope reads one page once; its
+        body names the page as `{"after": <invite_id>}`.
+      operationId: networkMemberInvites
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: udid. The `invite_id` of the last invite the caller read.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The open invites.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetNetworkMemberInvitesResult"
+        "400":
+          description: '`after` is no id.'
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-invite-revoke:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Take an open invite back
+      description: |
+        Ends an open invite at once. Whoever may make such an invite may take
+        it back, whoever made it: `GET /network/member-invites` lists them.
+        Its link is then answered as an invite that never was, also where the
+        person opened it before. An admin event records it, without the
+        address.
+
+        The answer holds `error` with a `code`: `accepted` where the person
+        joined the team before this, who is removed as any member is, and
+        `not_open` where the invite ended, was taken back already or is none
+        of the network's. An invite is accepted whole or not at all, also
+        where both arrive together.
+      operationId: networkMemberInviteRevoke
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeNetworkMemberInviteArgs"
+      responses:
+        "200":
+          description: The invite is gone, or `error` says why it isn't.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeNetworkMemberInviteResult"
+        "400":
+          description: The body names no invite.
         "402":
           description: The network is outside the team tier.
           content:
@@ -53768,6 +53916,74 @@ components:
           description: When the server drops the join if nobody admits the device before.
           type: string
           format: date-time
+    GetNetworkMemberInvitesResult:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenNetworkMemberInvite"
+        more:
+          type: boolean
+          description: Invites follow the last one.
+    OpenNetworkMemberInvite:
+      type: object
+      required: [invite_id, email, role, expire_time]
+      properties:
+        invite_id:
+          type: string
+          description: udid
+        email:
+          type: string
+          description: The address the invite was made for, in lowercase.
+        role:
+          type: string
+          description: The role the invite names.
+        inviter_member_id:
+          type: string
+          description: udid. The member who made it.
+        expire_time:
+          type: string
+          format: date-time
+    RevokeNetworkMemberInviteArgs:
+      type: object
+      required: [invite_id]
+      properties:
+        invite_id:
+          type: string
+          description: udid
+    RevokeNetworkMemberInviteResult:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [message, code]
+          properties:
+            message:
+              type: string
+            code:
+              type: string
+              enum: [not_open, accepted]
+    SidecarWaitingRefuseArgs:
+      type: object
+      required: [sidecar_id]
+      properties:
+        sidecar_id:
+          type: string
+          description: udid
+    SidecarWaitingRefuseResult:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [message, code]
+          properties:
+            message:
+              type: string
+            code:
+              type: string
+              enum: [settled, gone, forbidden]
     GetNetworkMemberInviteJoinsResult:
       type: object
       properties:
