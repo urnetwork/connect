@@ -469,18 +469,16 @@ func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 		return callSelect(count, ipFamily, providerSelect)
 	}
 	seen := map[MultiHopId]bool{}
+	dualstackWanted := providerSelect.HeldDualstackCount < providerSelect.DualstackTargetCount
 	appendAll := func(destinations map[MultiHopId]DestinationStats) {
-		for destination, stats := range destinations {
-			if seen[destination] || !self.admitsCapabilities(stats.Capabilities) {
+		for _, enumerated := range self.answerOrder(dualstackWanted).destinations(destinations) {
+			if seen[enumerated.destination] || !self.admitsCapabilities(enumerated.stats.Capabilities) {
 				continue
 			}
-			seen[destination] = true
-			ordered = append(ordered, enumeratedDestination{
-				destination: destination,
-				stats:       stats,
-			})
+			seen[enumerated.destination] = true
+			ordered = append(ordered, enumerated)
 		}
-		if providerSelect.HeldDualstackCount < providerSelect.DualstackTargetCount {
+		if dualstackWanted {
 			// The API returns a map after selecting its single need candidate.
 			// Keep that candidate ahead of IPv4 fill before bounded evaluation
 			// and identity allocation can consume the whole pass budget.
@@ -533,15 +531,12 @@ func (self *multiClientWindow) discoverDestinationsWithCapabilities(
 			return err
 		}
 		found := 0
-		for destination, stats := range answer.destinations {
-			if seen[destination] || !stats.Capabilities.CarriesUdp() {
+		for _, enumerated := range self.answerOrder(false).destinations(answer.destinations) {
+			if seen[enumerated.destination] || !enumerated.stats.Capabilities.CarriesUdp() {
 				continue
 			}
-			seen[destination] = true
-			ordered = append(ordered, enumeratedDestination{
-				destination: destination,
-				stats:       stats,
-			})
+			seen[enumerated.destination] = true
+			ordered = append(ordered, enumerated)
 			found += 1
 		}
 		if found == 0 {
