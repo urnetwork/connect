@@ -78,3 +78,79 @@ func TestReceiveKeepsRoomForARefusedMessageOnlyWhileMemoryIsShort(t *testing.T) 
 		}
 	}
 }
+
+// The receiver of a download started over and holds a late copy. The sender's next
+// message is refused while the worker is busy, and then its room is free, but not what
+// messages that wait behind a gap leave the other lanes. The next one doesn't have to
+// leave that: its room is kept, and its next copy is taken although others took the
+// rest before it came.
+func TestReceiveKeepsRoomForTheNextMessageFromTheRoomLeftFree(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		busy, goOn := false, make(chan struct{})
+		root := NewTransferMemoryBudget(receiveGapFreeTestRootByteCount)
+		f := newReceiveRootCutFixtureUnder(t, root, root, func(receive *ReceiveBufferSettings) {
+			receive.receiveOwnerStageForTest = func(_ *ReceiveSequence, _ *decodedPackOwner, stage string) {
+				if stage == "pack_released" && busy {
+					<-goOn
+				}
+			}
+		})
+		first, second := f.send(1, 1), f.send(2, 1)
+		late := f.naturalRetry(second)
+		lateAgain := freshConsumerOpeningClone(f.windowRoundFixture, late)
+		f.forward(first, f.receiverIn)
+		f.forward(second, f.receiverIn)
+		f.acknowledge()
+		f.receiveSequence().Cancel()
+		synctest.Wait()
+
+		next := f.send(3, 8)
+		f.forward(late, f.receiverIn)
+		// without the contract the first copy only asks for it
+		f.forward(next, f.receiverIn)
+		f.acknowledge()
+		copied := f.naturalRetry(next)
+		sequence := f.receiveSequence()
+		if sequence.receiveQueue.Len() != 1 || f.deliveredCount != 3 || !copied.pack.Head || copied.pack.ContractFrame == nil {
+			t.Fatalf("premise: held=%d of 1 delivered=%d of 3, the copy is the next message %t and has the contract %t",
+				sequence.receiveQueue.Len(), f.deliveredCount, copied.pack.Head, copied.pack.ContractFrame != nil)
+		}
+
+		others := NewTransferMemoryBudgetWithParent(receiveGapFreeTestRootByteCount, f.root)
+		// leaves byteCount bytes to the receiver
+		leave := func(byteCount ByteCount) {
+			others.Release(others.UsedByteCount())
+			if !others.TryReserve(f.root.Available() - byteCount) {
+				t.Fatal("premise: the memory could not be taken")
+			}
+		}
+		defer func() { others.Release(others.UsedByteCount()) }()
+		held, cost := f.rx.UsedByteCount(), f.cost(copied)
+		busy = true
+		f.forward(lateAgain, f.receiverIn)
+		synctest.Wait()
+		leave(cost - 1)
+		refusals := f.refusals()
+		f.forward(copied, f.receiverIn)
+		synctest.Wait()
+		if f.refusals() != refusals+1 || !sequence.receiveMemoryPressurePending() {
+			t.Fatalf("premise: %d refused, and the message asked for its room %t", f.refusals()-refusals, sequence.receiveMemoryPressurePending())
+		}
+		leave(cost)
+		busy = false
+		close(goOn)
+		synctest.Wait()
+		if kept := f.rx.UsedByteCount() - held; kept != cost || sequence.receiveQueue.Len() != 1 {
+			t.Fatalf("%d bytes are kept for the next message, want %d, and %d are held", kept, cost, sequence.receiveQueue.Len())
+		}
+
+		leave(0)
+		f.forward(f.naturalRetry(copied), f.receiverIn)
+		f.acknowledge()
+		if f.refusals() != refusals+1 || f.deliveredCount != 11 || f.rx.UsedByteCount() != 0 {
+			t.Fatalf("the next copy: %d refused, %d of 11 delivered, %d bytes in use", f.refusals()-refusals-1, f.deliveredCount, f.rx.UsedByteCount())
+		}
+	})
+}
