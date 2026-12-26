@@ -6,6 +6,7 @@ package connect
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -75,9 +76,12 @@ func TestWindowFirstExitAfterAnUnansweredListing(t *testing.T) {
 	})
 }
 
-// No listing is ever answered. Each is stamped with its fake time.
+// Every listing fails with err after delay. Each is stamped with its fake time.
 type unansweredGenerator struct {
 	testingEmptyMultiClientGenerator
+
+	err   error
+	delay time.Duration
 
 	stateLock    sync.Mutex
 	listingTimes []time.Time
@@ -87,19 +91,34 @@ func (self *unansweredGenerator) NextDestinations(count int, excludeDestinations
 	self.stateLock.Lock()
 	self.listingTimes = append(self.listingTimes, time.Now())
 	self.stateLock.Unlock()
-	time.Sleep(unansweredListingTestTimeout)
-	return nil, errUnansweredListingTest
+	time.Sleep(self.delay)
+	return nil, self.err
+}
+
+// The platform's own rate limit, which it answers at once.
+func refusedListingTestError() error {
+	return &HttpStatusError{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}
 }
 
 // A platform that stays away for ten minutes, with the production enumerator
 // and resize loops: the window excuses its first three passes, then defers as
 // before, so it lists at most three times more than the 14 passes that the
 // expansion backoff allows (TestDiscoveryWindowExpansionIsPacedAfterUnproductivePasses).
+// A platform that refuses every listing for rate is paced the same.
 func TestWindowWhoseListingsAreNeverAnsweredIsStillPaced(t *testing.T) {
+	t.Run("no answer", func(t *testing.T) {
+		checkUnansweredListingsArePaced(t, &unansweredGenerator{err: errUnansweredListingTest, delay: unansweredListingTestTimeout})
+	})
+	t.Run("refused for rate", func(t *testing.T) {
+		checkUnansweredListingsArePaced(t, &unansweredGenerator{err: refusedListingTestError()})
+	})
+}
+
+func checkUnansweredListingsArePaced(t *testing.T, generator *unansweredGenerator) {
+	t.Helper()
 	// the process-wide message pool worker must not start inside the bubble
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
-		generator := &unansweredGenerator{}
 		log := newRecordingLogger()
 		ctx, cancel := context.WithCancel(t.Context())
 		window := outcomeTestWindow(ctx, log)
@@ -172,6 +191,13 @@ func TestExpandPassThatOnlyWaitedForAnUnansweredListingIsRecognized(t *testing.T
 	// it failed, and the next is asked only as the next pass runs
 	if !pass(nothing) {
 		t.Fatal("a pass whose listing failed counts against the providers")
+	}
+	// the platform answered, but with a refusal, which lists no provider
+	if !pass(func() {
+		window.unansweredListing.noteAsked()
+		window.recordEvaluationFailure(windowFailurePlatform, refusedListingTestError())
+	}) {
+		t.Fatal("a pass whose listing was refused for rate counts against the providers")
 	}
 
 	for name, during := range map[string]func(){

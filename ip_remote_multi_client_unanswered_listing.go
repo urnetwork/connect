@@ -19,6 +19,11 @@
 // the platform answers a listing or the network changes. Past that the
 // expansion backoff applies from its start, so windows do not keep asking a
 // platform that stays away at the listing's faster pace.
+//
+// Every failed listing counts as unanswered, also one the platform refused, for
+// rate or for the sign-in. A refusal says as little of the providers as no
+// answer does, and one for rate keeps its own, longer retry
+// (WindowRateLimitBackoffMin doubling to WindowRateLimitBackoffMax).
 package connect
 
 import (
@@ -27,7 +32,7 @@ import (
 
 // What an expansion pass reads to tell whether it only waited for a listing.
 type unansweredListingState struct {
-	// the last listing failed, or is still out
+	// the last listing failed, refused or without an answer, or is still out
 	unanswered atomic.Bool
 	// the listings the platform answered and the mints asked of it
 	progressCount atomic.Uint64
