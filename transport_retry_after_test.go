@@ -281,36 +281,36 @@ func TestDialRetryDelayHoldsTheRefusalsWait(t *testing.T) {
 
 	transport := newDialBackoffTestTransport(time.Hour, 4*time.Hour)
 	expired := NewReconnect(0)
-	if delay := transport.dialRetryDelay(expired, nil); delay != 0 {
+	if delay := transport.dialRetryDelay(TransportModeH1, expired, nil); delay != 0 {
 		t.Fatalf("no refusal = %s, want the expired timer's 0", delay)
 	}
-	if delay := transport.dialRetryDelay(expired, refusal); delay != 2*time.Second {
+	if delay := transport.dialRetryDelay(TransportModeH1, expired, refusal); delay != 2*time.Second {
 		t.Fatalf("a refusal on the expired timer = %s, want its 2s", delay)
 	}
-	if delay := transport.dialRetryDelay(NewPacedReconnect(time.Hour), refusal); delay < 59*time.Minute {
+	if delay := transport.dialRetryDelay(TransportModeH1, NewPacedReconnect(time.Hour), refusal); delay < 59*time.Minute {
 		t.Fatalf("a refusal under a longer timer = %s, want the timer's", delay)
 	}
-	transport.noteDialFailure(refusal)
-	transport.noteDialFailure(refusal)
-	if delay := transport.dialRetryDelay(expired, refusal); delay < 30*time.Minute {
+	transport.noteDialFailure(TransportModeH1, refusal)
+	transport.noteDialFailure(TransportModeH1, refusal)
+	if delay := transport.dialRetryDelay(TransportModeH1, expired, refusal); delay < 30*time.Minute {
 		t.Fatalf("a refusal under the backoff = %s, want the backoff's", delay)
 	}
 
 	pinned := newDialBackoffTestTransport(time.Hour, 4*time.Hour)
 	pinned.ipFamily = 4
-	if delay := pinned.dialRetryDelay(expired, refusal); delay != 2*time.Second {
+	if delay := pinned.dialRetryDelay(TransportModeH1, expired, refusal); delay != 2*time.Second {
 		t.Fatalf("pinned, a refusal on the expired timer = %s, want its 2s", delay)
 	}
 
 	// the channel waits the delay
 	select {
-	case <-transport.dialRetryAfter(expired, nil):
+	case <-transport.dialRetryAfter(TransportModeH1, expired, nil):
 		t.Fatal("the backed-off retry fired at once")
 	case <-afterDelay(0):
 	}
 	fresh := newDialBackoffTestTransport(time.Hour, 4*time.Hour)
 	select {
-	case <-fresh.dialRetryAfter(expired, refusal):
+	case <-fresh.dialRetryAfter(TransportModeH1, expired, refusal):
 		t.Fatal("the retry after a 2s Retry-After fired within 200ms")
 	case <-time.After(200 * time.Millisecond):
 	}
@@ -334,13 +334,13 @@ func TestDialFailureOfA429IsNoBackendFailure(t *testing.T) {
 			t.Fatalf("%v: not a 429", refusal)
 		}
 		for range backendDegradedFailThreshold {
-			transport.noteDialFailure(refusal)
+			transport.noteDialFailure(TransportModeH1, refusal)
 		}
 		if fails := consecutiveBackendFails.Load(); fails != 0 || isBackendDegraded() {
 			t.Fatalf("%v: counted %d backend failures, degraded %t", refusal, fails, isBackendDegraded())
 		}
 	}
-	if delay := transport.dialRetryDelay(NewReconnect(0), nil); delay < 30*time.Minute {
+	if delay := transport.dialRetryDelay(TransportModeH1, NewReconnect(0), nil); delay < 30*time.Minute {
 		t.Fatalf("after the refusals the next dial waits %s, want the backoff's", delay)
 	}
 	for _, failure := range []error{
@@ -351,7 +351,7 @@ func TestDialFailureOfA429IsNoBackendFailure(t *testing.T) {
 			t.Fatalf("%v: read as a 429", failure)
 		}
 	}
-	transport.noteDialFailure(context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
 	if fails := consecutiveBackendFails.Load(); fails != 1 {
 		t.Fatalf("a failed dial counted %d backend failures, want 1", fails)
 	}

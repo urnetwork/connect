@@ -40,17 +40,23 @@ func runProviderReturnMemoryOwnerCancellation(t *testing.T, owner string) {
 		}
 		t.Cleanup(release)
 		sourceId := NewId()
-		sourceAdmitted := make(chan *providerSourceLifecycle, 1)
+		var sourceAdmissions atomic.Int32
 		provider.afterSourceAdmissionForTest = func(id Id) {
 			if id == sourceId {
-				provider.stateLock.Lock()
-				lifecycle := provider.sourceLifecycles[id]
-				provider.stateLock.Unlock()
-				sourceAdmitted <- lifecycle
+				sourceAdmissions.Add(1)
 			}
 		}
 		flowCtx, cancelFlow := context.WithCancel(context.Background())
 		defer cancelFlow()
+		if owner == "source" {
+			// as the NAT's own flows of a source end with its verdict
+			defer fixture.nat.addSourceRetirementCallback(func(id Id, retired bool) []<-chan struct{} {
+				if id == sourceId && retired {
+					cancelFlow()
+				}
+				return nil
+			})()
+		}
 		finished := make(chan bool, 1)
 		go func() {
 			memory, lifecycle, admitted := provider.startReturnMemoryOperationForSource(
@@ -62,13 +68,18 @@ func runProviderReturnMemoryOwnerCancellation(t *testing.T, owner string) {
 			}
 			finished <- admitted
 		}()
-		lifecycle := <-sourceAdmitted
 		synctest.Wait()
 		provider.memoryOperations.stateLock.Lock()
 		active := provider.memoryOperations.activeCount
 		provider.memoryOperations.stateLock.Unlock()
 		if active != 3 || provider.tcpReturnMemory.UsedByteCount() != kib(64) {
-			t.Fatal("third operation did not hold the exact source before its full-slot wait")
+			t.Fatal("third operation did not reach its full-slot wait")
+		}
+		provider.stateLock.Lock()
+		places := len(provider.sourceLifecycles)
+		provider.stateLock.Unlock()
+		if places != 0 {
+			t.Fatal("third operation holds its source's place while it waits")
 		}
 		select {
 		case <-finished:
@@ -122,12 +133,15 @@ func runProviderReturnMemoryOwnerCancellation(t *testing.T, owner string) {
 		provider.stateLock.Lock()
 		current := provider.sourceLifecycles[sourceId]
 		provider.stateLock.Unlock()
+		if sourceAdmissions.Load() != 0 {
+			t.Error("canceled wait admitted its source")
+		}
 		if owner == "source" {
-			if current != lifecycle || !lifecycle.terminal || lifecycle.ctx.Err() == nil {
+			if current == nil || !current.terminal || current.ctx.Err() == nil {
 				t.Fatal("terminal verdict did not preserve its exact source tombstone")
 			}
 			select {
-			case <-lifecycle.admissions.Done():
+			case <-current.admissions.Done():
 			default:
 				t.Error("terminal source retained the canceled callback's admission")
 			}
@@ -135,12 +149,14 @@ func runProviderReturnMemoryOwnerCancellation(t *testing.T, owner string) {
 				provider.releaseSourceLifecycle(sourceId, fresh)
 				t.Fatal("terminal source was recreated after pre-memory cancellation")
 			}
+		} else if owner == "flow" && current != nil {
+			t.Error("canceled wait left its source behind")
 		}
 		if owner != "provider" && (provider.ctx.Err() != nil || fixture.client.Ctx().Err() != nil) {
 			t.Fatal("local cancellation required a shared owner to close")
 		}
-		if owner != "flow" && flowCtx.Err() != nil {
-			t.Fatal("source/provider cancellation canceled the independent flow parent")
+		if owner == "provider" && flowCtx.Err() != nil {
+			t.Fatal("provider cancellation canceled the independent flow parent")
 		}
 		if owner == "provider" {
 			select {
@@ -164,7 +180,7 @@ func TestProviderReturnMemoryWaitObservesFlowCancellation(t *testing.T) {
 	runProviderReturnMemoryOwnerCancellation(t, "flow")
 }
 
-// An inline terminal source verdict closes the same admitted generation.
+// A terminal source verdict ends the source's flows, and with them the wait.
 func TestProviderReturnMemoryWaitObservesSourceRevocation(t *testing.T) {
 	runProviderReturnMemoryOwnerCancellation(t, "source")
 }

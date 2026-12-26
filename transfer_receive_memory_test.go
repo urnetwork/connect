@@ -48,7 +48,7 @@ func TestReceiveMemoryPendingPromiseIdentityAndGrowth(t *testing.T) {
 	}
 	sequence.settleHoldPromise(true, 3, 2*cost)
 	id := NewId()
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost, false)
 	if owner == nil {
 		t.Fatal("full-root promised head could not convert paid credit")
 	}
@@ -64,12 +64,12 @@ func TestReceiveMemoryPendingPromiseIdentityAndGrowth(t *testing.T) {
 		id     Id
 		number uint64
 	}{{id: id, number: 2}, {id: NewId(), number: 1}, {id: id, number: 1}} {
-		if duplicate := buffer.takeReceiveMemoryOwner(sequence, collision.id, collision.number, cost); duplicate != nil {
+		if duplicate := buffer.takeReceiveMemoryOwner(sequence, collision.id, collision.number, cost, false); duplicate != nil {
 			duplicate.release()
 			t.Fatal("pending original collision spent another promise")
 		}
 	}
-	if foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 1, cost); foreign != nil {
+	if foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 1, cost, false); foreign != nil {
 		foreign.release()
 		t.Fatal("unbound original borrowed another sequence's promise")
 	}
@@ -99,7 +99,7 @@ func TestReceiveMemoryClosedPromiseCannotRestoreIntoReplacement(t *testing.T) {
 		t.Fatal("promise setup failed")
 	}
 	sequence.settleHoldPromise(true, 3, 2*cost)
-	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost, false)
 	if owner == nil {
 		t.Fatal("initial loan failed")
 	}
@@ -138,7 +138,7 @@ func TestReceiveMemoryHeadAdvanceKeepsPendingOwnerFunded(t *testing.T) {
 		t.Fatal("promise setup failed")
 	}
 	sequence.settleHoldPromise(true, 3, 2*cost)
-	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost, false)
 	if owner == nil {
 		t.Fatal("initial loan failed")
 	}

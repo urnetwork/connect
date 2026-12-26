@@ -12,7 +12,7 @@ import (
 // heap comparators stop the worker; no production hook or owner field is added.
 func receivePressureInterleavingOwner(t *testing.T, buffer *ReceiveBuffer, sequence *ReceiveSequence, id Id, number uint64) *decodedPackOwner {
 	t.Helper()
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, number, receivePressureTestCost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, number, receivePressureTestCost, false)
 	if owner == nil {
 		t.Fatal("interleaving could not acquire its paid owner")
 	}
