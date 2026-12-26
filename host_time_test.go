@@ -133,3 +133,34 @@ func TestAtomicHostTimeReadersGetWholeStamps(t *testing.T) {
 	}
 	wait.Wait()
 }
+
+// The latest time stands: an earlier one does not go over it, and a store that finds
+// another under way says so.
+func TestAtomicHostTimeKeepsTheLatest(t *testing.T) {
+	hostClock := newTestHostClock(t)
+	first := hostClock.Now()
+	hostClock.awake(time.Minute)
+	hostClock.sleep(time.Hour)
+	second := hostClock.Now()
+
+	var stamp atomicHostTime
+	for i, step := range []struct {
+		store time.Time
+		want  time.Time
+	}{
+		{store: first, want: first},
+		{store: second, want: second},
+		{store: first, want: second},
+		{store: second, want: second},
+	} {
+		if !stamp.storeLatest(step.store) || stamp.Load() != hostTimeOf(step.want) {
+			t.Fatalf("step %d: the stamp is %+v, want %+v", i, stamp.Load(), hostTimeOf(step.want))
+		}
+	}
+
+	stamp.version.Add(1)
+	if stamp.storeLatest(second) || stamp.storeLatest(first) {
+		t.Error("a store beside another one that is under way counts as done")
+	}
+	stamp.version.Add(1)
+}

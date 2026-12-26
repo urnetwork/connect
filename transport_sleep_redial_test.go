@@ -466,6 +466,81 @@ func TestAppSendIsToldOncePerSleep(t *testing.T) {
 	}
 }
 
+// Two apps send in the moment in which the host falls asleep, one just before it and one
+// after it. Whichever of the two is stored last, the packet after the sleep counts, so
+// no re-dial waits for a third one.
+func TestAppsPacketAfterASleepCountsBesideOneFromBefore(t *testing.T) {
+	newTimes := func(t *testing.T) (routeManager *RouteManager, before time.Time, after time.Time) {
+		hostClock := newTestHostClock(t)
+		routeManager = NewRouteManager(t.Context(), "test")
+		routeManager.appSentTime.Store(hostClock.Now())
+		hostClock.awake(5 * time.Second)
+		before = hostClock.Now()
+		hostClock.awake(time.Millisecond)
+		hostClock.sleep(10 * time.Minute)
+		return routeManager, before, hostClock.Now()
+	}
+
+	t.Run("the one from before is stored last", func(t *testing.T) {
+		routeManager, before, after := newTimes(t)
+		arrived, released := make(chan struct{}), make(chan struct{})
+		routeManager.appSendStoreForTest = func(now time.Time) {
+			if now.Equal(before) {
+				close(arrived)
+				<-released
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			routeManager.noteAppSend(before)
+		}()
+		<-arrived
+		routeManager.noteAppSend(after)
+		if !routeManager.appSentAwake(after) {
+			t.Fatal("the packet after the sleep does not count while the other one waits")
+		}
+		close(released)
+		<-done
+		if !routeManager.appSentAwake(after) {
+			t.Error("the packet after the sleep is forgotten")
+		}
+	})
+
+	t.Run("the one from before is halfway stored", func(t *testing.T) {
+		routeManager, before, after := newTimes(t)
+		// what a store does, stopped after its first number
+		stamp, value := &routeManager.appSentTime, hostTimeOf(before)
+		version := stamp.version.Load()
+		stamp.version.Store(version + 1)
+		slot := &stamp.slots[(version/2+1)&1]
+		slot.monotonic.Store(int64(value.monotonic))
+
+		tries, again := 0, make(chan struct{})
+		routeManager.appSendStoreForTest = func(now time.Time) {
+			if tries++; tries == 2 {
+				close(again)
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			routeManager.noteAppSend(after)
+		}()
+		// it found the other store under way, and tries again or left it at that
+		select {
+		case <-again:
+		case <-done:
+		}
+		slot.wallNanos.Store(value.wallNanos)
+		stamp.version.Store(version + 2)
+		<-done
+		if !routeManager.appSentAwake(after) {
+			t.Error("the packet after the sleep is forgotten")
+		}
+	})
+}
+
 // What an exit's connection takes for an app's packet: what an app sends, and the
 // tunnel's DNS connections while an app asks. Not what the device sends by itself.
 func TestOnlyAnAppsPacketAsksForTheRedial(t *testing.T) {
