@@ -823,6 +823,18 @@ func TestDownloadStartRepeatBesideTheRetryIsStillARepeat(t *testing.T) {
 	}
 }
 
+// How the limit learns that a group left: the lane takes it, or its send returns.
+var downloadStartGroupLeft = map[string]func(update *multiClientChannelUpdate, offer downloadStartOffer, group *parsedPacketGroup){
+	"the lane took it": func(update *multiClientChannelUpdate, _ downloadStartOffer, group *parsedPacketGroup) {
+		update.stateLock.Lock()
+		defer update.stateLock.Unlock()
+		group.observeCollapseAdmissionWithLock(false)
+	},
+	"its send returned": func(update *multiClientChannelUpdate, offer downloadStartOffer, group *parsedPacketGroup) {
+		update.commitLimitedGroup(offer, group, nil, nil)
+	},
+}
+
 // Only what left moves the limit, and never back, in whatever order the offers of
 // a connection leave: the app's sends and the retry of a refused acknowledgement
 // can be under way at the same time.
@@ -855,31 +867,33 @@ func TestDownloadStartLimitIsTheLargestThatLeft(t *testing.T) {
 		{"the smaller one left last", []offered{{0, 8192, 5}, {40, 4096, 10}}, []int{1, 0}, 10},
 		{"one new window is offered twice", []offered{{0, 8192, 5}, {0, 8192, 5}}, []int{0, 1}, 5},
 	} {
-		update := &multiClientChannelUpdate{sequenceRecovery: tcpCollapseRecovery{peerSeen: true, peerSynSequence: first - 1, windowScale: windowScale, windowScaleEnabled: true}}
-		limit := func(ack uint32, appWindow uint16) (downloadStartOffer, *parsedPacketGroup, uint16) {
-			packet := groupRecoveryParsed(t, groupRecoveryPacket(2001, first+ack, appWindow, tcpFlagAck, nil))
-			group := &parsedPacketGroup{ipPath: packet.ipPath, packets: []parsedPacket{*packet}}
-			offer := update.limitDownloadStart(settings, group)
-			return offer, group, binary.BigEndian.Uint16(packet.packet[Ipv4HeaderSizeWithoutExtensions+14:])
-		}
-		offer, group, window := limit(0, 4096)
-		if window != startWindow {
-			t.Fatalf("%s: the first window is %d, want %d", test.name, window, startWindow)
-		}
-		update.commitLimitedGroup(offer, group, nil, nil)
-		offers, groups := []downloadStartOffer{}, []*parsedPacketGroup{}
-		for index, o := range test.offers {
-			offer, group, window := limit(o.ack, o.appWindow)
-			if window != o.window {
-				t.Fatalf("%s: offer %d has a window of %d, want %d", test.name, index, window, o.window)
+		for how, left := range downloadStartGroupLeft {
+			update := &multiClientChannelUpdate{sequenceRecovery: tcpCollapseRecovery{peerSeen: true, peerSynSequence: first - 1, windowScale: windowScale, windowScaleEnabled: true}}
+			limit := func(ack uint32, appWindow uint16) (downloadStartOffer, *parsedPacketGroup, uint16) {
+				packet := groupRecoveryParsed(t, groupRecoveryPacket(2001, first+ack, appWindow, tcpFlagAck, nil))
+				group := &parsedPacketGroup{ipPath: packet.ipPath, packets: []parsedPacket{*packet}, collapseAdmission: tcpCollapseAdmission{update: update}}
+				offer := update.limitDownloadStart(settings, group)
+				return offer, group, binary.BigEndian.Uint16(packet.packet[Ipv4HeaderSizeWithoutExtensions+14:])
 			}
-			offers, groups = append(offers, offer), append(groups, group)
-		}
-		for _, index := range test.left {
-			update.commitLimitedGroup(offers[index], groups[index], nil, nil)
-		}
-		if update.downloadStartWindow != test.want {
-			t.Fatalf("%s: the limit is %d, want %d", test.name, update.downloadStartWindow, test.want)
+			offer, group, window := limit(0, 4096)
+			if window != startWindow {
+				t.Fatalf("%s: the first window is %d, want %d", test.name, window, startWindow)
+			}
+			left(update, offer, group)
+			offers, groups := []downloadStartOffer{}, []*parsedPacketGroup{}
+			for index, o := range test.offers {
+				offer, group, window := limit(o.ack, o.appWindow)
+				if window != o.window {
+					t.Fatalf("%s: offer %d has a window of %d, want %d", test.name, index, window, o.window)
+				}
+				offers, groups = append(offers, offer), append(groups, group)
+			}
+			for _, index := range test.left {
+				left(update, offers[index], groups[index])
+			}
+			if update.downloadStartWindow != test.want {
+				t.Errorf("%s, %s: the limit is %d, want %d", test.name, how, update.downloadStartWindow, test.want)
+			}
 		}
 	}
 }
@@ -889,17 +903,19 @@ func TestDownloadStartLimitIsTheLargestThatLeft(t *testing.T) {
 func TestDownloadStartOfferOfAnEarlierConnectionLeavesNoLimit(t *testing.T) {
 	settings := DefaultMultiClientSettings()
 	settings.DownloadStartWindowByteCount = 16
-	update := &multiClientChannelUpdate{synGenerationSeen: true, synGenerationNumber: 2000,
-		sequenceRecovery: tcpCollapseRecovery{peerSeen: true, peerSynSequence: 899, windowScale: 2, windowScaleEnabled: true}}
-	packet := groupRecoveryParsed(t, groupRecoveryPacket(2001, 1300, 4096, tcpFlagAck, nil))
-	group := &parsedPacketGroup{ipPath: packet.ipPath, packets: []parsedPacket{*packet}}
-	offer := update.limitDownloadStart(settings, group)
-	update.stateLock.Lock()
-	update.resetSynGenerationWithLock(3000)
-	update.stateLock.Unlock()
-	update.commitLimitedGroup(offer, group, nil, nil)
-	if offer.window != 100 || update.downloadStartWindow != 0 {
-		t.Fatalf("the earlier connection's packet has %d, and the new one starts with %d", offer.window, update.downloadStartWindow)
+	for how, left := range downloadStartGroupLeft {
+		update := &multiClientChannelUpdate{synGenerationSeen: true, synGenerationNumber: 2000,
+			sequenceRecovery: tcpCollapseRecovery{peerSeen: true, peerSynSequence: 899, windowScale: 2, windowScaleEnabled: true}}
+		packet := groupRecoveryParsed(t, groupRecoveryPacket(2001, 1300, 4096, tcpFlagAck, nil))
+		group := &parsedPacketGroup{ipPath: packet.ipPath, packets: []parsedPacket{*packet}, collapseAdmission: tcpCollapseAdmission{update: update}}
+		offer := update.limitDownloadStart(settings, group)
+		update.stateLock.Lock()
+		update.resetSequenceWithLock(groupRecoveryParsed(t, groupRecoveryPacket(3000, 0, 4096, tcpFlagSyn, nil)))
+		update.stateLock.Unlock()
+		left(update, offer, group)
+		if offer.window != 100 || update.downloadStartWindow != 0 {
+			t.Errorf("%s: the earlier connection's packet has %d, and the new one starts with %d", how, offer.window, update.downloadStartWindow)
+		}
 	}
 }
 
