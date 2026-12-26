@@ -15077,6 +15077,9 @@ type multiClientWindow struct {
 	// Nil outside focused tests. Runs before a handover's swap section, with
 	// no lock held. Guarded by stateLock.
 	beforeStrictHandoverSwapForTest func()
+	// Nil outside focused tests. Holds the enumerator between the candidate a
+	// pass took and its charge for it, with no lock held. Guarded by stateLock.
+	beforeStrictPassChargeForTest func()
 	// The newest owner generation of an extender dot (K1): each channel the
 	// window installs takes the next one, and its watcher publishes the dot
 	// under it (watchExtenderIps). Guarded by stateLock.
@@ -18573,6 +18576,7 @@ requestCandidates:
 			if !ok {
 				return
 			}
+			self.chargeStrictPass(args)
 			tried += 1
 			if args.candidateName != nil {
 				passCandidateNames = append(passCandidateNames, args.candidateName)
@@ -18583,6 +18587,10 @@ requestCandidates:
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
 				}
 				return
+			}
+			if args.profileGeneration != passProfileGeneration {
+				// the pass asks for another under its own profile
+				self.replacePassCandidate(evaluationOwner)
 			}
 			// Listed under another profile generation than the pass builds
 			// under, or the window retired the pass's: its destination was
@@ -20170,6 +20178,10 @@ type multiClientChannelArgs struct {
 	// window neither builds nor admits a candidate listed before the removal
 	// of a hop of its destination (ip_remote_multi_client_removed_providers.go).
 	removedProviderListing uint64
+
+	// The strict pass that took this candidate is charged for it
+	// (chargeStrictPass). Guarded by the window stateLock.
+	strictPassCharged bool
 
 	// contractStatus preserves the identity of the channel whose contract
 	// manager emitted a result. The public constructor callback does not carry
