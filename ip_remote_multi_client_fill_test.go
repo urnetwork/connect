@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -167,6 +168,56 @@ func TestWindowOfAllThereIsIsFilledAgainOnlyWithAllOfThem(t *testing.T) {
 	})
 }
 
+// A shuffle that ends an exit once the pass has cleared the ended ones away: the
+// pass's requests leave the exit's provider out, so that nobody else is offered
+// doesn't mean the window holds all there is.
+func TestWindowShuffledAsItsPassBeginsIsFilledOnlyWithAllThereIs(t *testing.T) {
+	windowFillTestRun(t, func(t *testing.T, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile, configure ...func(settings *MultiClientSettings)) *RemoteUserNatMultiClient) {
+		for range 3 {
+			network.addProvider(true)
+		}
+		multi := connect(windowFillTestSixProfile())
+		quality := multi.windows[WindowTypeQuality]
+		formGeneration := windowFillTestWait(t, "connected", multi, time.Minute, windowFillTestAny)
+		// past the search that found nobody else
+		time.Sleep(5 * time.Minute)
+
+		// the window's pass clears two ended exits away, and the shuffle comes
+		// before it looks for others
+		removedCount := atomic.Int64{}
+		unwatch := quality.monitor.addMonitorEventRelay(func(providerEvents map[Id]*ProviderEvent, _ bool) {
+			for _, providerEvent := range providerEvents {
+				if providerEvent.State == ProviderStateRemoved {
+					removedCount.Add(1)
+				}
+			}
+		})
+		defer unwatch()
+		shuffled := atomic.Bool{}
+		network.setFixedAsked(func() {
+			if removedCount.Load() == 2 && shuffled.CompareAndSwap(false, true) {
+				multi.Shuffle()
+			}
+		})
+		exits := quality.unorderedClients()
+		if len(exits) != 3 {
+			t.Fatalf("the window holds %d exits, want 3", len(exits))
+		}
+		for _, exit := range exits[:2] {
+			exit.Cancel()
+		}
+		windowFillTestWait(t, "shuffled", multi, 10*time.Minute, func(formGenerationNow uint64) bool {
+			return formGeneration < formGenerationNow
+		})
+		if !shuffled.Load() {
+			t.Fatal("not shuffled as the pass began")
+		}
+		if count := quality.hardMinimumClientCount(false); count != 3 {
+			t.Errorf("filled with %d of the 3 exits there are", count)
+		}
+	})
+}
+
 // The window held all there was, others are offered since, and the user chooses
 // a larger size, which keeps the exits: the new formation is filled by its own
 // search, not by what the one before had found.
@@ -194,8 +245,9 @@ func TestWindowOfAllThereIsIsFilledUnderALargerSizeOnlyByItsOwnSearch(t *testing
 }
 
 // What makes a window hold every provider there is, one step at a time: a pass
-// that is offered nobody, leaves nobody out, and admits whomever it tried, for
-// as long as its formation lasts and nobody else is offered or joins.
+// that is offered nobody, leaves nobody out, neither by name nor as an exit that
+// has ended, and admits whomever it tried, for as long as its formation lasts and
+// nobody else is offered or joins.
 func TestWindowHoldsAllThereIsOnlyWhenItsPassSaysSo(t *testing.T) {
 	type step func(window *multiClientWindow, formation *windowFormation)
 	begin := func(window *multiClientWindow, formation *windowFormation) { window.beginSearch() }
@@ -213,6 +265,17 @@ func TestWindowHoldsAllThereIsOnlyWhenItsPassSaysSo(t *testing.T) {
 		return func(window *multiClientWindow, formation *windowFormation) {
 			window.settleSearch(triedCount, failedCount, admittedCount)
 		}
+	}
+	endedCtx, end := context.WithCancel(context.Background())
+	end()
+	endedExit := reputationTestClient(DestinationStats{})
+	endedExit.ctx = endedCtx
+	endedExitId := NewId()
+	exitEnds := func(window *multiClientWindow, formation *windowFormation) {
+		window.clients[endedExitId] = endedExit
+	}
+	exitCleared := func(window *multiClientWindow, formation *windowFormation) {
+		delete(window.clients, endedExitId)
 	}
 	for _, test := range []struct {
 		name  string
@@ -233,11 +296,17 @@ func TestWindowHoldsAllThereIsOnlyWhenItsPassSaysSo(t *testing.T) {
 		{"found again", []step{begin, answer(false, 0), settle(0, 0, 0), begin, answer(true, 0), answer(false, 0), admit, settle(1, 0, 1)}, true},
 		{"a new formation since", []step{begin, answer(false, 0), settle(0, 0, 0), start}, false},
 		{"a new formation during the pass", []step{begin, start, answer(false, 0), settle(0, 0, 0)}, false},
+		{"an exit that ended still in the window", []step{exitEnds, begin, answer(false, 0), settle(0, 0, 0)}, false},
+		{"an exit ended after the answer", []step{begin, answer(false, 0), exitEnds, settle(0, 0, 0)}, false},
+		{"found again once the ended exit is cleared away", []step{exitEnds, begin, answer(false, 0), settle(0, 0, 0), exitCleared, begin, answer(false, 0), settle(0, 0, 0)}, true},
 		{"found again in the new formation", []step{begin, start, answer(false, 0), settle(0, 0, 0), begin, answer(false, 0), settle(0, 0, 0)}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			formation := newWindowFormation()
-			window := &multiClientWindow{}
+			window := &multiClientWindow{clients: map[Id]*multiClientChannel{
+				NewId(): reputationTestClient(DestinationStats{}),
+				NewId(): reputationTestClient(DestinationStats{}),
+			}}
 			window.formation.Store(formation)
 			for _, step := range test.steps {
 				step(window, formation)
