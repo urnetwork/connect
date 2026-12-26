@@ -5897,6 +5897,9 @@ paths:
       operationId: stripePlanChange
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5910,6 +5913,9 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -5927,8 +5933,16 @@ paths:
                     error:
                       code: card_declined
                       message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/cancel:
     post:
