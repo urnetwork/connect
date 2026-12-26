@@ -2790,6 +2790,9 @@ type RemoteUserNatMultiClient struct {
 	// See demotionObserve and demotionKey's own doc for the keying rationale.
 	demotionStates map[demotionKey]*demotionState
 
+	// what the kept packets of the moved connections hold together (movedPacket)
+	movedPacketsByteCount atomic.Int64
+
 	// affinityPerformance is the bounded session-local per-(site/IP,provider)
 	// completed TCP ACK-rate evidence used to weight a fresh provider race (and
 	// to veto a materially slower age-eligible donor). Its leaf lock is never held
@@ -7184,6 +7187,7 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 			update.invalidateNativeAckRetryWithLock()
 			update.clearSynRetryWithLock()
 			update.client.Store(nil)
+			update.movedPacket.put(nil)
 			update.releaseServiceRefreshBindingWithLock()
 			if update.synRetryReleased.Load() != nil {
 				synRetryReleases = append(synRetryReleases, update)
@@ -9480,6 +9484,10 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			sendPacketGroup.completionSelection = selection
 			sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
 			update.limitDownloadStart(client.settings, sendPacketGroup)
+			if update.receivedInbound.waitsForNewExit() {
+				// before the send, which takes the group's packets
+				self.keepMovedPacket(update, client, sendPacketGroup)
+			}
 			var err error
 			success, err = client.SendGroupDetailed(sendPacketGroup, sendTimeout)
 			if !success {
@@ -13165,6 +13173,8 @@ type multiClientChannelUpdate struct {
 	// stays true when the flow is moved, and also knows whether the exit that
 	// has the flow now has answered it (ip_remote_multi_client_moved_flow.go).
 	receivedInbound flowAnswer
+	// the app's latest packet, for the exit after the one that has the flow
+	movedPacket movedPacketSlot
 	// An ahead-of-gap first response establishes protocol ownership while its
 	// one health receipt waits for ordered progress. Guarded by stateLock.
 	deferredInboundHealth bool
