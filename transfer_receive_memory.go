@@ -294,11 +294,7 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 					self.ack && !self.committed && !self.deliveryPrepared &&
 					!sequence.holdPromise.closed && sequence.ctx.Err() == nil && pack.ingressLoanByteCount == 0 &&
 					budget.totalByteCount.Load() <= sequence.receiveQueue.budget.totalByteCount.Load() &&
-					receiveProviderHeadRecoveryFrames(self.frames) && (budget.tryReserveWithLock(byteCount) ||
-					// the exact head of a held sequence prepays past a root cut, as it decoded
-					sequence.receivesNextWithLock(self.sequenceNumber, self.head) &&
-						sequence.receiveWaitsForWithLock(self.sequenceNumber) &&
-						sequence.tryReserveHeadWithLock(budget, self.messageId, self.sequenceNumber, byteCount)) {
+					receiveProviderHeadRecoveryFrames(self.frames) && sequence.growHeadRecoveryWithLock(self, byteCount) {
 					self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)
 					root.admissionLock.Unlock()
 					return true
@@ -384,8 +380,8 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 		}
 		promise.ingressLoanByteCount -= loan
 		if item.headRun {
-			promise.headRunByteCount -= uint32(item.queueByteCount)
-			item.headRun = false
+			promise.headRunByteCount -= item.countedByteCount
+			item.headRun, item.countedByteCount = false, 0
 		}
 		if loan != 0 && !promise.closed && promise.set &&
 			promise.ingressFloor <= item.sequenceNumber && item.sequenceNumber < promise.boundary {
