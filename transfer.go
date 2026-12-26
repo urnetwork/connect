@@ -1212,6 +1212,7 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 		SuccessorPeerMaxByteCount: kib(32),
 		SuccessorBudget:           NewTransferMemoryBudget(kib(256)),
 		GapTimeout:                60 * time.Second,
+		KeptRoomLookTimeout:       5 * time.Second,
 		// at most the idle timeout of the data lanes and server-role
 		// sequences a peer sends (SendBufferSettings.DataLaneIdleTimeout), so
 		// this sequence has ended when that peer reopens one as a new head
@@ -17964,7 +17965,13 @@ type ReceiveBufferSettings struct {
 	// sequence keeps GapTimeout. Zero, the default, or a value at or past
 	// GapTimeout leaves only GapTimeout.
 	WarmGapTimeout time.Duration
-	IdleTimeout    time.Duration
+	// How often a sequence that holds nothing looks whether the room it keeps for a
+	// refused message is still needed (expireReceiveMemoryPressure): others that give
+	// memory back don't wake it, which would take a wake for every release. The
+	// default, 5 s, is a small part of GapTimeout, which ends the wait anyway, and
+	// costs a sequence that keeps no room nothing. Nonpositive: it looks only then.
+	KeptRoomLookTimeout time.Duration
+	IdleTimeout         time.Duration
 	// Physical escrow reserved before acknowledging a retained original. One
 	// exact same-identity promoted head may borrow it; nonpositive withholds
 	// those commitments. The default covers a 16-KiB proof root plus the inline
