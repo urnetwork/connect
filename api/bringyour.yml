@@ -1052,6 +1052,42 @@ paths:
         "503":
           description: Authentication or storage is unavailable.
 
+  /account/removal-teams:
+    get:
+      tags: [Network]
+      summary: List what a person's teams need before their account is deleted
+      description: |
+        The teams that would be left with too few admins to sign a change of
+        their admins once the signed-in person's account is deleted. The
+        deletion goes on either way, and what the person can still sign can
+        not be signed afterwards, so every app shows this first.
+
+        `admins_unsigned`: the end of an earlier Owner or Admin still needs
+        this person's signature, with whose in `unsigned_member_ids`.
+        `too_few_admins`: nothing is owed, and somebody else becomes an Owner
+        or Admin first, or the team lowers its number of signatures.
+        `log_unread`: the team's log could not be read, so nothing is known of
+        it now. A team whose last Owner the person is does not stand here,
+        since `POST /auth/network-delete` refuses that.
+
+        A personal sign-in reads all of the person's teams and a team's
+        sign-in that team alone. The sign-in is the one the deletion takes: a
+        client token, an API key and a delegated credential are refused.
+      operationId: accountRemovalTeams
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: The teams, none where nothing is needed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountRemovalTeamsResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Storage is unavailable.
+
   /auth/network-refresh:
     post:
       tags: [Authentication]
@@ -24544,6 +24580,15 @@ paths:
         once: a retry of the same token answers the first result. A network
         outside the team tier is refused 402 with a `QuotaRefusal` whose
         `limit_key` is `team`. 503 while teams are not available.
+
+        The removal of an Owner or Admin waits where too few would be left to
+        sign a change of the team's admins. `error` carries why:
+        `admins_unsigned` where the end of an earlier one is not signed yet,
+        with whose in `unsigned_member_ids`, `too_few_admins` where nothing is
+        owed and another Owner or Admin is needed first, or fewer signatures,
+        and `log_unread` where the team's log could not be read. Nothing
+        changed then. With `can_suspend` the caller may end the person's access
+        at once with `/network/member-suspend`.
       operationId: networkMemberRemove
       security:
         - BearerAuth: []
@@ -24566,6 +24611,90 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-suspend:
+    post:
+      tags: [Network]
+      summary: End a member's access and keep the membership
+      description: |
+        Ends a member's access to the team at once while they stay a member.
+        It can be taken back. It is what a removal that has to wait offers
+        (`can_suspend` of `/network/member-remove`), so nobody who was let go
+        keeps their access.
+
+        From the commit on no sign-in, device, API key or auth key of the
+        membership reaches anything, and its devices' open contracts are
+        closed. The applications the member approved and the charges they let
+        the team pay for end for good. Their role, seat, devices and keys
+        stay, and work again once `/network/member-restore` brings them
+        back. Until then the server takes no statement of the team's log that
+        rests on the member's signature.
+
+        The callers are those of `/network/member-remove`, for the members
+        they may remove. A refusal in `error` changes nothing: `self` for the
+        caller's own membership, `last_owner` for the team's last Owner, and
+        `not_admitted` for a person who has no access yet. For a member
+        suspended already the answer is the same again. A one-command admin
+        token with the `all` scope reaches it once
+        (`ur admin members suspend`). The team's log records
+        `member.suspend`.
+      operationId: networkMemberSuspend
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberSuspendArgs"
+      responses:
+        "200":
+          description: The member stands as asked, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberSuspendResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-restore:
+    post:
+      tags: [Network]
+      summary: Give a suspended member their access back
+      description: |
+        Ends the suspension of a member, whether a person of the team or the
+        team's identity provider made it, so that a removal that waited for
+        the team's admins is taken back too. A provider that still has the
+        person as inactive asks for it again at its next change.
+
+        The callers are those of `/network/member-suspend`. While the team
+        has no live Owner, an Admin brings an Owner back too. For a member
+        who is not suspended the answer is the same and nothing changes. A
+        one-command admin token with the `all` scope reaches it once
+        (`ur admin members restore`). The team's log records
+        `member.restore`.
+      operationId: networkMemberRestore
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberSuspendArgs"
+      responses:
+        "200":
+          description: The member stands as asked, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberSuspendResult"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
@@ -53503,6 +53632,17 @@ components:
         waiting_for_seat:
           description: The member joined while every paid seat was taken, and waits for one.
           type: boolean
+        suspended:
+          description: |
+            The member's access is ended and can be given back
+            (`/network/member-suspend`). `pending` is set then too.
+          type: boolean
+        removal_waits:
+          description: |
+            Set with `suspended` where the team's identity provider ended the
+            membership and the end waits, since it would leave too few admins
+            to change the team's admins. It goes on by itself.
+          type: boolean
         reauth_deadline:
           description: datetime. When the member's access ends unless its IdP signs it in again.
           type: string
@@ -53539,6 +53679,31 @@ components:
               description: One of `last_owner`, `admins_unsigned`, `too_few_admins` and `changed`.
               type: string
             message:
+              type: string
+    NetworkMemberSuspendArgs:
+      type: object
+      required:
+        - member_id
+      properties:
+        member_id:
+          description: udid
+          type: string
+    NetworkMemberSuspendResult:
+      type: object
+      properties:
+        member_id:
+          description: udid
+          type: string
+        suspended:
+          description: The member's access is ended now.
+          type: boolean
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+            code:
+              description: One of `self`, `last_owner`, `not_admitted` and `target_holds_rights`. Absent for any other refusal.
               type: string
     NetworkMemberRemoveArgs:
       type: object
@@ -53589,9 +53754,18 @@ components:
             code:
               description: |
                 `target_holds_rights` where the caller holds `people` alone and
-                the member has another role than `member`, or a right. Absent
-                for any other refusal.
+                the member has another role than `member`, or a right.
+                `admins_unsigned`, `too_few_admins` or `log_unread` where the
+                removal waits. Absent for any other refusal.
               type: string
+            can_suspend:
+              description: The removal waits, and the caller may end the person's access at once.
+              type: boolean
+            unsigned_member_ids:
+              description: With `admins_unsigned`, whose ends the other admins sign first.
+              type: array
+              items:
+                type: string
     NetworkScimChangesResult:
       type: object
       properties:
@@ -53969,6 +54143,29 @@ components:
           description: Members follow the last one.
           type: boolean
 
+    AccountRemovalTeamsResult:
+      type: object
+      required:
+        - teams
+      properties:
+        teams:
+          type: array
+          items:
+            type: object
+            properties:
+              network_id:
+                description: udid
+                type: string
+              network_name:
+                type: string
+              code:
+                description: One of `admins_unsigned`, `too_few_admins` and `log_unread`.
+                type: string
+              unsigned_member_ids:
+                description: With `admins_unsigned`, whose ends the person can still sign.
+                type: array
+                items:
+                  type: string
     AccountNetworksResult:
       type: object
       required:

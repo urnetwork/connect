@@ -590,7 +590,7 @@ class SpecTest(unittest.TestCase):
         # decision 46)
         paths = self.spec["paths"]
         schemas = self.spec["components"]["schemas"]
-        for path, method in (("/network/team-create", "post"), ("/network/team-delete", "post"), ("/network/member-leave", "post"), ("/network/members", "get")):
+        for path, method in (("/network/team-create", "post"), ("/network/team-delete", "post"), ("/network/member-leave", "post"), ("/network/member-suspend", "post"), ("/network/member-restore", "post"), ("/network/members", "get")):
             with self.subTest(path=path, method=method):
                 operation = paths[path][method]
                 self.assertNotIn("x-status", operation)
@@ -603,7 +603,7 @@ class SpecTest(unittest.TestCase):
             paths["/network/members"]["get"]["responses"]["402"]["content"]["application/json"]["schema"]["$ref"],
         )
         self.assertEqual(
-            {"member_id", "user_id", "email", "role", "pending", "reauth_deadline"},
+            {"member_id", "user_id", "email", "role", "rights", "pending", "waiting_for_seat", "suspended", "removal_waits", "reauth_deadline"},
             set(schemas["NetworkMember"]["properties"]),
         )
         self.assertEqual({"network_name"}, set(schemas["NetworkTeamCreateArgs"]["properties"]))
