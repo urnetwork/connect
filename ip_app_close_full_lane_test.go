@@ -6,6 +6,8 @@ package connect
 
 import (
 	"bytes"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -61,6 +63,26 @@ func (self *tunnelFullLane) leaveInOrder(packets ...[]byte) {
 	if len(self.route) != 0 {
 		self.t.Fatal("a packet left that nobody sent")
 	}
+}
+
+// Returns the packets that leave, in their order, and confirms each message that waits
+// for it.
+func (self *tunnelFullLane) takeWritten() [][]byte {
+	self.t.Helper()
+	packets := [][]byte{}
+	for synctest.Wait(); len(self.route) != 0; synctest.Wait() {
+		wire := <-self.route
+		pack := decodeSendPackLifecycleWirePack(self.t, wire)
+		for _, frame := range pack.Frames {
+			packets = append(packets, bytes.Clone(frame.MessageBytes))
+		}
+		confirmed := pack.Nack || self.client.sendBuffer.Ack(self.peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0)
+		MessagePoolReturn(wire)
+		if !confirmed {
+			self.t.Fatal("the lane refused the peer's confirmation")
+		}
+	}
+	return packets
 }
 
 // The close of an app's connection at a full lane leaves with the lane's next
@@ -235,6 +257,64 @@ func TestAppsCloseDoesNotPassDataThatWaitsForAPlace(t *testing.T) {
 	})
 }
 
+// The lane has read its places and is about to read what waits beside them, a question
+// of the tunnel, when a place comes free. An app's data takes it, and the end of its
+// connection finds none and waits beside the places. The end leaves behind the data all
+// the same: both come only after the lane has read what waits, or it reads both.
+func TestAppsCloseStaysBehindDataThatComesAsTheLaneReads(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		reads := func() {}
+		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) {
+			settings.betweenTunnelPackReadsForTest = func(sendSequenceId) { reads() }
+		})
+		lane.acknowledged(1000)
+		data := func(sequence uint32) []byte {
+			return groupRecoveryPacket(sequence, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 1000))
+		}
+		first, second := data(1000), data(2000)
+		closing := groupRecoveryPacket(3000, 500, 64, tcpFlagAck|tcpFlagFin, nil)
+		if lane.offer(first) != 1 {
+			t.Fatal("premise: the app's first packet found no place")
+		}
+		others := lane.fillControls(2000)
+		admission := lane.sequence().packAdmission
+		if taken, _, _ := admission.tryAcquire(sendSchedulingKey{}, false); !taken {
+			t.Fatal("premise: the lane has no second place")
+		}
+		question := lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))
+		if !lane.pump(question) || lane.sequence().tunnelPacks.Len() != 1 {
+			t.Fatal("premise: the question does not wait beside the places")
+		}
+		others = append(others, question)
+		took := make(chan int, 2)
+		offer := func() {
+			took <- lane.offer(second)
+			took <- lane.offer(closing)
+		}
+		reads = sync.OnceFunc(func() {
+			admission.release(sendSchedulingKey{})
+			if reading := &lane.sequence().tunnelPacks.stateLock; reading.TryLock() {
+				// nothing keeps them out between the two reads
+				reading.Unlock()
+				offer()
+			} else {
+				go offer()
+			}
+		})
+		lane.unpark()
+		if data, end := <-took, <-took; data != 1 || end != 1 {
+			t.Fatalf("premise: the lane took %d packets of data and %d ends, want one of each", data, end)
+		}
+		written := slices.DeleteFunc(lane.takeWritten(), func(packet []byte) bool {
+			return slices.ContainsFunc(others, func(other []byte) bool { return bytes.Equal(packet, other) })
+		})
+		if !slices.EqualFunc(written, [][]byte{first, second, closing}, bytes.Equal) {
+			t.Errorf("%d packets of the app left, want its data and then its end", len(written))
+		}
+	})
+}
+
 // A new connect from the port of a reset connection stays behind the reset, also
 // when it finds a place and the reset waits beyond the places: past it, the reset
 // would end the new connection.
@@ -318,12 +398,12 @@ func TestAppsClosesAtAFullLaneAreBoundedAndCounted(t *testing.T) {
 			sent = append(sent, tunnelClosing)
 		}
 		lane.unpark()
-		lane.acknowledgeAll(sent...)
+		lane.acknowledgeConnections(lane.packetsByConnection(sent)...)
 		if closes, tunnel := lane.parent.closePackBound.count.Load(), lane.parent.tunnelPackBound.count.Load(); closes != 0 || tunnel != 0 {
 			t.Errorf("%d closes and %d of the tunnel's packets still count as waiting", closes, tunnel)
 		}
 		// the lane keeps the index of its resend queue, which grew with them
-		if counted, index := budget.CountedByteCount(), lane.resendIndexByteCount(); counted != index {
+		if counted, index := budget.CountedByteCount(), lane.indexByteCount(); counted != index {
 			t.Errorf("the lane's ledger still counts %d bytes, want the %d of the resend queue's index", counted, index)
 		}
 	})

@@ -109,10 +109,11 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 		const foreignPhysical = ByteCount(3072)
 		rxBytes := foreignPhysical
 		if foreignPromise {
-			// A real commitment funds both its missing predecessor and the
-			// configured copied-proof escrow before it can send a SACK.
+			// A real commitment funds both its missing predecessor, as a whole
+			// packet with a contract, and the configured copied-proof escrow
+			// before it can send a SACK.
 			repair := DefaultClientSettingsWithBufferSize(64).ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
-			rxBytes = 2*foreignPhysical + repair
+			rxBytes = foreignPhysical + 5120 + repair
 		}
 		root := NewTransferMemoryBudget(2 * rxBytes)
 		client := NewTransferMemoryBudgetWithParent(2*rxBytes, root)

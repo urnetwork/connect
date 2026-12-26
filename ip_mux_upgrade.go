@@ -823,6 +823,10 @@ type UpgradeMux struct {
 	// tuple to the provider that carried it. Installed with the batch upstream;
 	// nil for generic/server uses where provider affinity is not meaningful.
 	upstreamMultiClient atomic.Pointer[RemoteUserNatMultiClient]
+
+	// when an app last asked for a name that the tunnel has to look up, zero if
+	// never. See tunnelPacketMarks.
+	appAskedTime atomicHostTime
 }
 
 // Whether the owner requires post-quantum now (DnsUpgradeSettings.PostQuantumRequired),
@@ -1391,6 +1395,7 @@ func (self *UpgradeMux) answerDnsTcpQuery(query []byte, deliver func([]byte) boo
 
 	key := NewDohKey(question.Type.String(), domain)
 	self.firstLoad.dnsStart(key)
+	self.appAskedTime.Store(time.Now())
 	tunnelDohGeneration := self.tunnelDohGeneration.Load()
 	// the resolver or, while failed over, the failover: one of them, never
 	// both; an attempt the warm cap ended is retried at once (forwardTunnelDoh)
@@ -2691,6 +2696,7 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 	if self.answerFromCache(responder, forward, question.Type, recordType, domain) {
 		return true
 	}
+	self.appAskedTime.Store(time.Now())
 	fl, answerStale := self.attachDnsResponder(key, responder)
 	if answerStale {
 		// the flight answered stale and refreshes: so is this query, at once
@@ -4740,8 +4746,18 @@ func (self *UpgradeMux) SetUpstreamBatchClient(upstream *RemoteUserNatMultiClien
 		packet []byte,
 		timeout time.Duration,
 	) bool {
-		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, groupMarkTunnel)
+		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, self.tunnelPacketMarks(time.Now()))
 	})
+}
+
+// The marks of a packet that the tunnel's DNS connections send now. Once an app has
+// asked for a name since the host last slept, an app waits for it; before that it is
+// what an idle connection sends by itself, such as its pings.
+func (self *UpgradeMux) tunnelPacketMarks(now time.Time) groupMarks {
+	if self.appAskedTime.awake(now) {
+		return groupMarkTunnel
+	}
+	return groupMarkTunnel | groupMarkUnasked
 }
 
 // SetSettings updates the mux's DNS and HTTP policy at runtime. The tun's DohCache is
