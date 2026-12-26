@@ -25908,7 +25908,8 @@ paths:
         each network activates the share by a statement in its own log, which
         an admin approves. A code filed before is refused. A sidecar's client
         token only, on the sidecar allowlist; the network's plan must include
-        network shares, and its standing must allow an outbound share.
+        network shares, this server must hold its log, and its standing must
+        allow an outbound share.
       operationId: aclInvite
       security:
         - BearerAuth: []
@@ -25929,8 +25930,10 @@ paths:
           description: A code hash that is not 32 bytes, a use count or window out of range, an empty or oversized table, or a code filed before.
         "403":
           description: |
-            Not a sidecar's client token, a plan without network shares, or a
-            standing that allows no outbound share.
+            Not a sidecar's client token, a plan without network shares (code
+            share_plan), a network whose own devices hold its log (code
+            share_own_storage), or a standing that allows no outbound share (code
+            share_standing).
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
@@ -25948,7 +25951,8 @@ paths:
         targets a claim would bind, takes no use, binds nobody, writes nothing
         and tells the sharing network nothing. A code that is unknown, spent,
         expired or withdrawn, and one whose sharing network may not share
-        outbound now, all answer the same 404. A claim names the code's hash
+        outbound now or holds its log itself, all answer the same 404. A claim
+        names the code's hash
         alone, or with the SHA-256 of the target table that was looked at, which
         refuses any other table with 409 and takes no use: it takes one of the
         invite's uses and binds the caller's network to a share, the invite's
@@ -25960,7 +25964,7 @@ paths:
         aliases, sealed, and the accept status: stored once, a retry of the same
         bytes answering as the first did. A sidecar's client token only, on the
         sidecar allowlist; the calling network's plan must include network
-        shares.
+        shares, and this server must hold its log.
       operationId: aclAcceptInvite
       security:
         - BearerAuth: []
@@ -25983,8 +25987,10 @@ paths:
           description: A code or table hash that is not 32 bytes, a network looking at or claiming its own invite, a look with any other field, or a completion with no table, version or status.
         "403":
           description: |
-            Not a sidecar's client token, a plan without network shares, or, for
-            a claim, a sharing network whose standing allows no outbound share.
+            Not a sidecar's client token, a plan without network shares (code
+            share_plan), a network whose own devices hold its log (code
+            share_own_storage), or, for a claim, a sharing network whose standing
+            allows no outbound share.
 
             An agent key is refused with 403 too, with the plain text
             message of `AgentKeyRefused`.
@@ -54691,10 +54697,10 @@ components:
         paused:
           description: |
             Why the share carries nothing now, though it stands: the caller's own
-            plan, its own standing, or the other network, whose reason is not
-            told. Absent while it is not paused.
+            plan, its own standing, its own devices holding its log, or the other
+            network, whose reason is not told. Absent while it is not paused.
           type: string
-          enum: [own_plan, own_standing, other_network]
+          enum: [own_plan, own_storage, own_standing, other_network]
 
     NetworkBridgeShareGrantedHost:
       type: object
