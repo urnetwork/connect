@@ -22722,9 +22722,11 @@ paths:
         The caller must be a sidecar's client whose device the network's
         verified state holds admitted, neither revoked nor parked, untagged,
         not ephemeral and not read-only. Any other caller is refused with
-        403. It refuses the waiting devices of its own member, those that ask
-        by an invite its member made, and, for an Owner, Admin or IT admin,
-        any.
+        403. It refuses the waiting devices of its own member and, for an
+        Owner, Admin or IT admin, any. A member refuses those that ask by an
+        invite of theirs too, but not in a network that keeps its log in a
+        store of its own, where this server can't tell whether the device is
+        in already.
 
         The answer holds `error` with a `code`: `settled` where the network's
         log names the device, or one that would lose its client with it,
