@@ -13163,6 +13163,10 @@ type multiClientChannelUpdate struct {
 	// under the window of its first exit, so a re-raced flow counts once.
 	// Guarded by the parent stateLock, which bindClientFlow holds.
 	windowFlowCounted bool
+	// An ahead-of-gap first response establishes protocol ownership while its
+	// one health receipt waits for ordered progress. Guarded by stateLock.
+	// Beside the flag above for the generation's size (serviceRefreshRequested).
+	deferredInboundHealth bool
 
 	// receivedInbound is set true the first time an inbound (non-icmp) packet
 	// resolves this flow to its committed client (the receiveClientPath path).
@@ -13175,27 +13179,24 @@ type multiClientChannelUpdate struct {
 	receivedInbound flowAnswer
 	// the app's latest packet, for the exit after the one that has the flow
 	movedPacket movedPacketSlot
-	// An ahead-of-gap first response establishes protocol ownership while its
-	// one health receipt waits for ordered progress. Guarded by stateLock.
-	deferredInboundHealth bool
 	// Set by cancel (see parentCtx).
-	canceled         atomic.Bool
-	connectSynReturn tcpConnectSynReturn
+	canceled atomic.Bool
 	// Set once the flow was torn down by removeClient, a send error or
 	// quarantine, each of which offers its source a reset. The connect
 	// attempt is then dead to the app, so later inbound for it is never
 	// adopted (adoptableInboundWithLock). The app's next SYN generation on the
 	// tuple clears it (resetSynGenerationWithLock).
-	sourceReset atomic.Bool
+	sourceReset      atomic.Bool
+	connectSynReturn tcpConnectSynReturn
 	// Identity is independent of collapse coverage: an unwritten expiry or
 	// provider rebind must not turn a same-ISN retry into a new generation.
 	// The transient list has one inline numeric receipt per live new-SYN send,
 	// never packet storage or persistent history. All guarded by stateLock.
-	synGenerationNumber   uint32
-	synGenerationEnd      uint32
-	synGenerationSeen     bool
-	synGenerationAwaiting bool
-	synAdmissions         *tcpSynAdmission
+	// synGenerationSeen and synGenerationAwaiting are below, packed beside the
+	// dial failure flags.
+	synGenerationNumber uint32
+	synGenerationEnd    uint32
+	synAdmissions       *tcpSynAdmission
 
 	// synWaitStart is when synWaitClient first accepted custody of this flow's
 	// dial probe (tcp syn, or quic/dns udp: see dialProbePacket) while
@@ -13241,7 +13242,10 @@ type multiClientChannelUpdate struct {
 	// size. One byte more costs every flow 128. The generation's times are
 	// monotonicTime for the same reason.
 	serviceRefreshRequested bool
-	synWaitSynNumber        uint32
+	// Flags of the SYN generation (synGenerationNumber). Guarded by stateLock.
+	synGenerationSeen     bool
+	synGenerationAwaiting bool
+	synWaitSynNumber      uint32
 	// Source-observed attempt time/version, independent of collapse replay.
 	discoveryAttemptStarted monotonicTime
 	discoveryAttemptStamp   atomic.Uint64
