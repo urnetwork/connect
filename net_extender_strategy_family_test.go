@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"net/netip"
 	"slices"
@@ -504,7 +505,7 @@ func TestClientStrategyExtenderDefaultSettings(t *testing.T) {
 		t.Error("the default strategy carries configured extenders")
 	}
 	// the dns encoding tlds the alt whodis carrier draws from
-	if len(settings.DnsTlds) != 1 || string(settings.DnsTlds[0]) != DefaultDnsTld {
+	if !slices.EqualFunc(settings.DnsTlds, DefaultDnsTlds(), bytes.Equal) {
 		t.Errorf("dns tlds = %v", settings.DnsTlds)
 	}
 }

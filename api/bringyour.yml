@@ -2093,8 +2093,9 @@ paths:
         re-auth of a hosted proxy's own client is refused the same way. The
         refusal removes no proxy: those the network holds work again once it
         has Pro or an Embed plan's allowance. A free network created before
-        hosted proxies became part of Pro still has the free plan's, under
-        the limits below.
+        hosted proxies became part of Pro that had an email address or phone
+        number by then keeps the free plan's for 30 days, under the limits
+        below.
 
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
@@ -5831,6 +5832,83 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/trial-answer:
+    post:
+      tags: [Subscription]
+      summary: Answer the question after a refused trial
+      description: |
+        Each card and each account gets one free trial, and a free trial needs a
+        card. When a trial doesn't start for one of these reasons,
+        /subscription/verify-stripe-checkout answers `invalid` with
+        `trial_question`: nothing was charged, and the customer is asked whether
+        to subscribe now. This takes the answer.
+
+        `subscribe` true charges the payment method the customer chose exactly
+        `amount_due` and starts the plan, without its details being entered
+        again. Send it only after the customer said yes to that amount. `status`
+        is `subscribed` once it is paid. It is `confirm` when the bank wants to
+        confirm the payment: open `confirm_url`, Stripe's page for this invoice,
+        and report the same `subscription_id` to
+        /subscription/verify-stripe-checkout again, which then answers for the
+        paid plan. A declined payment charges nothing (`card_declined`); the
+        customer can try again or pay another way.
+
+        `subscribe` false charges nothing and removes the payment method, unless
+        another plan is paid with it. `status` is `closed`, and the network stays
+        on its plan.
+
+        Sending an answer again charges nothing more, also after a lost answer.
+        The question can be answered until `answer_before`; after that, start a
+        new purchase.
+
+        A refusal returns `error` with a 200 (PurchaseError).
+      operationId: stripeTrialAnswer
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripeTrialAnswerArgs"
+            examples:
+              subscribe:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: true
+                  amount_due: {amount_micros: 40000000, currency: USD}
+              not_now:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: false
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripeTrialAnswerResult"
+              examples:
+                subscribed:
+                  value:
+                    status: subscribed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                closed:
+                  value:
+                    status: closed
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
+
   /subscription/stripe/plan-change/preview:
     post:
       tags: [Subscription]
@@ -5913,6 +5991,9 @@ paths:
       operationId: stripePlanChange
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5926,6 +6007,9 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -5943,8 +6027,16 @@ paths:
                     error:
                       code: card_declined
                       message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/cancel:
     post:
@@ -6294,6 +6386,15 @@ paths:
         refused trial's subscription is already canceled). Cards that pass
         the check, or whose bank returns no CVC result, start the trial as
         before.
+
+        Each card and each account gets one free trial. When either had one
+        before, the trial does not start, nothing is charged, and the report
+        answers `invalid` with `error.code` `trial_used` and `trial_question`.
+        A free trial needs a card: with another payment method, such as Amazon
+        Pay or Link's own, the report answers `trial_needs_card` in the same
+        way. Ask the customer, and send the answer to
+        /subscription/stripe/trial-answer. Once the customer said yes, a report
+        of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
@@ -15300,7 +15401,8 @@ paths:
         payment sheet start it with. It is 0 for none: the purchase is then
         charged at once. The monthly plan has none, and nor has a network with
         Pro it already paid for (`paid_time_end` in the balance), whose year
-        starts where that ends.
+        starts where that ends. Each account gets one free trial, at any store:
+        after it, `yearly_trial_used` is true and the number is 0.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -20332,11 +20434,20 @@ components:
               type: boolean
             hosted_proxies:
               description: |
-                `pro_required`: the network's plan has no hosted proxies. Its
-                proxies are refused, and so is a new one, until it has Pro or
-                an Embed plan's allowance. This removes none. Absent for a
-                network that has hosted proxies. More values may follow.
+                - `pro_required`: the network's plan has no hosted proxies.
+                  Its proxies are refused, and so is a new one, until it has
+                  Pro or an Embed plan's allowance. This removes none.
+                - `grace`: the network keeps the free plan's hosted proxy
+                  until `hosted_proxies_end_time`.
+                - `included`: the network's plan has hosted proxies.
+
+                More values may follow.
               type: string
+            hosted_proxies_end_time:
+              description: |
+                When a `grace` ends, in UTC. Absent for the other values.
+              type: string
+              format: date-time
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
@@ -22238,6 +22349,8 @@ components:
         /solana/payment-intent, /pay/data/checkout, /pay/data/solana-intent,
         /pay/crypto/quote, /pay/crypto/intent, /pay/data/crypto-intent,
         /pay/crypto/requote, /pay/gift/checkout and /pay/gift/crypto-intent),
+        or why the answer to a trial question did not start a plan
+        (/subscription/stripe/trial-answer),
         or why a crypto invoice's status needs attention (/pay/crypto/status),
         or why /pay/gift/gamma-cancel did not cancel, or why a reported card
         purchase will never credit (/subscription/verify-stripe-checkout).
@@ -22319,6 +22432,13 @@ components:
             (/subscription/verify-stripe-checkout) answers it, with status
             `invalid`. The buyer checks the card details and tries again with
             a new payment sheet or checkout session.
+            `trial_used`: the trial did not start because its card or its
+            account already had one; nothing was charged. Only the purchase
+            report answers it, with status `invalid`, and with `trial_question`
+            while the customer can still say yes.
+            `trial_needs_card`: the trial did not start because the payment
+            method is not a card; nothing was charged. It is answered like
+            `trial_used`. With a card the trial still starts.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
@@ -23712,6 +23832,14 @@ components:
         stripe_version:
           type: string
           description: the Stripe API version the mobile SDK requires for its ephemeral key
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripePaymentSheetResult:
       type: object
@@ -23805,6 +23933,16 @@ components:
             network; 0 is no trial, and the purchase is charged at once.
             While `paid_time_end` is set in the balance it is 0. The monthly
             plan has none.
+        yearly_trial_used:
+          type: boolean
+          description: |
+            true once the account had its free trial, at any store. Say so on
+            the plan card in place of the trial. Absent from older servers.
+        yearly_skip_trial:
+          type: boolean
+          description: |
+            True when Checkout and the payment sheet accept skip_trial. Absent
+            from older servers.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -31069,6 +31207,85 @@ components:
             The second the amount was worked out for. Send it back unchanged.
         error:
           $ref: "#/components/schemas/StripePlanChangeError"
+    StripeTrialQuestion:
+      type: object
+      description: |
+        What to ask the customer after a trial that didn't start: subscribe now,
+        for `amount_due`? The answer goes to /subscription/stripe/trial-answer.
+      required:
+        - subscription_id
+        - reason
+        - plan
+        - amount_due
+        - renew_price
+        - answer_before
+      properties:
+        subscription_id:
+          type: string
+          description: Send it back with the answer.
+        reason:
+          type: string
+          description: |
+            `card`: the card already had a free trial. `account`: the account
+            already had one. `no_card`: the payment method is not a card.
+          enum:
+            - card
+            - account
+            - no_card
+        plan:
+          type: string
+          description: The plan the customer chose.
+        amount_due:
+          description: |
+            What a yes charges now, with the welcome offer if the trial had it.
+            Send it back unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        renew_price:
+          description: What each later period costs.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        answer_before:
+          type: string
+          format: date-time
+          description: Until when the question can be answered.
+    StripeTrialAnswerArgs:
+      type: object
+      required:
+        - subscription_id
+        - subscribe
+      properties:
+        subscription_id:
+          type: string
+          description: As the question named it.
+        subscribe:
+          type: boolean
+          description: "true: the customer said yes to `amount_due`."
+        amount_due:
+          description: As the question named it. Required to subscribe.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripeTrialAnswerResult:
+      type: object
+      description: What became of the answer, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `subscribed`: it is paid, and the plan runs. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`. `closed`: no plan,
+            and nothing was charged.
+          enum:
+            - subscribed
+            - confirm
+            - closed
+        confirm_url:
+          type: string
+          description: Stripe's page for the plan's invoice, with `confirm`.
+        error:
+          description: |
+            Nothing was charged, except with `payment_unknown`: a payment was
+            started, and Stripe has not said how it ended; read the plan again
+            before another attempt. `quote_expired`: the amount is no longer the
+            one shown; report the purchase again for the new one.
+          $ref: "#/components/schemas/PurchaseError"
     StripePlanChangeArgs:
       type: object
       required:
@@ -31698,6 +31915,14 @@ components:
             the customer is on never navigates. Only valid with `ui_mode`
             "embedded". Empty means the embedded flow redirects to the
             configured return url, and hosted behaves as always.
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripeCreateCheckoutSessionResult:
       type: object
@@ -33042,9 +33267,17 @@ components:
             /subscription/verify-stripe-checkout sets it: `incorrect_cvc`, a
             Stripe trial whose card failed its CVC check when it was
             attached; show `message` and offer a new payment sheet or
-            checkout. Absent otherwise, and from older servers; a client that
-            does not read it stops at `invalid`.
+            checkout. `trial_used`, a Stripe trial whose card or account already
+            had one, and `trial_needs_card`, one whose payment method is not a
+            card; ask `trial_question`, or show `message` when there is none.
+            Absent otherwise, and from older servers; a client that does
+            not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        trial_question:
+          description: |
+            Beside `error.code` `trial_used` or `trial_needs_card`: what to ask
+            the customer. Absent when it can no longer be answered.
+          $ref: "#/components/schemas/StripeTrialQuestion"
         invoice_id:
           description: |
             The invoice a card purchase stands on, on a
