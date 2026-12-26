@@ -23962,9 +23962,10 @@ paths:
         a verified one whose team has no IdP. An IdP that does not answer is
         told as `error` with the code `provider_unavailable`.
 
-        No credential is read. A caller address makes at most 30 discoveries
-        in 10 minutes and 200 in a day (429). 503 while sign-in through an IdP
-        is not available.
+        No credential is read. A caller address makes at most 1000 discoveries
+        in 10 minutes, and asks about at most 200 different domains in a day
+        (429), so a whole office behind one address signs in. 503 while
+        sign-in through an IdP is not available.
       operationId: authSsoDiscover
       security: []
       requestBody:
@@ -23983,7 +23984,7 @@ paths:
         "400":
           description: A missing or malformed `state` or `code_challenge`.
         "429":
-          description: Too many discoveries from the caller's address.
+          description: Too many discoveries, or different domains, from the caller's address.
         "503":
           description: Sign-in through an IdP is not available.
 
