@@ -54332,6 +54332,13 @@ components:
       properties:
         idp:
           $ref: "#/components/schemas/NetworkTeamIdpState"
+        late_members:
+          description: The members whose access ended with an identity provider that the team removed since, the longest first (`POST /network/member-readmit`).
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkIdpLateMember"
+        more_late_members:
+          type: boolean
         scim:
           $ref: "#/components/schemas/NetworkTeamScimState"
         domains:
@@ -54400,6 +54407,10 @@ components:
       required:
         - message
       properties:
+        code:
+          description: For an app's own words, where there are some.
+          type: string
+          enum: [provider_gone, own_sign_in_first, no_provider]
         message:
           type: string
 
