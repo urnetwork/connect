@@ -135,11 +135,9 @@ const (
 	// the ww.dev Cloudflare zone, kept by hand with the lb set's IPv4
 	// addresses, since warp derives no record under ww.dev for connect.
 	WhodisDnsPumpHost = "whodis.ww.dev"
-	// The pump host clients dial. It switches with DefaultDnsTld, and only
-	// once WhodisDnsPumpHost answers: a build with LegacyDnsPumpHost here
-	// changes nothing on the wire. Staged on LegacyDnsPumpHost with
-	// DefaultDnsTld (whodis deploy order, step 1).
-	DefaultDnsPumpHost = LegacyDnsPumpHost
+	// The pump host clients dial with DefaultDnsTld. A dial that falls back to
+	// the legacy tld goes to LegacyDnsPumpHost (dnsPumpHostForTld).
+	DefaultDnsPumpHost = WhodisDnsPumpHost
 )
 
 // Whether the host is one of the operator's live public pump hosts, which no
@@ -1012,14 +1010,14 @@ type PlatformTransportSettings struct {
 	// space with no alt deployment.
 	AltUrl string
 
-	// The encoding tlds of the dns carriers (h3dns, h3dnspump), one picked
-	// at random per attempt (randomDnsTld). The default is DefaultDnsTld;
-	// the operator's listeners decode it and LegacyDnsTld both
-	// (DefaultDnsListenerTlds), and each carrier also decodes replies under
-	// either (PacketTranslationSettings.DnsResponseTlds). A tld is only an
-	// encoding: the carriers send to the listener's address, so a tld needs
-	// no delegation, and DnsPumpHost stays the pump's destination whatever
-	// the tld. Empty takes DefaultDnsTld.
+	// The encoding tlds of the dns carriers (h3dns, h3dnspump), in order: a
+	// dial takes the first that did not go unanswered on this network
+	// (transport_dns_tld.go). The default is DefaultDnsTlds; the operator's
+	// listeners decode both (DefaultDnsListenerTlds), and each carrier also
+	// decodes replies under either
+	// (PacketTranslationSettings.DnsResponseTlds). A tld is only an encoding:
+	// the carriers send to the listener's address, so a tld needs no
+	// delegation. Empty takes DefaultDnsTlds.
 	DnsTlds        [][]byte
 	V2H1Auth       bool
 	FramerSettings *FramerSettings
@@ -1306,7 +1304,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3Port:          443,
 		DnsPort:         DefaultDnsPort,
 		DnsPumpHost:     DefaultDnsPumpHost,
-		DnsTlds:         [][]byte{[]byte(DefaultDnsTld)},
+		DnsTlds:         DefaultDnsTlds(),
 		// servers are migrated on 2025-06-12. We can remove this and always use true.
 		V2H1Auth: true,
 		// H1+ is opt-out (H1PLUS.md)

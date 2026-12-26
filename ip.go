@@ -886,6 +886,8 @@ type LocalUserNat struct {
 	egressRealism egressRealismCounters
 	// flows held, peaks, refusals and evictions (FlowStats), shared likewise
 	flowCounters natFlowCounters
+	// what each source may ping, shared likewise
+	icmpEchoLimiter *icmpEchoLimiter
 
 	sendPackets      chan *SendPacket
 	reliableCapacity receiveCapacitySignal
@@ -1039,6 +1041,7 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		sendPackets:                     make(chan *SendPacket, settings.SequenceBufferSize),
 		runDone:                         make(chan struct{}),
 		settings:                        settings,
+		icmpEchoLimiter:                 newIcmpEchoLimiter(settings.IcmpBufferSettings.EchoLimit),
 		receiveCallbacks:                NewCallbackList[ReceivePacketFunction](),
 		receiveTransferCallbacks:        NewCallbackList[receiveTransferPacketFunction](),
 		receivePacketsCallbacks:         NewCallbackList[ReceivePacketsFunction](),
@@ -1883,6 +1886,8 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	icmp6Buffer := newIcmp6BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
 	icmp4Buffer.flowCounters = &self.flowCounters.icmp
 	icmp6Buffer.flowCounters = &self.flowCounters.icmp
+	icmp4Buffer.echoLimiter = self.icmpEchoLimiter
+	icmp6Buffer.echoLimiter = self.icmpEchoLimiter
 	sourceRetirementUnsub := self.addSourceRetirementCallback(func(sourceId Id, retired bool) []<-chan struct{} {
 		var doneChannels []<-chan struct{}
 		doneChannels = append(doneChannels, udp4Buffer.setSourceRetired(sourceId, retired)...)

@@ -901,8 +901,11 @@ func dialExtenderQuic(
 		if tld == "" {
 			tld = DefaultExtenderDnsTld
 		}
+		// the tld its record names, then the legacy one, which every extender
+		// decodes (transport_dns_tld.go)
+		tldDial := connectSettings.dnsTldOrder.next(dnsTldPathExtender, dnsTldsWithLegacy(tld))
 		ptSettings.Log = connectSettings.Log
-		ptSettings.DnsTlds = [][]byte{[]byte(tld)}
+		ptSettings.DnsTlds = [][]byte{tldDial.tld}
 		// The connection cleanup owns the translated PacketConn. Keep its
 		// encoder alive while cancellation closes QUIC gracefully, exactly as
 		// the platform h3 dns carrier does.
@@ -915,11 +918,12 @@ func dialExtenderQuic(
 		if err != nil {
 			return nil, nil, err
 		}
-		closers = append(closers, func() { translation.Close() })
+		tldConn := tldDial.packetConn(translation)
+		closers = append(closers, func() { tldConn.Close() })
 		// what QUIC reads reports to the receive clock of the port race's
 		// attempt, which tells a dial hearing the extender from a blackholed
 		// port (net_extender_dns_ports.go)
-		packetConn = quicDialReceiveClockPacketConn(ctx, translation)
+		packetConn = quicDialReceiveClockPacketConn(ctx, tldConn)
 	}
 
 	quicTransport := &quic.Transport{

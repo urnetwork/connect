@@ -115,11 +115,13 @@ one reliable byte stream from the client:
   QUIC to the extender ip, exactly `h3DialCandidates` for the h3dns mode,
   on both 53 and 4053 in one staggered race (L2). The client talks to the
   extender ip directly, so the pump variant does not apply. The encoding
-  tld is carried in the record (B2). An extender since 2026-12-16
-  advertises `ww.dev.` and decodes `ur.xyz.` too (`ExtenderDnsTlds`); one
-  before decodes `ur.xyz.` alone. A record that carries none, and an
-  extender with no record, take `ur.xyz.` (`DefaultExtenderDnsTld`), the one
-  every extender decodes.
+  tld is carried in the record (B2). An extender advertises `ww.dev.`
+  (`DefaultDnsTld`) and decodes `ur.xyz.` too (`ExtenderDnsTlds`); one from
+  before `ww.dev.` advertises and decodes `ur.xyz.` alone. A record that
+  carries none, and an extender with no record, take `ur.xyz.`
+  (`DefaultExtenderDnsTld`), the one every extender decodes. A client whose
+  dial under the record's tld went unanswered takes `ur.xyz.` for the next
+  (`transport_dns_tld.go`), since a network can drop queries by their name.
 
 In every carrier the client sends one HTTP request carrying the extender
 header (A3). On acceptance the stream is taken over and carries the inner
