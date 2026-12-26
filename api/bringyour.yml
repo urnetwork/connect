@@ -48467,8 +48467,9 @@ components:
         status:
           description: |
             `credited`, `already_credited`, `wrong_network` and `invalid` are
-            terminal -- stop retrying and finalize with the store. `pending`
-            is retryable.
+            terminal -- stop retrying and finalize with the store, but a
+            compute or a Team purchase's `wrong_network` only with `held`.
+            `pending` is retryable.
           type: string
           enum: [credited, already_credited, pending, invalid, wrong_network]
         expiry_time:
@@ -48498,6 +48499,16 @@ components:
           type: string
           pattern: "^in_[A-Za-z0-9_]+$"
           maxLength: 255
+        held:
+          description: |
+            Beside status `wrong_network`, for a compute or a Team store
+            purchase: the network the purchase belongs to was credited for
+            it, so the app can finish with the store. Without it the store's
+            proof is all there is of the payment: leave the App Store's
+            transaction open, or the Play purchase unacknowledged, and
+            report it again. Absent on every other answer and from older
+            servers.
+          type: boolean
 
     # ----- x402 -----
 
