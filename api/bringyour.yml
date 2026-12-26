@@ -24470,6 +24470,57 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/member-leave:
+    post:
+      tags: [Network]
+      summary: Leave a team
+      description: |
+        The signed-in person ends their own membership of the team, whatever
+        their role. The request names the team, its exact name and the
+        person's own `member_id`, as they confirmed them. It never names
+        another member. A client token, an API key and a delegated credential
+        are refused, and a sign-in that is not recent is asked for a new one.
+        `ur team leave` sends the same request as its one consented command.
+
+        What ends and what stays is as in `/network/member-remove`: every
+        credential of the membership ends at once, the person's untagged
+        clients are deactivated, and the team keeps its data, its tagged
+        agents and its cloud computers. The person's own account stays, and
+        one left without a network of their own receives a new personal
+        network. `signature_owed` is always set: the team's keys change once
+        an admin's device signs the end of the membership.
+
+        A refusal in `error` changes nothing. `last_owner`: the team's last
+        Owner makes somebody else an Owner first, or deletes the team.
+        `admins_unsigned`: without this person too few admins are left to
+        sign a change of the team's admins, and the others have yet to
+        confirm that an earlier one left. `too_few_admins`: the same, with
+        nobody to confirm. `changed`: the team or the person's place in it is
+        not what the request names. The team's log records `member.leave`.
+
+        The sign-in ends with the membership, so there is no answer to ask
+        for again: whoever lost it reads their networks.
+      operationId: networkMemberLeave
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberLeaveArgs"
+      responses:
+        "200":
+          description: The person left, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberLeaveResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available, or the team's log could not be read. Nothing changed.
+
   /network/member-remove:
     post:
       tags: [Network]
@@ -53496,6 +53547,39 @@ components:
           description: datetime. When the member's access ends unless its IdP signs it in again.
           type: string
 
+    NetworkMemberLeaveArgs:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - member_id
+      properties:
+        network_id:
+          description: udid. The team of the sign-in.
+          type: string
+        network_name:
+          description: The team's exact name, as the person confirmed it.
+          type: string
+        member_id:
+          description: udid. The person's own membership.
+          type: string
+    NetworkMemberLeaveResult:
+      type: object
+      properties:
+        left:
+          description: The membership ended, and every credential of it.
+          type: boolean
+        signature_owed:
+          description: Set on every leaving. The team's keys change once an admin device signs the member's MemberRevoke.
+          type: boolean
+        error:
+          type: object
+          properties:
+            code:
+              description: One of `last_owner`, `admins_unsigned`, `too_few_admins` and `changed`.
+              type: string
+            message:
+              type: string
     NetworkMemberRemoveArgs:
       type: object
       required:
