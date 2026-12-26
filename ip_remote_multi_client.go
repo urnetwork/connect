@@ -10610,11 +10610,23 @@ type SchedulerPauseDetectorSettings struct {
 	// ordinary verdict passes without adding more than one wakeup per second.
 	// Non-positive disables probes. A shared detector copies this at creation.
 	ProbeInterval time.Duration
+	// The least sleep of the host within one probe that the ping timers of the
+	// subscribed writers are told of. A host that sleeps less than a probe
+	// interval in each is awake half the time, and its pings then come at most
+	// twice as late as they are timed. The same second keeps the wall clock's
+	// ordinary corrections from reading as sleeps. Non-positive tells them of
+	// none.
+	MinHostSleep time.Duration
+	// Nil outside package tests. Called after each pass of the worker.
+	passForTest func()
 }
 
 // The private and shared detectors use the same probe cadence.
 func DefaultSchedulerPauseDetectorSettings() *SchedulerPauseDetectorSettings {
-	return &SchedulerPauseDetectorSettings{ProbeInterval: time.Second}
+	return &SchedulerPauseDetectorSettings{
+		ProbeInterval: time.Second,
+		MinHostSleep:  time.Second,
+	}
 }
 
 // schedulerPauseDetected is the whole detection rule: a timer armed for
@@ -10649,6 +10661,10 @@ func schedulerPauseElapsed(start time.Time, now time.Time) time.Duration {
 // Holds are applied before logs are queued, and logging never runs on the
 // timer goroutine. One separate worker owns at most one pending log per live
 // registration, coalescing repeated pauses while an external sink is slow.
+//
+// The carrier writers of the host's transports subscribe their ping pacers too,
+// which are told when the host slept (pingPacer.watchHostSleep). The timer runs
+// only while something is subscribed.
 // Safe for concurrent subscription, unsubscription and Close.
 type SchedulerPauseDetector struct {
 	ctx      context.Context
@@ -10659,6 +10675,9 @@ type SchedulerPauseDetector struct {
 
 	stateLock sync.Mutex
 	clients   map[*RemoteUserNatMultiClient]*schedulerPauseLogSlot
+	pacers    map[*pingPacer]bool
+	// a first subscriber came, for a worker that rests without any
+	subscribed chan struct{}
 }
 
 // Starts a detector with the default timing until ctx ends or Close is called.
@@ -10680,6 +10699,9 @@ func NewSchedulerPauseDetectorWithSettings(ctx context.Context, settings *Schedu
 		done:     make(chan struct{}),
 		logs:     newSchedulerPauseLogs(cancelCtx),
 		clients:  map[*RemoteUserNatMultiClient]*schedulerPauseLogSlot{},
+		pacers:   map[*pingPacer]bool{},
+
+		subscribed: make(chan struct{}, 1),
 	}
 	go HandleError(detector.run)
 	return detector
@@ -10698,6 +10720,7 @@ func (self *SchedulerPauseDetector) Close() {
 			self.logs.unsubscribe(slot)
 		}
 		clear(self.clients)
+		clear(self.pacers)
 	}()
 	self.logs.close()
 }
@@ -10718,6 +10741,7 @@ func (self *SchedulerPauseDetector) subscribe(client *RemoteUserNatMultiClient) 
 	if _, ok := self.clients[client]; !ok {
 		self.clients[client] = &schedulerPauseLogSlot{log: loggerOrDefault(client.log), active: true}
 	}
+	self.wakeRunWithLock()
 }
 
 func (self *SchedulerPauseDetector) unsubscribe(client *RemoteUserNatMultiClient) {
@@ -10729,9 +10753,41 @@ func (self *SchedulerPauseDetector) unsubscribe(client *RemoteUserNatMultiClient
 	delete(self.clients, client)
 }
 
+func (self *SchedulerPauseDetector) subscribePacer(pacer *pingPacer) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.ctx.Err() != nil {
+		return
+	}
+	self.pacers[pacer] = true
+	self.wakeRunWithLock()
+}
+
+// The pacer gets no notice once this returns.
+func (self *SchedulerPauseDetector) unsubscribePacer(pacer *pingPacer) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	delete(self.pacers, pacer)
+}
+
+// Ends the rest of a worker without subscribers. Call with stateLock held.
+func (self *SchedulerPauseDetector) wakeRunWithLock() {
+	select {
+	case self.subscribed <- struct{}{}:
+	default:
+	}
+}
+
+func (self *SchedulerPauseDetector) hasSubscribers() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return 0 < len(self.clients) || 0 < len(self.pacers)
+}
+
 // Arms a plain timer for the detector's life. WakeupAfter deliberately batches
 // wakeups, which would turn ordinary coalescing into false pause evidence.
-// Cancellation stops the timer independently of external logging.
+// Cancellation stops the timer independently of external logging. Without a
+// subscriber the worker rests, and the timer with it.
 func (self *SchedulerPauseDetector) run() {
 	defer close(self.done)
 	defer self.Close()
@@ -10745,6 +10801,16 @@ func (self *SchedulerPauseDetector) run() {
 	// reused by each pass, so a pass allocates nothing
 	var observations []schedulerPauseObservation
 	for {
+		if !self.hasSubscribers() {
+			// one that came since the check left its wake in the channel
+			select {
+			case <-self.ctx.Done():
+				return
+			case <-self.subscribed:
+			}
+			continue
+		}
+		probeTimer.Reset(probeInterval)
 		armed := time.Now()
 		select {
 		case <-self.ctx.Done():
@@ -10752,7 +10818,9 @@ func (self *SchedulerPauseDetector) run() {
 		case <-probeTimer.C:
 		}
 		observations = self.observeSchedulerPause(observations[:0], armed, time.Now())
-		probeTimer.Reset(probeInterval)
+		if self.settings.passForTest != nil {
+			self.settings.passForTest()
+		}
 	}
 }
 
@@ -10784,7 +10852,23 @@ func (self *SchedulerPauseDetector) observeSchedulerPause(observations []schedul
 		self.logs.publish(observations)
 	}
 	clear(observations)
+	self.noticeHostSleep(armed, now)
 	return observations
+}
+
+// Tells every subscribed ping pacer when the host slept in one wait of the
+// shared timer. A process that was only frozen, its monotonic clock running, is
+// told of nothing: its ping timers ran too, and fire as it resumes. Awake, a
+// pass costs one comparison here however many writers the host has.
+func (self *SchedulerPauseDetector) noticeHostSleep(armed time.Time, now time.Time) {
+	if self.settings.MinHostSleep <= 0 || hostSlept(now, armed) < self.settings.MinHostSleep {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for pacer := range self.pacers {
+		pacer.noticeHostSleep()
+	}
 }
 
 // One client's judgement. Even panic reporting is deferred to the log worker
