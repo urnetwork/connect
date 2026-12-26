@@ -1389,8 +1389,11 @@ func (self *dohCacheLifecycle) withdrawnSlots() int {
 type dohPathConn struct {
 	net.Conn
 	lifecycle *dohCacheLifecycle
-	// a network change closed the connection (networkChanged)
+	// a network change closed the connection (networkChanged), or a request that
+	// found it silent for too long (closeSilent)
 	withdrawn atomic.Bool
+	// when something last came in on it, or when its dial ended
+	heardTime atomicHostTime
 	// The connection's tls handshake is over, or it has none (plain http): a
 	// request can go out on it. Until then nothing was asked on it, and its
 	// close gives up a dial. That close is a reset where the dialer's
@@ -1407,11 +1410,41 @@ type dohPathConn struct {
 }
 
 func newDohPathConn(conn net.Conn, lifecycle *dohCacheLifecycle) *dohPathConn {
-	return &dohPathConn{
+	pathConn := &dohPathConn{
 		Conn:        conn,
 		lifecycle:   lifecycle,
 		ownerClosed: make(chan struct{}),
 	}
+	pathConn.heardTime.Store(time.Now())
+	return pathConn
+}
+
+func (self *dohPathConn) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	if 0 < n {
+		self.heardTime.Store(time.Now())
+	}
+	return n, err
+}
+
+// How long a connection may be silent, with the device's sleep counted, before what
+// carries it on the way has let go of it: an exit does when it was idle for this long
+// (TcpBufferSettings.IdleTimeout). Closed sooner, one that still works would cost a new
+// one, which the server may not take just then.
+const dohConnSilenceTimeout = 5 * time.Minute
+
+// Closes a connection that was silent for dohConnSilenceTimeout, for the request that
+// was handed it, which then asks again over a new one
+// (dohClient.queryWireRawDetailedWithRoute). While the device is awake the health check
+// keeps an HTTP/2 connection from being silent for that long
+// (DohSettings.Http2ReadIdleTimeout), so of those only one that slept through it is
+// closed. By a reset: nobody may be left to acknowledge anything else.
+func (self *dohPathConn) closeSilent(now time.Time) {
+	if self.heardTime.Load().elapsed(now) < dohConnSilenceTimeout {
+		return
+	}
+	self.withdrawn.Store(true)
+	closeConnWithReset(self.Conn)
 }
 
 func (self *dohPathConn) Close() error {
@@ -2419,7 +2452,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		// dohStaleServeBound) so a resolution failure during that window can fall back to it.
 		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
 		// evict oldest-first over ALL entries, fresh and stale alike.
-		if !now.Before(result.pruneTime(self.settings.MissExpiration)) {
+		if !hostBefore(now, result.pruneTime(self.settings.MissExpiration)) {
 			self.removeLocked(key)
 		} else {
 			byteCount += dohCacheEntryByteCount(key, result)
@@ -4911,7 +4944,10 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// copy of the request, Request.WithContext's).
 	requestCtx := httptrace.WithClientTrace(untracedContext(ctx), &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			usedConn.Store(dohPathConnOf(info.Conn))
+			if pathConn := dohPathConnOf(info.Conn); pathConn != nil {
+				usedConn.Store(pathConn)
+				pathConn.closeSilent(time.Now())
+			}
 			if !self.captureRoute {
 				return
 			}
@@ -4938,10 +4974,11 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	// A request of the new path can be handed a connection of the old one
 	// that a network change closed (dohCacheLifecycle.networkChanged) before
-	// the pool learned it closed, and fail on it. Once the pool's owner of
-	// that connection retired it, so no request is handed it again, the
-	// request asks again, once per such connection: there are only as many
-	// as the old path left.
+	// the pool learned it closed, and fail on it; and one that it closed
+	// itself because it had been silent for too long (dohPathConn.closeSilent).
+	// Once the pool's owner of that connection retired it, so no request is
+	// handed it again, the request asks again, once per such connection: there
+	// are only as many as the old path, or the sleep, left.
 	var response *http.Response
 	var withdrawnConns []*dohPathConn
 	for {
@@ -6222,18 +6259,21 @@ type DohResult struct {
 	cacheChargeByteCount ByteCount
 }
 
+// Whether the answer is still fresh at now. The lifetime its server gave it runs
+// on while the host sleeps, so it is over once either of the host's clocks has
+// passed it.
 func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
 	if self.Response != nil && !self.Miss {
-		return !self.Expiration.Before(now)
+		return !hostPast(now, self.Expiration)
 	}
 	if len(self.AddrExpirations) == 0 {
 		if 0 < self.MissExpiration && self.MissExpiration < missExpiration {
 			missExpiration = self.MissExpiration
 		}
-		return self.Miss && !self.Time.Add(missExpiration).Before(now)
+		return self.Miss && !hostPast(now, self.Time.Add(missExpiration))
 	}
 	for _, expireTime := range self.AddrExpirations {
-		if expireTime.Before(now) {
+		if hostPast(now, expireTime) {
 			return false
 		}
 	}
@@ -6251,7 +6291,7 @@ func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
 // answers is stale-usable on the same bound past its Expiration.
 func (self *DohResult) staleUsable(now time.Time) bool {
 	if self.Response != nil {
-		return !self.Miss && now.Before(self.Expiration.Add(dohStaleServeBound))
+		return !self.Miss && hostBefore(now, self.Expiration.Add(dohStaleServeBound))
 	}
 	if len(self.AddrExpirations) == 0 {
 		return false
@@ -6262,7 +6302,7 @@ func (self *DohResult) staleUsable(now time.Time) bool {
 			latest = expireTime
 		}
 	}
-	return now.Before(latest.Add(dohStaleServeBound))
+	return hostBefore(now, latest.Add(dohStaleServeBound))
 }
 
 func (self *DohResult) Addrs() []netip.Addr {
@@ -6286,7 +6326,8 @@ func (self *DohResult) remainingTtl(now time.Time) uint32 {
 	if earliest.IsZero() {
 		return 0
 	}
-	return dohTtlSeconds(earliest.Sub(now))
+	// the shorter of what the host's two clocks leave (Valid)
+	return dohTtlSeconds(min(earliest.Sub(now), earliest.Round(0).Sub(now.Round(0))))
 }
 
 func Punycode(domain string) (string, error) {

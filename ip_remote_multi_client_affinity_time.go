@@ -101,11 +101,18 @@ func (self *multiClientAffinitySelection) eligible(client *multiClientChannel, n
 // A new provider choice gets a distinct receipt, but keeps this update's
 // creation/lineage age even if setup took time or a race chose the same client.
 // Only a genuinely new update can start a newer age. One atomic publication
-// serves parent-owned rebinds and leaf-owned winners without nested locks.
+// serves parent-owned rebinds and leaf-owned winners without nested locks. A udp
+// flow that was answered is a moved one from here on, until client answers it.
+//
+// called with stateLock
 func (self *multiClientChannelUpdate) selectAffinityClient(client *multiClientChannel) {
 	if client == nil {
 		self.client.Store(nil)
 		return
+	}
+	if self.ipPath != nil && self.ipPath.Protocol == IpProtocolUdp {
+		// ahead of the client, for the ingress path that holds no lock
+		self.receivedInbound.move()
 	}
 	self.client.selection.Store(&multiClientAffinitySelection{client: client, createTime: self.client.originTime})
 }

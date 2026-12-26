@@ -106,6 +106,9 @@ type DestinationStats struct {
 	// 1 for a tcp provider the server gave a dualproto request as overflow;
 	// its Tier already carries the overflow offset. Diagnostics only.
 	OverflowStep int
+	// A fixed or restored destination, which no answer ranked: its Tier says
+	// nothing of it (ip_remote_multi_client_answer_order.go).
+	undiscovered bool
 }
 
 type WindowType int
@@ -474,6 +477,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// minutes
 		DiscoveryExpandRetryMin: 10 * time.Second,
 		DiscoveryExpandRetryMax: 2 * time.Minute,
+		// three passes of 15 s without an answer from the platform, the slow
+		// start of a network, before a window with no usable exit defers
+		DiscoveryExpandUnansweredMaxCount: 3,
 		// one balance grant restores every held window of its payer within
 		// one expansion backoff; an idle device's window refills at its own
 		// point of the next five minutes instead of with all the others
@@ -1571,6 +1577,12 @@ type MultiClientSettings struct {
 	// pacing.
 	DiscoveryExpandRetryMin time.Duration
 	DiscoveryExpandRetryMax time.Duration
+	// DiscoveryExpandUnansweredMaxCount is how many passes in a row a window
+	// with no usable exit may wait for a listing the platform does not answer
+	// before that pacing applies. See
+	// ip_remote_multi_client_unanswered_listing.go. A nonpositive count
+	// excuses none.
+	DiscoveryExpandUnansweredMaxCount int
 	// DiscoveryDemandListingsPerPass bounds additional discovery calls in one
 	// existing acquisition. The default is 3; positive values are capped at 3
 	// to bound platform work, and non-positive values disable extra reads.
@@ -2155,7 +2167,9 @@ type MultiClientSettings struct {
 	// probes remain non-punitive for removal, which stays traffic-based, and
 	// any evidence of life -- one probe answer, one dns resolution, one
 	// received byte newer than the silence -- clears the streak and the
-	// warning on the next pass.
+	// warning on the next pass. A pass that went unanswered while the device's
+	// own link delivered nothing counts for neither
+	// (ip_remote_multi_client_probe_silence.go).
 	//
 	// The field capture that motivates it (2026-08-04): providers on consumer
 	// devices go completely silent mid-session (0 of 127 answers, repeated
@@ -5122,30 +5136,28 @@ func clusterAffinityRepresentative(members []netip.Addr) (netip.Addr, bool) {
 // its sender's stack.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *IpPath) (IpPath, bool) {
+func (self *RemoteUserNatMultiClient) destinationAffinityIpPathWithLock(ipPath *IpPath) (affinityGroupPath, bool) {
 	switch ipPath.DestinationPort {
 	case 80, 53, 443:
 	default:
-		return IpPath{}, false
+		return affinityGroupPath{}, false
 	}
 
-	destinationIp := ipPath.DestinationIp
+	destinationAddr, ok := ipAssocAddr(ipPath.DestinationIp)
 	// this function is otherwise a pure function of the config and the path,
 	// and is exercised that way from bare clients, so an unset settings falls
 	// back to plain per-ip affinity rather than panicking
-	if self.reliabilitySettings().ClusterAffinityFallback && self.ipAssoc != nil {
-		if addr, ok := ipAssocAddr(ipPath.DestinationIp); ok {
-			// Immutable members use one lock-free atomic publication load.
-			_, members := self.ipAssoc.clusterMembers(addr)
-			if rep, ok := clusterAffinityRepresentative(members); ok {
-				destinationIp = rep.AsSlice()
-			}
+	if ok && self.reliabilitySettings().ClusterAffinityFallback && self.ipAssoc != nil {
+		// Immutable members use one lock-free atomic publication load.
+		_, members := self.ipAssoc.clusterMembers(destinationAddr)
+		if rep, ok := clusterAffinityRepresentative(members); ok {
+			destinationAddr = rep
 		}
 	}
 
-	return IpPath{
+	return affinityGroupPath{
 		Version:         ipPath.Version,
-		DestinationIp:   destinationIp,
+		DestinationAddr: destinationAddr,
 		DestinationPort: ipPath.DestinationPort,
 	}, true
 }
@@ -5182,7 +5194,7 @@ func (self *RemoteUserNatMultiClient) affinityFallbackIpPathsWithLock(ipPath *Ip
 // values, at most two: a new flow's sender passes an array of its stack.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fallbackPaths []IpPath, ipPath *IpPath) []IpPath {
+func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fallbackPaths []affinityGroupPath, ipPath *IpPath) []affinityGroupPath {
 	if !self.reliabilitySettings().ServerNameAffinityBridge {
 		return fallbackPaths
 	}
@@ -5203,29 +5215,67 @@ func (self *RemoteUserNatMultiClient) appendAffinityFallbackIpPathsWithLock(fall
 		}
 	}
 
-	fallbackPaths = append(fallbackPaths, IpPath{
+	destinationAddr, _ := ipAssocAddr(ipPath.DestinationIp)
+	fallbackPaths = append(fallbackPaths, affinityGroupPath{
 		Version:         ipPath.Version,
-		DestinationIp:   ipPath.DestinationIp,
+		DestinationAddr: destinationAddr,
 		DestinationPort: ipPath.DestinationPort,
 	})
 	// the cluster representative is the broader guess, consulted only if the
 	// exact destination group has no usable donor
 	if destinationPath, ok := self.destinationAffinityIpPathWithLock(ipPath); ok &&
-		!destinationPath.DestinationIp.Equal(ipPath.DestinationIp) {
+		destinationPath.DestinationAddr != destinationAddr {
 		fallbackPaths = append(fallbackPaths, destinationPath)
 	}
 	return fallbackPaths
 }
 
-// Pointers to each of paths, for the callers that take the groups as
-// pointers.
-func affinityIpPathPointers(paths []IpPath) []*IpPath {
+// The path of an affinity group: what its key is made of. The destination is an
+// address and not the slice an IpPath has, so that also a cluster's
+// representative, which no packet holds, is a value on its sender's stack.
+type affinityGroupPath struct {
+	Version         int
+	DestinationAddr netip.Addr
+	DestinationPort int
+	ServerName      string
+}
+
+func (self *affinityGroupPath) ToIp4Path() Ip4Path {
+	ip4Path := Ip4Path{
+		DestinationPort: self.DestinationPort,
+		ServerName:      self.ServerName,
+	}
+	if self.DestinationAddr.Is4() {
+		ip4Path.DestinationIp = self.DestinationAddr.As4()
+	}
+	return ip4Path
+}
+
+func (self *affinityGroupPath) ToIp6Path() Ip6Path {
+	ip6Path := Ip6Path{
+		DestinationPort: self.DestinationPort,
+		ServerName:      self.ServerName,
+	}
+	if self.DestinationAddr.IsValid() {
+		ip6Path.DestinationIp = self.DestinationAddr.As16()
+	}
+	return ip6Path
+}
+
+// Each of paths as an IpPath of its own, for the callers that take the groups
+// as pointers.
+func affinityIpPathPointers(paths []affinityGroupPath) []*IpPath {
 	if len(paths) == 0 {
 		return nil
 	}
 	pointers := make([]*IpPath, len(paths))
 	for i := range paths {
-		pointers[i] = &paths[i]
+		pointers[i] = &IpPath{
+			Version:         paths[i].Version,
+			DestinationIp:   paths[i].DestinationAddr.AsSlice(),
+			DestinationPort: paths[i].DestinationPort,
+			ServerName:      paths[i].ServerName,
+		}
 	}
 	return pointers
 }
@@ -5919,6 +5969,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerAnswered := false
 	winnerVerdict, scattered := donorRefused, false
 	// see inheritAffinityGroupClient4WithLock; the early return above leaves
 	// AffinityMaxTime positive for an unpinned placement
@@ -5946,12 +5997,19 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
+		// one that waits for its exit's answer may be one that the exit cannot
+		// reach: it donates only while none that is answered can
+		answered := copyUpdate.receivedInbound.byCurrentExit()
+		if winnerAnswered && !answered {
+			continue
+		}
+		outranks := winnerClient != nil && answered && !winnerAnswered
 		// off: the legacy short-circuit, preserved exactly -- a donor no more
 		// recent than the current best is never even asked for its verdict.
 		// On, every candidate must be evaluated to be ranked, which is the one
 		// documented behavior difference (see ScoredAffinityDonor): quarantined
 		// donors the legacy scan skipped now report their scatter.
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		if !scored && !outranks && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -5970,7 +6028,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !outranks && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -5980,6 +6038,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient4FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerAnswered = answered
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
@@ -6039,6 +6098,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 	var bestProviderId string
 	var winnerClient *multiClientChannel
 	var winnerSelection *multiClientAffinitySelection
+	winnerAnswered := false
 	winnerVerdict, scattered := donorRefused, false
 	passExpired := indexed && !update.pinned
 	members := affinityDonorMembers(group, stalePaths, !passExpired, now, reliabilitySettings.AffinityMaxTime)
@@ -6062,7 +6122,13 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 		if self.affinityDonorServiceFailedWithLock(update, c, now) {
 			continue
 		}
-		if !scored && !createTime.After(mostRecentCreateTime) {
+		// see the v4 twin for a connection that waits
+		answered := copyUpdate.receivedInbound.byCurrentExit()
+		if winnerAnswered && !answered {
+			continue
+		}
+		outranks := winnerClient != nil && answered && !winnerAnswered
+		if !scored && !outranks && !createTime.After(mostRecentCreateTime) {
 			continue
 		}
 		switch verdict := c.affinityDonorEligible(follow, window); verdict {
@@ -6079,7 +6145,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 				if id, idOk := providerIdentity(c); idOk {
 					providerId = id.String()
 				}
-				if winnerVerdict != donorRefused && !betterAffinityDonor(
+				if winnerVerdict != donorRefused && !outranks && !betterAffinityDonor(
 					bias, createTime, providerId,
 					bestBias, mostRecentCreateTime, bestProviderId,
 				) {
@@ -6089,6 +6155,7 @@ func (self *RemoteUserNatMultiClient) inheritAffinityClient6FromWithLock(
 			winnerClient, winnerSelection = c, selection
 			bestBias, bestProviderId = bias, providerId
 			mostRecentCreateTime = createTime
+			winnerAnswered = answered
 			winnerVerdict = verdict
 		case donorQuarantineScattered:
 			scattered = true
@@ -6183,7 +6250,7 @@ func (self *RemoteUserNatMultiClient) affinityIpPathsWithLock(ipPath *IpPath) []
 // every new flow are not garbage.
 //
 // called with stateLock
-func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPaths []IpPath, ipPath *IpPath) []IpPath {
+func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPaths []affinityGroupPath, ipPath *IpPath) []affinityGroupPath {
 	config := self.config.Load()
 
 	singleIp := false
@@ -6192,7 +6259,7 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 	}
 
 	if singleIp {
-		affinityPaths = append(affinityPaths, IpPath{
+		affinityPaths = append(affinityPaths, affinityGroupPath{
 			Version: ipPath.Version,
 		})
 	} else {
@@ -6213,7 +6280,7 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 					continue
 				}
 				seen[affinityName] = true
-				affinityPaths = append(affinityPaths, IpPath{
+				affinityPaths = append(affinityPaths, affinityGroupPath{
 					ServerName: affinityName,
 				})
 			}
@@ -6221,22 +6288,23 @@ func (self *RemoteUserNatMultiClient) appendAffinityIpPathsWithLock(affinityPath
 			// cycle per destination ip: pings to one host share a client with
 			// each other, and with the host's other flows when the
 			// destination resolves via the server name branch above
-			affinityPaths = append(affinityPaths, IpPath{
-				Version:       ipPath.Version,
-				DestinationIp: ipPath.DestinationIp,
+			destinationAddr, _ := ipAssocAddr(ipPath.DestinationIp)
+			affinityPaths = append(affinityPaths, affinityGroupPath{
+				Version:         ipPath.Version,
+				DestinationAddr: destinationAddr,
 			})
 		} else if destinationPath, ok := self.destinationAffinityIpPathWithLock(ipPath); ok {
 			// for these ports, cycle the path per destination ip/port, regardless of protocol
 			affinityPaths = append(affinityPaths, destinationPath)
 		} else if ipPath.DestinationPort < 1024 {
 			// for these ports, cycle the path per destination port, regardless of protocol or ip
-			affinityPaths = append(affinityPaths, IpPath{
+			affinityPaths = append(affinityPaths, affinityGroupPath{
 				Version:         ipPath.Version,
 				DestinationPort: ipPath.DestinationPort,
 			})
 		} else {
 			// for user space ports, use a single path, regardless of protocol, ip, or port
-			affinityPaths = append(affinityPaths, IpPath{
+			affinityPaths = append(affinityPaths, affinityGroupPath{
 				Version: ipPath.Version,
 			})
 		}
@@ -6745,8 +6813,8 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 
 			// the flow's keys are values in arrays of this stack, not garbage
 			// of every new flow
-			var affinityIpPathArray [4]IpPath
-			var affinityIpPaths []IpPath
+			var affinityIpPathArray [4]affinityGroupPath
+			var affinityIpPaths []affinityGroupPath
 			if self.settings.DestinationAffinity {
 				affinityIpPaths = self.appendAffinityIpPathsWithLock(affinityIpPathArray[:0], ipPath)
 			}
@@ -6775,7 +6843,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			update.pinAppId = pin.appId
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
-				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
+				affinityIpPaths = append(affinityIpPathArray[:0], affinityGroupPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// DNS placement carries the originating connection's age, not the
 			// answer's refresh time. Disabled ordinary affinity skips lookup.
@@ -6832,7 +6900,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// use. NOT for an app-pinned flow: its placement is the app's,
 			// and a destination bridge would hand it a stranger's exit.
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
-				var fallbackIpPathArray [2]IpPath
+				var fallbackIpPathArray [2]affinityGroupPath
 				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp4Path := fallbackIpPath.ToIp4Path()
 					if update.affinityIp4Paths.has(fallbackIp4Path) {
@@ -6885,8 +6953,8 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			self.notifyFlowReaper()
 
 			// see the v4 twin for the keys' arrays
-			var affinityIpPathArray [4]IpPath
-			var affinityIpPaths []IpPath
+			var affinityIpPathArray [4]affinityGroupPath
+			var affinityIpPaths []affinityGroupPath
 			if self.settings.DestinationAffinity {
 				affinityIpPaths = self.appendAffinityIpPathsWithLock(affinityIpPathArray[:0], ipPath)
 			}
@@ -6902,7 +6970,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			update.pinAppId = pin.appId
 			hardAffinity := !update.exitPinned && (update.pinned || self.reliabilitySettings().AffinityMaxTime > 0)
 			if pin.appId != "" {
-				affinityIpPaths = append(affinityIpPathArray[:0], IpPath{ServerName: appAffinityName(pin.appId)})
+				affinityIpPaths = append(affinityIpPathArray[:0], affinityGroupPath{ServerName: appAffinityName(pin.appId)})
 			}
 			// See the v4 twin for age-bounded DNS placement.
 			if pin.appId == "" && hardAffinity {
@@ -6946,7 +7014,7 @@ func (self *RemoteUserNatMultiClient) sendUpdate(ipPath *IpPath, pin flowPin) (
 			// joining them, so this flow converges onto the exit already in
 			// use. NOT for an app-pinned flow; see the v4 twin.
 			if hardAffinity && update.client.Load() == nil && pin.appId == "" {
-				var fallbackIpPathArray [2]IpPath
+				var fallbackIpPathArray [2]affinityGroupPath
 				for _, fallbackIpPath := range self.appendAffinityFallbackIpPathsWithLock(fallbackIpPathArray[:0], ipPath) {
 					fallbackIp6Path := fallbackIpPath.ToIp6Path()
 					if update.affinityIp6Paths.has(fallbackIp6Path) {
@@ -7159,9 +7227,10 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 			// established (receivedInbound) is load-bearing twice over: it
 			// is the proof there is a connection to migrate, and it is the
 			// guard that exempts the flow from the dial-failure inference --
-			// so a flow rebound onto a dead replacement has no fast escape,
+			// so a flow rebound onto a silent replacement has no fast escape,
 			// which is why the candidate gather prefers demonstrably-alive
-			// exits and the blackhole detector remains the backstop.
+			// exits and the blackhole detector remains the backstop. One that
+			// refuses the flow is left at once (movedFlowRefused).
 			if 0 < len(candidates) &&
 				update.ipPath.Protocol == IpProtocolUdp &&
 				update.ipPath.DestinationPort == 443 &&
@@ -7680,35 +7749,19 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	//
 	// The cap keeps its meaning for the ordinary case: it is consulted
 	// first, and only a group that cannot be placed under it falls through.
-	lastResort := false
+	now := time.Now()
+	candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *multiClientChannel) bool {
+		return c == dying
+	})
 	usable := func(c *multiClientChannel) bool {
-		if c == dying || c.IsDone() {
-			return false
-		}
-		if c.serviceRefreshReservation.Load() == &serviceRefreshRetiringOwner {
-			return false
-		}
-		if lastResort {
-			if !c.preemptServiceRefresh() {
-				return false
-			}
-			// still never a DRAINING or unhealthy-warned exit's own
-			// death-in-progress: IsDone above covers that. Quarantine and
-			// warning are soft, and a soft-suspect live exit beats a
-			// guaranteed teardown.
-			return true
-		}
-		// a moved flow is a new flow to its replacement: never one that has
-		// stopped making progress (ip_remote_multi_client_exit_stall.go)
-		return !c.isWarning() && !self.clientAtFlowCapWithLock(c) && !c.placementStalled(time.Now())
+		return self.rebindUsableWithLock(c, false, false, now)
 	}
 	// headroom is how many more flows a candidate may take; negative means
-	// unbounded (the cap is off, or this is the last-resort pass where the
-	// alternative to over-filling is destroying the flows). recomputed per
-	// read because assignments below grow clientUpdates as they go, which
-	// keeps the cap honest across groups.
+	// unbounded (the cap is off). recomputed per read because assignments
+	// below grow clientUpdates as they go, which keeps the cap honest across
+	// groups.
 	headroom := func(c *multiClientChannel) int {
-		if maxFlows <= 0 || lastResort {
+		if maxFlows <= 0 {
 			return -1
 		}
 		return maxFlows - len(self.clientUpdates[c])
@@ -7719,7 +7772,9 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	// this rebind; see the record in assign
 	rebindRecordedPins := map[string]bool{}
 	assign := func(update *multiClientChannelUpdate, replacement *multiClientChannel) {
-		update.selectAffinityClient(replacement)
+		update.stateLock.Lock()
+		update.startMoveWithLock(replacement)
+		update.stateLock.Unlock()
 		updates, ok := self.clientUpdates[replacement]
 		if !ok {
 			updates = map[*multiClientChannelUpdate]bool{}
@@ -7817,6 +7872,7 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 				groupCandidates = append(groupCandidates, c)
 			}
 		}
+		self.sortRebindCandidatesWithLock(groupCandidates, remaining, now)
 		// first choice: the most-preferred candidate that holds the WHOLE
 		// group, so the site sees one egress ip
 		for _, c := range groupCandidates {
@@ -7855,17 +7911,7 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	// ungrouped flows go least-loaded among the usable candidates, ties
 	// broken by candidate preference order
 	for _, update := range ungrouped {
-		var best *multiClientChannel
-		bestCount := 0
-		for _, c := range candidates {
-			if !usable(c) || !carriesUpdates(c, []*multiClientChannelUpdate{update}) {
-				continue
-			}
-			if count := len(self.clientUpdates[c]); best == nil || count < bestCount {
-				best = c
-				bestCount = count
-			}
-		}
+		best := self.rebindExitWithLock(update, candidates, false, now)
 		if best == nil {
 			unplaced = append(unplaced, update)
 			continue
@@ -7881,20 +7927,9 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 	// cohesion is deliberately not attempted here -- by this point the
 	// choice is placement or nothing.
 	if 0 < len(unplaced) {
-		lastResort = true
 		stillUnplaced := []*multiClientChannelUpdate{}
 		for _, update := range unplaced {
-			var best *multiClientChannel
-			bestCount := 0
-			for _, c := range candidates {
-				if !usable(c) || !carriesUpdates(c, []*multiClientChannelUpdate{update}) {
-					continue
-				}
-				if count := len(self.clientUpdates[c]); best == nil || count < bestCount {
-					best = c
-					bestCount = count
-				}
-			}
+			best := self.rebindExitWithLock(update, candidates, true, now)
 			if best == nil {
 				stillUnplaced = append(stillUnplaced, update)
 				continue
@@ -7902,7 +7937,6 @@ func (self *RemoteUserNatMultiClient) rebindFlowsWithLock(
 			assign(update, best)
 		}
 		unplaced = stillUnplaced
-		lastResort = false
 	}
 
 	return
@@ -9516,7 +9550,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			client = selection.client
 			sendPacketGroup.completionSelection = selection
 			sendPacketGroup.prepareAdmissionObservations(client, nativeIngress)
-			update.limitDownloadStart(client.settings, sendPacketGroup)
+			startOffer := update.limitDownloadStart(client.settings, sendPacketGroup)
 			var err error
 			success, err = client.SendGroupDetailed(sendPacketGroup, sendTimeout)
 			if !success {
@@ -9536,7 +9570,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			}
 			if success {
 				// sequence state is guarded by the per-flow `stateLock`
-				update.commitSequenceGroupForClient(sendPacketGroup, client, selection)
+				update.commitLimitedGroup(startOffer, sendPacketGroup, client, selection)
 				if dialProbePacket(ipPath) && sendPacketGroup.completionFlags.Load()&groupCompletionAdmitted != 0 {
 					update.startSynWait(client, selection, ipPath)
 				}
@@ -10599,11 +10633,23 @@ type SchedulerPauseDetectorSettings struct {
 	// ordinary verdict passes without adding more than one wakeup per second.
 	// Non-positive disables probes. A shared detector copies this at creation.
 	ProbeInterval time.Duration
+	// The least sleep of the host within one probe that the ping timers of the
+	// subscribed writers are told of. A host that sleeps less than a probe
+	// interval in each is awake half the time, and its pings then come at most
+	// twice as late as they are timed. The same second keeps the wall clock's
+	// ordinary corrections from reading as sleeps. Non-positive tells them of
+	// none.
+	MinHostSleep time.Duration
+	// Nil outside package tests. Called after each pass of the worker.
+	passForTest func()
 }
 
 // The private and shared detectors use the same probe cadence.
 func DefaultSchedulerPauseDetectorSettings() *SchedulerPauseDetectorSettings {
-	return &SchedulerPauseDetectorSettings{ProbeInterval: time.Second}
+	return &SchedulerPauseDetectorSettings{
+		ProbeInterval: time.Second,
+		MinHostSleep:  time.Second,
+	}
 }
 
 // schedulerPauseDetected is the whole detection rule: a timer armed for
@@ -10638,6 +10684,10 @@ func schedulerPauseElapsed(start time.Time, now time.Time) time.Duration {
 // Holds are applied before logs are queued, and logging never runs on the
 // timer goroutine. One separate worker owns at most one pending log per live
 // registration, coalescing repeated pauses while an external sink is slow.
+//
+// The carrier writers of the host's transports subscribe their ping pacers too,
+// which are told when the host slept (pingPacer.watchHostSleep). The timer runs
+// only while something is subscribed.
 // Safe for concurrent subscription, unsubscription and Close.
 type SchedulerPauseDetector struct {
 	ctx      context.Context
@@ -10648,6 +10698,9 @@ type SchedulerPauseDetector struct {
 
 	stateLock sync.Mutex
 	clients   map[*RemoteUserNatMultiClient]*schedulerPauseLogSlot
+	pacers    map[*pingPacer]bool
+	// a first subscriber came, for a worker that rests without any
+	subscribed chan struct{}
 }
 
 // Starts a detector with the default timing until ctx ends or Close is called.
@@ -10669,6 +10722,9 @@ func NewSchedulerPauseDetectorWithSettings(ctx context.Context, settings *Schedu
 		done:     make(chan struct{}),
 		logs:     newSchedulerPauseLogs(cancelCtx),
 		clients:  map[*RemoteUserNatMultiClient]*schedulerPauseLogSlot{},
+		pacers:   map[*pingPacer]bool{},
+
+		subscribed: make(chan struct{}, 1),
 	}
 	go HandleError(detector.run)
 	return detector
@@ -10687,6 +10743,7 @@ func (self *SchedulerPauseDetector) Close() {
 			self.logs.unsubscribe(slot)
 		}
 		clear(self.clients)
+		clear(self.pacers)
 	}()
 	self.logs.close()
 }
@@ -10707,6 +10764,7 @@ func (self *SchedulerPauseDetector) subscribe(client *RemoteUserNatMultiClient) 
 	if _, ok := self.clients[client]; !ok {
 		self.clients[client] = &schedulerPauseLogSlot{log: loggerOrDefault(client.log), active: true}
 	}
+	self.wakeRunWithLock()
 }
 
 func (self *SchedulerPauseDetector) unsubscribe(client *RemoteUserNatMultiClient) {
@@ -10718,9 +10776,41 @@ func (self *SchedulerPauseDetector) unsubscribe(client *RemoteUserNatMultiClient
 	delete(self.clients, client)
 }
 
+func (self *SchedulerPauseDetector) subscribePacer(pacer *pingPacer) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.ctx.Err() != nil {
+		return
+	}
+	self.pacers[pacer] = true
+	self.wakeRunWithLock()
+}
+
+// The pacer gets no notice once this returns.
+func (self *SchedulerPauseDetector) unsubscribePacer(pacer *pingPacer) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	delete(self.pacers, pacer)
+}
+
+// Ends the rest of a worker without subscribers. Call with stateLock held.
+func (self *SchedulerPauseDetector) wakeRunWithLock() {
+	select {
+	case self.subscribed <- struct{}{}:
+	default:
+	}
+}
+
+func (self *SchedulerPauseDetector) hasSubscribers() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return 0 < len(self.clients) || 0 < len(self.pacers)
+}
+
 // Arms a plain timer for the detector's life. WakeupAfter deliberately batches
 // wakeups, which would turn ordinary coalescing into false pause evidence.
-// Cancellation stops the timer independently of external logging.
+// Cancellation stops the timer independently of external logging. Without a
+// subscriber the worker rests, and the timer with it.
 func (self *SchedulerPauseDetector) run() {
 	defer close(self.done)
 	defer self.Close()
@@ -10734,6 +10824,16 @@ func (self *SchedulerPauseDetector) run() {
 	// reused by each pass, so a pass allocates nothing
 	var observations []schedulerPauseObservation
 	for {
+		if !self.hasSubscribers() {
+			// one that came since the check left its wake in the channel
+			select {
+			case <-self.ctx.Done():
+				return
+			case <-self.subscribed:
+			}
+			continue
+		}
+		probeTimer.Reset(probeInterval)
 		armed := time.Now()
 		select {
 		case <-self.ctx.Done():
@@ -10741,7 +10841,9 @@ func (self *SchedulerPauseDetector) run() {
 		case <-probeTimer.C:
 		}
 		observations = self.observeSchedulerPause(observations[:0], armed, time.Now())
-		probeTimer.Reset(probeInterval)
+		if self.settings.passForTest != nil {
+			self.settings.passForTest()
+		}
 	}
 }
 
@@ -10773,7 +10875,23 @@ func (self *SchedulerPauseDetector) observeSchedulerPause(observations []schedul
 		self.logs.publish(observations)
 	}
 	clear(observations)
+	self.noticeHostSleep(armed, now)
 	return observations
+}
+
+// Tells every subscribed ping pacer when the host slept in one wait of the
+// shared timer. A process that was only frozen, its monotonic clock running, is
+// told of nothing: its ping timers ran too, and fire as it resumes. Awake, a
+// pass costs one comparison here however many writers the host has.
+func (self *SchedulerPauseDetector) noticeHostSleep(armed time.Time, now time.Time) {
+	if self.settings.MinHostSleep <= 0 || hostSlept(now, armed) < self.settings.MinHostSleep {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for pacer := range self.pacers {
+		pacer.noticeHostSleep()
+	}
 }
 
 // One client's judgement. Even panic reporting is deferred to the log worker
@@ -11947,7 +12065,8 @@ func (self *RemoteUserNatMultiClient) clientDialFailureSignal(sourceClient *mult
 // It acts only on a flow that is (a) still known, (b) still pinned to the very
 // client that reported the failure, and (c) has never received inbound data --
 // a flow still waiting on its first upstream connect, not an established one a
-// late or stale signal happens to name. When those hold and DialFailureRerace
+// late or stale signal happens to name. (An established flow that was moved to
+// the client that refuses it is movedFlowRefused's.) When those hold and DialFailureRerace
 // is on, it unbinds the flow (the removeClient per-update idiom, minus teardown
 // and minus cancelling the update). A credited unanswered TCP SYN can then
 // retry on the existing parent worker; later native traffic remains the fallback.
@@ -12013,6 +12132,9 @@ func (self *RemoteUserNatMultiClient) clientDialFailure(sourceClient *multiClien
 	}
 
 	rerace := self.reliabilitySettings().DialFailureRerace
+	if rerace && signaled && self.movedFlowRefused(sourceClient, egressIpPath) {
+		return true
+	}
 
 	standing := dialFailureStale
 	var signaledUpdate *multiClientChannelUpdate
@@ -13204,8 +13326,10 @@ type multiClientChannelUpdate struct {
 	// It marks the flow established, which gates the dial-failure re-race: a
 	// late or stale dial-failure signal must never unbind a flow that is
 	// already carrying data. New-SYN generation commit and its first response
-	// are serialized by stateLock; established ingress remains lock-free.
-	receivedInbound atomic.Bool
+	// are serialized by stateLock; established ingress remains lock-free. It
+	// stays true when the flow is moved, and also knows whether the exit that
+	// has the flow now has answered it (ip_remote_multi_client_moved_flow.go).
+	receivedInbound flowAnswer
 	// An ahead-of-gap first response establishes protocol ownership while its
 	// one health receipt waits for ordered progress. Guarded by stateLock.
 	deferredInboundHealth bool
@@ -13375,8 +13499,8 @@ type multiClientChannelUpdate struct {
 	sequenceResetOrder         uint64
 	sequenceMetricSynNumber    uint32
 	sequenceMetricSynSeen      bool
-	// The largest window field that limitDownloadStart let pass, 0xffff once it
-	// limits no more. Two bytes that alignment leaves behind the flag above.
+	// The largest window field that left through limitDownloadStart, 0xffff once
+	// it limits no more. Two bytes that alignment leaves behind the flag above.
 	downloadStartWindow uint16
 
 	// TCP close observations let the shared reaper retire a completed flow
@@ -13722,6 +13846,11 @@ func (self *multiClientChannelUpdate) commitSequenceGroup(sendPacketGroup *parse
 func (self *multiClientChannelUpdate) commitSequenceGroupForClient(sendPacketGroup *parsedPacketGroup, client *multiClientChannel, selections ...*multiClientAffinitySelection) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	self.commitSequenceGroupForClientWithLock(sendPacketGroup, client, selections...)
+}
+
+// Must be called with stateLock.
+func (self *multiClientChannelUpdate) commitSequenceGroupForClientWithLock(sendPacketGroup *parsedPacketGroup, client *multiClientChannel, selections ...*multiClientAffinitySelection) {
 	if sendPacketGroup.completionFlags.Load()&groupCompletionTracked != 0 {
 		return
 	}
@@ -14551,7 +14680,10 @@ type parsedPacketGroup struct {
 	// its allocation class, and one byte more costs every send 32.
 	pinSite bool
 	// Compacted race copies retain the original owned path allocation.
-	retainedIpPathCount uint32
+	retainedIpPathCount uint16
+	// The largest window field that limitDownloadStart offers the group with, zero
+	// when it limits nothing.
+	downloadStartWindow uint16
 	// a losing exit's reset, offered again after a refusal: the exit's send
 	// source withdraws it when it is over (loserReset.withdraw)
 	loserReset              *loserReset
@@ -14853,6 +14985,9 @@ type multiClientWindow struct {
 	// The candidates the window's expansion passes have built; a pass reads
 	// it to tell whether it tried a provider.
 	expandCandidateCount atomic.Uint64
+	// Whether the platform answers the window's listings
+	// (ip_remote_multi_client_unanswered_listing.go).
+	unansweredListing unansweredListingState
 	// Replaces the uniform jitter offset in [0, half) with a deterministic
 	// one. Production leaves it unset.
 	retryJitterForTest func(half time.Duration) time.Duration
@@ -15069,6 +15204,9 @@ type multiClientWindow struct {
 	// Nil outside focused tests. Runs before a handover's swap section, with
 	// no lock held. Guarded by stateLock.
 	beforeStrictHandoverSwapForTest func()
+	// Nil outside focused tests. Holds the enumerator between the candidate a
+	// pass took and its charge for it, with no lock held. Guarded by stateLock.
+	beforeStrictPassChargeForTest func()
 	// The newest owner generation of an extender dot (K1): each channel the
 	// window installs takes the next one, and its watcher publishes the dot
 	// under it (watchExtenderIps). Guarded by stateLock.
@@ -16292,6 +16430,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					}
 				}
 			}
+			self.unansweredListing.noteAsked()
 			destinations, err = self.enumerateDestinations(slices.Collect(maps.Keys(windowDestinations())), probeOnly)
 		} else {
 			destinations, demandCandidatesRefused, err = self.listDiscoveryDemand(demandRead, slices.Collect(maps.Keys(windowDestinations())))
@@ -16329,6 +16468,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 			}
 			continue
 		}
+		self.unansweredListing.noteAnswered()
 		emptyListing := len(destinations) == 0 && !demandCandidatesRefused
 		// a round whose cool-off exclusions left it empty lets the next round
 		// run without them (the starvation escape), unless it asked only for
@@ -16469,6 +16609,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					// removeLateClientArgs rather than discarded.
 					var clientArgs *MultiClientGeneratorClientArgs
 					var err error
+					self.unansweredListing.noteMintAsked()
 					if demandRead != nil {
 						clientArgs, err = self.mintDiscoveryDemand(demandRead, destination)
 					} else if generator, ok := self.generator.(*ApiMultiClientGenerator); ok && serviceOwner != nil {
@@ -17669,6 +17810,7 @@ func (self *multiClientWindow) resize() {
 			passNamedGeneration, _ := self.stickyNamedGeneration()
 			passRequestsEndedCount := self.stickyRequestsEndedCount.Load()
 			passCandidateCount := self.expandCandidateCount.Load()
+			passListingProgressCount := self.unansweredListing.progressCount.Load()
 			passCarrierRefusedCount := self.expandCarrierRefusedCount.Load()
 			addedCount = self.expand(
 				windowSize,
@@ -17694,7 +17836,9 @@ func (self *multiClientWindow) resize() {
 			// candidate because no carrier was free for it
 			// (ip_remote_multi_client_carrier.go), nor one during which an exit
 			// the user named became due (stickyNamedGeneration), nor the last one
-			// that asked for the lost exit by name, which searched for no other
+			// that asked for the lost exit by name, which searched for no other,
+			// nor one of a window with no exit whose listing the platform did
+			// not answer (ip_remote_multi_client_unanswered_listing.go)
 			carrierStarved := self.expandCandidateCount.Load() == passCandidateCount &&
 				self.expandCarrierRefusedCount.Load() != passCarrierRefusedCount
 			namedGeneration, _ := self.stickyNamedGeneration()
@@ -17702,7 +17846,8 @@ func (self *multiClientWindow) resize() {
 				self.stickyRequestsEndedCount.Load() == passRequestsEndedCount {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
-				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) {
+				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) &&
+					!(refresh.owner == nil && self.expandPassOnlyUnansweredListing(passCandidateCount, passListingProgressCount)) {
 					self.noteDiscoveryExpandUnproductive(time.Now(), expandPass.serviceRefresh)
 				}
 			}
@@ -18608,6 +18753,7 @@ requestCandidates:
 			if !ok {
 				return
 			}
+			self.chargeStrictPass(args)
 			tried += 1
 			if args.candidateName != nil {
 				passCandidateNames = append(passCandidateNames, args.candidateName)
@@ -18618,6 +18764,10 @@ requestCandidates:
 					self.generator.RemoveClientArgs(&args.MultiClientGeneratorClientArgs)
 				}
 				return
+			}
+			if args.profileGeneration != passProfileGeneration {
+				// the pass asks for another under its own profile
+				self.replacePassCandidate(evaluationOwner)
 			}
 			// Listed under another profile generation than the pass builds
 			// under, or the window retired the pass's: its destination was
@@ -20212,6 +20362,10 @@ type multiClientChannelArgs struct {
 	// of a hop of its destination (ip_remote_multi_client_removed_providers.go).
 	removedProviderListing uint64
 
+	// The strict pass that took this candidate is charged for it
+	// (chargeStrictPass). Guarded by the window stateLock.
+	strictPassCharged bool
+
 	// contractStatus preserves the identity of the channel whose contract
 	// manager emitted a result. The public constructor callback does not carry
 	// that identity; the owning window needs it to retire only the failed route.
@@ -20434,9 +20588,14 @@ type multiClientChannel struct {
 	transportMigrator MultiClientGeneratorTransportMigrator
 	// re-dials this client's carrier once it has gone silent; nil when the
 	// generator cannot. Captured once at construction.
-	carrierRedial      MultiClientGeneratorCarrierRedial
-	performanceProfile *PerformanceProfile
-	createTime         time.Time
+	carrierRedial MultiClientGeneratorCarrierRedial
+	// when a packet of an app last had the carrier re-dialed after a sleep of the
+	// host, nil for never (takeCarrierSleep)
+	carrierSleepTakenTime atomic.Pointer[hostTime]
+	// called by a packet that found the sleep not taken, before it takes it
+	carrierSleepTakeForTest func(now time.Time)
+	performanceProfile      *PerformanceProfile
+	createTime              time.Time
 
 	settings *MultiClientSettings
 	// effectiveLifetime is this channel's jittered rotation lifetime:
@@ -21989,8 +22148,9 @@ func (self *multiClientChannel) probeReceiveAge() int64 {
 
 // recordProbeSilence counts one totally-silent probe pass: questions were
 // asked (stage-B probes sent, usually a resolution stage too) and nothing at
-// all came back. Called only by probeExit, which never runs two passes at
-// once against the same channel.
+// all came back, though the device's link delivered meanwhile
+// (probeSilenceIsEvidence). Called only by probeExitSince, which never runs two
+// passes at once against the same channel.
 func (self *multiClientChannel) recordProbeSilence() {
 	self.silentProbeTime.Store(int64(monotonicTimeOf(time.Now())))
 	self.silentProbeStreak.Add(1)
