@@ -17,6 +17,20 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
+// An echo backend that takes every request and never reads a reply.
+type silentEcho struct {
+	ctx context.Context
+}
+
+func (self *silentEcho) WriteEcho(time.Time, int, uint16, []byte) error { return nil }
+
+func (self *silentEcho) ReadEcho(time.Time) (uint16, []byte, error) {
+	<-self.ctx.Done()
+	return 0, nil, net.ErrClosed
+}
+
+func (self *silentEcho) Close() {}
+
 func icmpLimitTestTarget(i int) net.IP {
 	return net.IPv4(8, 8, byte(i/256), byte(i%256))
 }
