@@ -4035,7 +4035,8 @@ func NewRemoteUserNatMultiClient(
 	// the lead's (ip_remote_multi_client_cold_hold.go)
 	if settings.UserTrafficCarried != nil {
 		coldHoldHooks := &windowColdHoldHooks{
-			exitHeld: multiClient.coldHoldExitHeld,
+			exitHeld:       multiClient.coldHoldExitHeld,
+			providerFailed: multiClient.coldHoldProviderFailed,
 		}
 		for _, window := range multiClient.windows {
 			window.coldHoldHooks.Store(coldHoldHooks)
@@ -16517,7 +16518,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 		destinations = self.withoutWindowRepeats(destinations)
 		// a provider that failed comes after all that have not since
 		// (ip_remote_multi_client_failed_last.go)
-		destinations = self.failedProviders.order(destinations)
+		destinations = self.coldHoldFailedLast(self.failedProviders.order(destinations))
 
 		// the probe found the candidate it asked for: the resize pass may now
 		// give an exit up for it. The candidate stays "ready" for as long as
