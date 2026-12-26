@@ -30051,9 +30051,13 @@ paths:
           this changed it, whether every broker reads it at once
           (`projected`; else within 30 s) and what the enclaves' stop came to.
         - `compute_resume` {network_id}: reviewer. Ends the network's compute
-          suspension; nothing restarts on its own, its enclaves waiting for
-          their keepers or sponsors. A network not held is answered as it
+          suspension; nothing restarts on its own, and the person starts
+          their computers again. A network not held is answered as it
           stands.
+        - `compute_hold` {network_id}: reviewer. Reads the network's compute
+          suspension, whether it is held, for which reason and since when;
+          changes nothing. The reason is for staff, and a takedown's is never
+          said to the person.
 
         Every refusal of the credential answers one 403 "Forbidden.". 503
         with Retry-After when a store, a mailer or an effect did not answer.
