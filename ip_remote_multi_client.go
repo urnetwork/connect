@@ -2155,7 +2155,9 @@ type MultiClientSettings struct {
 	// probes remain non-punitive for removal, which stays traffic-based, and
 	// any evidence of life -- one probe answer, one dns resolution, one
 	// received byte newer than the silence -- clears the streak and the
-	// warning on the next pass.
+	// warning on the next pass. A pass that went unanswered while the device's
+	// own link delivered nothing counts for neither
+	// (ip_remote_multi_client_probe_silence.go).
 	//
 	// The field capture that motivates it (2026-08-04): providers on consumer
 	// devices go completely silent mid-session (0 of 127 answers, repeated
@@ -21937,8 +21939,9 @@ func (self *multiClientChannel) probeReceiveAge() int64 {
 
 // recordProbeSilence counts one totally-silent probe pass: questions were
 // asked (stage-B probes sent, usually a resolution stage too) and nothing at
-// all came back. Called only by probeExit, which never runs two passes at
-// once against the same channel.
+// all came back, though the device's link delivered meanwhile
+// (probeSilenceIsEvidence). Called only by probeExitSince, which never runs two
+// passes at once against the same channel.
 func (self *multiClientChannel) recordProbeSilence() {
 	self.silentProbeTime.Store(int64(monotonicTimeOf(time.Now())))
 	self.silentProbeStreak.Add(1)

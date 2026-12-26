@@ -404,6 +404,7 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 		timeout = defaultProbeTimeout
 	}
 
+	askedSince := time.Now()
 	destination := client.probeDestination()
 	// the pass index advances the rotation so repeated passes cover the table;
 	// it is read from the same record the pass will update. With the default
@@ -488,7 +489,7 @@ func (self *RemoteUserNatMultiClient) probeProviderPass(client *multiClientChann
 		targets = probeFallbackLiteralTargetsForIpVersion(ipVersion)
 	}
 
-	return self.probeExit(client, targets, timeout, resolvedCount)
+	return self.probeExitSince(client, targets, timeout, resolvedCount, askedSince)
 }
 
 func (self *multiClientChannel) hasConnectSuccessAfter(start time.Time) bool {
