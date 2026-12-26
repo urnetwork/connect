@@ -24015,7 +24015,9 @@ paths:
         read.
 
         Every refusal has a `code`: `expired`, `provider_gone`, `own_sign_in`,
-        `other_account` and `no_access`.
+        `other_account`, `other_address` (an identity that belongs to nobody
+        yet, whose address is in none of the team's verified domains) and
+        `no_access`.
       operationId: authSsoSignIn
       security:
         - {}
@@ -50863,7 +50865,7 @@ components:
       properties:
         code:
           type: string
-          enum: [cancelled, provider_unavailable, not_verified, provider_gone, expired, own_sign_in, other_account, no_access]
+          enum: [cancelled, provider_unavailable, not_verified, provider_gone, expired, own_sign_in, other_account, other_address, no_access]
         message:
           type: string
 
