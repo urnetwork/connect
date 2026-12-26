@@ -3184,7 +3184,12 @@ type UdpBuffer[BufferId comparable] struct {
 	sharedLifecycleOnce            sync.Once
 	sharedLifecycleWake            chan struct{}
 	sharedLifecycleWaitGroup       sync.WaitGroup
-	sequenceWaitGroup              sync.WaitGroup
+	// each flow's own work: its socket's opener, or its reader and send loop
+	sequenceWaitGroup sync.WaitGroup
+	// each flow on its own reader until the last of its operations has
+	// finished, its queued packets among them. Joined after the
+	// receiveDispatcher, whose final drain finishes those left in its queues.
+	sequenceRetirementWaitGroup sync.WaitGroup
 	// the owning NAT's kernel receive-drop counter, handed to each sequence
 	// for its socket close; nil leaves the drops uncounted
 	kernelReceiveDropCount *atomic.Uint64
@@ -3424,13 +3429,16 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		} else {
 			sequence.ensureSendItems()
 			self.sequenceWaitGroup.Add(1)
+			self.sequenceRetirementWaitGroup.Add(1)
 			go HandleError(func() {
-				defer self.sequenceWaitGroup.Done()
+				defer self.sequenceRetirementWaitGroup.Done()
 				defer func() {
 					sequence.Close()
 					<-sequence.retirementOperations.Done()
 					close(sequence.retirementDone)
 				}()
+				// the flow publishes no packet from here
+				defer self.sequenceWaitGroup.Done()
 				defer func() {
 					self.mutex.Lock()
 					defer self.mutex.Unlock()
@@ -3525,6 +3533,12 @@ func (self *UdpBuffer[BufferId]) udpSend(
 // receive-dispatch shard has released its queued packet owners. The local NAT
 // joins its send dispatcher before calling this method, so sequence admission
 // is already terminal.
+//
+// A flow finishes only with the last of its queued packets, and a packet its
+// reader queued as the dispatch shard's worker ended waits for the
+// dispatcher's final drain. So the readers are joined first, then the
+// dispatcher, and the flows last: joined before that drain, such a flow and
+// the drain waited for each other, and the local NAT never finished closing.
 func (self *UdpBuffer[BufferId]) waitForLifecycle() {
 	self.sequenceWaitGroup.Wait()
 	self.sharedLifecycleWaitGroup.Wait()
@@ -3532,6 +3546,7 @@ func (self *UdpBuffer[BufferId]) waitForLifecycle() {
 		self.socketReadPoller.waitForLifecycle()
 	}
 	self.receiveDispatcher.waitForLifecycle()
+	self.sequenceRetirementWaitGroup.Wait()
 }
 
 // removeSequenceWithLock removes a UDP sequence from both indexes before
