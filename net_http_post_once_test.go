@@ -169,6 +169,37 @@ func TestHttpPostOnceNativeReturnsTerminalVerdicts(t *testing.T) {
 	}
 }
 
+// A refusal's code is kept and nothing else of its body, so that a caller can
+// tell a sign-in that is too old from a role that may not.
+func TestHttpPostOnceKeepsARefusalsCodeAlone(t *testing.T) {
+	for _, test := range []struct {
+		body string
+		want string
+	}{
+		{body: `{"error":"Sign in again to do this.","code":"sign_in_again"}`, want: `{"code":"sign_in_again"}`},
+		{body: `{"error":"no"}`},
+		{body: `{"code":7}`},
+		{body: `{"code":"` + httpPostOnceTestBearer + `."}`},
+		{body: `{"code":"` + strings.Repeat("a", httpPostOnceCodeMaxByteCount+1) + `"}`},
+		{body: `[{"code":"sign_in_again"}]`},
+	} {
+		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				return
+			}
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, test.body)
+		}))
+		strategy := newHttpPostOnceTestStrategy(t, true, server.Client(), server.Client())
+		_, err := HttpPostOnceWithStrategyRaw(t.Context(), strategy, server.URL+"/mutation", []byte(`{}`), httpPostOnceTestBearer, func(context.Context) error { return nil })
+		var status *HttpStatusError
+		if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden || string(status.Body) != test.want {
+			t.Errorf("%s: %+v", test.want, status)
+		}
+	}
+}
+
 // Alt discovery carries no bearer. A refused stream releases its slot and a
 // later operation sends one request on its qualified Alt route.
 func TestHttpPostOnceAltAdmissionAndDiscovery(t *testing.T) {

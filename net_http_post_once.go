@@ -5,6 +5,7 @@ package connect
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -54,6 +55,33 @@ func httpPostOnceCause(err error, fallback error) error {
 	default:
 		return fallback
 	}
+}
+
+// The longest code of a refusal that is kept.
+const httpPostOnceCodeMaxByteCount = 64
+
+// What a refusal's status keeps of its body: {"code": ...} alone, where the
+// body is an object whose code is a word of a to z, 0 to 9 and _, nil for
+// every other body. A caller tells one refusal from another by it, such as a
+// sign-in that is too old from a role that may not. No other text is kept,
+// which can repeat the request or its bearer.
+func httpPostOnceRefusalCode(body []byte) []byte {
+	refusal := struct {
+		Code string `json:"code"`
+	}{}
+	if json.Unmarshal(body, &refusal) != nil || refusal.Code == "" || httpPostOnceCodeMaxByteCount < len(refusal.Code) {
+		return nil
+	}
+	for _, c := range []byte(refusal.Code) {
+		if c != '_' && (c < 'a' || 'z' < c) && (c < '0' || '9' < c) {
+			return nil
+		}
+	}
+	kept, err := json.Marshal(refusal)
+	if err != nil {
+		return nil
+	}
+	return kept
 }
 
 // Uses the strategy's dialers to establish a route, then admits and sends one
@@ -265,6 +293,7 @@ func (self *ClientStrategy) httpPostOnceAttempt(
 		if response != nil && response.StatusCode != http.StatusOK {
 			status := &HttpStatusError{StatusCode: response.StatusCode, Status: http.StatusText(response.StatusCode)}
 			if err == nil {
+				status.Body = httpPostOnceRefusalCode(body)
 				err = status
 			} else {
 				err = errors.Join(status, err)
