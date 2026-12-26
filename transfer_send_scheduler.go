@@ -67,6 +67,67 @@ type sendPackAdmissionWaiter struct {
 	key     sendSchedulingKey
 	ready   chan struct{}
 	granted bool
+	// tells a sender that keeps its place without waiting on ready
+	// (sendPackPlace); nil for one that waits
+	wake chan struct{}
+}
+
+// Ends the wait, with the slot when granted is set.
+func (self *sendPackAdmissionWaiter) endWithLock(granted bool) {
+	self.granted = granted
+	close(self.ready)
+	if self.wake != nil {
+		select {
+		case self.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// The place in line of a sender that offers its Pack again and again without
+// waiting, as the one goroutine that carries the datagrams of all flows at an exit
+// does. Without a place it found a slot only when nobody waited for one. Beside
+// large downloads somebody always does, so a call's packet was refused every time.
+// The zero value with a wake is ready. For one goroutine at a time.
+type sendPackPlace struct {
+	// gets a signal when the slot is there
+	wake      chan struct{}
+	admission *sendPackAdmission
+	waiter    *sendPackAdmissionWaiter
+}
+
+// An ack target whose Pack keeps a place in line while it is refused.
+type sendPackPlaceTarget interface {
+	sendPackPlace() *sendPackPlace
+}
+
+func (self *SendPack) place() *sendPackPlace {
+	if target, ok := self.ackTarget.(sendPackPlaceTarget); ok {
+		return target.sendPackPlace()
+	}
+	return nil
+}
+
+// Whether the wait is over, so that the next offer finds its slot, or finds out
+// that the sequence closed.
+func (self *sendPackPlace) ready() bool {
+	if self.waiter == nil {
+		return false
+	}
+	select {
+	case <-self.waiter.ready:
+		return true
+	default:
+		return false
+	}
+}
+
+// Gives up the place, and passes on a slot that came with it.
+func (self *sendPackPlace) leave() {
+	if self.waiter != nil {
+		self.admission.abandon(self.waiter)
+		self.admission, self.waiter = nil, nil
+	}
 }
 
 func newSendPackAdmission(capacity int) *sendPackAdmission {
@@ -152,6 +213,39 @@ func (self *sendPackAdmission) tryAcquire(
 	return false, false, waiter
 }
 
+// Takes the slot that place has waited for, or one that fits key. Otherwise place
+// stands in line from now on, behind every earlier waiter.
+func (self *sendPackAdmission) tryAcquireInPlace(
+	key sendSchedulingKey,
+	place *sendPackPlace,
+) (acquired bool, closed bool) {
+	if place.waiter != nil && (place.admission != self || place.waiter.key != key) {
+		// it is offered to another sequence, or on another kind of carrier
+		place.leave()
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if waiter := place.waiter; waiter != nil {
+		if !waiter.granted && !self.closed {
+			return false, false
+		}
+		place.admission, place.waiter = nil, nil
+		if waiter.granted {
+			return true, false
+		}
+	}
+	if self.closed {
+		return false, true
+	}
+	if self.tryTakeWithLock(key) {
+		return true, false
+	}
+	place.admission = self
+	place.waiter = &sendPackAdmissionWaiter{key: key, ready: make(chan struct{}), wake: place.wake}
+	self.waiters = append(self.waiters, place.waiter)
+	return false, false
+}
+
 // An immediate whole-group write cannot overtake an earlier admitted Pack.
 // Its one slot also bounds concurrent caller-side wire materialization.
 func (self *sendPackAdmission) tryAcquireEmpty(key sendSchedulingKey) bool {
@@ -210,8 +304,7 @@ func (self *sendPackAdmission) releaseWithLock(key sendSchedulingKey) {
 	}
 	for index, waiter := range self.waiters {
 		if self.tryTakeWithLock(waiter.key) {
-			waiter.granted = true
-			close(waiter.ready)
+			waiter.endWithLock(true)
 			self.waiters = slices.Delete(self.waiters, index, index+1)
 			return
 		}
@@ -242,7 +335,7 @@ func (self *sendPackAdmission) close() {
 	self.closed = true
 	self.publishProtocolReadinessWithLock()
 	for _, waiter := range self.waiters {
-		close(waiter.ready)
+		waiter.endWithLock(false)
 	}
 	self.waiters = nil
 }

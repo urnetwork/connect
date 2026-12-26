@@ -9493,7 +9493,13 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		// admission capacity; only H3 reserves one slot for another flow.
 		admissionKey = sendSchedulingKey{}
 	}
-	acquired, closed, waiter := admission.tryAcquire(admissionKey, timeout != 0)
+	var acquired, closed bool
+	var waiter *sendPackAdmissionWaiter
+	if place := sendPack.place(); place != nil && timeout == 0 {
+		acquired, closed = admission.tryAcquireInPlace(admissionKey, place)
+	} else {
+		acquired, closed, waiter = admission.tryAcquire(admissionKey, timeout != 0)
+	}
 	if waiter != nil {
 		var timeoutChannel <-chan time.Time
 		if 0 < timeout {

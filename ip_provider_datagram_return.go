@@ -296,7 +296,7 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 			return true
 		}
 	}
-	if time.Now().Before(owner.nextAttempt) {
+	if time.Now().Before(owner.nextAttempt) && !(owner.ack != nil && owner.ack.place.ready()) {
 		return true
 	}
 	packet := owner.item.packets[owner.packetIndex]
@@ -357,6 +357,8 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 		}
 	}
 	if sent {
+		// a write past the queue leaves the place unused
+		owner.ack.place.leave()
 		owner.awaiting = true
 		owner.ack.admitted()
 		provider.countReturnAdmitted(owner.ack.attribution)
@@ -374,6 +376,7 @@ func (owner *providerDatagramReturn) newAck(credit *preparedSendMemory, attribut
 	}
 	return &providerDatagramAck{credit: credit, wake: owner.sender.wake,
 		handoff:  preparedSendHandoff{upstreamWake: owner.sender.wake},
+		place:    sendPackPlace{wake: owner.sender.wake},
 		evidence: evidence, observer: provider.returnAckTargetForTest, attribution: attribution}
 }
 

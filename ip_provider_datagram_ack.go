@@ -15,6 +15,7 @@ const providerDatagramAckMemoryByteCount ByteCount = 2 * 1024
 // can only update its independently charged capsule and a small wake channel.
 type providerDatagramAck struct {
 	handoff                                preparedSendHandoff
+	place                                  sendPackPlace
 	credit                                 *preparedSendMemory
 	wake                                   chan struct{}
 	mutex                                  sync.Mutex
@@ -27,6 +28,7 @@ type providerDatagramAck struct {
 
 func (ack *providerDatagramAck) preparedSendMemory() *preparedSendMemory { return ack.credit }
 func (ack *providerDatagramAck) preparedHandoff() *preparedSendHandoff   { return &ack.handoff }
+func (ack *providerDatagramAck) sendPackPlace() *sendPackPlace           { return &ack.place }
 
 func providerDatagramUnwrittenRetry(err error) bool {
 	return errors.Is(err, errPreparedSendMemoryUnavailable) || errors.Is(err, errSendPackExpiredUnwritten) ||
@@ -111,6 +113,7 @@ func (ack *providerDatagramAck) disposition() (written, terminal bool, err error
 // accepted Transfer Pack. Its eventual ACK/error releases it, even after this
 // provider or socket generation has been destroyed.
 func (ack *providerDatagramAck) abandon() {
+	ack.place.leave()
 	ack.mutex.Lock()
 	ack.abandoned = true
 	release := !ack.accepted || ack.terminal
