@@ -80,6 +80,9 @@ func shouldLogDropErr() (bool, int64) { return dropErrThrottle.Allow(time.Now())
 // AckFunction is invoked inline by the owning send path. Blocking is
 // intentional backpressure: callers can stop completion from outrunning their
 // downstream state. Do not move it to a lossy/coalescing observer worker.
+// A callback must not send without a time limit, but hand such a send to another
+// goroutine: at MaxSequenceCount it waits for a place, which the sequence that
+// runs the callback may itself hold.
 type AckFunction = func(err error)
 
 // sendAckTarget is the allocation-free internal form of an acknowledgement
