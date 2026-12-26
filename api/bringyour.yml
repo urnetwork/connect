@@ -14464,6 +14464,11 @@ paths:
         one credited last goes on, and the other's renewal is turned off and
         named in `card_other_plan`.
 
+        A Team buys its own plan (/network/team-checkout) and no Pro
+        (`team_plan`). A Team member's credential needs the role or the right
+        that manages billing, and is refused (403, RolePermissionRefused)
+        without it.
+
         A refusal carries its own `error.code` (PurchaseError), for example
         `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripeCreateCheckoutSession
@@ -36700,6 +36705,9 @@ components:
             no reason to refuse a new one. A Pro checkout the network paid
             in the last two days and that is not credited yet is credited
             first. One whose payment is still being taken refuses nothing.
+            `team_plan`: the network is a Team, whose own plan takes the place
+            of Pro (/network/team-checkout); nothing was charged. Only
+            /stripe/create-checkout-session answers it.
             `plan_unavailable`: the plan cannot be sold now (no price or
             product is configured for it).
             `item_unavailable`: the item cannot be sold now.
