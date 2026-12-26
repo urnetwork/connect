@@ -144,6 +144,33 @@ func TestFixedIpExitWhoseWindowClientIsNotSetUpIsKept(t *testing.T) {
 	}
 }
 
+// The root cause of a phone that was without its exit for longer where such a window
+// client failed at once: the search noted the candidate as taken only after the next
+// pass had begun, which then asked for none and waited out its time. The search is
+// held for that long here, as on a busy phone.
+func TestPassAfterAWindowClientThatFailedAtOnceAsksForTheNext(t *testing.T) {
+	for _, failureCount := range []int{1, userExitRequestCount} {
+		failedLastTestRun(t, failedLastTestCases, func(t *testing.T, test failedLastTestCase, network *failedLastTestNetwork) {
+			fixedExit, others, window := stickySilentTestLoseExit(t, test, network, nil, "")
+			network.revive(fixedExit)
+			network.failSetups(failureCount)
+			func() {
+				window.stateLock.Lock()
+				defer window.stateLock.Unlock()
+				window.beforeStrictPassChargeForTest = func() {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+			start := time.Now()
+			_, exit := window.awaitExit(t, window.settings.WindowResizeTimeout/2, nil)
+			if kept := failureCount < userExitRequestCount; kept && exit != fixedExit || !kept && !slices.Contains(others, exit) {
+				t.Fatalf("after %d window clients that were not set up the exit is the fixed one: %t", failureCount, exit == fixedExit)
+			}
+			t.Logf("%d window clients not set up: an exit after %s", failureCount, time.Since(start))
+		})
+	}
+}
+
 // The exit that stays silent, and a device whose link stays bad, or changes in
 // each evaluation: the exit has two attempts, evaluations that failed for the
 // device's own reason are made up for, up to three in all, and then the backup or,
