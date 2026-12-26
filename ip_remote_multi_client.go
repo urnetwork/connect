@@ -9610,6 +9610,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 						return false
 					}
 					update.releaseServiceRefreshBindingWithLock()
+					update.movedPacket.put(nil)
 					update.discoveryAttemptStamp.Add(1)
 					update.sourceReset.Store(true)
 					update.invalidateNativeAckRetryWithLock()

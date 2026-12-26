@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -131,6 +132,13 @@ func TestMovedConnectionKeepsAPacketOnlyWhileItWaits(t *testing.T) {
 		{name: "its exit goes away again", moved: true, step: func(f *movedRefusalTest) {
 			f.sendDatagram()
 			f.removeExitOf(f.flow)
+		}},
+		{name: "a send fails", moved: true, step: func(f *movedRefusalTest) {
+			f.sendDatagram()
+			f.boundTo(f.flow).sendGroupForTest = func(*parsedPacketGroup, time.Duration, bool) (bool, error) {
+				return false, errors.New("another failure")
+			}
+			f.sendDatagram()
 		}},
 		{name: "every exit goes away", moved: true, step: func(f *movedRefusalTest) {
 			f.sendDatagram()
