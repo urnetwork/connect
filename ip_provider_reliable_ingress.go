@@ -195,10 +195,6 @@ type providerReliablePacket struct {
 	operation *receiveDeliveryOperation
 	// Bind retries without retaining the retired sequence's socket/flow graph.
 	tcpGeneration <-chan struct{}
-	// Since when a connect waits for room, and what looks at it again when its
-	// time is over (waitForRoom); nil before it waits.
-	waitingNanos int64
-	waitingTimer *time.Timer
 }
 
 // How long a connect that finds no room is held for some, and behind how many
@@ -220,11 +216,12 @@ func (owner *providerReliablePacket) waitForRoom() receiveDeliveryAttempt {
 	}
 	queue := owner.peer.deliveryReceipt().queue
 	now := monotonicNanos()
-	if owner.waitingTimer == nil {
-		owner.waitingNanos = now
-		owner.waitingTimer = time.AfterFunc(providerOpeningHoldTime, queue.notify)
+	operation := owner.operation
+	if operation.roomTimer == nil {
+		operation.roomNanos = now
+		operation.roomTimer = time.AfterFunc(providerOpeningHoldTime, queue.notify)
 	}
-	if now-owner.waitingNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(providerOpeningHoldRangeDivisor) {
+	if now-operation.roomNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(providerOpeningHoldRangeDivisor) {
 		return receiveDeliveryWaiting
 	}
 	owner.provider.localUserNat.flowCounters.tcp.openingDropped()
@@ -246,9 +243,6 @@ func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer
 		self.localUserNat.reliableCapacity.subscribe, owner.enterNat, func() {
 			MessagePoolReturn(owner.packet)
 			owner.packet = nil
-			if owner.waitingTimer != nil {
-				owner.waitingTimer.Stop()
-			}
 			owner.credit.release()
 			owner.memory.release()
 			self.releaseSourceLifecycle(source.SourceId, lifecycle)
