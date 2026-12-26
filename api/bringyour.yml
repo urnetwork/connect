@@ -912,7 +912,8 @@ paths:
 
         A person whose network became a team signs in to that team. While the
         team takes only its own identity provider's sign-ins, a new session is
-        refused with 403 `team_sso_required`, the code left unused.
+        refused with 403 `team_sso_required`, the code left unused. A `repair`
+        in the refusal spends the code.
       operationId: authVerify
       # optional auth: anonymous callers sign in, a signed-in caller's own session is renewed
       security:
@@ -932,7 +933,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/AuthVerifyResult"
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/refresh:
     get:
@@ -24167,14 +24168,17 @@ paths:
 
         `action` is `read`, which answers the team's IdPs; `secret`, with `idp_id`
         and `client_secret`; `remove`, with `idp_id`; or `not_require`, which ends
-        the requirement. Each change happens once for one repair, and the answer
+        the requirement. `remove` and `not_require` are refused `other_owner`
+        while another Owner of the team can sign in to it, who does them there;
+        `open` names what is not refused now. Each change happens once for one
+        repair, and the answer
         names nobody of the team. The Owner is checked again each time: one who is
         no longer an Owner, or whose removal or change of role waits for
         signatures, is answered `expired`. The team's Owners and Admins are told of
         each repair and each change, and both are admin events.
 
         Every refusal has a `code`: `expired` and `used`, which a new sign-in
-        lifts, and `refused`, which `message` explains.
+        lifts, `other_owner`, and `refused`, which `message` explains.
       operationId: authTeamRepair
       security: []
       requestBody:
@@ -54532,6 +54536,12 @@ components:
           items:
             type: string
             enum: [secret, remove, not_require]
+        open:
+          description: The changes it can still make now. An app offers no other.
+          type: array
+          items:
+            type: string
+            enum: [secret, remove, not_require]
         error:
           type: object
           required:
@@ -54540,7 +54550,7 @@ components:
           properties:
             code:
               type: string
-              enum: [expired, used, refused]
+              enum: [expired, used, other_owner, refused]
             message:
               type: string
 
