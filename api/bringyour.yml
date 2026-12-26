@@ -54351,6 +54351,7 @@ components:
         - connected
         - sso_required
         - providers
+        - access_days
       properties:
         connected:
           description: The team has at least one identity provider.
@@ -54365,6 +54366,9 @@ components:
         more:
           description: Identity providers follow the last one listed.
           type: boolean
+        access_days:
+          description: For how many days a sign-in through the provider gives access. Somebody whom the provider turned off may keep it that long, unless they are removed here or SCIM says so.
+          type: integer
 
     NetworkTeamIdpProvider:
       type: object
