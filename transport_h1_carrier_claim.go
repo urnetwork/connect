@@ -224,7 +224,7 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 	direct := self.dialsWithoutExtender()
 	settingsChanged := claim.setCanDialDirect(direct)
 	if direct {
-		delay := self.dialRetryDelay(TransportModeH1, NewReconnect(self.settings.ReconnectTimeout), nil)
+		delay := self.dialRetryDelay(NewReconnect(self.settings.ReconnectTimeout), nil)
 		if 1 < wait.waitCount && !wait.returns {
 			first = self.pacingAfter(delay)
 		}

@@ -75,17 +75,9 @@ func (sender *providerDatagramSender) prepareUdp(sequence *UdpSequence, readByte
 	if provider.ctx.Err() != nil || !provider.memoryOperations.start() {
 		return nil, false
 	}
-	if sequence.returnReadCreditQueued(sender.readCreditBudget()) {
-		// Its credit's grant wakes it. Taking a place only to give it back
-		// would keep that from a source that can use it.
-		provider.memoryOperations.finish()
-		return nil, false
-	}
 	source, transferKey := sequence.transferState.get()
 	lifecycle := provider.acquireSourceLifecycle(source.SourceId)
 	if lifecycle == nil {
-		// Those with a place may need the credit to finish and free one.
-		sequence.giveUpReturnReadCredit(sender.readCreditBudget())
 		provider.memoryOperations.finish()
 		return nil, false
 	}
