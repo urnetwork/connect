@@ -77,7 +77,7 @@ func newReceiveHeadRecoveryFixture(t *testing.T) *receiveHeadRecoveryFixture {
 // Decode into the paid owner only after ordinary RX has actually refused it.
 func (self *receiveHeadRecoveryFixture) decode() *decodedPackOwner {
 	self.t.Helper()
-	if owner := self.buffer.takeReceiveMemoryOwner(self.sequence, self.scan.messageId, self.scan.sequenceNumber, self.scan.retainedByteCount); owner != nil {
+	if owner := self.buffer.takeReceiveMemoryOwner(self.sequence, self.scan.messageId, self.scan.sequenceNumber, self.scan.retainedByteCount, false); owner != nil {
 		owner.release()
 		self.t.Fatal("ordinary RX unexpectedly admitted the larger head")
 	}

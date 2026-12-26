@@ -125,8 +125,7 @@ func (self *ReceiveSequence) lastDataHeldItem() *receiveItem {
 }
 
 // DATA pressure passes over a held protocol item: it stays, and the DATA below it
-// gives way all the same. One that was acknowledged ends the search as DATA does,
-// for what is below it was acknowledged too.
+// gives way all the same.
 func (self *receiveItem) staysUnderDataPressure() bool {
 	return self.noBudget && !self.committed
 }

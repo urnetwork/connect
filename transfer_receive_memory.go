@@ -106,7 +106,8 @@ func (self *ReceiveSequence) receiveMemoryLoansWithLock(messageId Id, number uin
 
 // Allocates the owner only after the complete decode envelope is paid. Credit
 // cannot be borrowed twice by pending duplicates, or from a closed generation.
-func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, messageId Id, number uint64, byteCount ByteCount) *decodedPackOwner {
+// head: the sender has no message open before this one.
+func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, messageId Id, number uint64, byteCount ByteCount, head bool) *decodedPackOwner {
 	budget := self.receiveBufferSettings.ReceiveQueueBudget
 	if budget == nil || byteCount <= 0 {
 		return nil
@@ -117,7 +118,8 @@ func (self *ReceiveBuffer) takeReceiveMemoryOwner(sequence *ReceiveSequence, mes
 	if sequence != nil && sequence.receiveQueue.budget == budget {
 		loan, pressureLoan = sequence.receiveMemoryLoansWithLock(messageId, number, byteCount)
 	}
-	if remainder := byteCount - loan - pressureLoan; remainder > 0 && !budget.tryReserveWithLock(remainder) {
+	if remainder := byteCount - loan - pressureLoan; remainder > 0 &&
+		(sequence != nil && !head && !sequence.leavesGapFreeRoomWithLock(root, number, remainder) || !budget.tryReserveWithLock(remainder)) {
 		root.admissionLock.Unlock()
 		return nil
 	}
@@ -292,11 +294,7 @@ func (self *receiveItem) growReceiveMemory(byteCount ByteCount) bool {
 					self.ack && !self.committed && !self.deliveryPrepared &&
 					!sequence.holdPromise.closed && sequence.ctx.Err() == nil && pack.ingressLoanByteCount == 0 &&
 					budget.totalByteCount.Load() <= sequence.receiveQueue.budget.totalByteCount.Load() &&
-					receiveProviderHeadRecoveryFrames(self.frames) && (budget.tryReserveWithLock(byteCount) ||
-					// the exact head of a held sequence prepays past a root cut, as it decoded
-					self.sequenceNumber == sequence.holdPromise.ingressFloor &&
-						sequence.receiveHoldsBeyondWithLock(self.sequenceNumber) &&
-						budget.tryReserveHeadRecoveryWithLock(byteCount)) {
+					receiveProviderHeadRecoveryFrames(self.frames) && sequence.growHeadRecoveryWithLock(self, byteCount) {
 					self.queueByteCount = addReceiveQueueByteCount(self.queueByteCount, byteCount)
 					root.admissionLock.Unlock()
 					return true
@@ -382,8 +380,8 @@ func (self *decodedPackOwner) releaseReceiveMemory() {
 		}
 		promise.ingressLoanByteCount -= loan
 		if item.headRun {
-			promise.headRunByteCount -= uint32(item.queueByteCount)
-			item.headRun = false
+			promise.headRunByteCount -= item.countedByteCount
+			item.headRun, item.countedByteCount = false, 0
 		}
 		if loan != 0 && !promise.closed && promise.set &&
 			promise.ingressFloor <= item.sequenceNumber && item.sequenceNumber < promise.boundary {

@@ -34,14 +34,14 @@ type writtenPacketsTest struct {
 	// the sequence number of the app's next packet
 	nextSequence uint32
 	budget       *TransferMemoryBudget
-	// what the lane held and counted before them, without its resend index
+	// what the lane held and counted before them, without what its sequences keep for their index
 	heldBefore ByteCount
 	acks       []protocol.Ack
 }
 
 func (self *writtenPacketsTest) heldByteCount() ByteCount {
 	synctest.Wait()
-	return self.budget.HeldByteCount() - self.resendIndexByteCount()
+	return self.budget.HeldByteCount() - self.indexByteCount()
 }
 
 // Takes what the lane wrote from the route, to acknowledge it later.
@@ -106,7 +106,7 @@ func newWrittenPacketsTest(t *testing.T, groupCount int, configures ...func(*Sen
 	// what the test itself keeps of them is there before
 	written.witnesses = append(make([][]byte, 0, len(written.witnesses)+len(packets)), written.witnesses...)
 	heapOutsidePoolsByteCount()
-	heapBefore, indexBefore := heapOutsidePoolsByteCount(), written.resendIndexByteCount()
+	heapBefore, indexBefore := heapOutsidePoolsByteCount(), written.indexByteCount()
 	written.heldBefore = written.heldByteCount()
 	for start := 0; start < len(packets); start += groupCount {
 		if written.offer(packets[start:start+groupCount]...) != groupCount {
@@ -124,7 +124,7 @@ func newWrittenPacketsTest(t *testing.T, groupCount int, configures ...func(*Sen
 	}
 	heap = heapOutsidePoolsByteCount() - heapBefore
 	runtime.KeepAlive(packets)
-	counted = written.heldByteCount() - written.heldBefore + written.resendIndexByteCount() - indexBefore
+	counted = written.heldByteCount() - written.heldBefore + written.indexByteCount() - indexBefore
 	return written, heap, counted
 }
 
@@ -261,14 +261,14 @@ func TestWrittenPacketOfARaceCountsOnce(t *testing.T) {
 			group := &parsedPacketGroup{packets: []parsedPacket{*groupRecoveryParsed(t, packet)}, byteCount: ByteCount(len(packet))}
 			group.ipPath = group.packets[0].ipPath
 			group.prepareCollapseAdmission(written.update)
-			before := written.budget.CountedByteCount() - written.resendIndexByteCount()
+			before := written.budget.CountedByteCount() - written.indexByteCount()
 			if accepted, err := written.selected.SendGroupDetailedWithAck(group, 0, true, raceOrders...); !accepted || err != nil {
 				t.Fatalf("premise: the lane refused the packet: %v", err)
 			}
 			if written.takeWritten() != 1 {
 				t.Fatal("premise: the packet was not written")
 			}
-			counted = written.budget.CountedByteCount() - written.resendIndexByteCount() - before
+			counted = written.budget.CountedByteCount() - written.indexByteCount() - before
 			held = group.heldByteCount()
 			written.acknowledge()
 			return held, counted

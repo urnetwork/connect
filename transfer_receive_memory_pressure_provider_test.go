@@ -152,7 +152,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 			t.Fatal("provider pressure did not create a raw TCP frame")
 		}
 		frames := []*protocol.Frame{frame}
-		if self.frameCount(number) == 2 {
+		for len(frames) < self.frameCount(number) {
 			frames = append(frames, &protocol.Frame{MessageType: protocol.MessageType_TestSimpleMessage,
 				MessageBytes: MessagePoolCopy(bytes.Repeat([]byte{byte(number)}, 1000))})
 		}
@@ -208,12 +208,14 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 		}
 		return self
 	}
+	promised := ByteCount(0)
 	if smallPrefix {
 		self.forward(self.originals[2], self.receiverIn)
+		promised = self.sequence.holdPromiseByteCount(1)
 		prefix := self.sequence.receiveQueue.GetBySequenceNumber(2)
 		if prefix == nil || !prefix.committed || prefix.QueueByteCount() >= self.decodeBytes ||
 			!self.sequence.holdPromise.set || self.sequence.holdPromise.boundary != 2 ||
-			self.sequence.holdPromise.reservedByteCount != prefix.QueueByteCount() {
+			self.sequence.holdPromise.reservedByteCount != promised {
 			t.Fatal("small provider original did not establish its real smaller SACK promise")
 		}
 		acks := self.takeAcknowledgements()
@@ -245,7 +247,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 	repairBytes := ByteCount(0)
 	if smallPrefix {
 		prefix := self.sequence.receiveQueue.GetBySequenceNumber(2)
-		if prefix == nil || !prefix.committed || self.sequence.holdPromise.reservedByteCount != prefix.QueueByteCount() ||
+		if prefix == nil || !prefix.committed || self.sequence.holdPromise.reservedByteCount != promised ||
 			self.sequence.holdPromise.reservedByteCount >= self.decodeBytes || self.sequence.holdPromise.boundary != 2 {
 			t.Fatal("larger tentative owners changed the smaller committed prefix promise")
 		}
@@ -253,7 +255,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 		if repairBytes != 1024 {
 			t.Fatal("no-contract SACK did not own exactly its independent decoder repair envelope")
 		}
-		expectedBytes += 2*prefix.QueueByteCount() + repairBytes
+		expectedBytes += prefix.QueueByteCount() + self.sequence.holdPromise.reservedByteCount + repairBytes
 	} else if self.sequence.heldHeadRepair != (receiveHeldHeadRepair{}) {
 		t.Fatal("tentative provider tails created unfunded repair authority")
 	}
@@ -266,10 +268,16 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 }
 
 // With pairedFrames an original brings, beside its TCP packet, a message the
-// provider does not read: its decoded cost is then above its downstream claim
-// and above all that a 1-byte packet holds. The small original comes alone.
+// provider does not read: its decoded cost is then above its downstream claim.
+// Behind a small original it brings five, and costs more than the whole packet
+// that the small one's promise has room for. The small original comes alone.
 func (self *receiveProviderPressureFixture) frameCount(number uint64) int {
-	if self.pairedFrames && !(self.smallPrefix && number == 2) {
+	switch {
+	case self.smallPrefix && number == 2:
+		return 1
+	case self.smallPrefix:
+		return 6
+	case self.pairedFrames:
 		return 2
 	}
 	return 1

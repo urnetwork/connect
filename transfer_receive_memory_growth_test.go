@@ -196,7 +196,7 @@ func TestReceiveMemoryGrowthUsesActualPacketAuthority(t *testing.T) {
 				t.Fatal("wrap classification escrow setup")
 			}
 			sequence.memoryPressure = receiveMemoryPressure{active: receiveMemoryPressureRequest{messageId: id, sequenceNumber: 1, queueByteCount: cost}, activeSet: true, ready: true, reservedByteCount: cost}
-			owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost)
+			owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost, false)
 			if owner == nil {
 				t.Fatal("wrap classification paid decoder could not consume exact credit")
 			}
