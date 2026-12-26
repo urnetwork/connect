@@ -3687,7 +3687,9 @@ type UdpSequence struct {
 	receiveTransferPacketsCallback receiveTransferPacketsBatchFunction
 	prepareReturnReadCallback      udpReturnReadPrepare
 	providerReturnCapacity         *receiveCapacitySignal
-	returnReadPending              atomic.Bool
+	returnReadPending              atomic.Bool                            // a read, or a datagram without a place in the send queue yet
+	returnReadPlacedCount          atomic.Int32                           // the datagrams that have one and are not written
+	returnReadLast                 atomic.Pointer[providerDatagramReturn] // the last one that came to its sender, until it is done
 	returnReadCapacity             receiveCapacitySignal
 	receiveDispatcher              *udpReceiveDispatcher
 	receiveShard                   int
