@@ -336,8 +336,13 @@ type DohSettings struct {
 	LocalExpiration    time.Duration
 	// MinCacheTtl floors the cache lifetime of a resolved record so very-low / zero-TTL records
 	// don't re-resolve (a full fan-out) on nearly every query. 0 disables the floor.
-	MinCacheTtl     time.Duration
-	CacheMaxEntries int
+	MinCacheTtl time.Duration
+	// The last part of a cached address answer's lifetime, as a fraction of
+	// it, in which a lookup the answer serves also has the name resolved again
+	// in the background (see net_http_doh_refresh.go). 0 never does, and the
+	// first lookup after the lifetime waits for the resolution.
+	RefreshAheadFraction float64
+	CacheMaxEntries      int
 	// CacheMaxByteCount bounds the bytes the cached answers hold, as
 	// dohCacheEntryByteCount estimates them: an answer's addresses, or a raw
 	// response's wire, can make one entry many times another, so the entry
@@ -726,10 +731,14 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // hold closes every connection whose key exchange has no post-quantum part
 // after its handshake, before a request goes out on it
 // (net_http_doh_key_exchange.go); nil holds none.
+//
+// A dial goes on without the request that started it, as net/http has it, but
+// only few such dials to each server (net_http_doh_left_dials.go).
 func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts, keyExchangeHold *dohKeyExchangeHold) *http.Client {
+	leftDials := &dohLeftDials{}
 	tr := &http.Transport{
 		// plain http urls only: every https dial is DialTLSContext's, below
-		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+		DialContext: leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
 			conn, err := dialContext(ctx, network, address)
 			if err != nil {
 				return nil, err
@@ -737,10 +746,10 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			// no handshake to wait for
 			dohConnOpened(conn)
 			return conn, nil
-		},
-		// Request cancellation releases httpSem, but net/http may keep its
-		// reusable dial alive. Bound dialing, handshaking and pooled sockets
-		// per resolver origin in this transport, including those detached dials.
+		}),
+		// Bounds dialing, handshaking and pooled sockets per resolver origin
+		// in this transport. A dial that its request left (leftDials) counts
+		// too.
 		MaxConnsPerHost: maxConcurrentHttpRequests(settings),
 		// keep the (typically single) DoH connection pooled across bursts so lookups don't
 		// re-pay a TCP+TLS handshake over the tunnel. Long: with session resumption the
@@ -809,7 +818,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// after its connections end (dohHeldDial).
 	tlsTimeout := settings.TlsTimeout
 	namedTlsTimeout := settings.NamedTlsTimeout
-	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+	tr.DialTLSContext = leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
@@ -914,7 +923,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		tlsNameCounts.nameless.Add(1)
 		log.Infof("[doh]tls %s: the handshake under %s ended before the server's hello (%v); answered without a name", host, tlsServerName, namedErr)
 		return tlsConn, nil
-	}
+	})
 	httpClient := &http.Client{
 		Timeout:   settings.RequestTimeout,
 		Transport: tr,
@@ -976,6 +985,9 @@ type DohCache struct {
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
 	inflight map[DohKey]*dohFlight
+	// a resolution ahead of a cached answer's end is running (refresh), one at
+	// a time. guarded by stateLock.
+	refreshing bool
 
 	// bounds concurrent resolutions so a flood of distinct names can't fan out unbounded
 	resolveSem chan struct{}
@@ -1198,8 +1210,9 @@ func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) Dial
 // waits (MemoryTarget.Charge): a dial serves requests the target already
 // admitted, which hold their reservations while they wait for it, so a dial
 // that waited for their headroom would stall them until their timeouts.
-// MaxConnsPerHost bounds the dials, and every admission after one sees the
-// headroom it leaves.
+// The request slots bound the dials that requests wait for, few for each server
+// go on without their request (dohLeftDials), and every admission after one sees
+// the headroom it leaves.
 func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) DialContextFunction {
 	held := self.holdDial(dialContext)
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
@@ -1511,6 +1524,7 @@ func dohPathConnOf(conn net.Conn) *dohPathConn {
 type dohFlight struct {
 	done          chan struct{}
 	addrs         []netip.Addr
+	kept          []netip.Addr
 	authoritative bool
 	fresh         bool
 	stale         bool
@@ -1527,6 +1541,7 @@ type dohFlight struct {
 func (self *dohFlight) result() dohLookupResult {
 	return dohLookupResult{
 		addrs:         self.addrs,
+		kept:          self.kept,
 		authoritative: self.authoritative,
 		fresh:         self.fresh,
 		stale:         self.stale,
@@ -1541,6 +1556,7 @@ func (self *dohFlight) result() dohLookupResult {
 // Publishes a leader's outcome on the flight, and returns it.
 func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.addrs = result.addrs
+	self.kept = result.kept
 	self.authoritative = result.authoritative
 	self.fresh = result.fresh
 	self.stale = result.stale
@@ -1556,6 +1572,9 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 // evidence the mux needs for its resolver health and block count.
 type dohLookupResult struct {
 	addrs []netip.Addr
+	// the ones of addrs a dial tries first (DohResult.firstAddrs), none for no
+	// such order
+	kept []netip.Addr
 	// records, or an authoritative no-record answer (NXDOMAIN, NODATA)
 	authoritative bool
 	// a network resolution produced the answer, records or an authoritative
@@ -2156,7 +2175,9 @@ func (self *DohCache) NetworkChanged() {
 // a canceled one does. For a resolver over the host network whose owner
 // decides when it may ask the host at all (the mux's fallback,
 // DnsUpgradeSettings.FallbackUntilTunnelReady): an ask after the change could
-// come after that owner's window closed.
+// come after that owner's window closed. Such a cache sets no
+// DohSettings.RefreshAheadFraction: a lookup that joined a resolution ahead of
+// an answer's end would ask again.
 func (self *DohCache) networkChangedWithoutRetry() {
 	self.lifecycle.networkChanged(context.Canceled)
 	self.CloseIdleConnections()
@@ -2434,15 +2455,18 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 	return dohCacheEntryBaseByteCount +
 		ByteCount(len(key.RecordType)+len(key.Domain)) +
 		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
+		dohCacheKeptAddressByteCount*ByteCount(len(result.kept)+len(result.failed)) +
 		ByteCount(cap(result.Response))
 }
 
 // Estimates of Go object sizes, for dohCacheEntryByteCount: a DohResult with
-// its address map header and the cache map's slot for it, and one address
-// map entry (a netip.Addr, a time.Time and the map's per-entry slack).
+// its address map header and the cache map's slot for it, one address map
+// entry (a netip.Addr, a time.Time and the map's per-entry slack), and one
+// address of DohResult.kept or DohResult.failed.
 const (
-	dohCacheEntryBaseByteCount ByteCount = 256
-	dohCacheAddressByteCount   ByteCount = 64
+	dohCacheEntryBaseByteCount   ByteCount = 256
+	dohCacheAddressByteCount     ByteCount = 64
+	dohCacheKeptAddressByteCount ByteCount = 24
 )
 
 func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
@@ -2878,6 +2902,8 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	var leader bool
 	var hit bool
 	var hitResult dohLookupResult
+	var refresh *dohFlight
+	var refreshEnd time.Time
 	var staleAddrs []netip.Addr
 	func() {
 		self.stateLock.Lock()
@@ -2888,7 +2914,11 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				hit = true
 				// a cached entry (records or an authoritative miss) is itself
 				// authoritative, and no network resolution produced it now
-				hitResult = dohLookupResult{addrs: r.Addrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.firstAddrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				refresh = self.takeRefreshLocked(q, r, now)
+				if refresh != nil {
+					refreshEnd = r.addrEnd()
+				}
 				return
 			}
 			if r.staleUsable(now) {
@@ -2909,6 +2939,9 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 		}
 	}()
 	if hit {
+		if refresh != nil {
+			self.refresh(q, refresh, refreshEnd)
+		}
 		return hitResult, false
 	}
 
@@ -3303,6 +3336,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	authoritative := 0 < len(addrExpirations) || cacheMiss
 	blocked := blockedMiss && cacheMiss && len(addrExpirations) == 0
+	var kept []netip.Addr
 	if ctx.Err() == nil && authoritative {
 		r := &DohResult{
 			Time:            now,
@@ -3317,6 +3351,15 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 
+			if previous := self.queryResultExpiration[q]; previous != nil && previous.refreshTaken {
+				if r.Miss && previous.Valid(time.Now(), self.settings.MissExpiration) {
+					// a resolution ahead of the end (net_http_doh_refresh.go)
+					// takes no address that is still good
+					return
+				}
+				r.follow(previous)
+				kept = r.firstAddrs()
+			}
 			// the answer is the newest, so the caps evict older ones first
 			self.storeLocked(q, r, now)
 		}()
@@ -3331,6 +3374,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 	return dohLookupResult{
 		addrs:         answer.Addrs(),
+		kept:          kept,
 		authoritative: authoritative,
 		fresh:         authoritative,
 		blocked:       blocked,
@@ -4942,7 +4986,7 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// not under the trace of the request whose dial looks the name up. The
 	// request is built on its traced context, not given it after (a second
 	// copy of the request, Request.WithContext's).
-	requestCtx := httptrace.WithClientTrace(untracedContext(ctx), &httptrace.ClientTrace{
+	requestCtx := httptrace.WithClientTrace(&dohRequestContext{Context: untracedContext(ctx)}, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			if pathConn := dohPathConnOf(info.Conn); pathConn != nil {
 				usedConn.Store(pathConn)
@@ -6245,6 +6289,18 @@ type DohResult struct {
 	// The miss was a filtering block (dohQueryResult.Blocked), so a cache hit
 	// still counts as a block answer delivered.
 	Blocked bool
+	// This answer had its one resolution ahead of its end
+	// (DohCache.takeRefreshLocked), or gets none (follow). Guarded by the
+	// cache's stateLock.
+	refreshTaken bool
+	// The addresses that were in use before this answer (follow), which a dial
+	// tries before the others (firstAddrs). Set before the answer is cached and
+	// not changed after.
+	kept []netip.Addr
+	// The addresses whose last connect failed, or was overtaken by one that
+	// began later (DohCache.dialed). Noted only with a RefreshAheadFraction.
+	// Guarded by the cache's stateLock.
+	failed []netip.Addr
 	// A raw response entry (DohCache.storeForward): the response wire as it
 	// arrived at Time. nil for an address entry. A raw miss (NXDOMAIN, or
 	// NODATA with no answer record) keeps its response and is Valid as an
