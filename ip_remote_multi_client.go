@@ -14526,7 +14526,10 @@ type parsedPacketGroup struct {
 	// its allocation class, and one byte more costs every send 32.
 	pinSite bool
 	// Compacted race copies retain the original owned path allocation.
-	retainedIpPathCount uint32
+	retainedIpPathCount uint16
+	// The largest window field that limitDownloadStart offers the group with, zero
+	// when it limits nothing.
+	downloadStartWindow uint16
 	// a losing exit's reset, offered again after a refusal: the exit's send
 	// source withdraws it when it is over (loserReset.withdraw)
 	loserReset              *loserReset

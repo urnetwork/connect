@@ -62,11 +62,11 @@ func (self *RemoteUserNatMultiClient) sendNativeParsedPacketGroup(source Transfe
 
 // The receipt is metadata, never a policy limit. Unrepresentable input keeps
 // complete refusal before any original is compacted or ownership transfers.
-func nativeAckRetainedPathCount(packetCapacity int) (uint32, bool) {
-	if packetCapacity < 0 || uint64(packetCapacity) > uint64(^uint32(0)) {
+func nativeAckRetainedPathCount(packetCapacity int) (uint16, bool) {
+	if packetCapacity < 0 || uint64(packetCapacity) > uint64(^uint16(0)) {
 		return 0, false
 	}
-	return uint32(packetCapacity), true
+	return uint16(packetCapacity), true
 }
 
 // Only redundant data groups can shed covered members for independent feedback.

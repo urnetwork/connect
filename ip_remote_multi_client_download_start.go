@@ -38,9 +38,11 @@ type downloadStartOffer struct {
 }
 
 // Lowers the windows of a group that is about to leave. The packets' ipPath
-// keeps what the app said. commitLimitedGroup makes the offer the connection's
-// limit once the group has left.
+// keeps what the app said. The offer becomes the connection's limit when the lane
+// takes the group (observeCollapseAdmissionWithLock), in one step with what the app
+// said last: another send of the connection can be prepared before this one returns.
 func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSettings, sendPacketGroup *parsedPacketGroup) (offer downloadStartOffer) {
+	sendPacketGroup.downloadStartWindow = 0
 	if settings == nil || settings.DownloadStartWindowByteCount <= 0 || sendPacketGroup.ipPath.Protocol != IpProtocolTcp {
 		return
 	}
@@ -73,7 +75,7 @@ func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSe
 			window++
 		}
 		said, saidAck, saidWindow = true, path.AckSequenceNumber, path.TcpWindowSize
-		offer.window = window
+		offer.window, sendPacketGroup.downloadStartWindow = window, window
 		if window == 0xffff {
 			// the app can say no more, and the number may come round to the first
 			return
@@ -85,9 +87,10 @@ func (self *multiClientChannelUpdate) limitDownloadStart(settings *MultiClientSe
 	return
 }
 
-// commitSequenceGroupForClient for a group that limitDownloadStart prepared. A
-// later group may have left before it, and a new connection may have taken its
-// addresses.
+// commitSequenceGroupForClient for a group that limitDownloadStart prepared. Raises
+// the limit also when the lane took it without a record (groupCompletionTracked), or
+// under another state of the connection. A later group may have left before it, and a
+// new connection may have taken its addresses.
 func (self *multiClientChannelUpdate) commitLimitedGroup(offer downloadStartOffer, sendPacketGroup *parsedPacketGroup, client *multiClientChannel, selection *multiClientAffinitySelection) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()

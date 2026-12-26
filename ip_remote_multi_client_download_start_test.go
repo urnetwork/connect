@@ -721,6 +721,108 @@ func TestDownloadStartRepeatAfterARefusedWindowIsStillARepeat(t *testing.T) {
 	}
 }
 
+// Real native entry, retry, Transfer and exit: the app loses a segment, the device
+// has no room for its new window, and the retry of that one meets the app's repeats.
+// The exit takes the app's third repeat for the third and sends the segment at once.
+func TestDownloadStartRepeatBesideTheRetryIsStillARepeat(t *testing.T) {
+	const (
+		windowScale = 2
+		appWindow   = 4096
+		want        = "abcdefghijklmnop"
+	)
+	type fixture struct {
+		*nativeDuplicateAckFixture
+		say func(window uint16, taken bool)
+	}
+	for _, c := range []struct {
+		name string
+		// how often the app repeats before the new window
+		before int
+		// the lane's answer to the retry, and the app meanwhile
+		retry func(f *fixture, send func() (bool, error)) (bool, error)
+		after []uint16
+	}{
+		{"the retry left before the repeats", 0,
+			func(_ *fixture, send func() (bool, error)) (bool, error) { return send() },
+			[]uint16{2 * appWindow, 2 * appWindow, 2 * appWindow}},
+		{"the first repeat leaves before the retry returns", 0,
+			func(f *fixture, send func() (bool, error)) (bool, error) {
+				taken, err := send()
+				f.say(2*appWindow, true)
+				return taken, err
+			},
+			[]uint16{2 * appWindow, 2 * appWindow}},
+		{"the retry is refused again", 2,
+			func(*fixture, func() (bool, error)) (bool, error) { return false, nil },
+			[]uint16{appWindow}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			f := &fixture{nativeDuplicateAckFixture: newNativeDuplicateAckFixtureWithWindow(t, true, appWindow)}
+			defer f.close()
+			f.parent.settings.DownloadStartWindowByteCount = ByteCount(len(want))
+			f.update.stateLock.Lock()
+			f.update.sequenceRecovery.windowScale, f.update.sequenceRecovery.windowScaleEnabled = windowScale, true
+			f.update.stateLock.Unlock()
+			sequence := f.providerSequence.Load()
+			sequence.mutex.Lock()
+			sequence.receiveWindowScale = windowScale
+			sequence.mutex.Unlock()
+			f.consumer.stateLock.Lock()
+			base := f.consumer.base
+			f.consumer.stateLock.Unlock()
+			f.say = func(window uint16, taken bool) {
+				if f.offer(groupRecoveryPacket(f.initial+1, base, window, tcpFlagAck, nil)) != taken {
+					t.Errorf("%s: the window of %d: taken is not %t", c.name, window, taken)
+				}
+			}
+			say := func(window uint16, taken bool) {
+				f.say(window, taken)
+				synctest.Wait()
+			}
+			// the first one with the scale
+			say(appWindow, true)
+			if _, err := f.origin.Write([]byte(want)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			lostTime := time.Now()
+			for range c.before {
+				say(appWindow, true)
+			}
+			makeRoom := fillNativeAckLane(f.nativeDuplicateAckFixture)
+			f.laneFull.Store(true)
+			say(2*appWindow, false)
+			f.laneFull.Store(false)
+			retries := 0
+			f.selected.sendGroupForTest = func(group *parsedPacketGroup, timeout time.Duration, ack bool) (bool, error) {
+				f.selected.sendGroupForTest = nil
+				if group.nativeAckRetry == nil || !group.nativeAckRetry.replay {
+					t.Errorf("%s: the app's packet came before the retry", c.name)
+				}
+				retries++
+				return c.retry(f, func() (bool, error) { return f.selected.SendGroupDetailedWithAck(group, timeout, ack) })
+			}
+			makeRoom()
+			synctest.Wait()
+			if retries != 1 {
+				t.Fatalf("%s: %d retries, want 1", c.name, retries)
+			}
+			for _, window := range c.after {
+				say(window, true)
+			}
+			f.consumer.stateLock.Lock()
+			received := f.consumer.received
+			f.consumer.stateLock.Unlock()
+			if received != want || !time.Now().Equal(lostTime) {
+				sequence.mutex.Lock()
+				repeats, window := sequence.returnDuplicateAcks, sequence.returnAckWindow
+				sequence.mutex.Unlock()
+				t.Errorf("%s: the app has %q after its third repeat, want %q: the exit counts %d repeats, the last window is %d", c.name, received, want, repeats, window)
+			}
+		})
+	}
+}
+
 // Only what left moves the limit, and never back, in whatever order the offers of
 // a connection leave: the app's sends and the retry of a refused acknowledgement
 // can be under way at the same time.

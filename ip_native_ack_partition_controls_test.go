@@ -841,7 +841,7 @@ func TestNativeAckCompactionPathReceiptChecksRepresentableCapacity(t *testing.T)
 			t.Fatalf("capacity receipt count=%d receipt=%d valid=%t", count, receipt, valid)
 		}
 	}
-	largest := uint64(^uint32(0))
+	largest := uint64(^uint16(0))
 	if uint64(^uint(0)>>1) <= largest {
 		return
 	}
