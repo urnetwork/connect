@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -616,6 +617,64 @@ func TestUpgradeMuxLocalZoneUnbuildableReplyStaysOnTheDevice(t *testing.T) {
 		if sent, _ := rec.counts(); sent != 0 {
 			t.Fatalf("sent %d packets upstream", sent)
 		}
+	})
+}
+
+// A zone that waits for the addresses of every host under localZoneWaitingSuffix.
+type localZoneWaitingTable struct {
+	*localZoneTable
+	waiting atomic.Bool
+}
+
+const localZoneWaitingSuffix = ".zone.example"
+
+func (self *localZoneWaitingTable) AnswerOrWait(host string, qtype uint16) ([]netip.Addr, uint32, bool, bool) {
+	if self.waiting.Load() {
+		return nil, 0, false, strings.HasSuffix(host, localZoneWaitingSuffix)
+	}
+	addrs, ttl, owned := self.Answer(host, qtype)
+	return addrs, ttl, owned, false
+}
+
+// While a zone waits, each of its names is answered SERVFAIL for every type over both
+// paths, and the upstream hears of none. Once it has its names they answer at once, a
+// name it doesn't own passes through again, and a foreign name passes all along.
+func TestUpgradeMuxLocalZoneKeepsAWaitingNameOnTheDevice(t *testing.T) {
+	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
+		upstream := newLocalZoneUpstream(t, ipVersion, testDocAddr(ipVersion, 45))
+		h, ctx := newLocalZoneHarness(t, ipVersion, upstream)
+		zone := &localZoneWaitingTable{localZoneTable: newLocalZoneTable()}
+		zone.waiting.Store(true)
+		h.mux.SetLocalZone(zone)
+
+		const unownedName = "site.zone.example"
+		var id uint16 = 0x7a00
+		forEachLocalZoneExchange(ctx, h, func(exchange localZoneExchange) {
+			for _, qtype := range localZoneQtypes {
+				for _, name := range []string{localZoneAddressName, unownedName} {
+					id += 1
+					header, answers := localZoneParseReply(t, exchange(t, localZoneQuery(t, name, qtype, id)), name, qtype, id)
+					if header.RCode != dnsmessage.RCodeServerFailure || len(answers) != 0 {
+						t.Fatalf("%s %v while the zone waits: rcode=%v answers=%d, want SERVFAIL", name, qtype, header.RCode, len(answers))
+					}
+				}
+			}
+			id += 1
+			exchange(t, localZoneQuery(t, localZoneForeignName, dnsmessage.TypeTXT, id))
+		})
+		upstream.requireAsked(t, localZoneForeignName)
+		upstream.requireNotAsked(t, localZoneAddressName, unownedName)
+
+		zone.waiting.Store(false)
+		forEachLocalZoneExchange(ctx, h, func(exchange localZoneExchange) {
+			id += 1
+			reply := exchange(t, localZoneQuery(t, localZoneAddressName, dnsmessage.TypeA, id))
+			localZoneRequireAddress(t, reply, localZoneAddressName, dnsmessage.TypeA, id, testDocAddr(4, 7))
+			id += 1
+			exchange(t, localZoneQuery(t, unownedName, dnsmessage.TypeTXT, id))
+		})
+		upstream.requireAsked(t, unownedName)
+		upstream.requireNotAsked(t, localZoneAddressName)
 	})
 }
 

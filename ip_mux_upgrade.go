@@ -584,6 +584,17 @@ type LocalZone interface { // nil keeps today's behavior
 	Answer(host string, qtype uint16) (addrs []netip.Addr, ttl uint32, owned bool)
 }
 
+// A LocalZone that can know which hosts are its own before it has their addresses.
+// The mux asks it by AnswerOrWait alone, under the same terms as Answer.
+type WaitingLocalZone interface {
+	LocalZone
+	// Answer, and for a host not owned whether it waits: the mux then answers
+	// SERVFAIL, so the client asks again, and the query never leaves the device.
+	// Both come of one reading of the zone, so a host whose address arrives
+	// between two readings is not passed through.
+	AnswerOrWait(host string, qtype uint16) (addrs []netip.Addr, ttl uint32, owned bool, waits bool)
+}
+
 const (
 	// dnsTypeSvcb / dnsTypeHttps are the SVCB (64) and HTTPS (65) question types
 	// (RFC 9460), not defined by x/net/dns/dnsmessage.
@@ -1891,16 +1902,30 @@ func (self *UpgradeMux) getLocalZone() LocalZone {
 // reply that could not be built, which the caller must not resolve in its place.
 // Like a blocked reply it populates neither the reverse index nor the resolver
 // cache: it describes this device, and removing the zone takes effect at once.
+// A name that waits (WaitingLocalZone) counts as owned and is answered SERVFAIL.
 func (self *UpgradeMux) localZoneResponse(id uint16, question dnsmessage.Question, domain string) ([]byte, bool) {
 	localZone := self.getLocalZone()
 	if localZone == nil {
 		return nil, false
 	}
-	addrs, ttl, owned := localZone.Answer(domain, uint16(question.Type))
-	if !owned {
+	var addrs []netip.Addr
+	var ttl uint32
+	var owned, waits bool
+	if waitingZone, ok := localZone.(WaitingLocalZone); ok {
+		addrs, ttl, owned, waits = waitingZone.AnswerOrWait(domain, uint16(question.Type))
+	} else {
+		addrs, ttl, owned = localZone.Answer(domain, uint16(question.Type))
+	}
+	if !owned && !waits {
 		return nil, false
 	}
-	response, err := buildDnsResponse(id, question, addrs, ttl)
+	var response []byte
+	var err error
+	if owned {
+		response, err = buildDnsResponse(id, question, addrs, ttl)
+	} else {
+		response, err = buildDnsStatusResponse(id, question, dnsmessage.RCodeServerFailure, false)
+	}
 	if err != nil {
 		return nil, true
 	}
