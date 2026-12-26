@@ -855,6 +855,37 @@ func TestUploadsShareTheRoomOfTheirLane(t *testing.T) {
 	})
 }
 
+// A phone sets its clock back or ahead while apps upload. Uploads that send one after the
+// other still count one by one, and one that sent long ago no more. One that sent nothing
+// doesn't count, also at the very start.
+func TestUploadsCountTheSameWhenTheClockIsSet(t *testing.T) {
+	for _, back := range []time.Duration{0, time.Hour, 24 * time.Hour, -time.Hour} {
+		clock, uploads := newTestHostClock(t), uploadCount{}
+		counted := make([]int64, 9)
+		for index := range counted {
+			if index == 1 {
+				clock.setBack(back)
+			}
+			clock.awake(5 * uploadActiveTime)
+			now := clock.Now()
+			uploads.add(&counted[index], now)
+			if active := uploads.active(now); active != 1 {
+				t.Errorf("set back by %v: %d uploads count after upload %d, want 1", back, active, index)
+			}
+			if 0 < index && uploads.counts(counted[index-1], now) {
+				t.Errorf("set back by %v: upload %d still counts", back, index-1)
+			}
+		}
+	}
+	uploads, counted, now := uploadCount{}, int64(0), time.Now()
+	if uploads.counts(counted, now) {
+		t.Error("a connection that sent nothing counts")
+	}
+	if uploads.add(&counted, now); !uploads.counts(counted, now) {
+		t.Error("the first upload doesn't count")
+	}
+}
+
 // An upload is promised what its lane has room for now: a packet the exit has not
 // confirmed yet still takes room, though the app was told that it arrived. It
 // keeps half its part whatever else fills the lane.

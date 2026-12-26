@@ -29,7 +29,7 @@ type h1DatagramQueue struct {
 	// The bytes that datagrams may still send before the next ordinary message. Only the
 	// connection's writer uses it.
 	roomByteCount ByteCount
-	// when the last datagram found its place
+	// when the last datagram found its place, a monotonicTime
 	placedAt atomic.Int64
 }
 
@@ -52,13 +52,18 @@ func (self *h1DatagramQueue) fits(message []byte) bool {
 	return self.retained == nil || ByteCount(cap(message)) <= self.retained.byteLimit
 }
 
+// A datagram has found its place.
+func (self *h1DatagramQueue) notePlaced(now time.Time) {
+	self.placedAt.Store(int64(monotonicTimeOf(now)))
+}
+
 // Whether datagrams come now.
 func (self *h1DatagramQueue) active(now time.Time) bool {
 	if self == nil {
 		return false
 	}
-	placedAt := self.placedAt.Load()
-	return placedAt != 0 && now.UnixNano()-placedAt < int64(h1DatagramActiveTime)
+	placedAt := monotonicTime(self.placedAt.Load())
+	return !placedAt.IsZero() && now.Sub(placedAt.time()) < h1DatagramActiveTime
 }
 
 // The room of a lane's next ordinary message at an H1 connection that carries datagrams
@@ -230,7 +235,7 @@ func (self *MultiRouteSelector) writeH1Datagram(
 			}
 		}
 		if outcome == h1WriteAccepted {
-			datagrams.placedAt.Store(time.Now().UnixNano())
+			datagrams.notePlaced(time.Now())
 			route := routes[0]
 			self.updateSendStats(route, 1, ByteCount(len(message)), time.Since(enterTime))
 			snapshot.observeDirectAffinityWrite(route)

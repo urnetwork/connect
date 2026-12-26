@@ -85,7 +85,9 @@ const (
 // which it sends, so that this needs no list of them. The zero value is ready.
 // Safe for concurrent use.
 type uploadCount struct {
-	mutex  sync.Mutex
+	mutex sync.Mutex
+	// when the first period began, by the monotonic clock: setting the wall clock moves none
+	start  monotonicTime
 	period int64
 	// in this period, and in the one before
 	current  int
@@ -93,7 +95,10 @@ type uploadCount struct {
 }
 
 func (self *uploadCount) advanceWithLock(now time.Time) {
-	period := now.UnixNano()/int64(uploadActiveTime) + 1
+	if self.start.IsZero() {
+		self.start = monotonicTimeOf(now)
+	}
+	period := int64(now.Sub(self.start.time())/uploadActiveTime) + 1
 	switch {
 	case period <= self.period:
 	case period == self.period+1:
@@ -125,7 +130,10 @@ func (self *uploadCount) active(now time.Time) int {
 
 // Whether an upload that was counted in this period last still counts.
 func (self *uploadCount) counts(counted int64, now time.Time) bool {
-	return now.UnixNano()/int64(uploadActiveTime) <= counted
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.advanceWithLock(now)
+	return counted != 0 && self.period <= counted+1
 }
 
 // The room of one lane that its uploads share. A flow keeps a pointer to it, not

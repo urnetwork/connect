@@ -222,7 +222,7 @@ func TestLanesThatWaitForAContractLeaveTheConnectionToOthers(t *testing.T) {
 				}
 				returnH1RetainedMessage(message, &h1.retained.send)
 			}
-			h1.datagrams.placedAt.Store(time.Now().UnixNano())
+			h1.datagrams.notePlaced(time.Now())
 			return
 		}
 		ready := NewId()
