@@ -726,10 +726,14 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // hold closes every connection whose key exchange has no post-quantum part
 // after its handshake, before a request goes out on it
 // (net_http_doh_key_exchange.go); nil holds none.
+//
+// A dial goes on without the request that started it, as net/http has it, but
+// only few such dials to each server (net_http_doh_left_dials.go).
 func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts, keyExchangeHold *dohKeyExchangeHold) *http.Client {
+	leftDials := &dohLeftDials{}
 	tr := &http.Transport{
 		// plain http urls only: every https dial is DialTLSContext's, below
-		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
+		DialContext: leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
 			conn, err := dialContext(ctx, network, address)
 			if err != nil {
 				return nil, err
@@ -737,10 +741,10 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			// no handshake to wait for
 			dohConnOpened(conn)
 			return conn, nil
-		},
-		// Request cancellation releases httpSem, but net/http may keep its
-		// reusable dial alive. Bound dialing, handshaking and pooled sockets
-		// per resolver origin in this transport, including those detached dials.
+		}),
+		// Bounds dialing, handshaking and pooled sockets per resolver origin
+		// in this transport. A dial that its request left (leftDials) counts
+		// too.
 		MaxConnsPerHost: maxConcurrentHttpRequests(settings),
 		// keep the (typically single) DoH connection pooled across bursts so lookups don't
 		// re-pay a TCP+TLS handshake over the tunnel. Long: with session resumption the
@@ -809,7 +813,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// after its connections end (dohHeldDial).
 	tlsTimeout := settings.TlsTimeout
 	namedTlsTimeout := settings.NamedTlsTimeout
-	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+	tr.DialTLSContext = leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
@@ -914,7 +918,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		tlsNameCounts.nameless.Add(1)
 		log.Infof("[doh]tls %s: the handshake under %s ended before the server's hello (%v); answered without a name", host, tlsServerName, namedErr)
 		return tlsConn, nil
-	}
+	})
 	httpClient := &http.Client{
 		Timeout:   settings.RequestTimeout,
 		Transport: tr,
@@ -1198,8 +1202,9 @@ func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) Dial
 // waits (MemoryTarget.Charge): a dial serves requests the target already
 // admitted, which hold their reservations while they wait for it, so a dial
 // that waited for their headroom would stall them until their timeouts.
-// MaxConnsPerHost bounds the dials, and every admission after one sees the
-// headroom it leaves.
+// The request slots bound the dials that requests wait for, few for each server
+// go on without their request (dohLeftDials), and every admission after one sees
+// the headroom it leaves.
 func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) DialContextFunction {
 	held := self.holdDial(dialContext)
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
@@ -4942,7 +4947,7 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// not under the trace of the request whose dial looks the name up. The
 	// request is built on its traced context, not given it after (a second
 	// copy of the request, Request.WithContext's).
-	requestCtx := httptrace.WithClientTrace(untracedContext(ctx), &httptrace.ClientTrace{
+	requestCtx := httptrace.WithClientTrace(&dohRequestContext{Context: untracedContext(ctx)}, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			if pathConn := dohPathConnOf(info.Conn); pathConn != nil {
 				usedConn.Store(pathConn)
