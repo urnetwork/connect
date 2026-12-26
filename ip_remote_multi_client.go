@@ -8157,8 +8157,16 @@ func (self *RemoteUserNatMultiClient) rejectSmtpPacket(
 }
 
 // securityRoute turns a security result into the route for one packet (or one
-// flow group). It applies two client-side rules on top of blockActionApply:
+// flow group). It applies three client-side rules on top of blockActionApply:
 //
+//   - refused ports and addresses: the local security bypass routes such a flow
+//     locally only when it is a program's own protocol on its tcp port
+//     (policyRefusalStaysInTunnel). Any other one is blocked as with the bypass
+//     off, and rejected to the app at once, so it does not wait for its own
+//     timeout. An override still decides after this, as for every drop: the
+//     user's local route or allow of the destination routes it locally. An allow
+//     that only extends from another member of the destination's cluster does
+//     not, with the bypass on or off.
 //   - fail fast: the policy allows a flow while it is inspecting, so the first
 //     packets of a flow the policy later drops as unsanctioned encrypted traffic
 //     have already gone to a provider. Moving the rest of that flow to the local
@@ -8177,6 +8185,8 @@ func (self *RemoteUserNatMultiClient) rejectSmtpPacket(
 // route (MultiClientSettings.NeverRouteLocally) blocks what the bypass or an
 // override would route locally (blockActionApply rule 5), so its hinted
 // destinations are blocked and rejected at once.
+//
+// applied is the match the route was decided with, for the report of the action.
 func (self *RemoteUserNatMultiClient) securityRoute(
 	r SecurityPolicyResult,
 	decision securityDecision,
@@ -8184,7 +8194,7 @@ func (self *RemoteUserNatMultiClient) securityRoute(
 	localSecurityBypass bool,
 	blockerBlock bool,
 	match *blockActionMatch,
-) (result SecurityPolicyResult, block bool, local bool, reject bool, reason SecurityPolicyReason) {
+) (result SecurityPolicyResult, applied *blockActionMatch, block bool, local bool, reject bool, reason SecurityPolicyReason) {
 	reason = decision.reason
 	hinted := false
 	if (r == SecurityPolicyResultAllow || r == SecurityPolicyResultDrop) &&
@@ -8195,6 +8205,14 @@ func (self *RemoteUserNatMultiClient) securityRoute(
 		hinted = true
 	}
 	neverLocal := self.settings.NeverRouteLocally
+	refused := false
+	if r == SecurityPolicyResultDrop && !neverLocal && policyRefusalStaysInTunnel(reason, ipPath) {
+		match = match.withDestinationAllow()
+		if localSecurityBypass && !match.routesLocally() {
+			refused = true
+			localSecurityBypass = false
+		}
+	}
 	block, local = blockActionApply(r, localSecurityBypass, neverLocal, blockerBlock, match)
 	switch {
 	case !hinted && decision.decidedNow &&
@@ -8208,10 +8226,10 @@ func (self *RemoteUserNatMultiClient) securityRoute(
 			local = false
 			reject = true
 		}
-	case hinted && block:
+	case (hinted || refused) && block:
 		reject = true
 	}
-	return r, block, local, reject, reason
+	return r, match, block, local, reject, reason
 }
 
 // deliverPolicyReject tells the local app its flow was refused: a TCP reset or
@@ -8372,7 +8390,7 @@ func (self *RemoteUserNatMultiClient) sendPacketWithPolicy(
 		match = decision.match
 		blockerBlock = decision.blockerBlock
 	}
-	r, block, local, reject, securityReason := self.securityRoute(
+	r, match, block, local, reject, securityReason := self.securityRoute(
 		r,
 		securityDecision,
 		ipPath,
@@ -8503,7 +8521,7 @@ func (self *RemoteUserNatMultiClient) sendReassembledUdpFragmentsWithPolicy(
 		match = decision.match
 		blockerBlock = decision.blockerBlock
 	}
-	r, block, local, reject, securityReason := self.securityRoute(
+	r, match, block, local, reject, securityReason := self.securityRoute(
 		r,
 		securityDecision,
 		ipPath,
@@ -8867,7 +8885,7 @@ func (self *RemoteUserNatMultiClient) sendPacketGroup(
 		self.logSparseSendDrop("policy", &self.sendPolicyDropCount, err)
 		return false
 	}
-	result, block, local, reject, securityReason := self.securityRoute(
+	result, match, block, local, reject, securityReason := self.securityRoute(
 		result,
 		securityDecision,
 		ipPath,
