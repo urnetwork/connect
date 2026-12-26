@@ -474,6 +474,9 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// minutes
 		DiscoveryExpandRetryMin: 10 * time.Second,
 		DiscoveryExpandRetryMax: 2 * time.Minute,
+		// three passes of 15 s without an answer from the platform, the slow
+		// start of a network, before a window with no usable exit defers
+		DiscoveryExpandUnansweredMaxCount: 3,
 		// one balance grant restores every held window of its payer within
 		// one expansion backoff; an idle device's window refills at its own
 		// point of the next five minutes instead of with all the others
@@ -1571,6 +1574,12 @@ type MultiClientSettings struct {
 	// pacing.
 	DiscoveryExpandRetryMin time.Duration
 	DiscoveryExpandRetryMax time.Duration
+	// DiscoveryExpandUnansweredMaxCount is how many passes in a row a window
+	// with no usable exit may wait for a listing the platform does not answer
+	// before that pacing applies. See
+	// ip_remote_multi_client_unanswered_listing.go. A nonpositive count
+	// excuses none.
+	DiscoveryExpandUnansweredMaxCount int
 	// DiscoveryDemandListingsPerPass bounds additional discovery calls in one
 	// existing acquisition. The default is 3; positive values are capped at 3
 	// to bound platform work, and non-positive values disable extra reads.
@@ -14859,6 +14868,9 @@ type multiClientWindow struct {
 	// The candidates the window's expansion passes have built; a pass reads
 	// it to tell whether it tried a provider.
 	expandCandidateCount atomic.Uint64
+	// Whether the platform answers the window's listings
+	// (ip_remote_multi_client_unanswered_listing.go).
+	unansweredListing unansweredListingState
 	// Replaces the uniform jitter offset in [0, half) with a deterministic
 	// one. Production leaves it unset.
 	retryJitterForTest func(half time.Duration) time.Duration
@@ -16291,6 +16303,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					}
 				}
 			}
+			self.unansweredListing.noteAsked()
 			destinations, err = self.enumerateDestinations(slices.Collect(maps.Keys(windowDestinations())), probeOnly)
 		} else {
 			destinations, demandCandidatesRefused, err = self.listDiscoveryDemand(demandRead, slices.Collect(maps.Keys(windowDestinations())))
@@ -16328,6 +16341,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 			}
 			continue
 		}
+		self.unansweredListing.noteAnswered()
 		emptyListing := len(destinations) == 0 && !demandCandidatesRefused
 		// a round whose cool-off exclusions left it empty lets the next round
 		// run without them (the starvation escape), unless it asked only for
@@ -16467,6 +16481,7 @@ func (self *multiClientWindow) randomEnumerateClientArgs() {
 					// removeLateClientArgs rather than discarded.
 					var clientArgs *MultiClientGeneratorClientArgs
 					var err error
+					self.unansweredListing.noteMintAsked()
 					if demandRead != nil {
 						clientArgs, err = self.mintDiscoveryDemand(demandRead, destination)
 					} else if generator, ok := self.generator.(*ApiMultiClientGenerator); ok && serviceOwner != nil {
@@ -17643,6 +17658,7 @@ func (self *multiClientWindow) resize() {
 			passNamedGeneration, _ := self.stickyNamedGeneration()
 			passRequestsEndedCount := self.stickyRequestsEndedCount.Load()
 			passCandidateCount := self.expandCandidateCount.Load()
+			passListingProgressCount := self.unansweredListing.progressCount.Load()
 			passCarrierRefusedCount := self.expandCarrierRefusedCount.Load()
 			addedCount = self.expand(
 				windowSize,
@@ -17667,7 +17683,9 @@ func (self *multiClientWindow) resize() {
 			// candidate because no carrier was free for it
 			// (ip_remote_multi_client_carrier.go), nor one during which an exit
 			// the user named became due (stickyNamedGeneration), nor the last one
-			// that asked for the lost exit by name, which searched for no other
+			// that asked for the lost exit by name, which searched for no other,
+			// nor one of a window with no exit whose listing the platform did
+			// not answer (ip_remote_multi_client_unanswered_listing.go)
 			carrierStarved := self.expandCandidateCount.Load() == passCandidateCount &&
 				self.expandCarrierRefusedCount.Load() != passCarrierRefusedCount
 			namedGeneration, _ := self.stickyNamedGeneration()
@@ -17675,7 +17693,8 @@ func (self *multiClientWindow) resize() {
 				self.stickyRequestsEndedCount.Load() == passRequestsEndedCount {
 				if 0 < addedCount && (refresh.owner == nil || refresh.update.receivedInbound.Load()) {
 					self.noteDiscoveryExpandAdmitted()
-				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) {
+				} else if !carrierStarved && !self.expandPassOnlyRefusedMints(passCandidateCount) &&
+					!(refresh.owner == nil && self.expandPassOnlyUnansweredListing(passCandidateCount, passListingProgressCount)) {
 					self.noteDiscoveryExpandUnproductive(time.Now(), expandPass.serviceRefresh)
 				}
 			}

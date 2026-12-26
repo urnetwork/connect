@@ -17,11 +17,13 @@
 // keeps its cadence. Losing a working exit clears it, so a replacement is not
 // held back by earlier failed spares. A network change clears it, since
 // failures on the old path say nothing about the new one. The first pass is
-// never deferred. The enumerator lists and mints nothing while the window is
-// deferred, and the candidate it minted ahead of the next pass is held across
-// the deferral rather than expiring unused and being replaced. Only expansion
-// is paced: resize keeps its health, rotation and collapse cadence, and the
-// window keeps serving the clients it has.
+// never deferred. A window with no exit whose listings the platform does not
+// answer leaves the backoff alone for its first few passes
+// (ip_remote_multi_client_unanswered_listing.go). The enumerator lists and
+// mints nothing while the window is deferred, and the candidate it minted ahead
+// of the next pass is held across the deferral rather than expiring unused and
+// being replaced. Only expansion is paced: resize keeps its health, rotation
+// and collapse cadence, and the window keeps serving the clients it has.
 //
 // The state is per window and guarded by the window stateLock.
 package connect
