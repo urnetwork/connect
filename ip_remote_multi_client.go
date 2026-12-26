@@ -18588,6 +18588,10 @@ requestCandidates:
 				}
 				return
 			}
+			if args.profileGeneration != passProfileGeneration {
+				// the pass asks for another under its own profile
+				self.replacePassCandidate(evaluationOwner)
+			}
 			// Listed under another profile generation than the pass builds
 			// under, or the window retired the pass's: its destination was
 			// chosen for another profile (before a post-quantum toggle,

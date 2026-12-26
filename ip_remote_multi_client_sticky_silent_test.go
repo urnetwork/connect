@@ -171,6 +171,42 @@ func TestPassAfterAWindowClientThatFailedAtOnceAsksForTheNext(t *testing.T) {
 	}
 }
 
+// The root cause of a phone without an exit for longer where the user changed
+// something while its window's one candidate was made: the pass refused the candidate,
+// which was listed before, and got no other in its place. The search for the lost exit
+// is answered by then, and its window client is still being made.
+func TestPassThatRefusesItsCandidateGetsAnother(t *testing.T) {
+	changes := map[string]func(network *failedLastTestNetwork, window *failedLastTestWindow, fixedExit Id){
+		"the provider is removed": func(network *failedLastTestNetwork, window *failedLastTestWindow, fixedExit Id) {
+			network.listByNameOnly(fixedExit)
+			window.multi.RemoveProvider(fixedExit)
+		},
+		// in the window alone: the connection's own network keeps it on
+		"direct mode is turned off": func(network *failedLastTestNetwork, window *failedLastTestWindow, fixedExit Id) {
+			window.SetPerformanceProfile(fixedIpTestProfile(window.windowType))
+		},
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			failedLastTestRun(t, failedLastTestCases, func(t *testing.T, test failedLastTestCase, network *failedLastTestNetwork) {
+				fixedExit := network.add(false, false)
+				_, _, window := test.connect(t, network, time.Minute, nil)
+				for range 5 {
+					network.add(false, false)
+				}
+				window.settle()
+				stickySilentTestLoseAgain(t, network, window, fixedExit, "")
+				network.revive(fixedExit)
+				time.Sleep(stickyNamedTestDiscoverDelay + stickyNamedTestMintDelay/2)
+				change(network, window, fixedExit)
+				start := time.Now()
+				_, exit := window.awaitExit(t, window.settings.WindowResizeTimeout/2, nil)
+				t.Logf("an exit after %s, the same: %t", time.Since(start), exit == fixedExit)
+			})
+		})
+	}
+}
+
 // The exit that stays silent, and a device whose link stays bad, or changes in
 // each evaluation: the exit has two attempts, evaluations that failed for the
 // device's own reason are made up for, up to three in all, and then the backup or,

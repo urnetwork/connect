@@ -213,6 +213,15 @@ func (self *multiClientWindow) chargeStrictPass(args *multiClientChannelArgs) {
 	}
 }
 
+// A pass refused a candidate for what changed since it was listed. A strict pass
+// has the offer it used up again, and the enumerator, which lists no other after an
+// exit asked for by name, lists now, so the same pass gets the one that takes its
+// place. A new listing leaves out what was refused, so each change costs one.
+func (self *multiClientWindow) replacePassCandidate(owner *multiClientEvaluationOwner) {
+	self.returnStrictPassCandidate(owner)
+	self.generatorMonitor.NotifyAll()
+}
+
 // Gives back the offer a candidate the pass refused used up, so the enumerator
 // may list the one that takes its place in the same pass.
 func (self *multiClientWindow) returnStrictPassCandidate(owner *multiClientEvaluationOwner) {
