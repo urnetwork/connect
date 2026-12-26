@@ -171,6 +171,84 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 	})
 }
 
+// The lanes of a client to several peers, on the one H1 connection of a phone.
+type h1TestLanes struct {
+	t      *testing.T
+	client *Client
+	h1     *uploadTestH1
+}
+
+func newH1TestLanes(t *testing.T, ctx context.Context, id Id, oob OutOfBandControl, configure func(settings *ClientSettings)) *h1TestLanes {
+	settings := DefaultClientSettingsWithBufferSizeAndMemoryTarget(16, mib(32))
+	settings.EncryptionSettings.Mode = EncryptionModeOff
+	settings.ControlPingTimeout = 0
+	settings.Log = NewNoopLogger()
+	settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+	settings.ContractManagerSettings = DefaultContractManagerSettingsNoNetworkEvents()
+	configure(settings)
+	lanes := &h1TestLanes{t: t, client: NewClient(ctx, id, oob, settings), h1: newUploadTestH1()}
+	lanes.client.RouteManager().UpdateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{lanes.h1.ordinary}, lanes.h1.properties())
+	return lanes
+}
+
+// A lane that needs no contract, and has sent its first message. The connection carries a
+// call from now on.
+func (self *h1TestLanes) open() Id {
+	self.t.Helper()
+	peer := NewId()
+	self.client.ContractManager().AddNoContractPeer(peer)
+	if !self.send(peer) || self.take(peer) != 1 {
+		self.t.Fatal("premise: a lane that needs no contract sends nothing")
+	}
+	return peer
+}
+
+func (self *h1TestLanes) send(peer Id) bool {
+	frame := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: strings.Repeat("x", 1200)})
+	sent := self.client.SendWithTimeout(frame, peer, func(error) {}, 0)
+	if !sent {
+		MessagePoolReturn(frame.MessageBytes)
+	}
+	return sent
+}
+
+// Takes what the connection sends beside a call, and returns how much it was. The given
+// peers confirm theirs.
+func (self *h1TestLanes) take(peers ...Id) (count int) {
+	for synctest.Wait(); len(self.h1.ordinary) != 0; synctest.Wait() {
+		message := <-self.h1.ordinary
+		pack := decodeSendPackLifecycleWirePack(self.t, message)
+		count += len(pack.Frames)
+		for _, peer := range peers {
+			if self.client.sendBuffer.Ack(peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0) {
+				break
+			}
+		}
+		returnH1RetainedMessage(message, &self.h1.retained.send)
+	}
+	self.h1.datagrams.notePlaced(time.Now())
+	return
+}
+
+// The lanes that wait keep nothing of the connection, and another one still sends.
+func (self *h1TestLanes) requireRoom(ready Id) {
+	self.t.Helper()
+	if used := h1RetainedTestByteCount(&self.h1.retained.send); used != 0 {
+		self.t.Errorf("the lanes that wait keep %d of the connection's %d bytes", used, self.h1.retained.send.byteLimit)
+	}
+	if !self.send(ready) || self.take(ready) != 1 {
+		self.t.Error("the message of another lane waits as well")
+	}
+}
+
+func (self *h1TestLanes) close(cancel context.CancelFunc) {
+	cancel()
+	self.client.CloseAndWait(context.Background())
+	synctest.Wait()
+	self.take()
+	unregisterH1AckPriorityRoute(self.h1.ordinary)
+}
+
 // Several lanes of a phone's H1 connection wait for their next contract beside a call. A
 // lane that has one still sends at once. Before, each of them kept room on the connection
 // for the message it could not send yet, until none was left for the others.
@@ -178,14 +256,6 @@ func TestLanesThatWaitForAContractLeaveTheConnectionToOthers(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		settings := DefaultClientSettingsWithBufferSizeAndMemoryTarget(16, mib(32))
-		settings.EncryptionSettings.Mode = EncryptionModeOff
-		settings.ControlPingTimeout = 0
-		settings.Log = NewNoopLogger()
-		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
-		settings.ContractManagerSettings = DefaultContractManagerSettingsNoNetworkEvents()
-		settings.ContractManagerSettings.InitialContractTransferByteCount = kib(16)
 		id, secret := NewId(), bytes.Repeat([]byte{7}, 32)
 		oob := &laneContractOob{ctx: ctx, openingByteCount: kib(16),
 			granting: &grantingClientOob{sourceId: id, settings: DefaultContractManagerSettingsNoNetworkEvents(),
@@ -197,65 +267,87 @@ func TestLanesThatWaitForAContractLeaveTheConnectionToOthers(t *testing.T) {
 				}
 				return -1
 			}}
-		client := NewClient(ctx, id, oob, settings)
-		h1 := newUploadTestH1()
-		defer unregisterH1AckPriorityRoute(h1.ordinary)
-		client.RouteManager().UpdateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{h1.ordinary}, h1.properties())
-		send := func(peer Id) bool {
-			frame := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: strings.Repeat("x", 1200)})
-			sent := client.SendWithTimeout(frame, peer, func(error) {}, 0)
-			if !sent {
-				MessagePoolReturn(frame.MessageBytes)
-			}
-			return sent
-		}
-		// what the connection sends for each lane, beside a call
-		take := func(peers ...Id) (count int) {
-			for synctest.Wait(); len(h1.ordinary) != 0; synctest.Wait() {
-				message := <-h1.ordinary
-				pack := decodeSendPackLifecycleWirePack(t, message)
-				for _, peer := range peers {
-					if client.sendBuffer.Ack(peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0) {
-						count += len(pack.Frames)
-						break
-					}
-				}
-				returnH1RetainedMessage(message, &h1.retained.send)
-			}
-			h1.datagrams.notePlaced(time.Now())
-			return
-		}
-		ready := NewId()
-		client.ContractManager().AddNoContractPeer(ready)
-		if !send(ready) || take(ready) != 1 {
-			t.Fatal("premise: the lane that needs no contract sends nothing")
-		}
+		lanes := newH1TestLanes(t, ctx, id, oob, func(settings *ClientSettings) {
+			settings.ContractManagerSettings.InitialContractTransferByteCount = kib(16)
+		})
+		defer lanes.close(cancel)
+		ready := lanes.open()
 		waiting, sent, left := make([]Id, 8), 0, 0
 		for index := range waiting {
 			waiting[index] = NewId()
 		}
 		for range 24 {
 			for _, peer := range waiting {
-				if send(peer) {
+				if lanes.send(peer) {
 					sent += 1
 				}
 			}
-			left += take(waiting...)
+			left += lanes.take(waiting...)
 			time.Sleep(laneContractControlDelay)
-			left += take(waiting...)
+			left += lanes.take(waiting...)
 		}
 		if left < len(waiting) || sent-left < len(waiting) {
 			t.Fatalf("premise: %d of %d messages left, and no lane waits for a contract", left, sent)
 		}
-		if used := h1RetainedTestByteCount(&h1.retained.send); used != 0 {
-			t.Errorf("lanes that wait for a contract keep %d of the connection's %d bytes", used, h1.retained.send.byteLimit)
+		lanes.requireRoom(ready)
+	})
+}
+
+// As above, with lanes that wait until their peers confirm what they have. They get their
+// messages while the connection has no room, so that each has more than its window holds.
+func TestLanesWithAFullWindowLeaveTheConnectionToOthers(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		lanes := newH1TestLanes(t, ctx, NewId(), NewNoContractClientOob(), func(settings *ClientSettings) {
+			settings.SendBufferSettings.ResendQueueMaxByteCount = kib(8)
+		})
+		defer lanes.close(cancel)
+		ready, send := lanes.open(), &lanes.h1.retained.send
+		waiting, sent := make([]Id, 8), 0
+		for index := range waiting {
+			waiting[index] = lanes.open()
 		}
-		if !send(ready) || take(ready) != 1 {
-			t.Error("the message of another lane waits as well")
+		if !send.tryReserve(send.byteLimit) {
+			t.Fatal("premise: the connection holds something already")
 		}
-		cancel()
-		client.CloseAndWait(context.Background())
+		for _, peer := range waiting {
+			for range 12 {
+				if lanes.send(peer) {
+					sent += 1
+				}
+			}
+		}
 		synctest.Wait()
-		take()
+		send.release(send.byteLimit)
+		left := lanes.take()
+		if left < len(waiting) || sent-left < len(waiting) {
+			t.Fatalf("premise: %d of %d messages left, and no lane has a full window", left, sent)
+		}
+		lanes.requireRoom(ready)
+	})
+}
+
+// Beside a call, a phone's H1 connection has room for one message. A lane that took the
+// room for its next one sends it, and needs no room beside its own.
+func TestLaneSendsWithTheRoomItTookOnTheConnection(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		lanes := newH1TestLanes(t, ctx, NewId(), NewNoContractClientOob(), func(settings *ClientSettings) {})
+		defer lanes.close(cancel)
+		ready := lanes.open()
+		send := &lanes.h1.retained.send
+		others := send.byteLimit - retainedMessageCapacity(ByteCount(lanes.h1.limit))
+		if !send.tryReserve(others) {
+			t.Fatal("premise: the connection holds something already")
+		}
+		for range 3 {
+			if !lanes.send(ready) || lanes.take(ready) != 1 {
+				t.Error("the lane waits for room beside its own")
+			}
+		}
+		send.release(others)
+		lanes.take(ready)
 	})
 }

@@ -1061,6 +1061,29 @@ func TestUploadWindowOfAConnectionWithSmallPackets(t *testing.T) {
 	})
 }
 
+// What the device keeps for a connection that sends more than a small request counts as
+// memory of its flow, once, and is given back with the rest.
+func TestUploadCountsAsMemoryOfItsFlow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const flowByteCount = 1000
+		budget, room, flow := NewTransferMemoryBudget(mib(1)), newUploadUnitRoom(400), newUploadUnitFlow(t, nil, 4, 1)
+		budget.Count(flowByteCount)
+		flow.update.holdFlowMemory(budget, flowByteCount)
+		for _, c := range []struct {
+			packetCount int
+			want        ByteCount
+		}{{10, flowByteCount}, {30, flowByteCount + uploadWindowMemoryByteCount}, {100, flowByteCount + uploadWindowMemoryByteCount}} {
+			flow.send(room, 0, c.packetCount)
+			if counted := budget.CountedByteCount(); counted != c.want {
+				t.Errorf("%d bytes count for a flow that sent %d packets, want %d", counted, c.packetCount, c.want)
+			}
+		}
+		if flow.update.releaseFlowMemory(); budget.CountedByteCount() != 0 {
+			t.Errorf("%d bytes still count for a flow that ended", budget.CountedByteCount())
+		}
+	})
+}
+
 // Nothing but a TCP packet of a connection that both ends scaled is touched, only its
 // window is, and touching one takes no memory.
 func TestUploadWindowLeavesOtherPacketsAsTheyAre(t *testing.T) {
