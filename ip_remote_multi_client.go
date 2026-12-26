@@ -7056,6 +7056,14 @@ func (self *RemoteUserNatMultiClient) updateClient(update *multiClientChannelUpd
 // migrate; their own re-race already covers them), and rebindable flows with
 // no live under-cap replacement -- keeps the teardown-with-signal behavior.
 func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
+	self.takeFlowsOffClient(client, true)
+}
+
+// takeFlowsOffClient is removeClient for an exit that has ended, and that its window
+// has removed if removed is set. If not, the window may do so later, which finds no
+// flow left, or never, when another client took the exit's slot under the same client
+// id: what is kept by client id is that client's then.
+func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChannel, removed bool) {
 	var synRetryReleases []*multiClientChannelUpdate
 	// Replacement candidates are gathered BEFORE the parent-locked section.
 	// The gather reads each window's ordered offer (the window's own lock)
@@ -7106,10 +7114,12 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 		// exit that is repeatedly ranked first and never chosen is exactly
 		// the case that leaks. Evicting after the early return covered only
 		// the exits that could never leak.
-		clientId := client.ClientId()
-		for key := range self.demotionStates {
-			if key.clientId == clientId {
-				delete(self.demotionStates, key)
+		if removed {
+			clientId := client.ClientId()
+			for key := range self.demotionStates {
+				if key.clientId == clientId {
+					delete(self.demotionStates, key)
+				}
 			}
 		}
 		self.retireSynPublicationClientWithLock(client)
@@ -7160,10 +7170,7 @@ func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 			// which is why the candidate gather prefers demonstrably-alive
 			// exits and the blackhole detector remains the backstop. One that
 			// refuses the flow is left at once (movedFlowRefused).
-			if 0 < len(candidates) &&
-				update.ipPath.Protocol == IpProtocolUdp &&
-				update.ipPath.DestinationPort == 443 &&
-				update.receivedInbound.Load() {
+			if 0 < len(candidates) && self.movesOnExitLoss(update) {
 				rebindable = append(rebindable, update)
 			} else {
 				teardownUpdates = append(teardownUpdates, update)
@@ -7358,10 +7365,7 @@ func (self *RemoteUserNatMultiClient) migrateClientFlows(client *multiClientChan
 			// removeClient's partition: established quic moves; everything
 			// else stays on a planned drain. A quarantine's TCP partition is
 			// detached below after QUIC has had first use of its affinity groups.
-			if 0 < len(candidates) &&
-				update.ipPath.Protocol == IpProtocolUdp &&
-				update.ipPath.DestinationPort == 443 &&
-				update.receivedInbound.Load() {
+			if 0 < len(candidates) && self.movesOnExitLoss(update) {
 				rebindable = append(rebindable, update)
 			}
 		}
@@ -9509,6 +9513,15 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 					// A readiness visit cannot turn the caller's still-live
 					// encryption wait into a provider reset.
 					return true
+				}
+				if client.IsDone() && self.movesOnExitLoss(update) {
+					// The exit's flows leave it now, not when its window comes to
+					// remove it, and this packet is offered again with its flow.
+					self.takeFlowsOffClient(client, false)
+					if next := update.client.Load(); next != nil && next != client {
+						nativeTerminalError = false
+						return false
+					}
 				}
 				if batchAdmission != nil {
 					batchAdmission.stop = true

@@ -84,6 +84,16 @@ func (self *multiClientChannelUpdate) movedToWithLock(client *multiClientChannel
 		self.receivedInbound.Load() && !self.receivedInbound.byCurrentExit()
 }
 
+// movesOnExitLoss is whether a flow goes to another exit when the one that has it
+// goes away, if there is another: an answered quic connection does, since its app
+// can go on over the new exit.
+func (self *RemoteUserNatMultiClient) movesOnExitLoss(update *multiClientChannelUpdate) bool {
+	return self.reliabilitySettings().QuicRebindOnExitLoss &&
+		update.ipPath.Protocol == IpProtocolUdp &&
+		update.ipPath.DestinationPort == 443 &&
+		update.receivedInbound.Load()
+}
+
 // startMoveWithLock hands an answered flow to another exit because the one that
 // has it goes away. Every exit may be asked again: a move after a refusal does
 // not come here, so that two exits cannot pass a flow back and forth.
