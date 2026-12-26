@@ -2,10 +2,12 @@ package connect
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -38,20 +40,34 @@ type uploadTestSender struct {
 	window    float64
 	threshold float64
 	timeout   *time.Timer
-	send      func(packet []byte)
+	// how long it waits for an answer (RFC 6298, a second at least), and the segment
+	// whose round trip it measures; zero is none
+	wait       time.Duration
+	roundTrip  time.Duration
+	variance   time.Duration
+	measured   uint32
+	measuredAt time.Time
+	send       func(packet []byte)
 	// how much of a download on the same connection has arrived
 	downloaded int
 	// the end of what was sent, and how many segments were sent again
 	sent  uint32
 	again int
+	// how often no answer came in time
+	timeouts int
 }
 
 func (self *uploadTestSender) segment(sequence uint32) {
 	size := min(uploadTestSegmentByteCount, self.end-sequence)
 	if int32(sequence-self.sent) < 0 {
+		// the answer may be to the first one
 		self.again++
+		self.measured = 0
 	} else {
 		self.sent = sequence + size
+		if self.measured == 0 {
+			self.measured, self.measuredAt = self.sent, time.Now()
+		}
 	}
 	self.send(downloadStartTestPacket(self.path, sequence, self.received, 0xffff, tcpFlagAck, -1, make([]byte, size)))
 }
@@ -67,14 +83,36 @@ func (self *uploadTestSender) fill() {
 	}
 }
 
-// The end sent nothing new for a second.
+// Starts the wait for the next answer again.
+func (self *uploadTestSender) rearm() {
+	self.timeout.Reset(max(self.wait, time.Second))
+}
+
+// Takes the round trip that an answer up to ack ends, if any.
+func (self *uploadTestSender) measure(ack uint32) {
+	if self.measured == 0 || int32(ack-self.measured) < 0 {
+		return
+	}
+	sample := time.Since(self.measuredAt)
+	if self.measured = 0; self.roundTrip == 0 {
+		self.roundTrip, self.variance = sample, sample/2
+	} else {
+		self.variance += ((self.roundTrip - sample).Abs() - self.variance) / 4
+		self.roundTrip += (sample - self.roundTrip) / 8
+	}
+	self.wait = self.roundTrip + 4*self.variance
+}
+
+// The end sent nothing new for that long.
 func (self *uploadTestSender) expire() {
 	if self.una == self.end || !self.opened {
 		return
 	}
 	self.threshold = max(float64(self.next-self.una)/2, 2*uploadTestSegmentByteCount)
 	self.window, self.next, self.repairing, self.repeats = uploadTestSegmentByteCount, self.una, false, 0
-	self.timeout.Reset(time.Second)
+	self.wait = min(2*max(self.wait, time.Second), time.Minute)
+	self.timeouts++
+	self.rearm()
 	self.fill()
 }
 
@@ -87,7 +125,8 @@ func (self *uploadTestSender) hear(path *IpPath, payloadByteCount int) {
 		if int32(self.next-ack) < 0 {
 			self.next = ack
 		}
-		self.timeout.Reset(time.Second)
+		self.measure(ack)
+		self.rearm()
 		switch {
 		case self.repairing && 0 <= int32(ack-self.recover):
 			self.repairing, self.window = false, self.threshold
@@ -121,6 +160,12 @@ type uploadTestPiece struct {
 	byteCount int
 }
 
+// the ports of another app's call, and of a third app's stream of datagrams
+const (
+	uploadTestCallPort   = 45000
+	uploadTestStreamPort = 46000
+)
+
 type uploadTestOptions struct {
 	version int
 	uploads int
@@ -133,8 +178,12 @@ type uploadTestOptions struct {
 	gate       ByteCount
 	windowByte ByteCount
 	limit      time.Duration
+	// the shared lane keeps the connections apart, as over h3
+	isolation bool
 	// how many messages wait for a lane; zero is as few as on a phone
 	places int
+	// SendBufferSettings.WindowLatencyBudget of the phone
+	latencyBudget time.Duration
 	// nil is byteCount at once
 	pieces func(index int) []uploadTestPiece
 	// what each connection downloads while it uploads
@@ -142,12 +191,33 @@ type uploadTestOptions struct {
 	// called with the phone's memory for unconfirmed messages, once half of an
 	// upload has arrived
 	half func(budget *TransferMemoryBudget)
+	// how often another app sends a datagram of 1000 bytes; zero is never
+	datagramEvery time.Duration
+	// how often a third app sends one, never when zero
+	streamEvery time.Duration
 }
 
 type uploadTestResult struct {
 	took []time.Duration
-	// how many packets an app sent again because the device had no room
-	again int
+	// the longest that a piece was on its way
+	slowest []time.Duration
+	// how often the window of the first upload's lane fell by a quarter or more
+	falls int
+	// how many packets an app sent again because the device had no room, and how often
+	// it waited for an answer in vain
+	again    int
+	timeouts int
+	// the other app's datagrams, those the device had no room for, and of these the
+	// ones after the first second
+	datagrams   int
+	refused     int
+	refusedLate int
+	// the third app's, and those the device had no room for
+	streamed      int
+	streamRefused int
+	// of each, those that arrived after a later one
+	datagramsPassed int
+	streamedPassed  int
 }
 
 // Uploads through the real device client, Transfer, provider and NAT, over one
@@ -169,6 +239,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 			settings.SendBufferSettings.ResendQueueMaxByteCount = inFlight
 			settings.SendBufferSettings.LogicalDataLaneCount = options.laneCount
+			settings.SendBufferSettings.WindowLatencyBudget = options.latencyBudget
 			return NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 		}
 		if options.places == 0 {
@@ -181,8 +252,12 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 		// one line per direction: each message leaves at the line's rate and
 		// arrives oneWay later
 		routes := []Route{}
-		link := func() (Route, Route) {
-			in, out := make(Route, 32), make(Route, 32)
+		link := func(in Route, h1 *uploadTestH1) (Route, Route) {
+			out := make(Route, 32)
+			if h1 != nil {
+				in = h1.ordinary
+				routes = append(routes, h1.queues()...)
+			}
 			type arrival struct {
 				message []byte
 				at      time.Time
@@ -191,11 +266,18 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			routes = append(routes, in, out)
 			workers.Go(func() {
 				defer close(line)
+				send := func(message []byte) {
+					time.Sleep(time.Duration(float64(8*len(message)) / options.bitRate * float64(time.Second)))
+					line <- arrival{message, time.Now().Add(options.oneWay)}
+				}
+				if h1 != nil {
+					h1.run(ctx, send)
+					return
+				}
 				for {
 					select {
 					case message := <-in:
-						time.Sleep(time.Duration(float64(8*len(message)) / options.bitRate * float64(time.Second)))
-						line <- arrival{message, time.Now().Add(options.oneWay)}
+						send(message)
 					case <-ctx.Done():
 						return
 					}
@@ -213,18 +295,26 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			})
 			return in, out
 		}
-		upIn, upOut := link()
-		downIn, downOut := link()
-		phone.RouteManager().UpdateTransport(&lanePacingTestTransport{transportId: NewId()}, []Route{upIn})
+		var h1 *uploadTestH1
+		carrier := TransferCarrierProperties{Unreliable: true, UnreliableFlowIsolation: true, UnreliableFlowReserve: true}
+		if !options.isolation {
+			h1 = newUploadTestH1()
+			carrier = h1.properties()
+		}
+		upIn, upOut := link(make(Route, platformH3MemoryQueueCount), h1)
+		downIn, downOut := link(make(Route, 32), nil)
+		phone.RouteManager().UpdateTransportWithProperties(&lanePacingTestTransport{transportId: NewId()}, []Route{upIn}, carrier)
 		exit.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{upOut})
 		exit.RouteManager().UpdateTransport(&lanePacingTestTransport{transportId: NewId()}, []Route{downIn})
 		phone.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{downOut})
 
 		// the servers read all of an upload, and the app all of its download
 		type ended struct {
-			index int
-			at    time.Time
+			index   int
+			at      time.Time
+			slowest time.Duration
 		}
+		var begin, closed time.Time
 		ends := make(chan ended, 2*options.uploads)
 		half := make(chan struct{}, options.uploads)
 		natSettings := DefaultLocalUserNatSettings()
@@ -235,8 +325,8 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 				var port int
 				_, name, _ := net.SplitHostPort(address)
 				fmt.Sscan(name, &port)
-				total := 0
-				for _, piece := range options.pieces(port - 8000) {
+				total, pieces := 0, options.pieces(port-8000)
+				for _, piece := range pieces {
 					total += piece.byteCount
 				}
 				if 0 < options.downloadByteCount {
@@ -247,16 +337,49 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 					stop := context.AfterFunc(ctx, func() { origin.Close() })
 					defer stop()
 					buffer := make([]byte, 64*1024)
-					for received := 0; ; {
+					var slowest time.Duration
+					for received, due := 0, pieces[0].byteCount; ; {
 						n, err := origin.Read(buffer)
 						if received < total/2 && total/2 <= received+n {
 							half <- struct{}{}
 						}
-						if received += n; received == total {
-							ends <- ended{port - 8000, time.Now()}
+						for received += n; 0 < len(pieces) && due <= received; {
+							slowest = max(slowest, time.Since(begin.Add(pieces[0].after)))
+							if pieces = pieces[1:]; 0 < len(pieces) {
+								due += pieces[0].byteCount
+							} else {
+								ends <- ended{port - 8000, time.Now(), slowest}
+							}
 						}
 						if err != nil {
 							return
+						}
+					}
+				})
+				return local, nil
+			},
+		}
+		natSettings.UdpBufferSettings.DialContextSettings = &DialContextSettings{
+			DialContext: func(_ context.Context, _ string, address string) (net.Conn, error) {
+				local, origin := net.Pipe()
+				workers.Go(func() {
+					defer origin.Close()
+					stop := context.AfterFunc(ctx, func() { origin.Close() })
+					defer stop()
+					buffer := make([]byte, 64*1024)
+					passed := &result.datagramsPassed
+					if strings.HasSuffix(address, fmt.Sprint(":", uploadTestStreamPort)) {
+						passed = &result.streamedPassed
+					}
+					for last := uint64(0); ; {
+						n, err := origin.Read(buffer)
+						if err != nil {
+							return
+						}
+						if number := binary.BigEndian.Uint64(buffer[n-8:]); number < last {
+							*passed++
+						} else {
+							last = number
 						}
 					}
 				})
@@ -285,11 +408,15 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			sender := senders[path.DestinationPort]
 			switch {
 			case path.Rst:
-				t.Errorf("upload %d was reset", path.DestinationPort)
+				if ctx.Err() != nil {
+					t.Logf("connection %d was reset %v after the device was closed", path.DestinationPort, time.Since(closed))
+					return
+				}
+				t.Errorf("connection %d was reset after %v, with %d of %d bytes downloaded", path.DestinationPort, time.Since(begin), sender.downloaded, options.downloadByteCount)
 			case path.Syn && !sender.opened:
 				sender.opened, sender.scale = true, path.TcpWindowScale
 				sender.received, sender.allowed = path.SequenceNumber+1, uint32(path.TcpWindowSize)
-				sender.timeout.Reset(time.Second)
+				sender.rearm()
 				sender.fill()
 				close(opened[path.DestinationPort])
 			case !path.Syn:
@@ -297,7 +424,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 				if 0 < len(payload) && path.SequenceNumber == sender.received {
 					sender.received += uint32(len(payload))
 					if sender.downloaded += len(payload); sender.downloaded == options.downloadByteCount {
-						ends <- ended{path.DestinationPort - 44000, time.Now()}
+						ends <- ended{path.DestinationPort - 44000, time.Now(), 0}
 					}
 				}
 				sender.hear(path, len(payload))
@@ -351,11 +478,61 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 						more = false
 					}
 				}
-				parent.SendNativePacketBatch(source, protocol.ProvideMode_Network, batch, 5*time.Second)
+				// the port of a datagram, zero of anything else
+				datagrams := make([]int, len(batch))
+				for index, packet := range batch {
+					if path, err := ParseIpPath(packet); err == nil && path.Protocol == IpProtocolUdp {
+						datagrams[index] = path.SourcePort
+					}
+				}
+				accepted := make([]bool, len(batch))
+				parent.SendNativePacketBatchWithResults(source, protocol.ProvideMode_Network, batch, 5*time.Second, accepted)
+				for index, port := range datagrams {
+					if port == uploadTestStreamPort {
+						if result.streamed++; !accepted[index] {
+							result.streamRefused++
+						}
+					} else if port != 0 {
+						result.datagrams++
+						if !accepted[index] {
+							result.refused++
+							if time.Second < time.Since(begin) {
+								result.refusedLate++
+							}
+						}
+					}
+				}
 			}
 		})
 
-		begin := time.Now()
+		begin = time.Now()
+		for port, every := range map[int]time.Duration{uploadTestCallPort: options.datagramEvery, uploadTestStreamPort: options.streamEvery} {
+			if every == 0 {
+				continue
+			}
+			path := &IpPath{Version: 4, Protocol: IpProtocolUdp, SourcePort: port, DestinationPort: port,
+				SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 93)}
+			update, _, _ := parent.sendUpdate(path, flowPin{})
+			update.client.Store(selected)
+			parent.bindClientFlow(update, selected)
+			number := uint64(0)
+			payload := func() []byte {
+				payload := make([]byte, 1000)
+				number++
+				binary.BigEndian.PutUint64(payload[len(payload)-8:], number)
+				return payload
+			}
+			workers.Go(func() {
+				for {
+					select {
+					case <-time.After(every):
+						send(ipOosUdpPacket(path, payload()))
+					case <-ctx.Done():
+						return
+					}
+				}
+			})
+		}
 		for index := range options.uploads {
 			port := 44000 + index
 			path := &IpPath{Version: options.version, Protocol: IpProtocolTcp, SourcePort: port, DestinationPort: 8000 + index,
@@ -382,6 +559,13 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			update, _, _ := parent.sendUpdate(synPath, flowPin{})
 			update.client.Store(selected)
 			parent.bindClientFlow(update, selected)
+			if index == 0 {
+				var path *pathLatencyState
+				if 0 < options.latencyBudget {
+					path = phone.pathLatency(exit.ClientId())
+				}
+				workers.Go(func() { result.falls = uploadTestWindowFalls(ctx, update, path, ByteCount(options.bitRate/8)) })
+			}
 			send(syn)
 			workers.Go(func() {
 				for _, piece := range pieces[1:] {
@@ -392,7 +576,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 					}
 					lock.Lock()
 					sender.end += uint32(piece.byteCount)
-					sender.timeout.Reset(time.Second)
+					sender.rearm()
 					sender.fill()
 					lock.Unlock()
 				}
@@ -407,7 +591,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 				}
 			})
 		}
-		result.took = make([]time.Duration, options.uploads)
+		result.took, result.slowest = make([]time.Duration, options.uploads), make([]time.Duration, options.uploads)
 		waiting := options.uploads
 		if 0 < options.downloadByteCount {
 			waiting *= 2
@@ -416,17 +600,20 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			select {
 			case end := <-ends:
 				result.took[end.index] = end.at.Sub(begin)
+				result.slowest[end.index] = max(result.slowest[end.index], end.slowest)
 			case <-limit:
 				t.Errorf("%d transfers did not end", waiting)
 				waiting = 1
 			}
 		}
 
-		cancel()
 		lock.Lock()
+		closed = time.Now()
+		cancel()
 		for _, sender := range senders {
 			sender.timeout.Stop()
 			result.again += sender.again
+			result.timeouts += sender.timeouts
 		}
 		lock.Unlock()
 		provider.Close()
@@ -450,6 +637,40 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 		}
 	})
 	return
+}
+
+// Counts how often the window of the lane that carries the connection falls by a
+// quarter or more at once, until ctx ends. With a path, the lane has to measure it again
+// every pathRoundTripProbeInterval, as after that time without a sample near the
+// minimum: how full the line is doesn't decide it.
+func uploadTestWindowFalls(ctx context.Context, update *multiClientChannelUpdate, path *pathLatencyState, byteRate ByteCount) (falls int) {
+	last, due := int64(0), time.Now().Add(pathRoundTripProbeInterval)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+		update.stateLock.Lock()
+		upload := update.upload
+		update.stateLock.Unlock()
+		if upload == nil || upload.room == nil {
+			continue
+		}
+		window := upload.room.windowByteCount.Load()
+		if window < last*3/4 {
+			falls++
+			due = time.Now().Add(pathRoundTripProbeInterval)
+		}
+		last = window
+		if now := time.Now(); path != nil && !now.Before(due) {
+			// what the lane sets when it measures its path (boundWindowByLatency)
+			path.stateLock.Lock()
+			path.deliveryByteRate, path.deliveryObservedAt = byteRate, now
+			path.probeUntil, path.nearMinimumAt = now.Add(pathRoundTripProbeDuration), now
+			path.stateLock.Unlock()
+		}
+	}
 }
 
 func uploadTestSetGate(settings *MultiClientSettings, byteCount ByteCount) {
@@ -656,6 +877,33 @@ func TestUploadWindowCountsWhatTheLaneStillHolds(t *testing.T) {
 	}
 }
 
+// The places of a lane that has many are room too: as many packets as the upload's
+// messages hold on average, and at most the window again. The memory still bounds
+// both, and a lane with few places has its window alone.
+func TestUploadWindowCountsThePlacesOfALaneWithMany(t *testing.T) {
+	const retained = uploadTestSegmentByteCount + 52 + uploadPacketRetainedByteCount
+	for _, c := range []struct{ places, messagePackets, memoryPackets, want int64 }{
+		{3, 20, 0, 468}, {32, 20, 0, 468}, {64, 4, 0, 596}, {256, 20, 0, 968}, {256, 20, 832, 800},
+	} {
+		var budget *TransferMemoryBudget
+		if 0 < c.memoryPackets {
+			budget = NewTransferMemoryBudget(ByteCount(c.memoryPackets * retained))
+		}
+		room := newUploadLaneRoom(500*uploadUnitPacketByteCount, budget)
+		room.placeCount = c.places
+		flow := newUploadUnitFlow(t, &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}, 4, 1)
+		// it has more on the way than any room lets it
+		sent := uint32(0)
+		for sent < 2000*uploadTestSegmentByteCount {
+			flow.send(room, sent, int(c.messagePackets))
+			sent += uint32(c.messagePackets) * uploadTestSegmentByteCount
+		}
+		if read := flow.hear(500*uploadTestSegmentByteCount, 0xffff); read != uploadUnitWindow(c.want) {
+			t.Errorf("%d places, %d packets per message, memory for %d: window %d, want %d for %d packets", c.places, c.messagePackets, c.memoryPackets, read, uploadUnitWindow(c.want), c.want)
+		}
+	}
+}
+
 // The memory limit falls and rises in the middle of an upload. What was promised
 // stays, and new promises follow the limit.
 func TestUploadWindowFollowsTheMemoryLimit(t *testing.T) {
@@ -809,6 +1057,129 @@ func TestUploadKeepsGoingAtALaneWithManyPlaces(t *testing.T) {
 		windowByte: mib(2), places: 256, limit: 5 * time.Minute}).check(t, 3*time.Second)
 }
 
+// Another app's call beside uploads that fill the lane: the device has room for its
+// datagrams, 50 or 100 a second. In the first second it may refuse some, because
+// uploads that start together only get places of their own once each has sent enough
+// to count as one.
+func TestCallKeepsItsRoomBesideUploads(t *testing.T) {
+	for name, way := range map[string]uploadTestOptions{"one lane": {}, "one lane that keeps connections apart": {isolation: true}, "lanes of their own": {laneCount: 8}} {
+		for _, bitRate := range []float64{20e6, 5e6} {
+			for _, uploads := range []int{1, 4, 8} {
+				for _, every := range []time.Duration{20 * time.Millisecond, 10 * time.Millisecond} {
+					way.version, way.uploads, way.batches, way.byteCount, way.bitRate, way.oneWay = 4, uploads, true, int(bitRate*0.3)/uploads, bitRate, 40*time.Millisecond
+					way.windowByte, way.gate, way.limit, way.datagramEvery = mib(2)/3, 512*packetPoolSize, 5*time.Minute, every
+					result := runUploadTest(t, way)
+					t.Logf("%s, %.0f Mbit/s, %d uploads, one every %v: no room for %d of %d datagrams, %d of them after the first second, took %v, %d packets sent again", name, bitRate/1e6, uploads, every, result.refused, result.datagrams, result.refusedLate, result.took, result.again)
+					if result.datagrams < 100 || 0 < result.refusedLate {
+						t.Errorf("after the first second the device had no room for %d of %d datagrams beside %d uploads", result.refusedLate, result.datagrams, uploads)
+					}
+					if 0 < result.datagramsPassed {
+						t.Errorf("%d of %d datagrams arrived after a later one", result.datagramsPassed, result.datagrams)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A third app's steady stream of datagrams beside the uploads and the call, on a slow line
+// that has room for the two of them. Nobody sends a datagram again, so the uploads take
+// what those leave.
+func TestAnotherAppsStreamKeepsItsRoomBesideUploads(t *testing.T) {
+	for name, way := range map[string]uploadTestOptions{"one lane": {}, "one lane that keeps connections apart": {isolation: true}, "lanes of their own": {laneCount: 8}} {
+		for _, every := range []time.Duration{20 * time.Millisecond, 10 * time.Millisecond} {
+			way.version, way.uploads, way.batches, way.byteCount, way.bitRate, way.oneWay = 4, 8, true, 256<<10, 5e6, 40*time.Millisecond
+			way.windowByte, way.gate, way.limit = mib(2)/3, 512*packetPoolSize, 5*time.Minute
+			way.datagramEvery, way.streamEvery = every, 3200*time.Microsecond
+			result := runUploadTest(t, way)
+			t.Logf("%s, a call's datagram every %v: no room for %d of %d and for %d of %d of the stream, took %v, %d packets sent again", name, every, result.refused, result.datagrams, result.streamRefused, result.streamed, result.took, result.again)
+			if result.datagrams < 100 || result.datagrams < 20*result.refused {
+				t.Errorf("%s: the device had no room for %d of %d datagrams of a call", name, result.refused, result.datagrams)
+			}
+			if result.streamed < 1000 || result.streamed < 20*result.streamRefused {
+				t.Errorf("%s: the device had no room for %d of %d datagrams of a stream", name, result.streamRefused, result.streamed)
+			}
+			if 0 < result.datagramsPassed+result.streamedPassed {
+				t.Errorf("%s: %d datagrams arrived after a later one", name, result.datagramsPassed+result.streamedPassed)
+			}
+		}
+	}
+}
+
+// An app that sends datagrams as fast as it can, more than the line takes, doesn't hold
+// up what confirms a download. The download takes no longer than without it.
+func TestDownloadKeepsItsSpeedBesideAStreamOfDatagrams(t *testing.T) {
+	for _, lanes := range []int{0, 8} {
+		took := func(every time.Duration) time.Duration {
+			result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 1000, downloadByteCount: 8 << 20, bitRate: 20e6, oneWay: 20 * time.Millisecond,
+				laneCount: lanes, windowByte: mib(2) / 3, gate: 512 * packetPoolSize, limit: 5 * time.Minute, datagramEvery: every})
+			t.Logf("%d of %d datagrams arrived after a later one", result.datagramsPassed, result.datagrams-result.refused)
+			return result.took[0]
+		}
+		alone, beside := took(0), took(200*time.Microsecond)
+		t.Logf("with %d lanes the download took %v, and %v beside the datagrams", lanes, alone, beside)
+		if alone*21/20 < beside {
+			t.Errorf("with %d lanes the download took %v beside the datagrams, and %v without", lanes, beside, alone)
+		}
+	}
+}
+
+// The connection's own lane opens in the middle of its upload, while the first
+// lane still holds what it took.
+func TestUploadKeepsGoingWhenItsLaneOpens(t *testing.T) {
+	runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 3 << 20, bitRate: 100e6, oneWay: 50 * time.Millisecond,
+		windowByte: mib(2) / 3, laneCount: 4, gate: 512 * packetPoolSize, limit: 5 * time.Minute}).check(t, 3*time.Second)
+}
+
+// A long upload, as it is and with a lane that measures its path again every 10 s
+// (WindowLatencyBudget): its window falls each time, and the app has been told more
+// by then.
+func TestLongUploadKeepsGoing(t *testing.T) {
+	for _, latencyBudget := range []time.Duration{0, 50 * time.Millisecond} {
+		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 80 << 20, bitRate: 20e6, oneWay: 50 * time.Millisecond,
+			windowByte: mib(2) / 3, latencyBudget: latencyBudget, gate: 512 * packetPoolSize, limit: 5 * time.Minute})
+		result.check(t, 38*time.Second)
+		if t.Logf("the window fell %d times", result.falls); 0 < latencyBudget && result.falls < 3 {
+			t.Errorf("premise: the window fell %d times in %v", result.falls, result.took[0])
+		}
+	}
+}
+
+// Two uploads start at the same moment, and each still counts itself alone. Another
+// connection's questions in their first two seconds find room, and wait only for
+// what is on the line already.
+func TestQuestionsPassTwoUploadsThatStartTogether(t *testing.T) {
+	for _, lanes := range []int{0, 4} {
+		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 3, batches: true, bitRate: 100e6, oneWay: 50 * time.Millisecond,
+			windowByte: mib(2) / 3, laneCount: lanes, gate: 512 * packetPoolSize, limit: 5 * time.Minute,
+			pieces: func(index int) (pieces []uploadTestPiece) {
+				if index < 2 {
+					return []uploadTestPiece{{byteCount: 6 << 20}}
+				}
+				for question := range 21 {
+					pieces = append(pieces, uploadTestPiece{after: time.Duration(question) * 100 * time.Millisecond, byteCount: 400})
+				}
+				return
+			}})
+		result.check(t, 4*time.Second)
+		t.Logf("the slowest question took %v", result.slowest[2])
+		if 250*time.Millisecond < result.slowest[2] {
+			t.Errorf("a question took %v to the server", result.slowest[2])
+		}
+	}
+}
+
+// A fast upload on a connection's own lane at a short round trip, as on a phone
+// whose transport is set to H1.
+func TestUploadKeepsGoingOnItsOwnLaneAtAShortRoundTrip(t *testing.T) {
+	for _, batches := range []bool{true, false} {
+		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: batches, byteCount: 24 << 20, bitRate: 100e6, oneWay: 10 * time.Millisecond,
+			windowByte: mib(2) / 3, laneCount: 4, gate: 512 * packetPoolSize, limit: 5 * time.Minute})
+		result.check(t, 4*time.Second)
+		t.Logf("the window fell %d times", result.falls)
+	}
+}
+
 // A connection that downloads while it uploads: the acknowledgements of the upload
 // come with the download's data.
 func TestUploadKeepsGoingBesideADownloadOnItsConnection(t *testing.T) {
@@ -843,6 +1214,16 @@ func TestUploadKeepsItsRoomBesideSmallRequests(t *testing.T) {
 	if took := result.took[0] - 3*time.Second; 2*time.Second < took {
 		t.Errorf("the upload took %v", took)
 	}
+}
+
+// Uploads that each had the room alone pause and then go on together, all at
+// once and with the window they had.
+func TestUploadsThatGoOnTogetherKeepGoing(t *testing.T) {
+	runUploadTest(t, uploadTestOptions{version: 4, uploads: 4, batches: true, bitRate: 100e6, oneWay: 50 * time.Millisecond,
+		windowByte: mib(2) / 3, gate: 512 * packetPoolSize, limit: 5 * time.Minute,
+		pieces: func(index int) []uploadTestPiece {
+			return []uploadTestPiece{{byteCount: 1000}, {after: time.Duration(1+3*index) * time.Second, byteCount: 3 << 20}, {after: 16 * time.Second, byteCount: 1 << 20}}
+		}}).check(t, 18*time.Second)
 }
 
 // What an acknowledgement of an upload costs on its way to the app, with every

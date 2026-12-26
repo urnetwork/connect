@@ -1,0 +1,213 @@
+// An upload's messages at a lane whose places are taken. A lane has few places for
+// messages that wait for its loop (sendPackAdmission) on a device with little memory.
+// An app sends at once all that an acknowledgement allows it, often more messages than
+// that, while the lane and the memory have room for every byte. What found no place was
+// refused, and the app's tcp took it for lost.
+//
+// So what lies inside the window the app was told (multiClientChannelUpdate.
+// limitUpload) waits in line for a place, as a sender does that may wait, and in the
+// same order. Its sender goes on. The device keeps no byte this way that it did not
+// tell an app it may send:
+//
+//   - A connection has no more in line than its window.
+//   - All of them together have no more than one upload alone may have on the way, and
+//     no more than uploadLineMaxCount messages.
+//   - Each needs its room in the memory at that moment. Without it, also after a
+//     limit was lowered, the places are all there is, as for every other packet.
+//     What waits already keeps its place in the line.
+//
+// A lane's window may be smaller than what an app was told already: a new lane has a
+// small one until its receiver has answered, and a receiver may announce less. The
+// window doesn't refuse what was told (takesPromised). It holds it in the places and
+// in the line until there is room.
+//
+// The line fills each place as it comes free. So it waits for places of its own, as
+// many as the lane has for an app's other packets, such as a call's
+// (sendPackAdmission). What waited, and all data of a connection that uploads, takes
+// only those.
+//
+// The messages count in the memory budget as every waiting one does (countQueued). A
+// close or a new connect stays behind what waits of its connection; an
+// acknowledgement without data may pass it, as it may everywhere.
+package connect
+
+import (
+	"math"
+	"sync/atomic"
+	"time"
+)
+
+const uploadLineMaxCount = 64
+
+// What waits in line at all lanes of all exits. The zero value is ready. Safe for
+// concurrent use.
+type uploadLineBound struct {
+	count       atomic.Int32
+	packetCount atomic.Int64
+	byteCount   atomic.Int64
+}
+
+func (self *uploadLineBound) take(packetCount int64, byteCount int64, maxByteCount int64) bool {
+	count, waiting := self.count.Add(1), self.byteCount.Add(byteCount)
+	self.packetCount.Add(packetCount)
+	if uploadLineMaxCount < count || maxByteCount < waiting {
+		self.release(packetCount, byteCount)
+		return false
+	}
+	return true
+}
+
+func (self *uploadLineBound) release(packetCount int64, byteCount int64) {
+	self.packetCount.Add(-packetCount)
+	self.byteCount.Add(-byteCount)
+	self.count.Add(-1)
+}
+
+// The app's bytes in the group and the window it was told, in bytes after what the
+// exit has acknowledged. Zero bytes when some of them are past the window, or when
+// the device did not limit the connection.
+func (self *multiClientChannelUpdate) insideUploadWindow(group *parsedPacketGroup) (byteCount int64, windowByteCount int64) {
+	if group.ipPath.Protocol != IpProtocolTcp || group.ipPath.Syn {
+		return 0, 0
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	recovery := &self.sequenceRecovery
+	if client := self.client.Load(); client == nil || client != group.completionClient || client != recovery.client ||
+		!recovery.seen || !recovery.peerSeen || !recovery.windowScaleEnabled {
+		return 0, 0
+	}
+	edge := recovery.ack + uploadStartWindowByteCount
+	if upload := self.upload; upload != nil && upload.room != nil {
+		edge = upload.edge
+	}
+	for index := range group.packets {
+		path := group.packets[index].ipPath
+		if 0 < int32(path.SequenceNumber+uint32(path.TcpPayloadByteCount)-edge) {
+			return 0, 0
+		}
+		byteCount += int64(path.TcpPayloadByteCount)
+	}
+	return byteCount, int64(int32(edge - recovery.ack))
+}
+
+// The most message bytes that may be in line when packetCount packets with byteCount
+// come: none without the memory for them now. Packets have the average size of all that
+// is in line then, so a short last one finds the room that the others left.
+func (self *uploadLaneRoom) lineByteCount(parent *RemoteUserNatMultiClient, packetCount int64, byteCount int64) int64 {
+	bound := &parent.uploadLineBound
+	packetByteCount := (bound.byteCount.Load() + byteCount) / max(1, bound.packetCount.Load()+packetCount)
+	lanePacketByteCount := packetByteCount + uploadPacketLaneByteCount
+	alone := uploadPartPacketCount(max(self.fullWindowByteCount, self.windowByteCount.Load()), lanePacketByteCount, 1)
+	if total := parent.settings.EgressMaxOutstandingByteCount; 0 < total {
+		if total < MessagePoolDeviceTunEgressOutstandingByteCount() {
+			return 0
+		}
+		alone = min(alone, uploadPartPacketCount(total, packetPoolSize, 1))
+	}
+	if self.budget != nil {
+		retainedPacketByteCount := packetByteCount + uploadPacketRetainedByteCount
+		// waiting for the loop on this lane, or in line on any
+		waiting := self.waitingByteCount.Load() + byteCount + bound.byteCount.Load()
+		if self.budget.Available() < (waiting+lanePacketByteCount-1)/lanePacketByteCount*retainedPacketByteCount {
+			return 0
+		}
+		alone = min(alone, uploadPartPacketCount(self.budget.TotalByteCount(), retainedPacketByteCount, 1))
+	}
+	return min(math.MaxInt64/lanePacketByteCount, alone) * lanePacketByteCount
+}
+
+// What a Pack takes in line when the app was told that it may send it: its app's
+// bytes, its message's, and the most message bytes that may be in line with it. nil
+// for every other Pack.
+func (self *SendPack) uploadPromise(admission *sendPackAdmission, group *parsedPacketGroup) (bound *uploadLineBound, appByteCount int64, byteCount int64, maxByteCount int64) {
+	update, lane := group.collapseAdmission.update, admission.uploadRoom
+	if self.NoBudget || lane == nil || update == nil {
+		return
+	}
+	parent := update.sequenceParentSnapshot()
+	if parent == nil {
+		return
+	}
+	appByteCount, windowByteCount := update.insideUploadWindow(group)
+	if appByteCount == 0 || windowByteCount < admission.packByteCount(self.schedulingKey)+appByteCount {
+		return
+	}
+	byteCount = int64(self.serializedMessageByteCount())
+	return &parent.uploadLineBound, appByteCount, byteCount, lane.lineByteCount(parent, int64(len(group.packets)), byteCount)
+}
+
+// Whether the Pack takes one of the places that uploads have of their own: it has data
+// of a connection that uploads, or an earlier one of its connection waits in line,
+// which it must not pass.
+func (self *SendPack) takesUploadPlace(admission *sendPackAdmission) bool {
+	group, ok := self.ackTarget.(*parsedPacketGroup)
+	if !ok || self.NoBudget || admission.uploadRoom == nil || !group.hasTcpData() {
+		return false
+	}
+	update := group.collapseAdmission.update
+	return update != nil && update.uploads(time.Now()) || admission.packWaits(self.schedulingKey)
+}
+
+// Whether a full window takes the Pack all the same, because the app was told that
+// it may send it. It then waits in a place or in line.
+func (self *SendSequence) takesPromised(sendPack *SendPack) bool {
+	group, ok := sendPack.ackTarget.(*parsedPacketGroup)
+	if !ok || self.packAdmission == nil {
+		return false
+	}
+	bound, _, byteCount, maxByteCount := sendPack.uploadPromise(self.packAdmission, group)
+	return bound != nil && bound.byteCount.Load()+byteCount <= maxByteCount
+}
+
+// Lets a Pack that found no place wait in line for one when it is an upload's and has
+// its room. Pack then hands it to the line (waitInUploadLine).
+func (self *SendPack) enterUploadLine(admission *sendPackAdmission, group *parsedPacketGroup) bool {
+	bound, appByteCount, byteCount, maxByteCount := self.uploadPromise(admission, group)
+	packetCount := int32(len(group.packets))
+	if bound == nil || !bound.take(int64(packetCount), byteCount, maxByteCount) {
+		return false
+	}
+	if !admission.enterBeyond() {
+		bound.release(int64(packetCount), byteCount)
+		return false
+	}
+	self.admission = admission
+	self.uploadLineBound, self.uploadLineByteCount, self.uploadLineMessageByteCount, self.uploadLinePacketCount = bound, int32(appByteCount), int32(byteCount), packetCount
+	return true
+}
+
+// Ends the Pack's part in the bound: it has a place now, or never gets one.
+func (self *SendPack) leaveUploadLine() {
+	self.uploadLineBound.release(int64(self.uploadLinePacketCount), int64(self.uploadLineMessageByteCount))
+	self.uploadLineBound, self.uploadLineByteCount, self.uploadLineMessageByteCount, self.uploadLinePacketCount = nil, 0, 0, 0
+}
+
+// Has an admitted Pack wait for its place in line, and a close or a connect behind
+// what waits there of its connection. The caller holds packMutex, so Close sees
+// every Pack.
+func (self *SendSequence) waitInUploadLine(sendPack *SendPack) (waits bool, closed bool) {
+	switch {
+	case self.packAdmission == nil:
+		return false, false
+	case sendPack.uploadLineBound != nil:
+		return self.packAdmission.waitPack(sendPack, false)
+	case sendPack.tcpOrderBarrier:
+		return self.packAdmission.waitPack(sendPack, true)
+	default:
+		return false, false
+	}
+}
+
+// Hands the loop a Pack from the line that has its place now, or that needs none.
+// Called with the admission's mutex, which close takes before the channel closes.
+func (self *SendSequence) handOffFromUploadLine(sendPack *SendPack) {
+	if self.handOffTunnelPack(sendPack) {
+		return
+	}
+	select {
+	case self.packs <- sendPack:
+	default:
+		self.waitBesideChannel(sendPack)
+	}
+}

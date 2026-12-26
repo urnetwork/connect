@@ -13,11 +13,9 @@ import (
 // An exit takes as much of an upload as its own memory has room for, and says so
 // in the window of its acknowledgements. The device keeps every packet until the
 // exit has confirmed it, and has less room: its lane's window, the memory all lanes
-// share, and the packets it lets the apps have out at once. The places for messages
-// that wait for a lane are no room, because a full lane refuses whatever is free
-// there. An app that sends all the exit allows fills the room within its first
-// second. What is refused then the app's tcp sends again, one packet per round trip,
-// and the upload stands almost still.
+// share, and the packets it lets the apps have out at once. An app that sends all the
+// exit allows fills the room within its first second. What is refused then the app's
+// tcp sends again, one packet per round trip, and the upload stands almost still.
 //
 // So an app is told the smaller of the two rooms. The limit is written into the
 // receive window of the packets the exit sends anyway, as limitDownloadStart does
@@ -39,6 +37,12 @@ import (
 // same room as often as there are of them. A smaller part comes into force as the
 // acknowledgements reach the old edge.
 //
+// An app hears of a delivery later than the lane does. With no more than the lane's
+// window on the way it would leave a fast lane waiting for data. So where a lane has
+// many places for messages that wait, those beyond uploadReservePacketCount are room
+// too: as much as the upload's messages hold on average, and at most the window
+// again (laneByteCount). A device with little memory has no such places.
+//
 // A connection counts as an upload for one to two seconds after it had more on the
 // way than every connection may have. One that sends small requests or nothing
 // takes no part from the others.
@@ -58,6 +62,8 @@ const (
 	uploadReservePacketCount = 32
 	// How long an upload counts at least.
 	uploadActiveTime = time.Second
+	// The packets per message are an average over this many messages.
+	uploadMessageCount = 8
 	// What a lane counts for a packet beside its own bytes, and what the memory
 	// for unconfirmed messages does.
 	uploadPacketLaneByteCount     = 80
@@ -106,6 +112,11 @@ func (self *uploadCount) active(now time.Time) int {
 	return max(1, self.current, self.previous)
 }
 
+// Whether an upload that was counted in this period last still counts.
+func (self *uploadCount) counts(counted int64, now time.Time) bool {
+	return now.UnixNano()/int64(uploadActiveTime) <= counted
+}
+
 // The room of one lane that its uploads share. A flow keeps a pointer to it, not
 // to the lane, which it may outlive.
 type uploadLaneRoom struct {
@@ -114,13 +125,17 @@ type uploadLaneRoom struct {
 	windowByteCount  atomic.Int64
 	usedByteCount    atomic.Int64
 	waitingByteCount atomic.Int64
+	// the window it is set up with, which it may fall below and rise above
+	fullWindowByteCount int64
+	// how many messages may wait for the loop
+	placeCount int64
 	// the memory for unconfirmed messages that the lane shares with the others
 	budget  *TransferMemoryBudget
 	uploads uploadCount
 }
 
 func newUploadLaneRoom(windowByteCount ByteCount, budget *TransferMemoryBudget) *uploadLaneRoom {
-	room := &uploadLaneRoom{budget: budget}
+	room := &uploadLaneRoom{budget: budget, fullWindowByteCount: windowByteCount}
 	room.windowByteCount.Store(windowByteCount)
 	return room
 }
@@ -139,6 +154,8 @@ type uploadWindow struct {
 	// the largest packet, and what of it is the app's
 	packetByteCount  uint16
 	payloadByteCount uint16
+	// how many packets a message holds, times uploadMessageCount
+	messagePacketCount int32
 	// the lane that took its last packet, and when each room counted it last
 	room        *uploadLaneRoom
 	laneCounted int64
@@ -185,6 +202,7 @@ func (self *multiClientChannelUpdate) noteUploadWithLock(room *uploadLaneRoom, s
 		upload.packetByteCount = uint16(min(0xffff, len(largest.packet)))
 		upload.payloadByteCount = uint16(min(0xffff, len(largest.payload)))
 	}
+	upload.messagePacketCount += int32(len(sendPacketGroup.packets)) - upload.messagePacketCount/uploadMessageCount
 	if upload.room != room {
 		upload.room, upload.laneCounted = room, 0
 	}
@@ -197,6 +215,28 @@ func (self *multiClientChannelUpdate) noteUploadWithLock(room *uploadLaneRoom, s
 	}
 }
 
+// Whether the connection counts as an upload now, on the lane that took its last
+// packet.
+func (self *multiClientChannelUpdate) uploads(now time.Time) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	upload := self.upload
+	return upload != nil && upload.room != nil && upload.room.uploads.counts(upload.laneCounted, now)
+}
+
+// The most packets one of uploads connections may have on the way in a room of
+// total bytes.
+func uploadPartPacketCount(total int64, packetByteCount int64, uploads int) int64 {
+	return max(uploadMinPacketCount, (total/packetByteCount-uploadReservePacketCount)/int64(uploads))
+}
+
+// The room of a lane: its window, and what its places hold where there are many.
+func (self *uploadWindow) laneByteCount(lane *uploadLaneRoom, packetByteCount int64) int64 {
+	total := lane.windowByteCount.Load()
+	placeCount := max(0, lane.placeCount-uploadReservePacketCount)
+	return total + min(total, placeCount*int64(self.messagePacketCount)/uploadMessageCount*packetByteCount)
+}
+
 // What the connection may have on the way after ack.
 func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, now time.Time) uint32 {
 	most := int64(math.MaxInt64)
@@ -205,7 +245,7 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 	// One room of total bytes with free of them unused, which the packets of
 	// uploads connections take.
 	fit := func(total int64, free int64, packetByteCount int64, uploads int) {
-		part := max(uploadMinPacketCount, (total/packetByteCount-uploadReservePacketCount)/int64(uploads))
+		part := uploadPartPacketCount(total, packetByteCount, uploads)
 		free = max(0, (free/packetByteCount-uploadReservePacketCount)/int64(uploads))
 		ahead := max(uploadMinPacketCount, part/4)
 		if uploads == 1 {
@@ -216,7 +256,7 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 	}
 	lane := self.room
 	packetByteCount := int64(self.packetByteCount) + uploadPacketLaneByteCount
-	total := lane.windowByteCount.Load()
+	total := self.laneByteCount(lane, packetByteCount)
 	fit(total, total-lane.usedByteCount.Load()-lane.waitingByteCount.Load(), packetByteCount, lane.uploads.active(now))
 	if parent != nil {
 		uploads := parent.uploads.active(now)

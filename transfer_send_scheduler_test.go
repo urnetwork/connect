@@ -5,6 +5,9 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"testing/synctest"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 func testSendSchedulingKey(port uint16) sendSchedulingKey {
@@ -76,6 +79,175 @@ func TestSendPackSchedulerTakesInTurn(t *testing.T) {
 	}
 	if scheduler.Len() != 0 || scheduler.FifoHead() != nil || scheduler.nextInTurn(held) != nil {
 		t.Fatalf("scheduler retained %d packs after complete drain", scheduler.Len())
+	}
+}
+
+// sharedLane is a scheduler with the places of a phone's lane, where eight uploads have
+// messages waiting that are each as long as four datagrams. next takes the next message,
+// gives an upload that sent one another, and returns the port.
+type sharedLane struct {
+	t         *testing.T
+	scheduler *sendPackScheduler
+	takeNext  func() *SendPack
+}
+
+const (
+	sharedLaneUploadCount = 8
+	sharedLanePlaceCount  = 21
+	sharedLaneFirstUpload = 1000
+	sharedLaneDatagram    = 1000
+	sharedLaneUpload      = 4 * sharedLaneDatagram
+)
+
+func testDatagramKey(port uint16) sendSchedulingKey {
+	key := testSendSchedulingKey(port)
+	key.ipFlow.protocol = IpProtocolUdp
+	return key
+}
+
+func (self *sharedLane) push(port uint16, ipProtocol IpProtocol) {
+	key := testSendSchedulingKey(port)
+	key.ipFlow.protocol = ipProtocol
+	sendPack := testScheduledPack(key)
+	sendPack.ackTarget = &parsedPacketGroup{}
+	byteCount := sharedLaneDatagram
+	if ipProtocol == IpProtocolTcp {
+		sendPack.Ack, byteCount = true, sharedLaneUpload
+	}
+	sendPack.Frames = []*protocol.Frame{{MessageBytes: make([]byte, byteCount)}}
+	self.scheduler.Push(sendPack)
+}
+
+func (self *sharedLane) next() uint16 {
+	self.t.Helper()
+	sendPack := self.takeNext()
+	if sendPack == nil {
+		self.t.Fatal("nothing was taken")
+	}
+	port := sendPack.schedulingKey.ipFlow.sourcePort
+	if sendPack.Ack {
+		self.push(port, IpProtocolTcp)
+	}
+	return port
+}
+
+// Runs test on every kind of carrier. Where a message that could not be written keeps
+// its turn, each one is taken, returned and taken again.
+func testSharedLane(t *testing.T, test func(t *testing.T, lane *sharedLane)) {
+	eligible := func(*SendPack) bool { return true }
+	held := func(*SendPack) bool { return false }
+	for name, takeNext := range map[string]func(*sendPackScheduler) *SendPack{
+		"in turn": func(scheduler *sendPackScheduler) *SendPack {
+			sendPack := scheduler.TakeInTurn(held, eligible)
+			scheduler.PutBack(sendPack)
+			if again := scheduler.TakeInTurn(held, eligible); again != sendPack {
+				t.Fatalf("after its return a message of %d was followed by one of %d", sendPack.schedulingKey.ipFlow.sourcePort, again.schedulingKey.ipFlow.sourcePort)
+			}
+			return sendPack
+		},
+		"eligible": func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeEligible(eligible) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				scheduler := newSendPackScheduler()
+				scheduler.datagramsFirst = true
+				lane := &sharedLane{t: t, scheduler: scheduler, takeNext: func() *SendPack { return takeNext(scheduler) }}
+				for index := range 2 * sharedLaneUploadCount {
+					lane.push(sharedLaneFirstUpload+uint16(index%sharedLaneUploadCount), IpProtocolTcp)
+				}
+				test(t, lane)
+			})
+		})
+	}
+}
+
+// A call that sends a packet for every three messages of the lane has each of them
+// leave as one of the next two, though eight uploads have data waiting.
+func TestCallsPacketsLeaveBetweenThoseOfUploads(t *testing.T) {
+	testSharedLane(t, func(t *testing.T, lane *sharedLane) {
+		uploads := map[uint16]int{}
+		for packet := range 300 {
+			lane.push(3000, IpProtocolUdp)
+			waited := 0
+			for messages := range 3 {
+				if port := lane.next(); port != 3000 {
+					uploads[port] += 1
+				} else {
+					waited = messages + 1
+				}
+			}
+			if waited == 0 || 2 < waited {
+				t.Fatalf("packet %d of the call left as message %d of the three after it came", packet, waited)
+			}
+		}
+		for port, count := range uploads {
+			if count < 600/sharedLaneUploadCount-1 {
+				t.Errorf("upload %d sent %d of 600 messages, want an eighth", port, count)
+			}
+		}
+	})
+}
+
+// What a call sent while the lane stood still fills its places. It keeps its messages
+// until that has left, and the later packets don't wait again.
+func TestCallCatchesUpAfterItsLaneStoodStill(t *testing.T) {
+	testSharedLane(t, func(t *testing.T, lane *sharedLane) {
+		waiting := 0
+		for range sharedLanePlaceCount {
+			lane.push(3000, IpProtocolUdp)
+			waiting += 1
+		}
+		for message := range 300 {
+			if lane.next() == 3000 {
+				waiting -= 1
+			}
+			if message%3 == 2 && waiting < sharedLanePlaceCount {
+				lane.push(3000, IpProtocolUdp)
+				waiting += 1
+			}
+		}
+		if 1 < waiting {
+			t.Errorf("%d packets of the call wait after 300 messages, want at most 1", waiting)
+		}
+	})
+}
+
+// A call's packet passes the messages of uploads that wait in its lane, though they have
+// every place. It passes no earlier packet of a call, neither one that is being sent nor
+// one that has a place or waits for it.
+func TestCallsPacketPassesOnlyMessagesOfOthers(t *testing.T) {
+	admission := newSendPackAdmission(3)
+	upload, other, datagram := sendSchedulingKey{upload: true}, sendSchedulingKey{}, sendSchedulingKey{datagram: true}
+	for range 3 {
+		for _, key := range []sendSchedulingKey{upload, other} {
+			if acquired, _, _ := admission.tryAcquire(key, false); !acquired {
+				t.Fatal("no place in an empty lane")
+			}
+		}
+	}
+	passes := func(want bool, when string) {
+		t.Helper()
+		if passed := admission.tryAcquirePassing(datagram); passed != want {
+			t.Errorf("a call's packet passed: %t, %s", passed, when)
+		}
+	}
+	passes(true, "beside messages of others")
+	passes(false, "while an earlier one is sent")
+	admission.release(datagram)
+	_, _, waiter := admission.tryAcquire(datagram, true)
+	passes(false, "while an earlier one waits for a place")
+	admission.release(other)
+	if !waiter.granted {
+		t.Error("the packet that waited did not get the place that came free")
+	}
+	passes(false, "while an earlier one has a place")
+	admission.release(datagram)
+	passes(true, "after the earlier ones have left")
+	admission.release(datagram)
+	admission.close()
+	passes(false, "in a lane that has ended")
+	if admission.count != 5 || admission.uploadCount != 3 {
+		t.Errorf("%d places are taken, %d of them by uploads, want 5 and 3", admission.count, admission.uploadCount)
 	}
 }
 
@@ -663,4 +835,86 @@ func TestSendPackSchedulerCountsWhatItHolds(t *testing.T) {
 			runtime.KeepAlive(schedulers)
 		})
 	}
+}
+
+// Another app's stream and a call need two thirds of the lane between them, and eight
+// uploads take what they get. Every packet of the two finds a place, and the uploads
+// have the rest.
+func TestAnotherAppsStreamKeepsItsPacketsBesideUploads(t *testing.T) {
+	testSharedLane(t, func(t *testing.T, lane *sharedLane) {
+		const byteCount = 3_000_000
+		every := map[uint16]int{3000: 6 * sharedLaneDatagram, 3001: 2 * sharedLaneDatagram}
+		sent, next, waiting, most, refused, uploaded := 0, map[uint16]int{}, 0, 0, 0, 0
+		for sent < byteCount {
+			for port := range every {
+				for ; next[port] <= sent; next[port] += every[port] {
+					if waiting == sharedLanePlaceCount {
+						refused += 1
+						continue
+					}
+					lane.push(port, IpProtocolUdp)
+					waiting += 1
+				}
+			}
+			most = max(most, waiting)
+			if lane.next() < 3000 {
+				sent += sharedLaneUpload
+				uploaded += sharedLaneUpload
+			} else {
+				sent += sharedLaneDatagram
+				waiting -= 1
+			}
+		}
+		if refused != 0 {
+			t.Errorf("%d packets of the call and the other app found no place, and %d waited at most", refused, most)
+		}
+		if uploaded < byteCount*3/10 {
+			t.Errorf("the uploads sent %d of %d bytes, want the third that the others leave", uploaded, byteCount)
+		}
+	})
+}
+
+// However many datagrams there are, uploads go on, and small ones as well as long ones.
+// The flows of datagrams share what they get, so a call beside a stream that takes every
+// place still has its packets leave at once.
+func TestUploadsGoOnBesideAStreamThatNeverEnds(t *testing.T) {
+	testSharedLane(t, func(t *testing.T, lane *sharedLane) {
+		const flowCount, messageCount = 10, 4000
+		for index := range sharedLanePlaceCount - 1 {
+			lane.push(3000+uint16(index%flowCount), IpProtocolUdp)
+		}
+		sent, datagrams, uploads, callWaits := map[uint16]int{}, 0, 0, -1
+		for message := range messageCount {
+			if callWaits < 0 && message%50 == 0 {
+				lane.push(4000, IpProtocolUdp)
+				callWaits = 0
+			}
+			port := lane.next()
+			if 0 <= callWaits {
+				callWaits += 1
+			}
+			switch {
+			case port < 3000:
+				uploads += 1
+			case port == 4000:
+				if flowCount+2 < callWaits {
+					t.Fatalf("a packet of the call was message %d after it came, beside %d other flows", callWaits, flowCount)
+				}
+				callWaits = -1
+				datagrams += 1
+			default:
+				datagrams += 1
+				sent[port] += 1
+				lane.push(port, IpProtocolUdp)
+			}
+			if datagramTurnShare*(uploads*sharedLaneUpload+int(datagramTurnMaxByteCount)) < datagrams*sharedLaneDatagram {
+				t.Fatalf("after %d messages the uploads sent %d bytes and the datagrams %d", message+1, uploads*sharedLaneUpload, datagrams*sharedLaneDatagram)
+			}
+		}
+		for index := range flowCount {
+			if count := sent[3000+uint16(index)]; count < datagrams/flowCount*9/10-2 {
+				t.Errorf("flow %d sent %d of the %d datagrams of ten", index, count, datagrams)
+			}
+		}
+	})
 }

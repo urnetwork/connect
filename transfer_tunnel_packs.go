@@ -22,6 +22,9 @@
 // kept the connection half open until the app's tcp sent it again, 0.2 s later and
 // then twice as long each time. A tcp sends its reset only once: a refused one left
 // the server's end open until the server gave it up.
+//
+// An upload's packets don't take this way. They wait in line for the places
+// (transfer_upload_line.go), so a question or a close has only the places before it.
 package connect
 
 import (
@@ -80,9 +83,19 @@ func (self *tunnelPackQueue) push(sendPack *SendPack) bool {
 	}) {
 		return false
 	}
+	self.addWithLock(sendPack)
+	return true
+}
+
+func (self *tunnelPackQueue) add(sendPack *SendPack) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.addWithLock(sendPack)
+}
+
+func (self *tunnelPackQueue) addWithLock(sendPack *SendPack) {
 	self.packs = append(self.packs, sendPack)
 	self.count.Store(int32(len(self.packs)))
-	return true
 }
 
 // Gives up every waiting Pack, in order.
@@ -161,6 +174,13 @@ func (self *parsedPacketGroup) closesTcp() bool {
 	return closes
 }
 
+// Reports whether the group carries data of a tcp connection.
+func (self *parsedPacketGroup) hasTcpData() bool {
+	return slices.ContainsFunc(self.packets, func(packet parsedPacket) bool {
+		return packet.ipPath.Protocol == IpProtocolTcp && packet.ipPath.TcpPayloadByteCount != 0
+	})
+}
+
 // Reports whether a close or a reset of the connection may wait beyond the places.
 // The server has answered the connection, and closing goes to the exit that
 // carries it: a reset of one that is still being opened, or at an exit that lost
@@ -199,14 +219,18 @@ func (self *multiClientChannelUpdate) mayCloseBeyondPlaces(closing *parsedPacket
 }
 
 // Has a refused Pack wait beyond the places of admission when it is one of the
-// tunnel's or an app's close. Its place in the bound ends with releaseAdmission.
+// tunnel's or an app's close, or in line for a place when it is of an upload
+// (enterUploadLine). Its place in the bound ends with releaseAdmission.
 func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission) bool {
 	group, ok := self.ackTarget.(*parsedPacketGroup)
 	if !ok {
 		return false
 	}
 	bound := group.beyondPlacesBound()
-	if bound == nil || !bound.take() {
+	if bound == nil {
+		return self.enterUploadLine(admission, group)
+	}
+	if !bound.take() {
 		return false
 	}
 	if !admission.enterBeyond() {
@@ -224,9 +248,19 @@ func (self *SendSequence) handOffTunnelPack(sendPack *SendPack) bool {
 	if !self.tunnelPacks.push(sendPack) {
 		return false
 	}
+	self.wakeForTunnelPacks()
+	return true
+}
+
+// Has a Pack that found the channel full wait beside it.
+func (self *SendSequence) waitBesideChannel(sendPack *SendPack) {
+	self.tunnelPacks.add(sendPack)
+	self.wakeForTunnelPacks()
+}
+
+func (self *SendSequence) wakeForTunnelPacks() {
 	select {
 	case self.retainedAdmissionWake <- struct{}{}:
 	default:
 	}
-	return true
 }

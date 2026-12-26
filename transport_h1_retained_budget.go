@@ -140,6 +140,10 @@ type platformH1RetainedBudget struct {
 	receive  platformH1RetainedLane
 	control  platformH1RetainedLane
 	priority platformH1RetainedLane
+	// What the acknowledgements leave of priority, and a part of what ordinary messages
+	// had (h1DatagramQueue). The root of an acknowledgement is at most a packet's, so
+	// the three never hold more than the two did.
+	datagrams platformH1RetainedLane
 }
 
 // Saturate malformed custom counts rather than allowing a wrapped graph to
@@ -216,15 +220,32 @@ func newPlatformH1RetainedBudget(settings *PlatformTransportSettings) *platformH
 		return nil
 	}
 	queue := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
-	priority := ByteCount(0)
+	send, priority, datagrams := queue, ByteCount(0), ByteCount(0)
 	if count := min(max(0, settings.H1AckPriorityBufferSize), max(0, settings.TransportBufferSize)); 0 < count {
 		priority = settings.h1RetainedQueueByteCount(count)
+		// an ordinary message of any size still fits
+		part := min(queue/4, queue-settings.h1RetainedQueueByteCount(0))
+		send -= part
+		datagrams = priority - ByteCount(count)*(packetPoolSize+MessagePoolMetaByteCount) + part
 	}
 	return &platformH1RetainedBudget{
-		send:     platformH1RetainedLane{byteLimit: queue},
-		receive:  platformH1RetainedLane{byteLimit: queue},
-		control:  platformH1RetainedLane{byteLimit: queue},
-		priority: platformH1RetainedLane{byteLimit: priority},
+		send:      platformH1RetainedLane{byteLimit: send},
+		receive:   platformH1RetainedLane{byteLimit: queue},
+		control:   platformH1RetainedLane{byteLimit: queue},
+		priority:  platformH1RetainedLane{byteLimit: priority},
+		datagrams: platformH1RetainedLane{byteLimit: datagrams},
+	}
+}
+
+// The lane that holds a message of an H1 connection until it is written.
+func (self *platformH1RetainedBudget) lane(kind h1SendKind) *platformH1RetainedLane {
+	switch kind {
+	case h1SendAck:
+		return &self.priority
+	case h1SendDatagram:
+		return &self.datagrams
+	default:
+		return &self.send
 	}
 }
 

@@ -45,8 +45,11 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		ApplyMobilePlatformTransportMemoryPolicy(settings, c.target)
 		settings.H1AckPriorityBufferSize = c.priority
 		owner := newPlatformH1RetainedBudget(settings)
+		// what an acknowledgement's root doesn't need is the datagrams', and a part of what
+		// ordinary messages had
+		sendByteCount := owner.send.byteLimit + owner.datagrams.byteLimit - ByteCount(c.priority)*(4108-(packetPoolSize+MessagePoolMetaByteCount))
 		if settings.TransportBufferSize != 32 || settings.H1MaxMessageByteCount != 16384 ||
-			owner.send.byteLimit != 131456 || owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
+			sendByteCount != 131456 || owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
 			owner.priority.byteLimit != ByteCount(c.priority)*4108 || settings.H1MemoryReservationByteCount() != c.claim {
 			t.Fatalf("target=%d changed count/max or retained profile: claim=%d owner=%+v", c.target, settings.H1MemoryReservationByteCount(), owner)
 		}

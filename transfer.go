@@ -1399,6 +1399,8 @@ type SendPack struct {
 	// without a new handshake (acquireForLogicalLaneSend): an identity proof
 	// belongs to a handshake that is already made.
 	joinsHandshake bool
+	// Its flow went before everything else (sendPackScheduler.noteTurn).
+	goesFirst bool
 	// Written only by synchronous admission before an unsuccessful return.
 	// Successful ownership transfer forbids the caller from inspecting it.
 	admissionFailure sendAdmissionBoundary
@@ -1458,6 +1460,12 @@ type SendPack struct {
 	// set while a packet of the tunnel waits at admission without a slot
 	// of it (enterBeyondPlaces): the bound it counts in
 	tunnelPackBound *tunnelPackBound
+	// set while a Pack of an upload waits in line for a slot (enterUploadLine):
+	// the bound it counts in, the app's bytes in it, and those of its messages
+	uploadLineBound            *uploadLineBound
+	uploadLineByteCount        int32
+	uploadLineMessageByteCount int32
+	uploadLinePacketCount      int32
 	// what a ready offer let in past a root cut for this Pack
 	// (takeNextMessageOffer)
 	nextMessageClaim nextMessageClaim
@@ -1538,6 +1546,12 @@ func (self *SendPack) releaseAdmission() {
 		self.waitingByteCount = 0
 	}
 	self.nextMessageClaim.release()
+	if self.uploadLineBound != nil {
+		// it never got a slot
+		self.leaveUploadLine()
+		admission.leaveBeyond()
+		return
+	}
 	if bound := self.tunnelPackBound; bound != nil {
 		self.tunnelPackBound = nil
 		admission.leaveBeyond()
@@ -8752,7 +8766,11 @@ type SendSequence struct {
 	// spends what the caller has left rather than a fresh write timeout.
 	// Owned by the sequence goroutine, which is the only writer and reader.
 	currentPackDeadline time.Time
-	windowPacer         windowBurstPacer
+	// whether it is a datagram that goes first (sendPackScheduler.goesBefore)
+	currentPackGoesFirst bool
+	// what the loop holds at an H1 connection for its next message that doesn't go first
+	ordinaryRoom h1OrdinaryRoom
+	windowPacer  windowBurstPacer
 	// At most one due retry may be selected while the current write owns
 	// the physical waiter. This record owns no bytes or service reservation.
 	pendingRecovery *sendRecoverySelection
@@ -9134,9 +9152,12 @@ func newSendSequenceWithLogicalLane(
 	}
 
 	uploadRoom := newUploadLaneRoom(sendBufferSettings.ResendQueueMaxByteCount, resendQueueBudget)
+	uploadRoom.placeCount = int64(sequenceBufferSize)
 	packAdmission := newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget)
+	packScheduler := newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget)
 	if packAdmission != nil {
 		packAdmission.uploadRoom = uploadRoom
+		packScheduler.datagramsFirst = true
 	}
 	seq := &SendSequence{
 		sequenceStartTime:              time.Now(),
@@ -9168,7 +9189,7 @@ func newSendSequenceWithLogicalLane(
 		protocolPacks:                  protocolPacks,
 		preparedHandoffWake:            make(chan struct{}, 1),
 		packAdmission:                  packAdmission,
-		packScheduler:                  newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget),
+		packScheduler:                  packScheduler,
 		immediateSendLimit:             max(1, sequenceBufferSize),
 		uploadRoom:                     uploadRoom,
 		fifoRepair:                     fifoRepairState{maxItems: max(2, sendBufferSettings.FifoRepairMaxItems)},
@@ -9221,6 +9242,9 @@ func newSendSequenceWithLogicalLane(
 		if seq.session == nil && client.encryptionSessionManager.settings.Mode != EncryptionModeOff {
 			seq.cancel()
 		}
+	}
+	if packAdmission != nil {
+		packAdmission.handOff = seq.handOffFromUploadLine
 	}
 	return seq
 }
@@ -9433,6 +9457,9 @@ func (self *SendSequence) awaitResendCapacityWithin(
 			wait.nextMessageOffer = true
 			return true, nil
 		}
+		if self.takesPromised(sendPack) {
+			return true, nil
+		}
 		if group, ok := sendPack.ackTarget.(*parsedPacketGroup); ok && group.isSynRetry() {
 			group.noteSynRetryCapacityRefusal(self, gate)
 		}
@@ -9533,6 +9560,8 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		// admission capacity; only H3 reserves one slot for another flow.
 		admissionKey = sendSchedulingKey{}
 	}
+	admissionKey.upload = sendPack.takesUploadPlace(admission)
+	admissionKey.datagram = sendPack.datagram()
 	acquired, closed, waiter := admission.tryAcquire(admissionKey, timeout != 0)
 	if waiter != nil {
 		var timeoutChannel <-chan time.Time
@@ -9557,6 +9586,9 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		return false, errors.New("Done.")
 	}
 	if !acquired && self.packAdmission != nil && sendPack.enterBeyondPlaces(admission) {
+		// for the slot it may get later: the line has those of uploads
+		admissionKey.upload = sendPack.uploadLineBound != nil
+		sendPack.admissionKey = admissionKey
 		return true, nil
 	}
 	if !acquired {
@@ -9885,6 +9917,13 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		return false, errors.New("Done.")
 	}
 
+	if waits, closed := self.waitInUploadLine(sendPack); closed {
+		return false, errors.New("Done.")
+	} else if waits {
+		queued = true
+		self.groupAdmitted(groupAdmissionTarget)
+		return true, nil
+	}
 	if self.handOffTunnelPack(sendPack) {
 		queued = true
 		self.groupAdmitted(groupAdmissionTarget)
@@ -9901,6 +9940,14 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		self.groupAdmitted(groupAdmissionTarget)
 		return true, nil
 	default:
+	}
+	if sendPack.admission != nil && sendPack.admission.uploadRoom != nil && 0 < cap(handoff) {
+		// The channel has room for this lane's slots and for the protocol's. The
+		// slots that uploads have beside them come on top (sendPackAdmission).
+		self.waitBesideChannel(sendPack)
+		queued = true
+		self.groupAdmitted(groupAdmissionTarget)
+		return true, nil
 	}
 
 	// the handoff spends what remains of the admission budget
@@ -11191,9 +11238,12 @@ func (self *SendSequence) writeNoAckFastPath(
 	if len(frames) == 0 {
 		return false
 	}
+	goesFirst, passes := self.packScheduler.mayGoFirst(sendPack), false
 	if sendPack.logicalGroup {
 		// Admission spans channel, scheduler and in-progress writes. Requiring
 		// it empty preserves prior in-flow ownership, including split groups.
+		// A datagram that goes first need not wait until the lane has written an
+		// upload's message, when the connection has places for it.
 		if self.packAdmission == nil {
 			return false
 		}
@@ -11201,8 +11251,13 @@ func (self *SendSequence) writeNoAckFastPath(
 		if !self.flowIsolation.Load() {
 			admissionKey = sendSchedulingKey{}
 		}
+		admissionKey.datagram = sendPack.datagram()
 		if !self.packAdmission.tryAcquireEmpty(admissionKey) {
-			return false
+			selector, _ := snapshot.writer.(*MultiRouteSelector)
+			if !goesFirst || !selector.hasH1DatagramPlace() || !self.packAdmission.tryAcquirePassing(admissionKey) {
+				return false
+			}
+			passes = true
 		}
 		sendPack.admission, sendPack.admissionKey = self.packAdmission, admissionKey
 		defer func() {
@@ -11326,7 +11381,12 @@ func (self *SendSequence) writeNoAckFastPath(
 	}
 	messagePoolMarkSmallUnordered(wireBytes)
 	shared := MessagePoolShareReadOnly(wireBytes)
-	disposition, err := writeMultiRouteWithCarrier(snapshot.writer, self.ctx, shared, 0, false, streamForwardingWrite{inner: transferFrameBytes, contractId: snapshot.contractId})
+	disposition, err := writeMultiRouteWithCarrier(snapshot.writer, self.ctx, shared, 0, false, streamForwardingWrite{
+		inner:      transferFrameBytes,
+		contractId: snapshot.contractId,
+		goesFirst:  goesFirst,
+		passes:     passes,
+	})
 	if err != nil {
 		// no route consumer took the message, so ownership stays here
 		MessagePoolReturn(shared)
@@ -11838,6 +11898,7 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
+		self.ordinaryRoom.release()
 		if reserve := self.rewriteReserve.Load(); reserve != nil {
 			reserve.drain()
 		}
@@ -12262,8 +12323,20 @@ sendSequenceLoop:
 		// can take the overflow; otherwise a full flight is written reliable-only
 		// (see writeMaybeWrappedBytes) instead of stalling the sequence.
 		flightGates := self.unreliableFlightGates(flightPolicy)
+		// On an H1 connection that carries datagrams too, what doesn't go first is taken
+		// once the connection has room for it. The loop goes on with the datagrams until
+		// then, instead of waiting inside the write.
+		self.ordinaryRoom.release()
+		var ordinaryRoomNotify <-chan struct{}
+		if scheduler.datagramsFirst && !flightPolicy.flowIsolation && scheduler.datagramCount < scheduler.count {
+			selector, _ := self.contractMultiRouteWriter.(*MultiRouteSelector)
+			ordinaryRoomNotify = selector.takeH1OrdinaryRoom(&self.ordinaryRoom, sendTime)
+		}
+		waitsForRoom := func(sendPack *SendPack) bool {
+			return ordinaryRoomNotify != nil && sendPack.ordinaryOfApp()
+		}
 		flightEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && !waitsForRoom(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
 				self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				!flightGates ||
 				self.flightController.canSendForKey(sendPack.schedulingKey))
@@ -12285,7 +12358,7 @@ sendSequenceLoop:
 			// Nor can what may not pass a held Pack of its own flow, such as the
 			// FIN after a held acknowledgement. In turn order a Pack is met
 			// behind another of its flow only when that one is held.
-			if !scheduler.canPassTcpLifecycle(candidate) {
+			if !scheduler.canPassTcpLifecycle(candidate) || waitsForRoom(candidate) {
 				return true
 			}
 			if !self.noAckPackHeldAtContract(candidate, sendTime) {
@@ -12356,6 +12429,9 @@ sendSequenceLoop:
 			// Only a genuine NoAck bypass suppresses contract promotion.
 			bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 		}
+		if sendPack == nil || sendPack.goesFirst {
+			self.ordinaryRoom.release()
+		}
 		// The Pack that the memory is for when nothing could be taken: the one
 		// that is written next.
 		memoryHead := func(nothingInFlight bool) *SendPack {
@@ -12415,6 +12491,7 @@ sendSequenceLoop:
 				continue
 			}
 			self.currentPackDeadline = sendPack.deadline
+			self.currentPackGoesFirst = sendPack.goesFirst
 			processingPacks[0] = sendPack
 			// The first selected Pack is the earliest point at which opening a
 			// destination writer is useful. Refresh its carrier policy here so the
@@ -12432,6 +12509,7 @@ sendSequenceLoop:
 			putBack := func(sendPack *SendPack) {
 				if flightPolicy.flowIsolation {
 					scheduler.PushFront(sendPack)
+					scheduler.returnTurn(sendPack)
 				} else {
 					scheduler.PutBack(sendPack)
 				}
@@ -13112,6 +13190,7 @@ sendSequenceLoop:
 		case <-memoryCapacityNotify:
 		case <-memoryWaiterReady:
 		case <-flightPolicy.notify:
+		case <-ordinaryRoomNotify:
 		case protocolPack, ok := <-self.protocolPacks:
 			if !ok {
 				return
@@ -17047,9 +17126,12 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 	// retries the same unconsumed share within the original writer time budget.
 	forwarding := streamForwardingWrite{inner: transferFrameBytes}
 	if item != nil {
+		forwarding.goesFirst = !item.expectsAck && self.currentPackGoesFirst
 		forwarding.contractId = item.contractId
 	}
 	writeWithLifetime := func(bytes []byte) (transferWriteDisposition, error) {
+		// the write takes what it needs of it
+		self.ordinaryRoom.release()
 		observed := false
 		timingStarted, timingWithdrawn := false, false
 		localWritePending := false
@@ -17584,7 +17666,9 @@ func (self *SendSequence) Close() {
 	self.resendCapacityUnavailable.close()
 	self.preparedFlightUnavailable.close()
 	if self.packAdmission != nil {
-		self.packAdmission.close()
+		for _, uploadPack := range self.packAdmission.close() {
+			uploadPack.disposeUnsentGroup(errors.New("Send sequence closed."))
+		}
 	}
 	if self.protocolAdmission != nil {
 		self.protocolAdmission.close()

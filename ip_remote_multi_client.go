@@ -2652,9 +2652,10 @@ type RemoteUserNatMultiClient struct {
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
 	// the tunnel's own packets that wait beyond the places of the exits' lanes,
-	// and the apps' closes that do
+	// the apps' closes that do, and what of the uploads waits for a place
 	tunnelPackBound tunnelPackBound
 	closePackBound  tunnelPackBound
+	uploadLineBound uploadLineBound
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64

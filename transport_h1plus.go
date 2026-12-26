@@ -8,13 +8,13 @@ import (
 // The custom carrier drains the same ACK/ordinary lanes and limits as H1 WS,
 // then encodes their ready payloads once through Framer's shared scratch API.
 // One native write deadline bounds the whole batch.
-func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, send, prioritySend <-chan []byte, first []byte, firstPriority bool, timeout time.Duration, onSent func(), retained ...*platformH1RetainedBudget) (open bool, err error) {
+func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, send, prioritySend <-chan []byte, datagrams *h1DatagramQueue, first []byte, firstKind h1SendKind, timeout time.Duration, onSent func(), retained ...*platformH1RetainedBudget) (open bool, err error) {
 	var owned [platformWebSocketWriteBatchMaxMessages][]byte
-	var priorityOwned [platformWebSocketWriteBatchMaxMessages]bool
+	var kinds [platformWebSocketWriteBatchMaxMessages]h1SendKind
 	owned[0] = first
-	priorityOwned[0] = firstPriority
+	kinds[0] = firstKind
 	count, byteCount, priorityCount := 1, len(first), 0
-	if firstPriority {
+	if firstKind == h1SendAck {
 		priorityCount = 1
 	}
 	open = true
@@ -22,10 +22,7 @@ func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, sen
 		for i, message := range owned[:count] {
 			var lane *platformH1RetainedLane
 			if len(retained) != 0 && retained[0] != nil {
-				lane = &retained[0].send
-				if priorityOwned[i] {
-					lane = &retained[0].priority
-				}
+				lane = retained[0].lane(kinds[i])
 			}
 			returnH1RetainedMessage(message, lane)
 		}
@@ -36,7 +33,7 @@ func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, sen
 			return false, nil
 		default:
 		}
-		message, priority, nextOpen, ready := platformWebSocketWriteBatchNextReady(prioritySend, send, priorityCount)
+		message, kind, nextOpen, ready := h1NextReady(prioritySend, datagrams, send, priorityCount)
 		if !ready {
 			break
 		}
@@ -45,10 +42,10 @@ func writeH1FramedReadyBatch(ctx context.Context, writer *FramedMessageConn, sen
 			break
 		}
 		owned[count] = message
-		priorityOwned[count] = priority
+		kinds[count] = kind
 		count++
 		byteCount += len(message)
-		if priority {
+		if kind == h1SendAck {
 			priorityCount++
 		} else {
 			priorityCount = 0

@@ -107,6 +107,10 @@ func (self *P2pSendTransport) forwardingWireLimit() int {
 type streamForwardingWrite struct {
 	inner      []byte
 	contractId *Id
+	// a datagram that goes before the messages of an H1 connection
+	goesFirst bool
+	// one that is not written unless it goes before them
+	passes bool
 }
 
 // A plaintext Pack or native Ack has to belong to the same live association
