@@ -2721,7 +2721,10 @@ type RemoteUserNatMultiClient struct {
 	defaultReliabilitySettings *ReliabilitySettings
 
 	windows map[WindowType]*multiClientWindow
-	monitor MultiClientMonitor
+	// the normal windows' shared formation (ip_remote_multi_client_fill.go);
+	// nil on a bare client
+	formation *windowFormation
+	monitor   MultiClientMonitor
 	// the platform carriers the windows share (ip_remote_multi_client_carrier.go)
 	carrierPolicy *windowCarrierPolicy
 
@@ -4006,6 +4009,19 @@ func NewRemoteUserNatMultiClient(
 		}
 		limitedWindow.resizeMonitor.NotifyAll()
 	}
+	// the normal windows' shared formation (ip_remote_multi_client_fill.go)
+	normalWindows := []*multiClientWindow{}
+	resizeMonitors := []*Monitor{}
+	for windowType, window := range multiClient.windows {
+		if windowType != WindowTypeLimited {
+			normalWindows = append(normalWindows, window)
+			resizeMonitors = append(resizeMonitors, window.resizeMonitor)
+		}
+	}
+	multiClient.formation = newWindowFormation(resizeMonitors...)
+	for _, window := range normalWindows {
+		window.formation.Store(multiClient.formation)
+	}
 	// the cold hold's read of the device's exits, for the window that hedges
 	// the lead's (ip_remote_multi_client_cold_hold.go)
 	if settings.UserTrafficCarried != nil {
@@ -4401,7 +4417,8 @@ func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *
 
 	// an equivalent profile is a no-op: presentation code commonly re-applies
 	// an equal profile on resume, and that must not touch the windows
-	if performanceProfilesEqual(self.config.Load().performanceProfile, performanceProfile) {
+	previousPerformanceProfile := self.config.Load().performanceProfile
+	if performanceProfilesEqual(previousPerformanceProfile, performanceProfile) {
 		return nil
 	}
 
@@ -4430,6 +4447,9 @@ func (self *RemoteUserNatMultiClient) SetPerformanceProfile(performanceProfile *
 		if window := self.windows[windowType]; window != nil {
 			window.SetPerformanceProfile(performanceProfile)
 		}
+	}
+	if performanceProfileStartsFormation(previousPerformanceProfile, performanceProfile) {
+		self.formation.start()
 	}
 	return nil
 }
@@ -12895,6 +12915,7 @@ func (self *RemoteUserNatMultiClient) Shuffle() {
 	for _, window := range self.windows {
 		window.shuffle()
 	}
+	self.formation.start()
 }
 
 // RemoveProvider drops the provider with this egress (destination tail) client
@@ -15010,6 +15031,11 @@ type multiClientWindow struct {
 	coldHoldSince time.Time
 	coldHoldWake  atomic.Bool
 	coldHoldHooks atomic.Pointer[windowColdHoldHooks]
+	// The connection's formation, set once the windows map is complete, and the
+	// lock a pass publishes the window's fill under. See
+	// ip_remote_multi_client_fill.go.
+	formation atomic.Pointer[windowFormation]
+	fillLock  sync.Mutex
 	// the last pass's cold target plus one, which the enumerator reads; zero
 	// while the window is not held
 	coldHoldTarget atomic.Int32
@@ -16701,6 +16727,8 @@ func (self *multiClientWindow) resize() {
 		// read with the size, under the same lock, so one pass never sizes
 		// for one profile and rotates for another
 		var stickyExit bool
+		// what the pass's fill is judged under (ip_remote_multi_client_fill.go)
+		var passPerformanceProfile *PerformanceProfile
 		if self.windowType == WindowTypeLimited {
 			// sized from the normal windows' last passes, read with no lock
 			// held: each sibling's sizing is read under its own lock. Never
@@ -16717,6 +16745,7 @@ func (self *multiClientWindow) resize() {
 					windowSize = self.defaultWindowSizeWithLock()
 				}
 				stickyExit = stickyExitProfile(self.performanceProfile)
+				passPerformanceProfile = self.performanceProfile
 			}()
 		}
 		// the carriers this window may hold (ip_remote_multi_client_carrier.go):
@@ -17316,6 +17345,8 @@ func (self *multiClientWindow) resize() {
 			fixedDestination,
 			stickyExit,
 		)
+		// what the window's fill is judged by (ip_remote_multi_client_fill.go)
+		fillTargetSize := targetWindowSize
 
 		// while the control API is unreachable, hold the window at its
 		// current size. See degradedWindowTarget. So too while the platform
@@ -17480,6 +17511,16 @@ func (self *multiClientWindow) resize() {
 			return !fixedDestination && 0 < clientCount && self.searchAddedNone()
 		}
 
+		publishFill := func() {
+			self.publishFill(windowFillPlan{
+				targetSize:         fillTargetSize,
+				fixedDestination:   fixedDestination,
+				held:               coldHold.held,
+				performanceProfile: passPerformanceProfile,
+			})
+		}
+		publishFill()
+
 		addedCount := 0
 		// A fixed window whose every missing destination is waiting out its
 		// re-dial backoff mints nothing this pass, and neither does a
@@ -17572,7 +17613,9 @@ func (self *multiClientWindow) resize() {
 				),
 				handover:     strictHandover,
 				udpShortfall: udpShortfall,
+				publishFill:  publishFill,
 				publish: func() {
+					publishFill()
 					self.monitor.addWindowExpandEvent(
 						minSatisfied(self.hardMinimumClientCount(fixedDestination)),
 						targetWindowSize+len(warnedClients),
@@ -17699,6 +17742,7 @@ func (self *multiClientWindow) resize() {
 				inactive,
 			)
 		}
+		publishFill()
 		if windowClientStats != nil {
 			selectableCount, installedCount := self.windowStateCounts(fixedDestination)
 			windowState := windowStateOf(
@@ -17775,6 +17819,9 @@ type windowExpandPassPlan struct {
 	// its search added no exit (ip_remote_multi_client_search.go). Nil in bare
 	// fixtures.
 	publish func()
+	// Publishes the window's fill as each exit is admitted
+	// (ip_remote_multi_client_fill.go). Nil in bare fixtures.
+	publishFill func()
 }
 
 // multiClientExpandStepMax bounds every object-producing expansion pass, not
@@ -18202,6 +18249,9 @@ func (self *multiClientWindow) expand(
 		// the outcome watchdog stands down: this window has proven it can
 		// install a provider (and a latched failed state is cleared)
 		self.noteClientAdded(client)
+		if pass.publishFill != nil {
+			pass.publishFill()
+		}
 		if self.clientAddCallback != nil {
 			self.clientAddCallback(client)
 		}
