@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,6 +77,35 @@ func TestExtenderCertificatesEvictTheLeastRecentlyUsedLeaf(t *testing.T) {
 	}
 	if evicted.Leaf.DNSNames[0] != serverNames[1] {
 		t.Fatalf("reissued name = %v, expected %q", evicted.Leaf.DNSNames, serverNames[1])
+	}
+}
+
+// The cache keeps the leaf of a name up to the longest a dns name can be. A
+// longer one is answered with a leaf for the name too, and leaves nothing.
+func TestExtenderCertificatesKeepNoLeafOfANameLongerThanADnsName(t *testing.T) {
+	certificates, err := newExtenderCertificates(nil, DefaultExtenderSettings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	longestServerName := strings.Repeat("a", 253-len(".example")) + ".example"
+	for _, step := range []struct {
+		serverName      string
+		cachedLeafCount int
+	}{
+		{serverName: "a" + longestServerName, cachedLeafCount: 0},
+		{serverName: longestServerName, cachedLeafCount: 1},
+		{serverName: strings.Repeat("a.", 8192) + "example", cachedLeafCount: 1},
+	} {
+		certificate, err := certificates.certificateForServerName(step.serverName)
+		if err != nil {
+			t.Fatalf("%d byte name: %v", len(step.serverName), err)
+		}
+		if len(certificate.Leaf.DNSNames) != 1 || certificate.Leaf.DNSNames[0] != step.serverName {
+			t.Errorf("the leaf of the %d byte name is for another name", len(step.serverName))
+		}
+		if count := len(certificates.serverNameEntries); count != step.cachedLeafCount {
+			t.Errorf("cached leaves after the %d byte name = %d, expected %d", len(step.serverName), count, step.cachedLeafCount)
+		}
 	}
 }
 

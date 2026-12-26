@@ -109,7 +109,6 @@ func (self *RemoteUserNatMultiClient) reserveAffinityTransition(
 		next.exitPinProviderClientId = providerClientId
 		next.pinned, next.pinAppId = false, ""
 	}
-	next.dnsConnection = pin.dnsConnection && !next.exitPinned && !next.pinned
 	transition := &multiClientAffinityTransition{
 		parent: self, previous: previous, next: next, deadline: deadline,
 	}

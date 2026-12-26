@@ -17351,8 +17351,12 @@ type ReceiveBufferSettings struct {
 	// stops 64 Packs past the delivery point. The bytes are transient: the run
 	// delivers as its head does. The default, 256 KiB, passes about fourteen
 	// full H1 Packs (eight 1280-byte packets each) or all 64 single-packet
-	// Packs a round trip. Values past 4 GiB act as 4 GiB. Nonpositive: only the exact
-	// head passes a root cut.
+	// Packs a round trip. A message above the delivery point that its sender marks as
+	// its next counts here with all that it holds of ReceiveHeadRecoveryBudget, past a
+	// root cut or not, at a provider with what its downstream owner takes, so that
+	// budget has room for the next messages of the other sequences.
+	// Values past 4 GiB act as 4 GiB. Nonpositive: only the exact head passes a root
+	// cut, and no such message takes recovery memory.
 	ReceiveHeadRunMaxByteCount ByteCount
 	// What a sequence with an open gap leaves free of the memory it shares with
 	// the other sequences, the admission root of ReceiveQueueBudget: one part in
@@ -18413,6 +18417,14 @@ type ReceiveSequence struct {
 	receiveIngress receiveIngress
 	// Bounded scalar pressure handoff; the RX root lock guards reservations.
 	memoryPressure receiveMemoryPressure
+	// The message that memoryPressure keeps room for, and since when the stream
+	// stands still behind it. Owned by Run (expireReceiveMemoryPressure).
+	pressureMessageId Id
+	pressureSince     time.Time
+	// Past the last held message that gave way to a missing one, zero with none.
+	// The sequence goes on only through those before it (receiveWaitsForWithLock).
+	// The RX root lock guards it.
+	gaveWayEnd uint64
 	// One paid repair copy can restore authority for already-owned originals.
 	// The RX root admission lock guards the escrow and eligible-owner count.
 	heldHeadRepair receiveHeldHeadRepair
@@ -19977,6 +19989,7 @@ func (self *ReceiveSequence) Run() {
 		// this hole (transfer_receive_gap.go); stored only when it changes
 		self.publishReceiveGap(gapSince)
 		self.publishHeldTail(gapSince)
+		self.countHeldRoom()
 
 		processPack := func(receivePack *ReceivePack, ok bool) bool {
 			if !ok {
@@ -20160,6 +20173,9 @@ func (self *ReceiveSequence) Run() {
 		wakeDeadline := now.Add(timeout)
 		if idle {
 			wakeDeadline = idleSince.Add(timeout)
+			if deadline := self.expireReceiveMemoryPressure(now); !deadline.IsZero() && deadline.Before(wakeDeadline) {
+				wakeDeadline = deadline
+			}
 		} else if !gapDeadline.IsZero() && gapDeadline.Before(wakeDeadline) {
 			wakeDeadline = gapDeadline
 		}
@@ -20670,6 +20686,14 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			self.adoptReceiveMemoryOwner(item)
 			if self.receiveBufferSettings.ReceiveHoldPolicy == ReceiveHoldCommittedPrefix {
 				self.commitHeldPrefix()
+				if self.receiveQueue.GetByMessageId(messageId) == item && !item.committed && !self.heldStaysTentative(item) && !self.heldLeavesRoom(item) {
+					self.receiveQueue.RemoveByMessageId(messageId)
+					self.client.receiveQueueTentativeEvictionCount.Add(1)
+					self.client.receiveQueueTentativeEvictionByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+					self.noteRefusedItem(item)
+					item.messagePoolReturn()
+					return false, nil
+				}
 			} else {
 				item.committed = true
 				self.sendAckAt(
@@ -20710,9 +20734,9 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 //
 //	held bytes through i + missing_below(i) x maxMessageBytes < capacity
 //
-// and, on an exact shared budget, when missing_below(i) x maxRetainedBytes can
-// be reserved now. The prefix property follows: a later item's test covers
-// every earlier one's predecessors.
+// and, on an exact shared budget, when the room of those missing below it
+// (holdPromiseByteCount) can be reserved now. The prefix property follows: a
+// later item's test covers every earlier one's predecessors.
 //
 // The boundary only rises as the head drains, and an item's acknowledgement is
 // sent as it crosses. One second-order cost: a tentative item gives the sender
@@ -20738,7 +20762,6 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		self.releaseHoldCredit(credit)
 	}()
 	frameByteCount := max(self.maxHeldByteCount, 1)
-	retainedByteCount := max(self.maxHeldQueueByteCount, 1)
 
 	// The whole hold commits together whenever the newest held item would
 	// survive every gap below it filling, which is the ordinary case: a sender
@@ -20754,7 +20777,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 	}
 	if newest := self.receiveQueue.PeekLast(); newest != nil && !self.heldStaysTentative(newest) {
 		missing := self.heldDataMissingBelow(newest.sequenceNumber, heldCount-1)
-		required := ByteCount(missing) * retainedByteCount
+		required := self.holdPromiseByteCount(missing)
 		if self.holdPromiseFits(heldTotal, missing, frameByteCount) && self.reserveHoldPromise(required) {
 			self.heldScratch = self.receiveQueue.UnorderedItems(self.heldScratch)
 			complete := true
@@ -20800,7 +20823,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 		heldByteCount += held.MessageByteCount()
 		missing := self.heldDataMissingBelow(held.sequenceNumber, i)
 		if committing && !held.committed && !self.heldStaysTentative(held) {
-			required := ByteCount(missing) * retainedByteCount
+			required := self.holdPromiseByteCount(missing)
 			commit := func() bool {
 				return self.reserveHoldPromiseFrom(required, &credit) && self.commitHeldItemFrom(held, &credit)
 			}
@@ -20816,7 +20839,7 @@ func (self *ReceiveSequence) commitHeldPrefix() {
 			boundarySet, boundary, boundaryMissing = true, held.sequenceNumber, missing
 		}
 	}
-	self.settleHoldPromise(boundarySet, boundary, ByteCount(boundaryMissing)*retainedByteCount)
+	self.settleHoldPromise(boundarySet, boundary, self.holdPromiseByteCount(boundaryMissing))
 }
 
 // heldStaysTentative reports whether a held item is only acknowledged at its
@@ -21646,7 +21669,8 @@ type receiveItem struct {
 	frames            []*protocol.Frame
 	deliverFrameCount int32
 	// What a protocol Pack counts in its owner's countedBudget
-	// (countReceiveMemory). Alive through both item rebuilds.
+	// (countReceiveMemory), or a data Pack in its sequence's head run (headRun).
+	// Alive through both item rebuilds.
 	countedByteCount uint32
 	// Extra downstream ownership credit, separately added before any SACK.
 	// Only this exact portion may move to the NAT while receive roots live.
@@ -21690,9 +21714,10 @@ type receiveItem struct {
 	// Physical prepayment for an unbound opening; the worker supplies all
 	// proof authority and clears this ingress-only flag on adoption.
 	receiveFreshOpening bool
-	// Admitted past a root cut in its sequence's head run. Its claim, fixed
-	// for a consumer recovery owner, counts in receiveHoldPromise's
-	// headRunByteCount until it returns. Alive through both item rebuilds.
+	// In its sequence's head run: admitted past a root cut, or marked by its sender
+	// as its next. What it took there (countedByteCount) counts in
+	// receiveHoldPromise's headRunByteCount until it returns. Alive through both
+	// item rebuilds.
 	headRun bool
 }
 

@@ -225,6 +225,9 @@ func testingSleepRedial(t *testing.T, draw time.Duration, run func(test *sleepRe
 		if count := test.front.connectCount(); count != 1 {
 			t.Fatalf("%d connections before the sleep, want 1", count)
 		}
+		// a ping of the platform comes at this very moment: its read is noted before the
+		// sleep, and not while the sleep moves what is noted
+		synctest.Wait()
 		test.routeManager().noteAppSend(time.Now())
 		testingSleepSince(10*time.Minute, &test.routeManager().carrierReceivedTime, &test.routeManager().appSentTime)
 		run(test)
