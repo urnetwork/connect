@@ -118,7 +118,7 @@ func TestMultiClientAutoWindowSizeIgnored(t *testing.T) {
 	AssertEqual(t, 1, len(paths))
 	AssertEqual(t, &IpPath{
 		Version:         4,
-		DestinationIp:   ipPath.DestinationIp,
+		DestinationIp:   ipPath.DestinationIp.To4(),
 		DestinationPort: 443,
 	}, paths[0])
 }
