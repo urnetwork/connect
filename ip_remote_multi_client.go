@@ -20457,9 +20457,14 @@ type multiClientChannel struct {
 	transportMigrator MultiClientGeneratorTransportMigrator
 	// re-dials this client's carrier once it has gone silent; nil when the
 	// generator cannot. Captured once at construction.
-	carrierRedial      MultiClientGeneratorCarrierRedial
-	performanceProfile *PerformanceProfile
-	createTime         time.Time
+	carrierRedial MultiClientGeneratorCarrierRedial
+	// when a packet of an app last had the carrier re-dialed after a sleep of the
+	// host, nil for never (takeCarrierSleep)
+	carrierSleepTakenTime atomic.Pointer[hostTime]
+	// called by a packet that found the sleep not taken, before it takes it
+	carrierSleepTakeForTest func(now time.Time)
+	performanceProfile      *PerformanceProfile
+	createTime              time.Time
 
 	settings *MultiClientSettings
 	// effectiveLifetime is this channel's jittered rotation lifetime:
