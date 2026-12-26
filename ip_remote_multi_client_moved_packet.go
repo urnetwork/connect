@@ -116,6 +116,10 @@ func (self *RemoteUserNatMultiClient) keepMovedPacket(update *multiClientChannel
 // from the exit that refused it, and keeps the packet for the exit after that. It is
 // no packet of the app: a measurement, which records nothing about the exit.
 //
+// client can get the packet twice: when the refusal comes while the app's send of the
+// packet to the refusing exit still waits, that send is offered to client as well. The
+// app's quic drops the second copy by its number.
+//
 // Must be called with no lock held.
 func (self *RemoteUserNatMultiClient) sendMovedPacket(update *multiClientChannelUpdate, client *multiClientChannel, kept *movedPacket) {
 	if kept == nil {
