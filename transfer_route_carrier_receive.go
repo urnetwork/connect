@@ -32,6 +32,7 @@ package connect
 // exit.
 
 import (
+	"runtime"
 	"time"
 )
 
@@ -140,7 +141,9 @@ type appSendWait struct {
 
 // Records that an app sends something for the carrier, at most once per
 // uplinkStampCoarseness. The first time after a sleep of the host ends the waits for
-// it. Lock-free, and without an allocation.
+// it. Without a lock and without an allocation. Of two packets that apps send at the
+// same moment the later one's time stands, for which one of them may wait for the few
+// steps of the other's store.
 func (self *RouteManager) noteAppSend(now time.Time) {
 	if self == nil {
 		return
@@ -150,7 +153,15 @@ func (self *RouteManager) noteAppSend(now time.Time) {
 	if awake && sentAt.elapsed(now) < uplinkStampCoarseness {
 		return
 	}
-	self.appSentTime.Store(now)
+	for {
+		if self.appSendStoreForTest != nil {
+			self.appSendStoreForTest(now)
+		}
+		if self.appSentTime.storeLatest(now) {
+			break
+		}
+		runtime.Gosched()
+	}
 	if awake {
 		return
 	}

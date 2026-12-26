@@ -552,6 +552,8 @@ type RouteManager struct {
 	// none
 	appSentTime atomicHostTime
 	appSendWait atomic.Pointer[appSendWait]
+	// called before each try to store appSentTime, with the time to store
+	appSendStoreForTest func(now time.Time)
 	// A gap between reads longer than this ends a carrier's run of reads
 	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
 	carrierReceiveRunBreak time.Duration

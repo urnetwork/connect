@@ -88,14 +88,38 @@ func (self *atomicHostTime) Clear() {
 }
 
 func (self *atomicHostTime) set(value hostTime) {
-	version := self.version.Load()
-	if version&1 != 0 || !self.version.CompareAndSwap(version, version+1) {
-		return
+	if version := self.version.Load(); version&1 == 0 {
+		self.setAfter(version, value)
+	}
+}
+
+// The store that follows the ones counted in version. Does nothing and returns false
+// when another one came first.
+func (self *atomicHostTime) setAfter(version uint32, value hostTime) bool {
+	if !self.version.CompareAndSwap(version, version+1) {
+		return false
 	}
 	slot := &self.slots[(version/2+1)&1]
 	slot.monotonic.Store(int64(value.monotonic))
 	slot.wallNanos.Store(value.wallNanos)
 	self.version.Store(version + 2)
+	return true
+}
+
+// Stores t unless a later time is there, and returns whether one of the two is. False
+// when another store is under way or came between, whose time may be the earlier one:
+// who needs the latest time to stand tries again. It does not wait itself.
+func (self *atomicHostTime) storeLatest(t time.Time) bool {
+	version := self.version.Load()
+	if version&1 != 0 {
+		return false
+	}
+	value := hostTimeOf(t)
+	last := monotonicTime(self.slots[version/2&1].monotonic.Load())
+	if !last.IsZero() && value.monotonic < last {
+		return self.version.Load() == version
+	}
+	return self.setAfter(version, value)
 }
 
 // Whether a time is stored and the host has not slept since then.
