@@ -784,7 +784,7 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
 
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/wallet-challenge:
     post:
@@ -887,7 +887,7 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
 
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/verify:
     post:
@@ -912,7 +912,8 @@ paths:
 
         A person whose network became a team signs in to that team. While the
         team takes only its own identity provider's sign-ins, a new session is
-        refused with 403 `team_sso_required`, the code left unused.
+        refused with 403 `team_sso_required`, the code left unused. A `repair`
+        in the refusal spends the code.
       operationId: authVerify
       # optional auth: anonymous callers sign in, a signed-in caller's own session is renewed
       security:
@@ -932,7 +933,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/AuthVerifyResult"
         "403":
-          description: The team takes only its own identity provider's sign-ins (team_sso_required).
+          description: The team takes only its own identity provider's sign-ins (team_sso_required). A live Owner of it is answered a `repair` beside `error` and `code` (NetworkTeamRepair), for `POST /auth/team-repair`.
 
   /auth/refresh:
     get:
@@ -979,6 +980,10 @@ paths:
         every switch, "This team signs in only through its IdP.", since no
         credential of another network came through that IdP. A network the
         person has no sign-in to, or its current one, is refused in `error`.
+        An Owner whom the team's IdP keeps out reads `can_repair` there, and
+        asks again with `repair`: the answer is then no credential but a
+        `repair` for `POST /auth/team-repair`, which a limited sign-in is
+        refused, 403 `sign_in_again`.
       operationId: authNetworkSwitch
       security:
         - BearerAuth: []
@@ -1013,7 +1018,9 @@ paths:
         the network's `tier`. A network converted into a team in place is
         listed once, the person its first Owner. Nothing about anyone else is
         answered: no member, email, client or count. The server keeps nothing
-        new for this read.
+        new for this read. `closed` lists the teams the person belongs to and
+        does not sign in to now. A sign-in through a team's IdP reads that
+        team alone.
 
         The answer is the same from each of the person's networks. The
         person's personal networks come first, then its teams, each in
@@ -23441,23 +23448,187 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/idp-secret:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Give a team's IdP a new client secret
+      description: |
+        Replaces the client secret of a `client_secret` IdP, sealed at once and
+        never answered back. The team's Owner, signed in lately. Records an admin
+        event and sends the Owners and Admins a security notice.
+      operationId: networkIdpSecret
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpSecretArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-remove:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Remove a team's IdP
+      description: |
+        Removes an IdP and every identity linked to it. The next one the team
+        added, if any, signs its people in from then on (`used`). A member whom
+        only this IdP signed in needs no new sign-in through it: a
+        `reauth_deadline` still ahead goes. One that has passed stays, and
+        `late_members` names who is kept out by it, with the day their access
+        ended: nobody comes back because an IdP went. `POST
+        /network/member-readmit` lets those the team chooses in again. The Owner
+        who removes the IdP is let in again by it. With its last IdP a team stops
+        requiring one. The team's Owner, signed in lately. Records an admin event
+        and sends the Owners and Admins a security notice.
+      operationId: networkIdpRemove
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpRemoveArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/sso-required:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Set whether a team takes its IdP's sign-ins alone
+      description: |
+        While it does, every other sign-in to the team is refused 403
+        `team_sso_required`. It starts only for an Owner who signed in through the
+        team's IdP themselves within seven days, else `error`, so nobody requires
+        an IdP that does not work. The team's Owner, signed in lately. Records an
+        admin event and sends the Owners and Admins a security notice.
+      operationId: networkSsoRequired
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkSsoRequiredArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/member-readmit:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Let members in again whose IdP is gone
+      description: |
+        Lets the named members in again whose access ended because they had not
+        signed in through an IdP that the team no longer has. A member who was not
+        kept out, who has an identity at an IdP of the team, or whom the caller
+        could not invite, is left as they are; `member_ids` names whom this let in.
+        The team's Owners and Admins, signed in lately. Records an admin event for
+        each member and sends the Owners and Admins a security notice.
+      operationId: networkMemberReadmit
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkMemberReadmitArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkMemberReadmitResult"
+        "400":
+          description: No member, or more than 1000.
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
   /auth/sso/callback:
     get:
       x-internal: true
       tags: [Authentication]
-      summary: Finish a sign-in through a team's IdP
+      summary: Return from a team's IdP
       description: |
         The redirect a team's IdP sends the browser back to. `state` names the
         sign-in flow, which is taken once, so a replayed state is refused. The
         server redeems `code` with the flow's PKCE verifier and verifies the
         ID token, its issuer, audience, expiry and the flow's `nonce`, under
-        the IdP's keys. An identity the server has not seen links only to the
-        user whose own sign-in began the flow, never by its email; one with
-        no such user is refused with `error`. A first sign-in to the team makes
-        a pending member, answered `pending` with no credential until an admin
-        device admits it; a live member gets `by_jwt`, a network credential
-        for the IdP's team alone, and its access lasts 7 days past its newest
-        IdP sign-in. 503 while sign-in through an IdP is not available.
+        the IdP's keys. It signs nobody in and links nothing: it answers `302`
+        to the app that began the flow, by the `platform` in that app's state,
+        with a sign-in code or with why there is none:
+
+        ```
+        <scheme>://oauth/sso?state=…&code=…
+        <scheme>://oauth/sso?state=…&error=…
+        https://ur.io/auth/sso/callback#state=…&code=…
+        ```
+
+        The app checks `state` and redeems `code` with `POST
+        /auth/sso-sign-in`. `error` is one of `cancelled`, `not_verified` and
+        `provider_gone`, never the IdP's own words.
       operationId: authSsoCallback
       security: []
       parameters:
@@ -23477,12 +23648,12 @@ paths:
           schema:
             type: string
       responses:
-        "200":
-          description: OK, or `error`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/NetworkSsoCallbackResult"
+        "302":
+          description: Redirect to the app that began the sign-in.
+        "400":
+          description: No such flow. It ended, or was finished already.
+        "405":
+          description: Not a `GET`.
         "503":
           description: Sign-in through an IdP is not available.
 
@@ -23980,22 +24151,28 @@ paths:
         Takes the address a person signs in with. When its domain is one a
         team holds verified and the team has an IdP, the server begins a
         sign-in through that IdP and answers `authorization_url`, where the
-        browser goes next; the sign-in ends at `GET /auth/sso/callback`.
+        browser goes next. The IdP returns it to `GET /auth/sso/callback`,
+        which returns it to the app.
+
+        The app makes a `state`, unpadded base64url of `{"platform": …,
+        "token": …}` with `platform` one of `android`, `ios`, `macos`,
+        `windows`, `linux` and `web`, and a PKCE verifier of its own, and sends
+        the verifier's S256 `code_challenge`. It keeps both until the browser
+        returns. An unknown platform is refused, 400.
 
         Only the address's domain is read, never a user, so the answer says
         nothing of whether the address exists. Every address that routes
         nowhere answers alike, an empty object: one that does not parse, a
         domain no network added, one added and not verified, one dropped, and
-        a verified one whose team has no IdP.
+        a verified one whose team has no IdP. An IdP that does not answer is
+        told as `error` with the code `provider_unavailable`.
 
-        A request may carry the caller's own network credential. An IdP
-        identity the server has not seen links only to that user, never by its
-        email. A caller address makes at most 30 discoveries in 10 minutes
-        (429). 503 while sign-in through an IdP is not available.
+        No credential is read. A caller address makes at most 1000 discoveries
+        in 10 minutes, and asks about at most 200 different domains in a day
+        (429), so a whole office behind one address signs in. 503 while
+        sign-in through an IdP is not available.
       operationId: authSsoDiscover
-      security:
-        - {}
-        - BearerAuth: []
+      security: []
       requestBody:
         required: true
         content:
@@ -24009,10 +24186,108 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NetworkSsoDiscoverResult"
+        "400":
+          description: A missing or malformed `state` or `code_challenge`.
         "429":
-          description: Too many discoveries from the caller's address.
-        "502":
-          description: The IdP is unavailable.
+          description: Too many discoveries, or different domains, from the caller's address.
+        "503":
+          description: Sign-in through an IdP is not available.
+
+  /auth/team-repair:
+    post:
+      x-internal: true
+      tags: [Authentication]
+      summary: Repair a team's IdP that keeps its Owner out
+      description: |
+        What an Owner does whom the team's own IdP keeps out: the team requires it,
+        or their last sign-in through it is more than seven days ago. Signing in
+        their own way is refused 403 `team_sso_required`, and that answer, or
+        `POST /auth/network-switch` with `repair`, holds a `repair`: a word that
+        this route alone takes, in its body, for ten minutes. It is no sign-in to
+        the team: no other route takes it.
+
+        `action` is `read`, which answers the team's IdPs; `secret`, with `idp_id`
+        and `client_secret`; `remove`, with `idp_id`; or `not_require`, which ends
+        the requirement. `remove` and `not_require` are refused `other_owner`
+        while another Owner of the team can sign in to it, who does them there;
+        `open` names what is not refused now. Each change happens once for one
+        repair, and the answer
+        names nobody of the team. The Owner is checked again each time: one who is
+        no longer an Owner, or whose removal or change of role waits for
+        signatures, is answered `expired`. The team's Owners and Admins are told of
+        each repair and each change, and both are admin events.
+
+        Every refusal has a `code`: `expired` and `used`, which a new sign-in
+        lifts, `other_owner`, and `refused`, which `message` explains.
+      operationId: authTeamRepair
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkTeamRepairArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkTeamRepairResult"
+        "400":
+          description: An unknown action, or an action that names no IdP.
+        "503":
+          description: Teams are not available.
+
+  /auth/sso-sign-in:
+    post:
+      x-internal: true
+      tags: [Authentication]
+      summary: Finish a sign-in through a team's IdP
+      description: |
+        Redeems the code `GET /auth/sso/callback` returned to the app, with the
+        verifier of the `code_challenge` the app sent with `POST
+        /auth/sso-discover`. A code is redeemed once and lives 10 minutes.
+
+        A live member of the team gets `by_jwt`, a network credential for that
+        team alone, and its access lasts 7 days past its newest IdP sign-in. A
+        first sign-in to the team makes a pending member, answered `pending`
+        with no credential until an admin device admits it.
+
+        An identity the server has not seen belongs to nobody by itself, never
+        by its email. The answer is then `link_required` with `link_code`: the
+        person signs in to their own account, or makes one, and the app sends
+        `link_code` with the same verifier, `link` and that sign-in's
+        credential. `link_code` ends when the first code would have. A
+        credential that is not the person's own sign-in is refused with the
+        code `own_sign_in`, one from a team's IdP among them; a limited
+        sign-in is answered 403 `sign_in_again` before the code is taken, so
+        the same request may be sent again. Without `link` no credential is
+        read.
+
+        Every refusal has a `code`: `expired`, `provider_gone`, `own_sign_in`,
+        `other_account`, `other_address` (an identity that belongs to nobody
+        yet, whose address is in none of the team's verified domains) and
+        `no_access`.
+      operationId: authSsoSignIn
+      security:
+        - {}
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkSsoSignInArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkSsoSignInResult"
+        "403":
+          description: 'With `link`, a limited sign-in: `{"error": …, "code": "sign_in_again"}`. The code still stands.'
         "503":
           description: Sign-in through an IdP is not available.
 
@@ -30946,6 +31221,15 @@ components:
         person has signed in again, send the same request with the new JWT,
         with the same idempotency key if it has one. The server can count a
         sign-in made long ago as a limited one too. An API key is never one.
+
+        A sign-in through a team's own identity provider (`POST
+        /auth/sso-sign-in`) serves that team alone. What belongs to the
+        person beside the team answers it with 403 and the JSON body
+        `{"error": "Sign in to your own URnetwork account to do this.",
+        "code": "own_sign_in"}`: their ways to sign in, their address and
+        recovery words, sign-in codes, the applications they approved, a
+        switch to another network, making or joining another team, and
+        deleting the account. The sign-in stays good.
 
         API key: `POST /account/api-key`, called with a JWT, returns a
         long-lived key beginning `urn_` in `api_key`, shown only in that
@@ -50946,26 +51230,59 @@ components:
             message:
               type: string
 
-    NetworkSsoCallbackResult:
+    NetworkSsoError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          enum: [cancelled, provider_unavailable, not_verified, provider_gone, expired, own_sign_in, other_account, other_address, no_access]
+        message:
+          type: string
+
+    NetworkSsoSignInArgs:
+      type: object
+      required:
+        - code
+        - code_verifier
+      properties:
+        code:
+          description: The `code` the browser returned with, or an answer's `link_code`.
+          type: string
+        code_verifier:
+          description: The verifier of the `code_challenge` that began the sign-in.
+          type: string
+        link:
+          description: Links the identity to the account of the request's credential.
+          type: boolean
+
+    NetworkSsoSignInResult:
       type: object
       properties:
         by_jwt:
           description: A live member's network credential for the IdP's team; absent for a pending member.
           type: string
         network_id:
-          description: udid
+          description: udid. The team.
+          type: string
+        network_name:
+          description: The team's name.
           type: string
         pending:
           description: The member awaits an admin device's admission.
           type: boolean
         linked:
-          description: This sign-in linked the IdP identity to the user that began it.
+          description: This sign-in linked the IdP identity to the caller's account.
           type: boolean
+        link_required:
+          description: The identity belongs to no account yet. Send `link_code` with `link` and the person's own sign-in.
+          type: boolean
+        link_code:
+          type: string
         error:
-          type: object
-          properties:
-            message:
-              type: string
+          $ref: "#/components/schemas/NetworkSsoError"
 
     NetworkDomainArgs:
       type: object
@@ -51022,9 +51339,17 @@ components:
       type: object
       required:
         - email
+        - state
+        - code_challenge
       properties:
         email:
           description: The address the person signs in with. Only its domain is read.
+          type: string
+        state:
+          description: The app's state, at most 400 characters. Its `platform` names where the browser returns.
+          type: string
+        code_challenge:
+          description: The S256 challenge of the app's verifier, 43 characters of base64url.
           type: string
 
     NetworkSsoDiscoverResult:
@@ -51033,6 +51358,8 @@ components:
         authorization_url:
           description: The IdP's authorization request to send the browser to. Absent when the address's domain routes to no IdP.
           type: string
+        error:
+          $ref: "#/components/schemas/NetworkSsoError"
 
     NetworkAdminEvent:
       type: object
@@ -53999,6 +54326,9 @@ components:
         network_id:
           description: udid
           type: string
+        repair:
+          description: An Owner whom the team's IdP keeps out asks for the repair of it.
+          type: boolean
     NetworkSwitchResult:
       type: object
       properties:
@@ -54021,11 +54351,19 @@ components:
           items:
             type: string
             enum: [read, policy, devices, people, keys, billing]
+        repair:
+          $ref: "#/components/schemas/NetworkTeamRepair"
         error:
           type: object
           properties:
+            code:
+              type: string
+              enum: [team_sso_required, no_access]
             message:
               type: string
+            can_repair:
+              description: The caller is an Owner of the team and may ask again with `repair`.
+              type: boolean
     NetworkConfigReseedArgs:
       type: object
       properties:
@@ -54092,6 +54430,31 @@ components:
         more:
           description: The person signs in to more networks than one answer lists.
           type: boolean
+        closed:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClosedNetwork"
+
+    ClosedNetwork:
+      type: object
+      required:
+        - network_id
+        - network_name
+        - role
+        - reason
+      properties:
+        network_id:
+          description: udid
+          type: string
+        network_name:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        reason:
+          description: An admin has not let the person in yet, every paid seat is taken, or the person has to sign in through the team's IdP again.
+          type: string
+          enum: [awaits_admin, awaits_seat, sign_in_due]
 
     AccountNetwork:
       type: object
@@ -54219,6 +54582,172 @@ components:
           description: How the server authenticates at the provider's token endpoint. A client secret is never answered.
           type: string
           enum: [private_key_jwt, client_secret]
+        used:
+          description: The team's sign-ins go to this one, the first it added that it still has.
+          type: boolean
+
+    NetworkIdpChangeError:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+
+    NetworkIdpSecretArgs:
+      type: object
+      required:
+        - idp_id
+        - client_secret
+      properties:
+        idp_id:
+          description: udid
+          type: string
+        client_secret:
+          type: string
+
+    NetworkIdpRemoveArgs:
+      type: object
+      required:
+        - idp_id
+      properties:
+        idp_id:
+          description: udid
+          type: string
+
+    NetworkSsoRequiredArgs:
+      type: object
+      required:
+        - required
+      properties:
+        required:
+          type: boolean
+
+    NetworkIdpChangeResult:
+      type: object
+      properties:
+        idp:
+          $ref: "#/components/schemas/NetworkTeamIdpState"
+        late_members:
+          description: After a removal, the members it leaves outside, the longest first.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkIdpLateMember"
+        more_late_members:
+          type: boolean
+        error:
+          $ref: "#/components/schemas/NetworkIdpChangeError"
+
+    NetworkIdpLateMember:
+      type: object
+      required:
+        - member_id
+        - role
+        - reauth_deadline
+      properties:
+        member_id:
+          description: udid
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        reauth_deadline:
+          description: When their access ended.
+          type: string
+          format: date-time
+
+    NetworkMemberReadmitArgs:
+      type: object
+      required:
+        - member_ids
+      properties:
+        member_ids:
+          description: udid. Between 1 and 1000.
+          type: array
+          items:
+            type: string
+
+    NetworkMemberReadmitResult:
+      type: object
+      required:
+        - member_ids
+      properties:
+        member_ids:
+          description: udid. Whom this let in again.
+          type: array
+          items:
+            type: string
+        error:
+          $ref: "#/components/schemas/NetworkIdpChangeError"
+
+    NetworkTeamRepair:
+      type: object
+      required:
+        - token
+        - network_id
+        - network_name
+        - expire_time
+      properties:
+        token:
+          description: For the body of `POST /auth/team-repair` alone. No sign-in.
+          type: string
+        network_id:
+          description: udid
+          type: string
+        network_name:
+          type: string
+        expire_time:
+          type: string
+          format: date-time
+
+    NetworkTeamRepairArgs:
+      type: object
+      required:
+        - token
+        - action
+      properties:
+        token:
+          type: string
+        action:
+          type: string
+          enum: [read, secret, remove, not_require]
+        idp_id:
+          description: udid. With `secret` and `remove`.
+          type: string
+        client_secret:
+          description: With `secret`.
+          type: string
+
+    NetworkTeamRepairResult:
+      type: object
+      properties:
+        idp:
+          $ref: "#/components/schemas/NetworkTeamIdpState"
+        done:
+          description: The changes this repair has made, none of which it makes again.
+          type: array
+          items:
+            type: string
+            enum: [secret, remove, not_require]
+        open:
+          description: The changes it can still make now. An app offers no other.
+          type: array
+          items:
+            type: string
+            enum: [secret, remove, not_require]
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              enum: [expired, used, other_owner, refused]
+            message:
+              type: string
 
     NetworkTeamScimState:
       type: object
