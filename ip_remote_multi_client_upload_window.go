@@ -43,12 +43,11 @@ import (
 // or on a few, would otherwise wait for another round trip in the middle of each, also
 // long after another app has sent something.
 //
-// What waits for a lane takes a place for each message, however small it is. An app
-// that sends a packet or two at each acknowledgement fills the places, and the line
-// before them (transfer_upload_line.go), long before the bytes would. So an upload's
-// room is also no more than what its lane has unconfirmed, what waits there, and as many
-// more messages of its size as may wait. This matters where the line is slow and uploads
-// start together.
+// What waits for a lane takes a place, or memory for each message beside its packets. An
+// app that sends a packet or two at each acknowledgement would hold much more of it than
+// one that sends many at once. So an upload's room is also no more than what its lane has
+// unconfirmed, what waits there, and as many more messages of its size as have a place or
+// fit in the lane's window with all that they hold. This matters where the line is slow.
 //
 // An app hears of a delivery later than the lane does. With no more than the lane's
 // window on the way it would leave a fast lane waiting for data. So where a lane has
@@ -337,16 +336,21 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 	fit(total, total-lane.usedByteCount.Load()-lane.waitingByteCount.Load(), packetByteCount, lane.uploads.active(now))
 	if parent != nil {
 		laneUploads, uploads := lane.uploads.active(now), parent.uploads.active(now)
-		// how many more messages may wait, in the lane's places and in its part of the
-		// line that all lanes share
-		messages := lane.placeCount + int64(uploadLineMaxCount*min(laneUploads, uploads)/uploads) - lane.waitingUploadCount.Load()
-		free := max(0, messages) * int64(self.messagePacketCount) * packetByteCount / uploadMessageCount
+		// how many more packets may wait in messages of their size, in the lane's places
+		// and in its part of the line that all lanes share
+		packets := int64(self.messagePacketCount) * packetByteCount / uploadMessageCount
+		message := packets + uploadMessageByteCount
+		free := lane.placeCount*message + total*int64(min(laneUploads, uploads))/int64(uploads) -
+			lane.waitingByteCount.Load() - lane.waitingUploadCount.Load()*uploadMessageByteCount
+		free = max(0, free) * packets / message
 		fit(lane.usedByteCount.Load()+lane.waitingByteCount.Load()+free, free, packetByteCount, laneUploads)
 		if total := parent.settings.EgressMaxOutstandingByteCount; 0 < total {
 			fit(total, total-MessagePoolDeviceTunEgressOutstandingByteCount(), packetPoolSize, uploads)
 		}
 		if lane.budget != nil {
-			fit(lane.budget.TotalByteCount(), lane.budget.Available(), int64(self.packetByteCount)+uploadPacketRetainedByteCount, uploads)
+			retainedByteCount := int64(self.packetByteCount) + uploadPacketRetainedByteCount +
+				uploadMessageByteCount*uploadMessageCount/int64(self.messagePacketCount)
+			fit(lane.budget.TotalByteCount(), lane.budget.Available(), retainedByteCount, uploads)
 		}
 	}
 	return uint32(min(uploadMaxWindowByteCount, max(uploadStateByteCount, max(uploadMinPacketCount, most)*int64(self.payloadByteCount))))

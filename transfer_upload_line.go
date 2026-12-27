@@ -10,8 +10,9 @@
 // tell an app it may send:
 //
 //   - A connection has no more in line than its window.
-//   - All of them together have no more than one upload alone may have on the way, and
-//     no more than uploadLineMaxCount messages.
+//   - All of them together take no more than what one upload alone may have on the way
+//     would, each packet in a message of its own. A message counts what it holds beside
+//     its packets too (uploadMessageByteCount), so many small ones are bounded as well.
 //   - Each needs its room in the memory at that moment. Without it, also after a
 //     limit was lowered, the places are all there is, as for every other packet.
 //     What waits already keeps its place in the line.
@@ -58,9 +59,14 @@ import (
 	"math"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
-const uploadLineMaxCount = 64
+// What a waiting message holds beside its packets: its Pack, and what the device knows
+// of its packets and their connection.
+var uploadMessageByteCount = int64(HeapObjectByteCount(int(unsafe.Sizeof(SendPack{}))) +
+	HeapObjectByteCount(int(unsafe.Sizeof(parsedPacketGroup{}))) +
+	HeapObjectByteCount(int(unsafe.Sizeof(IpPath{}))))
 
 // What waits in line at all lanes of all exits. The zero value is ready. Safe for
 // concurrent use.
@@ -71,9 +77,8 @@ type uploadLineBound struct {
 }
 
 func (self *uploadLineBound) take(packetCount int64, byteCount int64, maxByteCount int64) bool {
-	count, waiting := self.count.Add(1), self.byteCount.Add(byteCount)
 	self.packetCount.Add(packetCount)
-	if uploadLineMaxCount < count || maxByteCount < waiting {
+	if maxByteCount < self.byteCount.Add(byteCount)+int64(self.count.Add(1))*uploadMessageByteCount {
 		self.release(packetCount, byteCount)
 		return false
 	}
@@ -114,9 +119,10 @@ func (self *multiClientChannelUpdate) insideUploadWindow(group *parsedPacketGrou
 	return byteCount, int64(int32(edge - recovery.ack))
 }
 
-// The most message bytes that may be in line when packetCount packets with byteCount
-// come: none without the memory for them now. Packets have the average size of all that
-// is in line then, so a short last one finds the room that the others left.
+// The most that may be in line when packetCount packets with byteCount come, with what
+// the messages hold beside their packets: none without the memory for all of it now.
+// Packets have the average size of all that is in line then, so a short last one finds
+// the room that the others left.
 func (self *uploadLaneRoom) lineByteCount(parent *RemoteUserNatMultiClient, packetCount int64, byteCount int64) int64 {
 	bound := &parent.uploadLineBound
 	packetByteCount := (bound.byteCount.Load() + byteCount) / max(1, bound.packetCount.Load()+packetCount)
@@ -130,18 +136,20 @@ func (self *uploadLaneRoom) lineByteCount(parent *RemoteUserNatMultiClient, pack
 	}
 	if self.budget != nil {
 		retainedPacketByteCount := packetByteCount + uploadPacketRetainedByteCount
-		// waiting for the loop on this lane, or in line on any
-		waiting := self.waitingByteCount.Load() + byteCount + bound.byteCount.Load()
-		if self.budget.Available() < (waiting+lanePacketByteCount-1)/lanePacketByteCount*retainedPacketByteCount {
+		// what waits for the loop on this lane, some of it in line, or in line on any
+		waiting := max(self.waitingByteCount.Load(), bound.byteCount.Load()) + byteCount
+		messages := max(self.waitingUploadCount.Load(), int64(bound.count.Load())) + 1
+		if self.budget.Available() < (waiting+lanePacketByteCount-1)/lanePacketByteCount*retainedPacketByteCount+messages*uploadMessageByteCount {
 			return 0
 		}
 		alone = min(alone, uploadPartPacketCount(self.budget.TotalByteCount(), retainedPacketByteCount, 1))
 	}
-	return min(math.MaxInt64/lanePacketByteCount, alone) * lanePacketByteCount
+	messageByteCount := lanePacketByteCount + uploadMessageByteCount
+	return min(math.MaxInt64/messageByteCount, alone) * messageByteCount
 }
 
 // What a Pack takes in line when the app was told that it may send it: its app's
-// bytes, its message's, and the most message bytes that may be in line with it. nil
+// bytes, its message's, and the most that may be in line with it (lineByteCount). nil
 // for every other Pack.
 func (self *SendPack) uploadPromise(admission *sendPackAdmission, group *parsedPacketGroup) (bound *uploadLineBound, appByteCount int64, byteCount int64, maxByteCount int64) {
 	update, lane := group.collapseAdmission.update, admission.uploadRoom
@@ -185,7 +193,7 @@ func (self *SendSequence) takesPromised(sendPack *SendPack) bool {
 		return false
 	}
 	bound, _, byteCount, maxByteCount := sendPack.uploadPromise(self.packAdmission, group)
-	return bound != nil && bound.byteCount.Load()+byteCount <= maxByteCount
+	return bound != nil && bound.byteCount.Load()+byteCount+int64(bound.count.Load()+1)*uploadMessageByteCount <= maxByteCount
 }
 
 // Lets a Pack that found no place wait in line for one when it is an upload's and has

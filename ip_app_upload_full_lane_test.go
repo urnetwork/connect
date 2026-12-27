@@ -41,6 +41,35 @@ func (self *tunnelFullLane) upload(from uint32, to uint32) [][]byte {
 	return packets
 }
 
+// More packets than the line has room for.
+const fullLine = 1000
+
+// Gives the lane the window with which the line has room for about count packets of 1000
+// bytes, each its own message: what so many take, and the 32 that stay for others.
+func (self *tunnelFullLane) boundLine(count int64) {
+	self.t.Helper()
+	room := self.sequence().uploadRoom
+	room.fullWindowByteCount = (count + uploadReservePacketCount) * (1040 + uploadPacketLaneByteCount)
+	room.windowByteCount.Store(room.fullWindowByteCount)
+}
+
+// Has the upload take the lane's two places for uploads, and count packets more wait in
+// line, or as many as it has room for.
+func (self *tunnelFullLane) uploadInLine(count int) [][]byte {
+	self.t.Helper()
+	packets := self.fillUploads()
+	if count == fullLine {
+		self.boundLine(64)
+	}
+	packets = append(packets, self.upload(5000, uint32(5000+1000*count))...)
+	waiting := len(packets) - 2
+	if waiting < count != (count == fullLine) {
+		self.t.Fatalf("premise: %d packets of the upload wait in line, want %d, or fewer than %d when it is full", waiting, count, fullLine)
+	}
+	self.requireLine(int32(waiting))
+	return packets
+}
+
 // Counts the connection as an upload, as one does that has much on the way.
 func (self *tunnelFullLane) countUpload() {
 	self.update.stateLock.Lock()
@@ -294,17 +323,15 @@ func TestAppsUploadWithoutAWindowKeepsToThePlaces(t *testing.T) {
 	})
 }
 
-// What waits in line is bounded in messages, and in bytes by what one upload alone
-// may have on the way. It counts in the lane's ledger until it is written.
+// What waits in line is bounded by what one upload alone may have on the way, each packet
+// in its own message. It counts in the lane's ledger until it is written.
 func TestAppsUploadsInLineAreBoundedAndCounted(t *testing.T) {
 	for _, c := range []struct {
-		name            string
-		windowByteCount int64
-		count           int
+		name  string
+		count int
 	}{
-		{"in messages", 0, uploadLineMaxCount},
-		// the room of 52 packets, less the 32 that stay for others
-		{"in bytes", 52 * (1040 + uploadPacketLaneByteCount), 20},
+		{"with a small window", 20},
+		{"with a larger one", 100},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			assertMessagePoolOwnership(t)
@@ -313,20 +340,15 @@ func TestAppsUploadsInLineAreBoundedAndCounted(t *testing.T) {
 				lane := newTunnelFullLane(t, budget)
 				sent := lane.fill()
 				lane.allowUpload(1000 + 1000*200)
-				if c.windowByteCount != 0 {
-					room := lane.sequence().uploadRoom
-					room.fullWindowByteCount = c.windowByteCount
-					room.windowByteCount.Store(c.windowByteCount)
-				}
+				lane.boundLine(int64(c.count))
 				sent = append(sent, lane.fillUploads()...)
 				filledByteCount := budget.CountedByteCount()
-				sent = append(sent, lane.upload(5000, 5000+1000*150)...)
+				sent = append(sent, lane.upload(5000, 5000+1000*195)...)
 				// a message may hold a little less than the room counts for it
-				if count := len(sent) - 4; count < c.count || c.count+c.count/10 < count || uploadLineMaxCount < count {
+				if count := len(sent) - 4; count < c.count || c.count+c.count/10 < count {
 					t.Errorf("%d messages wait in line, want %d", count, c.count)
 				}
-				if byteCount := lane.parent.uploadLineBound.byteCount.Load(); int64(uploadLineMaxCount*(1040+uploadPacketLaneByteCount)) < byteCount ||
-					c.windowByteCount != 0 && 20*(1040+uploadPacketLaneByteCount) < byteCount {
+				if byteCount := lane.parent.uploadLineBound.byteCount.Load(); int64(c.count)*(1040+uploadPacketLaneByteCount) < byteCount {
 					t.Errorf("%d bytes wait in line", byteCount)
 				}
 				if counted := budget.CountedByteCount() - filledByteCount; counted < ByteCount(len(sent)-4)*1040 {
@@ -408,12 +430,8 @@ func TestTunnelDnsQuestionPassesTheUploadsInLine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lane := newTunnelFullLane(t, nil)
 		places := lane.fill()
-		lane.allowUpload(1000 + 1000*100)
-		places = append(places, lane.fillUploads()...)
-		line := lane.upload(5000, 5000+1000*96)
-		if len(line) != uploadLineMaxCount {
-			t.Fatalf("premise: %d messages wait in line, want %d", len(line), uploadLineMaxCount)
-		}
+		lane.allowUpload(2000 * fullLine)
+		line := lane.uploadInLine(fullLine)
 		question := lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108))
 		if !lane.pump(question) {
 			t.Fatal("the uploads took the room of the tunnel's question")
@@ -546,8 +564,8 @@ func TestAppsPacketsHaveAPlaceBesideAnUpload(t *testing.T) {
 			update.sequenceRecovery.seen, update.sequenceRecovery.peerSeen = false, false
 		}},
 	} {
-		for name, waiting := range map[string]int{"": 38, " with a full line": uploadLineMaxCount} {
-			if c.lineOnly && waiting == uploadLineMaxCount {
+		for name, waiting := range map[string]int{"": 38, " with a full line": fullLine} {
+			if c.lineOnly && waiting == fullLine {
 				continue
 			}
 			for sender, timeout := range map[string]time.Duration{"": 0, " of a sender that waits": -1} {
@@ -555,19 +573,18 @@ func TestAppsPacketsHaveAPlaceBesideAnUpload(t *testing.T) {
 					assertMessagePoolOwnership(t)
 					synctest.Test(t, func(t *testing.T) {
 						lane := newTunnelFullLane(t, nil)
-						lane.allowUpload(1000 + 1000*100)
+						lane.allowUpload(2000 * fullLine)
 						lane.countUpload()
-						upload := lane.upload(3000, uint32(3000+1000*(2+waiting)))
+						upload := lane.uploadInLine(waiting)
 						// one of the two other places is taken
 						calls := 1
-						if c.uploads || c.waits && waiting == uploadLineMaxCount {
+						if c.uploads || c.waits && waiting == fullLine {
 							calls = 0
 						}
 						others := lane.call(calls)
-						if len(upload) != 2+waiting || len(others) != calls {
-							t.Fatalf("premise: the lane took %d packets of the upload, want %d, and %d of a call, want %d", len(upload), 2+waiting, len(others), calls)
+						if len(others) != calls {
+							t.Fatalf("premise: the lane took %d packets of a call, want %d", len(others), calls)
 						}
-						lane.requireLine(int32(waiting))
 						packet := lane.startWith(1, timeout, func(path *IpPath, update *multiClientChannelUpdate) []byte {
 							if c.change != nil {
 								c.change(update)
@@ -591,12 +608,9 @@ func TestAppsCallHasAPlaceWhenTheLineIsFull(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		lane := newTunnelFullLane(t, nil)
-		lane.allowUpload(1000 + 1000*100)
+		lane.allowUpload(2000 * fullLine)
 		lane.countUpload()
-		upload := lane.upload(3000, 3000+1000*(2+uploadLineMaxCount))
-		if len(upload) != 2+uploadLineMaxCount {
-			t.Fatalf("premise: the lane took %d packets of the upload, want %d", len(upload), 2+uploadLineMaxCount)
-		}
+		upload := lane.uploadInLine(fullLine)
 		others := lane.start(3)
 		call := lane.call(1)
 		if len(others) != 1 || len(call) != 1 {
@@ -612,12 +626,9 @@ func TestAppsRequestHasAPlaceWhenTheLineIsFull(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		lane := newTunnelFullLane(t, nil)
-		lane.allowUpload(1000 + 1000*100)
+		lane.allowUpload(2000 * fullLine)
 		lane.countUpload()
-		upload := lane.upload(3000, 3000+1000*(2+uploadLineMaxCount))
-		if len(upload) != 2+uploadLineMaxCount {
-			t.Fatalf("premise: the lane took %d packets of the upload, want %d", len(upload), 2+uploadLineMaxCount)
-		}
+		upload := lane.uploadInLine(fullLine)
 		uploads := lane.startWith(3, 0, func(path *IpPath, update *multiClientChannelUpdate) []byte {
 			update.upload = &uploadWindow{edge: 9000, ack: 1000, sent: 1000 + uploadMinPacketCount*1000, packetByteCount: 1040, payloadByteCount: 1000, room: &uploadLaneRoom{}}
 			update.upload.room.uploads.add(&update.upload.laneCounted, time.Now())
@@ -638,12 +649,9 @@ func TestAppsUploadThatFoundTheLineFullGetsAPlaceLater(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		lane := newTunnelFullLane(t, nil)
-		lane.allowUpload(1000 + 1000*100)
+		lane.allowUpload(2000 * fullLine)
 		lane.countUpload()
-		upload := lane.upload(3000, 3000+1000*(2+uploadLineMaxCount))
-		if len(upload) != 2+uploadLineMaxCount {
-			t.Fatalf("premise: the lane took %d packets of the upload, want %d", len(upload), 2+uploadLineMaxCount)
-		}
+		upload := lane.uploadInLine(fullLine)
 		var packet []byte
 		var other *multiClientChannelUpdate
 		first := lane.startWith(1, 0, func(path *IpPath, update *multiClientChannelUpdate) []byte {
@@ -716,22 +724,18 @@ func TestAppsCallHasAPlaceBesideUploadsWithoutAWindowScale(t *testing.T) {
 // connection waits there, which it would pass: the app sends it again later. Data past
 // the window it was told is such, and what comes while the line is full.
 func TestAppsDataDoesNotPassItsUploadInLine(t *testing.T) {
-	for name, waiting := range map[string]int{"past its window": 4, "with a full line": uploadLineMaxCount} {
+	for name, waiting := range map[string]int{"past its window": 4, "with a full line": fullLine} {
 		t.Run(name, func(t *testing.T) {
 			assertMessagePoolOwnership(t)
 			synctest.Test(t, func(t *testing.T) {
 				lane := newTunnelFullLane(t, nil)
-				next := uint32(3000 + 1000*(2+waiting))
-				lane.allowUpload(next)
-				if waiting == uploadLineMaxCount {
-					lane.allowUpload(next + 1000)
-				}
+				lane.allowUpload(uint32(3000 + 1000*(2+waiting)))
 				lane.countUpload()
-				upload := lane.upload(3000, next+1000)
-				if len(upload) != 2+waiting {
-					t.Fatalf("the lane took %d packets of the upload, want %d", len(upload), 2+waiting)
+				upload := lane.uploadInLine(waiting)
+				next := uint32(3000 + 1000*len(upload))
+				if len(lane.upload(next, next+1000)) != 0 {
+					t.Fatal("the lane took a packet that passes those in line")
 				}
-				lane.requireLine(int32(waiting))
 				lane.unpark()
 				lane.acknowledgeAll(upload...)
 				lane.requireLine(0)
@@ -1013,17 +1017,14 @@ func (self *tunnelFullLane) laneZero() *SendSequence {
 // when the line is full. Its kept packet finds a place there and leaves before what
 // waits, once.
 func TestMovedConnectionsPacketPassesTheUploadInLine(t *testing.T) {
-	for name, waiting := range map[string]int{"": 38, "with a full line": uploadLineMaxCount} {
+	for name, waiting := range map[string]int{"": 38, "with a full line": fullLine} {
 		t.Run(name, func(t *testing.T) {
 			assertMessagePoolOwnership(t)
 			synctest.Test(t, func(t *testing.T) {
 				lane := newTunnelFullLane(t, nil)
-				lane.allowUpload(1000 + 1000*100)
+				lane.allowUpload(2000 * fullLine)
 				lane.countUpload()
-				upload := lane.upload(3000, uint32(3000+1000*(2+waiting)))
-				if len(upload) != 2+waiting {
-					t.Fatalf("premise: the lane took %d packets of the upload, want %d", len(upload), 2+waiting)
-				}
+				upload := lane.uploadInLine(waiting)
 
 				path := &IpPath{Version: 4, Protocol: IpProtocolUdp, SourcePort: 45000, DestinationPort: 443,
 					SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 93)}
