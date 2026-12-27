@@ -1611,6 +1611,15 @@ func (self *SendPack) countQueued() {
 	}
 }
 
+// What has left of a group waits no longer: its message holds its room in the memory
+// for unconfirmed ones. The rest of the group still waits, in the same place.
+func (self *SendPack) leaveWaiting(byteCount ByteCount) {
+	if self.waitingByteCount != 0 {
+		self.waitingByteCount -= int32(byteCount)
+		self.admission.uploadRoom.waitingByteCount.Add(-int64(byteCount))
+	}
+}
+
 // What the Pack holds with its packet group, whichever of them counts it.
 func (self *SendPack) queuedMemoryByteCount() ByteCount {
 	byteCount := self.ownMemoryByteCount()
@@ -10620,6 +10629,7 @@ func (self *SendSequence) processLogicalGroupChunk(
 			&self.nextMessageTurn, &sendPack.nextMessageClaim)
 	}
 	if end < len(sendPack.Frames) {
+		sendPack.leaveWaiting(messageByteCount)
 		return false, true, false
 	}
 	sendPack.releaseRaw()

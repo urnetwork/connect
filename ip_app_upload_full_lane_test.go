@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Tells the app that it may send up to edge. The server has acknowledged all before
@@ -490,6 +492,88 @@ func TestAppsUploadIsNotToldTheRoomOfWhatWaits(t *testing.T) {
 				lane.unpark()
 				lane.acknowledgeAll(append(waiting, burst...)...)
 				lane.requireLine(0)
+			})
+		})
+	}
+}
+
+// An upload's packets come in one group and leave in several messages, as the lane has
+// room. Only those that have not left wait: what has left holds its room in the memory,
+// and counted a second time it would take the room that the app was promised. When the
+// lane refuses the rest, or closes, nothing waits.
+func TestAppsUploadWaitsOnlyWithWhatHasNotLeft(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		windowByteCount ByteCount
+		memoryByteCount ByteCount
+		refuses         bool
+		closes          bool
+	}{
+		{"all leave", 5000, mib(4), false, false},
+		{"the memory has no room for the rest", mib(1), kib(40), true, false},
+		{"the lane closes halfway", 5000, mib(4), false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				budget := NewTransferMemoryBudgetWithParent(c.memoryByteCount, NewTransferMemoryBudget(mib(4)))
+				lane := newTunnelFullLaneWithSettings(t, budget, 0, func(settings *SendBufferSettings) { settings.ResendQueueMaxByteCount = c.windowByteCount })
+				packets := [][]byte{}
+				for index := range 32 {
+					packets = append(packets, groupRecoveryPacket(uint32(1000+1000*index), 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 1000)))
+				}
+				if taken := lane.offer(packets...); taken != len(packets) {
+					t.Fatalf("premise: the lane took %d packets of %d", taken, len(packets))
+				}
+				lane.requireParked()
+				room, places := lane.sequence().uploadRoom, lane.sequence().packAdmission
+				requireWaiting := func(count int) {
+					t.Helper()
+					if waiting := room.waitingByteCount.Load(); waiting != int64(1040*count) {
+						t.Errorf("%d bytes wait for the lane, want the %d packets that have not left", waiting, count)
+					}
+				}
+				requireWaiting(len(packets))
+				lane.unpark()
+				turns, left, halfway := 0, len(packets), c.refuses || c.closes
+				for ; 0 < left && !(halfway && left < len(packets)); turns++ {
+					synctest.Wait()
+					if len(lane.route) == 0 {
+						t.Fatalf("%d packets have not left", left)
+					}
+					var confirm []*protocol.Ack
+					for len(lane.route) != 0 {
+						wire := <-lane.route
+						pack := decodeSendPackLifecycleWirePack(t, wire)
+						left -= len(pack.Frames)
+						confirm = append(confirm, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId})
+						MessagePoolReturn(wire)
+					}
+					if c.refuses {
+						requireWaiting(0)
+					} else {
+						requireWaiting(left)
+					}
+					for _, ack := range confirm {
+						if !halfway && !lane.client.sendBuffer.Ack(lane.peer, ack, 0) {
+							t.Fatal("the lane refused the peer's confirmation")
+						}
+					}
+				}
+				switch {
+				case halfway && left == 0:
+					t.Fatal("premise: the whole group left at once")
+				case c.closes:
+					if err := lane.closeClient(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				case !halfway && turns < 3:
+					t.Fatalf("premise: the group left at %d times, want 3 or more", turns)
+				}
+				requireWaiting(0)
+				if places.count != 0 || room.waitingUploadCount.Load() != 0 {
+					t.Errorf("%d places are still taken, and %d messages of uploads wait", places.count, room.waitingUploadCount.Load())
+				}
 			})
 		})
 	}
