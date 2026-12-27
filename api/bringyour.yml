@@ -3858,8 +3858,17 @@ paths:
         network has no such device (a child client, an inactive or removed
         client, or another network's client).
 
-        A request with none of `client_id`, `limit` and `cursor` (an empty
-        value is absent) answers the whole list in one answer, with no
+        With `order=recent` the pages come in the order that people read them
+        in: the devices that are connected now, then the others, each the last
+        signed in first. `search` and `show` leave out the others, and the
+        first page has `counts`. In a very large network such a page may hold
+        fewer devices than `limit`, none even, and still have a `next_cursor`:
+        the list ends only where that is absent. A device that connects or
+        signs in during a walk moves to the front, where the next walk reads
+        it.
+
+        A request with none of these (an empty value is absent) answers the
+        whole list in one answer, with no
         `next_cursor`, for the app versions that page nothing. An app's answer
         can be read under a body cap, such as the 2 MiB the iOS network
         extension reads while the VPN tunnel is up, so new clients read a page
@@ -3875,7 +3884,7 @@ paths:
             format: uuid
           required: false
           description: |
-            One device of the network to read. Not with `limit` or `cursor`.
+            One device of the network to read. Not with any other of these.
         - in: query
           name: cursor
           schema:
@@ -3891,6 +3900,35 @@ paths:
             default: 100
           required: false
           description: The page size.
+        - in: query
+          name: order
+          schema:
+            type: string
+            enum: [recent]
+          required: false
+          description: |
+            `recent` for the order that people read the list in; omit for
+            `client_id` order. A cursor goes on in its own order alone.
+        - in: query
+          name: search
+          schema:
+            type: string
+            maxLength: 100
+          required: false
+          description: |
+            With `order` alone: the devices with this text in their name,
+            description or `device_spec`, whatever its case, or the one whose
+            whole `client_id` it is. Every page takes the same one.
+        - in: query
+          name: show
+          schema:
+            type: string
+            enum: [all, connected]
+            default: all
+          required: false
+          description: |
+            With `order` alone: `connected` for the devices that are connected
+            now. Every page takes the same one.
       responses:
         "200":
           description: OK.
@@ -3901,8 +3939,10 @@ paths:
         "400":
           description: |
             `limit` is out of range or not a number, `cursor` is not one this
-            list returned, `client_id` is not a uuid, or `client_id` comes with
-            `limit` or `cursor`. Plain text body.
+            list returned, `client_id` is not a uuid or comes with another
+            parameter, `order` or `show` is not one of its values, `search` is
+            too long, or `search` or `show` comes without `order`. Plain text
+            body.
           content:
             text/plain:
               schema:
@@ -17533,7 +17573,9 @@ paths:
         code flow with PKCE S256, `state` and `nonce`. `client_auth` is
         `private_key_jwt` or `client_secret`; a client secret is sealed at once
         under a key only the server's vault holds, and is never answered
-        back. The issuer is an https URL whose host is public. The IdP signs
+        back. A `private_key_jwt` IdP needs the team's key first (`POST
+        /network/idp-key`). The issuer is an https URL whose host is public.
+        The IdP signs
         in to this network alone, and its identities are `(idp_id, sub)`,
         never an email. The team's Owner adds it: any other member is refused
         by the role gate (`RolePermissionRefused`). A network outside the team
@@ -17615,6 +17657,94 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/NetworkIdpSecretArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-key:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Make a team's sign-in key
+      description: |
+        Makes the key pair that the server signs in to the team's
+        `private_key_jwt` IdPs with (RS256, 2048 bits). With `next` false it is
+        the team's first one, used at once, and nothing changes where the team
+        has one. With `next` true it is the one that takes over: it is published
+        beside the used one, and signs nothing until `POST /network/idp-key-use`.
+        One waits at a time (`key_waits`). The private half is sealed and never
+        answered. The answer's `idp` holds the public ones and `key_url`, where
+        the IdP reads them.
+
+        The team's Owner, signed in lately. Records an admin event and sends the
+        Owners and Admins a security notice. A one-command admin token with the
+        `all` scope does it once (`ur admin idp key`): a retry of the same token
+        answers the first result and changes nothing.
+      operationId: networkIdpKey
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpKeyArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-key-use:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Use a team's next sign-in key
+      description: |
+        The key that waits takes over, and the server signs with it from then
+        on. The one before stays published for a day (`past`, with its
+        `end_time`), for IdPs that keep a copy, and then goes. Leave a day
+        between making a key and using it, for the same reason. A key that does
+        not wait is refused (`key_gone`), and the one in use changes nothing.
+
+        The team's Owner, signed in lately. Records an admin event and sends the
+        Owners and Admins a security notice. A one-command admin token with the
+        `all` scope does it once (`ur admin idp key use`).
+      operationId: networkIdpKeyUse
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpKeyUseArgs"
       responses:
         "200":
           description: OK, or `error`.
@@ -17761,6 +17891,44 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: Teams are not available.
+
+  /auth/sso/keys/{network_id}:
+    get:
+      x-internal: true
+      tags: [Authentication]
+      summary: Read a team's public sign-in keys
+      description: |
+        The public keys that a team's `private_key_jwt` IdP checks the server's
+        client assertions with (RFC 7523 §2.2, OpenID Connect Core §9), as a
+        JSON Web Key Set: the used one, the next one and those that were used
+        within the last day. An assertion's header names its key's `kid`. It
+        reads no credential. Readers may keep the answer for an hour.
+      operationId: authSsoKeys
+      security: []
+      parameters:
+        - name: network_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - keys
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NetworkIdpPublicKey"
+        "404":
+          description: The network has no keys, or there is no such network.
+        "429":
+          description: Too many requests from the caller's address.
 
   /auth/sso/callback:
     get:
@@ -24350,6 +24518,38 @@ components:
                 an Embed plan's allowance. This removes none. Absent for a
                 network that has hosted proxies. More values may follow.
               type: string
+        counts:
+          description: |
+            With `order` alone, on the first page: how many devices there are.
+          type: object
+          required:
+            - total
+            - connected
+            - matching
+          properties:
+            total:
+              description: The network's devices.
+              type: integer
+              format: int64
+            connected:
+              description: Those that are connected now.
+              type: integer
+              format: int64
+            matching:
+              description: Those that `search` and `show` list.
+              type: integer
+              format: int64
+            more:
+              description: |
+                The network has more devices than are counted, and each count is
+                at least the number here.
+              type: boolean
+        peers_off:
+          description: |
+            Beside `counts`: the network has more devices that signed in lately
+            than its devices are shown to each other live, so an app's live
+            list of them is empty.
+          type: boolean
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
@@ -39560,6 +39760,10 @@ components:
         error:
           type: object
           properties:
+            code:
+              description: For an app's own words, where there are some.
+              type: string
+              enum: [key_none, key_unavailable]
             message:
               type: string
 
@@ -41196,6 +41400,85 @@ components:
         access_days:
           description: For how many days a sign-in through the provider gives access. Somebody whom the provider turned off may keep it that long, unless they are removed here or SCIM says so.
           type: integer
+        keys:
+          description: The keys that the server signs in to a private_key_jwt provider with. The used one, the next one, then the past ones.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamIdpKey"
+        key_url:
+          description: Where a provider reads the public keys, once the server can sign.
+          type: string
+
+    NetworkTeamIdpKey:
+      type: object
+      required:
+        - key_id
+        - state
+        - create_time
+        - public_key_pem
+      properties:
+        key_id:
+          description: udid
+          type: string
+        state:
+          description: A next key signs nothing yet, and a past one no more. Both are published.
+          type: string
+          enum: [next, used, past]
+        create_time:
+          type: string
+          format: date-time
+        end_time:
+          description: A past key's, when it stops being published.
+          type: string
+          format: date-time
+        public_key_pem:
+          description: The public half, for a provider that takes no address.
+          type: string
+
+    NetworkIdpPublicKey:
+      type: object
+      required:
+        - kty
+        - kid
+        - alg
+        - use
+        - n
+        - e
+      properties:
+        kty:
+          type: string
+          enum: [RSA]
+        kid:
+          description: The key's RFC 7638 thumbprint.
+          type: string
+        alg:
+          type: string
+          enum: [RS256]
+        use:
+          type: string
+          enum: [sig]
+        n:
+          type: string
+        e:
+          type: string
+
+    NetworkIdpKeyArgs:
+      type: object
+      required:
+        - next
+      properties:
+        next:
+          description: The key that takes over from the used one. False makes the team's first.
+          type: boolean
+
+    NetworkIdpKeyUseArgs:
+      type: object
+      required:
+        - key_id
+      properties:
+        key_id:
+          description: udid
+          type: string
 
     NetworkTeamIdpProvider:
       type: object
@@ -41230,7 +41513,7 @@ components:
         code:
           description: For an app's own words, where there are some.
           type: string
-          enum: [provider_gone, own_sign_in_first, no_provider]
+          enum: [provider_gone, own_sign_in_first, no_provider, key_gone, key_waits, key_none, key_limit, key_unavailable]
         message:
           type: string
 
