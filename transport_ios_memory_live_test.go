@@ -56,9 +56,9 @@ func assertIosMemoryLiveSettings(t *testing.T, settings *PlatformTransportSettin
 		t.Fatalf("current iOS carrier profile=%+v", stats)
 	}
 	config := newPlatformQuicConfig(settings, 1)
-	// R20: the phone sizes, a claim of 919,436 bytes with 256 KiB of
-	// connection credit, so nine fit
-	if settings.H1BudgetByteCount != kib(256) || settings.H3BudgetByteCount != ByteCount(919436) ||
+	// R20: the phone sizes, a claim with 256 KiB of connection
+	// credit, so nine fit
+	if settings.H1BudgetByteCount != kib(256) || settings.H3BudgetByteCount != testPhoneH3ClaimByteCount ||
 		settings.H3SocketReadBufferByteCount != kib(32) || settings.H3SocketWriteBufferByteCount != kib(16) ||
 		config.InitialStreamReceiveWindow != uint64(kib(128)) || config.InitialConnectionReceiveWindow != uint64(kib(256)) ||
 		config.MaxStreamReceiveWindow != uint64(kib(192)) || config.MaxConnectionReceiveWindow != uint64(kib(256)) ||

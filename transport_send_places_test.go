@@ -43,6 +43,9 @@ func testSendPlaces(t testing.TB, routes *RouteManager) *sendPlaces {
 	return places
 }
 
+// What an H3 connection claims on a phone: its places for small messages, and the rest.
+const testPhoneH3ClaimByteCount = ByteCount(874296 + smallSendPlaceCount*4108)
+
 // How many large and small messages have a place.
 func (self *sendPlaces) takenForTest() [2]int {
 	return [2]int{len(self.large), len(self.small)}
@@ -554,39 +557,37 @@ func TestPlatformH1MessageKeepsItsPlaceUntilItIsWritten(t *testing.T) {
 }
 
 // On an H3 connection a message keeps its place while it waits for its stream and while the
-// writer is on it. A datagram is written at once.
+// writer is on it. A datagram is written at once, however many wait for the stream.
 func TestPlatformH3MessagesKeepTheirPlacesUntilTheyAreWritten(t *testing.T) {
 	for _, streamOnly := range []bool{true, false} {
 		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
 			newH3FakePeer(t, network, authority, h3FakePeerConfig{streamOnly: streamOnly})
 			release := make(chan struct{})
 			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4}, func(settings *PlatformTransportSettings) {
+				ApplyMobilePlatformTransportMemoryPolicy(settings, mib(32))
 				settings.beforeH3StreamWriteForTest = func() { <-release }
 			})
 			if took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 }); took < 0 {
 				t.Fatal("the connection was not made")
 			}
 			places := testSendPlaces(t, fixture.routes)
-			packetWant := [2]int{1, 2}
-			if streamOnly {
-				packetWant = [2]int{1, 3}
-			}
-			for _, message := range []struct {
-				byteCount int
-				want      [2]int
-			}{
-				{byteCount: 9000, want: [2]int{1, 0}},
-				{byteCount: 3000, want: [2]int{1, 1}},
-				{byteCount: 3000, want: [2]int{1, 2}},
-				{byteCount: 200, want: packetWant},
-			} {
-				if err := writeTestSendQueueMessage(fixture.routes, 1, message.byteCount); err != nil {
+			sendOne := func(byteCount int, want [2]int) {
+				if err := writeTestSendQueueMessage(fixture.routes, 1, byteCount); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				if got := places.takenForTest(); got != message.want {
-					t.Errorf("stream only %t: %v places are taken behind %d bytes, want %v", streamOnly, got, message.byteCount, message.want)
+				if got := places.takenForTest(); got != want {
+					t.Errorf("stream only %t: %v places are taken behind %d bytes, want %v", streamOnly, got, byteCount, want)
 				}
+			}
+			sendOne(9000, [2]int{1, 0})
+			for i := range smallSendPlaceCount - 1 {
+				sendOne(3000, [2]int{1, i + 1})
+			}
+			if streamOnly {
+				sendOne(200, [2]int{1, smallSendPlaceCount})
+			} else {
+				sendOne(200, [2]int{1, smallSendPlaceCount - 1})
 			}
 			close(release)
 			if took := fixture.waitFor(time.Minute, func() bool { return places.takenForTest() == [2]int{} }); took < 0 {
@@ -602,7 +603,11 @@ func TestPlatformEndedConnectionHasNoPlacesTaken(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	assertMessagePoolOwnership(t)
 	send := func(t *testing.T, routes *RouteManager) *sendPlaces {
-		for _, byteCount := range []int{9000, 3000, 3000, 3000} {
+		for i := range 1 + smallSendPlaceCount {
+			byteCount := 3000
+			if i == 0 {
+				byteCount = 9000
+			}
 			if err := writeTestSendQueueMessage(routes, 1, byteCount); err != nil {
 				t.Fatal(err)
 			}
@@ -638,8 +643,6 @@ func TestPlatformEndedConnectionHasNoPlacesTaken(t *testing.T) {
 			newH3FakePeer(t, network, authority, h3FakePeerConfig{streamOnly: streamOnly})
 			release := make(chan struct{})
 			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4}, func(settings *PlatformTransportSettings) {
-				// the dispatcher holds one message for a stream queue of one
-				settings.H3DatagramSettings.HybridStreamQueueMessageCount = 1
 				settings.beforeH3StreamWriteForTest = func() { <-release }
 			})
 			if took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 }); took < 0 {

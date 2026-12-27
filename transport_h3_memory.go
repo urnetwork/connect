@@ -135,10 +135,10 @@ type platformH3Ledger struct {
 	reassembly ByteCount
 	// quic-go's received packets not yet processed, and the connection state
 	control ByteCount
-	// the routes, which hold the places of messages to send and the route depth
-	// of received ones, five
-	// dispatcher, read and pending holds, the hybrid stream queue and the
-	// stream write batch, with their channel slots and pool headers
+	// the routes, which hold the places of messages to send, whichever queue
+	// they are in, and the route depth of received ones, five dispatcher, read
+	// and pending holds, and the stream write batch, with their channel slots
+	// and pool headers
 	application ByteCount
 }
 
@@ -188,7 +188,6 @@ func (self *PlatformTransportSettings) h3Ledger() platformH3Ledger {
 			ByteCount(datagrams.MaxReassemblyMessageCount)*platformH3ReassemblyDescriptorByteCount,
 		control: ByteCount(unprocessed)*platformH3RootByteCount + platformH3ConnectionStateByteCount,
 		application: self.sendPlacesByteCount() + ByteCount(transport.h3TransportBufferSize()+5)*messageByteCount +
-			ByteCount(datagrams.HybridStreamQueueByteCount()) +
 			ByteCount(max(0, self.H3StreamWriteBatchMaxByteCount)) +
 			platformH3ApplicationDescriptorByteCount,
 	}
@@ -229,7 +228,7 @@ func applyPlatformH3MemoryPolicy(settings *PlatformTransportSettings, target Byt
 // LBALTOPT2 R20). A phone has six to ten peers, each with an H3 carrier of
 // its own, beside its provider's control paths, so each carrier's queues and
 // buffers are sized for a share of the budget rather than for one carrier's
-// peak: with them every claim is about 0.88 MiB, nine fit the 8 MiB budget of
+// peak: with them every claim is about 0.85 MiB, nine fit the 8 MiB budget of
 // iOS's 32-MiB target and eighteen the 16 MiB of Android's 64. They are the
 // policy's values for the settings it is given, not settings of their own; an
 // embedder's smaller values stand.
@@ -251,14 +250,9 @@ const (
 	// roots.
 	mobilePlatformH3SendFlightFrameCount = 48
 	// The reassembler's peer payload cap holds two whole 8-KiB messages.
-	mobilePlatformH3ReassemblyByteCount    = 16 * 1024
-	mobilePlatformH3ReassemblyMessageCount = 8
-	// The hybrid stream queue holds as many messages as a route, and two of
-	// the 16-KiB framer maximum, so no message the stream lane carries is
-	// refused as oversize.
-	mobilePlatformH3HybridStreamQueueMessageCount     = platformH3MemoryQueueCount
-	mobilePlatformH3HybridStreamQueuePayloadByteCount = 32 * 1024
-	mobilePlatformH3StreamWriteBatchByteCount         = 16 * 1024
+	mobilePlatformH3ReassemblyByteCount       = 16 * 1024
+	mobilePlatformH3ReassemblyMessageCount    = 8
+	mobilePlatformH3StreamWriteBatchByteCount = 16 * 1024
 )
 
 // ApplyMobilePlatformTransportMemoryPolicy keeps mobile carrier ownership
@@ -312,8 +306,6 @@ func ApplyMobilePlatformTransportMemoryPolicy(settings *PlatformTransportSetting
 		min(datagrams.MaxReassemblyByteCount, mobilePlatformH3ReassemblyByteCount))
 	datagrams.MaxReassemblyMessageCount = min(datagrams.MaxReassemblyMessageCount, mobilePlatformH3ReassemblyMessageCount)
 	datagrams.ProcessReassemblyByteCount = int64(datagrams.MaxReassemblyByteCount)
-	datagrams.HybridStreamQueueMessageCount = min(datagrams.HybridStreamQueueMessageCount, mobilePlatformH3HybridStreamQueueMessageCount)
-	datagrams.HybridStreamQueuePayloadByteCount = min(datagrams.HybridStreamQueuePayloadByteCount, mobilePlatformH3HybridStreamQueuePayloadByteCount)
 	connection := phone(settings.H3MaxConnectionReceiveWindowByteCount, mobilePlatformH3ConnectionReceiveWindowByteCount)
 	stream := connection * 3 / 4
 	if 0 < settings.H3MaxStreamReceiveWindowByteCount {

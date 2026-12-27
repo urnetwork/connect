@@ -57,6 +57,13 @@ func TestAutoTransportsKeepH3WhileH1DialsAnExtenderThatDoesNotAnswer(t *testing.
 	settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
 	ApplyMobilePlatformTransportMemoryPolicy(settings, target)
 	settings.PlatformTransportBudget = NewMobilePlatformTransportBudgetForMemoryTarget(target)
+	// beside five h3 leases and two dials of the extender there is no room for a
+	// third h1 claim
+	other := settings.PlatformTransportBudget.register(platformTransportBudgetExtender, kib(128), false)
+	if !other.TryAcquire() {
+		t.Fatal("the budget is not free")
+	}
+	t.Cleanup(other.Release)
 	settings.EnableH1Plus = false
 	settings.Log = NewNoopLogger()
 	settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2}

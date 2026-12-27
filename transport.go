@@ -5587,30 +5587,14 @@ func (self *PlatformTransport) runH3(
 				}
 			}()
 			// Hybrid H3 dispatches the two physical lanes before either writer can
-			// block. The extra queue transfers pooled-message ownership under both
-			// count and retained-backing-byte limits. Legacy stream-only H3 consumes
-			// the published route directly.
+			// block: the stream's queue has room for every message with a place, so
+			// none that goes through the stream keeps a DATAGRAM behind it waiting.
+			// Legacy stream-only H3 consumes the published route directly.
 			var streamSend chan []byte
-			var streamSendBudget *H3HybridStreamSendBudget
 			streamInput := (<-chan []byte)(send)
 			if connStream.useH3Datagrams {
-				streamQueueMessageCount := min(
-					self.h3DatagramSettings.HybridStreamQueueMessageCount,
-					max(1, self.h3TransportBufferSize()),
-				)
-				streamSend = make(chan []byte, streamQueueMessageCount)
-				streamSendBudget = NewH3HybridStreamSendBudget(
-					streamQueueMessageCount,
-					self.h3DatagramSettings.HybridStreamQueueByteCount(),
-					self.h3DatagramStats,
-				)
+				streamSend = sendPlaces.newQueue()
 				streamInput = streamSend
-			}
-			releaseStreamMessage := func(message []byte) {
-				if streamSendBudget != nil {
-					streamSendBudget.Release(H3HybridStreamRetainedByteCount(message))
-				}
-				returnLaneMessage(message, sendPlaces)
 			}
 
 			// Allocated only if this generation actually selects the reliable data
@@ -5683,7 +5667,7 @@ func (self *PlatformTransport) runH3(
 					}
 				}
 				for _, message := range messages {
-					releaseStreamMessage(message)
+					returnLaneMessage(message, sendPlaces)
 				}
 				// the next batch reuses the storage; hold no returned message
 				clear(messages)
@@ -5743,7 +5727,7 @@ func (self *PlatformTransport) runH3(
 					handleCancel()
 					if streamSend != nil {
 						for message := range streamSend {
-							releaseStreamMessage(message)
+							returnLaneMessage(message, sendPlaces)
 						}
 					}
 				}()
@@ -5755,7 +5739,7 @@ func (self *PlatformTransport) runH3(
 				var pendingMessage []byte
 				defer func() {
 					if pendingMessage != nil {
-						releaseStreamMessage(pendingMessage)
+						returnLaneMessage(pendingMessage, sendPlaces)
 					}
 				}()
 				for {
@@ -5814,35 +5798,6 @@ func (self *PlatformTransport) runH3(
 					defer handleCancel()
 					defer close(streamSend)
 
-					offerStream := func(message []byte) bool {
-						retainedByteCount := H3HybridStreamRetainedByteCount(message)
-						if streamSendBudget.MaxByteCount() < retainedByteCount &&
-							len(message) <= streamSendBudget.MaxByteCount()-MessagePoolMetaByteCount {
-							compactMessage := MessagePoolCopy(message)
-							MessagePoolReturn(message)
-							message = compactMessage
-							retainedByteCount = H3HybridStreamRetainedByteCount(message)
-						}
-						if !streamSendBudget.Acquire(handleCtx, retainedByteCount) {
-							returnLaneMessage(message, sendPlaces)
-							if handleCtx.Err() == nil {
-								logH3WriteError(fmt.Errorf(
-									"H3 hybrid stream message retained bytes %d exceed queue limit %d",
-									retainedByteCount,
-									streamSendBudget.MaxByteCount(),
-								))
-							}
-							return false
-						}
-						select {
-						case <-handleCtx.Done():
-							streamSendBudget.Release(retainedByteCount)
-							returnLaneMessage(message, sendPlaces)
-							return false
-						case streamSend <- message:
-							return true
-						}
-					}
 					for {
 						select {
 						case <-handleCtx.Done():
@@ -5875,9 +5830,7 @@ func (self *PlatformTransport) runH3(
 									continue
 								}
 							}
-							if !offerStream(message) {
-								return
-							}
+							streamSend <- message
 						}
 					}
 				}, handleCancel)
