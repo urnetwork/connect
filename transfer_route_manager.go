@@ -180,6 +180,14 @@ func (self TransferCarrierProperties) WithAuthenticatedSource(id Id) TransferCar
 	return self
 }
 
+// Name the one client a custom P2P receive lane's association reaches, which
+// `ClientSettings.P2pPeerSourceOnly` asks of every P2P lane. A zero id leaves
+// the lane without a peer, and such a client refuses all it carries.
+func (self TransferCarrierProperties) WithReceivePeer(id Id) TransferCarrierProperties {
+	self.receivePeerId = id
+	return self
+}
+
 func (self TransferCarrierProperties) messageUnreliable(
 	transferFrameBytes []byte,
 ) bool {
