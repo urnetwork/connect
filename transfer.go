@@ -9577,15 +9577,22 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		// admission capacity; only H3 reserves one slot for another flow.
 		admissionKey = sendSchedulingKey{}
 	}
-	admissionKey.upload = sendPack.takesUploadPlace(admission)
+	uploadData := sendPack.hasUploadData(admission)
+	admissionKey.upload = uploadData && sendPack.takesUploadPlace(admission)
 	admissionKey.datagram = sendPack.datagram()
 	var acquired, closed bool
 	var waiter *sendPackAdmissionWaiter
 	if place := sendPack.place(); place != nil && timeout == 0 {
 		acquired, closed = admission.tryAcquireInPlace(admissionKey, sendPack.schedulingKey, place)
 		sendPack.sharesPlace = acquired && sendPack.schedulingKey.valid
-	} else {
+	} else if !uploadData {
 		acquired, closed, waiter = admission.tryAcquire(admissionKey, timeout != 0)
+	} else if acquired, closed, _ = admission.tryAcquire(admissionKey, false); !acquired && !closed {
+		// the same for a sender that may wait: it would hold up the calls behind it
+		if sendPack.enterBeyondPlaces(admission, admissionKey) {
+			return true, nil
+		}
+		admissionKey, acquired, closed, waiter = admission.tryAcquireAnyKind(admissionKey, sendPack.schedulingKey, sendPack.waitsWhenTheLineHasRoom(admission), timeout != 0)
 	}
 	if waiter != nil {
 		var timeoutChannel <-chan time.Time
@@ -9594,7 +9601,7 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		}
 		select {
 		case <-waiter.ready:
-			acquired, closed = waiter.granted, !waiter.granted
+			admissionKey, acquired, closed = waiter.key, waiter.granted, !waiter.granted
 		case <-sendPack.Ctx.Done():
 			admission.abandon(waiter)
 			return false, errors.New("Done.")
@@ -9609,10 +9616,7 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 	if closed {
 		return false, errors.New("Done.")
 	}
-	if !acquired && self.packAdmission != nil && sendPack.enterBeyondPlaces(admission) {
-		// for the slot it may get later: the line has those of uploads
-		admissionKey.upload = sendPack.uploadLineBound != nil
-		sendPack.admissionKey = admissionKey
+	if !acquired && !uploadData && self.packAdmission != nil && sendPack.enterBeyondPlaces(admission, admissionKey) {
 		return true, nil
 	}
 	if !acquired {

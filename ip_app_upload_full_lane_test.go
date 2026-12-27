@@ -92,6 +92,15 @@ func (self *tunnelFullLane) call(count int) [][]byte {
 // took. The device saw each start, and none has sent enough to count as an upload.
 func (self *tunnelFullLane) start(count int) [][]byte {
 	self.t.Helper()
+	return self.startWith(count, 0, func(path *IpPath, update *multiClientChannelUpdate) []byte {
+		return ipOosTcpPacketSequence(path, tcpFlagAck, 1000, bytes.Repeat([]byte{byte(path.SourcePort)}, 1000))
+	})
+}
+
+// The same with the packet that first returns for each connection. What a sender that
+// may wait still waits with is not taken.
+func (self *tunnelFullLane) startWith(count int, timeout time.Duration, first func(path *IpPath, update *multiClientChannelUpdate) []byte) [][]byte {
+	self.t.Helper()
 	updates := map[int]*multiClientChannelUpdate{}
 	others := self.parent.sendClientPathForTest
 	self.parent.sendClientPathForTest = func(ipPath *IpPath, pin flowPin, callback func(*multiClientChannelUpdate, *multiClientChannel)) {
@@ -113,8 +122,11 @@ func (self *tunnelFullLane) start(count int) [][]byte {
 		update.sequenceRecovery = tcpCollapseRecovery{client: self.selected, ack: 1000, seen: true, peerSeen: true, windowScaleEnabled: true}
 		self.t.Cleanup(update.Close)
 		updates[path.SourcePort] = update
-		packet := ipOosTcpPacketSequence(path, tcpFlagAck, 1000, bytes.Repeat([]byte{byte(index)}, 1000))
-		if self.offer(packet) == 1 {
+		packet := first(path, update)
+		taken := make(chan int, 1)
+		go func() { taken <- self.offerTimeout(timeout, packet) }()
+		synctest.Wait()
+		if len(taken) == 1 && <-taken == 1 {
 			packets = append(packets, packet)
 		}
 	}
@@ -475,6 +487,144 @@ func TestAppsRequestPassesTheUploadInLine(t *testing.T) {
 	})
 }
 
+// Beside an upload whose messages wait in line, a packet of another connection is not
+// refused while the lane has a place that uploads don't have, whatever it carries,
+// whatever the device knows of its connection. When the line is full, data that could
+// wait there otherwise takes one while fewer than half of them are taken. A sender that
+// may wait doesn't wait then.
+func TestAppsPacketsHaveAPlaceBesideAnUpload(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		sequence uint32
+		flags    byte
+		count    int
+		// it may wait in line when that has room
+		waits  bool
+		change func(update *multiClientChannelUpdate)
+	}{
+		{name: "opening with data", sequence: 999, flags: tcpFlagSyn, count: 1000},
+		{name: "reset with data", sequence: 1000, flags: tcpFlagAck | tcpFlagRst, count: 1000},
+		{name: "close with data", sequence: 1000, flags: tcpFlagAck | tcpFlagFin, count: 1000, waits: true},
+		{name: "close", sequence: 1000, flags: tcpFlagAck | tcpFlagFin},
+		{name: "acknowledgement", sequence: 1000, flags: tcpFlagAck},
+		{name: "first data", sequence: 1000, flags: tcpFlagAck, count: 1000, waits: true},
+		{name: "data again", sequence: 1000, flags: tcpFlagAck, count: 1000, waits: true, change: func(update *multiClientChannelUpdate) {
+			update.sequenceRecovery.ack = 2000
+		}},
+		{name: "data of another upload", sequence: 1000, flags: tcpFlagAck, count: 1000, waits: true, change: func(update *multiClientChannelUpdate) {
+			update.upload = &uploadWindow{edge: 9000, ack: 1000, sent: 1000 + uploadMinPacketCount*1000, packetByteCount: 1040, payloadByteCount: 1000, room: &uploadLaneRoom{}}
+			update.upload.room.uploads.add(&update.upload.laneCounted, time.Now())
+		}},
+		{name: "probe of an idle connection", sequence: 999, flags: tcpFlagAck, count: 1, waits: true},
+		{name: "probe of a closed window", sequence: 1000, flags: tcpFlagAck, count: 1, change: func(update *multiClientChannelUpdate) {
+			update.upload = &uploadWindow{edge: 1000, ack: 1000, sent: 1000 + uploadMinPacketCount*1000, packetByteCount: 1040, payloadByteCount: 1000, room: &uploadLaneRoom{}}
+			update.upload.room.uploads.add(&update.upload.laneCounted, time.Now())
+		}},
+		{name: "data without a window scale", sequence: 1000, flags: tcpFlagAck, count: 1000, change: func(update *multiClientChannelUpdate) {
+			update.sequenceRecovery.windowScaleEnabled = false
+		}},
+		{name: "upload without a window scale", sequence: 1000, flags: tcpFlagAck, count: 1000, change: func(update *multiClientChannelUpdate) {
+			update.sequenceRecovery.windowScaleEnabled = false
+			update.upload = &uploadWindow{edge: 9000, ack: 1000, sent: 1000 + uploadMinPacketCount*1000, packetByteCount: 1040, payloadByteCount: 1000, room: &uploadLaneRoom{}}
+			update.upload.room.uploads.add(&update.upload.laneCounted, time.Now())
+		}},
+		{name: "data that another exit answered before", sequence: 1000, flags: tcpFlagAck, count: 1000, change: func(update *multiClientChannelUpdate) {
+			update.sequenceRecovery.client = nil
+		}},
+		{name: "data the server did not answer yet", sequence: 1000, flags: tcpFlagAck, count: 1000, change: func(update *multiClientChannelUpdate) {
+			update.sequenceRecovery.seen, update.sequenceRecovery.peerSeen = false, false
+		}},
+	} {
+		for name, waiting := range map[string]int{"": 38, " with a full line": uploadLineMaxCount} {
+			for sender, timeout := range map[string]time.Duration{"": 0, " of a sender that waits": -1} {
+				t.Run(c.name+name+sender, func(t *testing.T) {
+					assertMessagePoolOwnership(t)
+					synctest.Test(t, func(t *testing.T) {
+						lane := newTunnelFullLane(t, nil)
+						lane.allowUpload(1000 + 1000*100)
+						lane.countUpload()
+						upload := lane.upload(3000, uint32(3000+1000*(2+waiting)))
+						// one of the two other places is taken
+						calls := 1
+						if c.waits && waiting == uploadLineMaxCount {
+							calls = 0
+						}
+						others := lane.call(calls)
+						if len(upload) != 2+waiting || len(others) != calls {
+							t.Fatalf("premise: the lane took %d packets of the upload, want %d, and %d of a call, want %d", len(upload), 2+waiting, len(others), calls)
+						}
+						lane.requireLine(int32(waiting))
+						packet := lane.startWith(1, timeout, func(path *IpPath, update *multiClientChannelUpdate) []byte {
+							if c.change != nil {
+								c.change(update)
+							}
+							return ipOosTcpPacketSequence(path, c.flags, c.sequence, bytes.Repeat([]byte{0x11}, c.count))
+						})
+						if len(packet) != 1 {
+							t.Fatal("the lane had no place for it")
+						}
+						lane.requireLeave(upload, append(others, packet...))
+					})
+				})
+			}
+		}
+	}
+}
+
+// Many uploads that go on at once fill the line. What they send then leaves half of the
+// other places to a call beside them.
+func TestAppsCallHasAPlaceWhenTheLineIsFull(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLane(t, nil)
+		lane.allowUpload(1000 + 1000*100)
+		lane.countUpload()
+		upload := lane.upload(3000, 3000+1000*(2+uploadLineMaxCount))
+		if len(upload) != 2+uploadLineMaxCount {
+			t.Fatalf("premise: the lane took %d packets of the upload, want %d", len(upload), 2+uploadLineMaxCount)
+		}
+		others := lane.start(3)
+		call := lane.call(1)
+		if len(others) != 1 || len(call) != 1 {
+			t.Errorf("the lane took %d packets of others that upload, want 1, and %d of a call, want 1", len(others), len(call))
+		}
+		lane.requireLeave(upload, append(call, others...))
+	})
+}
+
+// Data that can't wait in line takes no other place while an earlier packet of its
+// connection waits there, which it would pass: the app sends it again later. Data past
+// the window it was told is such, and what comes while the line is full.
+func TestAppsDataDoesNotPassItsUploadInLine(t *testing.T) {
+	for name, waiting := range map[string]int{"past its window": 4, "with a full line": uploadLineMaxCount} {
+		t.Run(name, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				lane := newTunnelFullLane(t, nil)
+				next := uint32(3000 + 1000*(2+waiting))
+				lane.allowUpload(next)
+				if waiting == uploadLineMaxCount {
+					lane.allowUpload(next + 1000)
+				}
+				lane.countUpload()
+				upload := lane.upload(3000, next+1000)
+				if len(upload) != 2+waiting {
+					t.Fatalf("the lane took %d packets of the upload, want %d", len(upload), 2+waiting)
+				}
+				lane.requireLine(int32(waiting))
+				lane.unpark()
+				lane.acknowledgeAll(upload...)
+				lane.requireLine(0)
+				again := lane.upload(next, next+1000)
+				if len(again) != 1 {
+					t.Error("the lane had no place for the last packet when it was sent again")
+				}
+				lane.acknowledgeAll(again...)
+			})
+		})
+	}
+}
+
 // A connection that no longer counts as an upload keeps its order: while its packets
 // wait in line the next ones stay behind them, though the lane has a place for them.
 func TestAppsUploadKeepsItsOrderAfterAPause(t *testing.T) {
@@ -499,18 +649,27 @@ func TestAppsUploadKeepsItsOrderAfterAPause(t *testing.T) {
 	})
 }
 
-// The end of an upload, and a new connect from its port, stay behind its data in
-// line.
+// The end of an upload, also one that carries data, and a new connect from its port stay
+// behind its data in line.
 func TestAppsCloseStaysBehindItsUploadInLine(t *testing.T) {
-	for name, flags := range map[string]byte{"close": tcpFlagAck | tcpFlagFin, "reset": tcpFlagAck | tcpFlagRst} {
-		t.Run(name, func(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		flags byte
+		data  []byte
+	}{
+		{"close", tcpFlagAck | tcpFlagFin, nil},
+		{"reset", tcpFlagAck | tcpFlagRst, nil},
+		{"close with data", tcpFlagAck | tcpFlagFin, []byte{1}},
+		{"reset with data", tcpFlagAck | tcpFlagRst, []byte{1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			assertMessagePoolOwnership(t)
 			synctest.Test(t, func(t *testing.T) {
 				lane := newTunnelFullLane(t, nil)
 				sent := lane.fill()
-				lane.allowUpload(9000)
+				lane.allowUpload(9000 + 1)
 				sent = append(sent, lane.upload(3000, 9000)...)
-				closing := groupRecoveryPacket(9000, 500, 64, flags, nil)
+				closing := groupRecoveryPacket(9000, 500, 64, c.flags, c.data)
 				if len(sent) != 8 || lane.offer(closing) != 1 {
 					t.Fatalf("the full lane took %d packets, want 8, or refused the end", len(sent))
 				}
@@ -533,7 +692,7 @@ func TestAppsUploadsInLineKeepTheOrderOfTheSendersThatWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lane := newTunnelFullLane(t, nil)
 		sent := lane.fill()
-		lane.allowUpload(8000)
+		lane.allowUpload(7000)
 		sent = append(sent, lane.fillUploads()...)
 		sent = append(sent, lane.upload(5000, 7000)...)
 		waits := groupRecoveryPacket(7000, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 1000))
@@ -549,6 +708,83 @@ func TestAppsUploadsInLineKeepTheOrderOfTheSendersThatWait(t *testing.T) {
 			t.Error("the sender that waited found no place")
 		}
 	})
+}
+
+// What waits in line was taken from its sender, also from one that would have waited for
+// a place. So its buffers are given back once however it ends: with its lane, with its
+// client, or written, though the sender has closed or its wait would be over by then.
+// One that waits behind it is told that its own packet was not taken.
+func TestAppsUploadsInLineAreGivenBackOnce(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		written bool
+		end     func(t *testing.T, lane *tunnelFullLane)
+	}{
+		{"its lane ends", false, func(t *testing.T, lane *tunnelFullLane) {
+			lane.sequence().Cancel()
+			lane.unpark()
+		}},
+		{"its client closes", false, func(t *testing.T, lane *tunnelFullLane) {
+			if err := lane.closeClient(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}},
+		{"its sender closes", true, func(t *testing.T, lane *tunnelFullLane) {
+			lane.parent.cancel()
+		}},
+		{"the wait would be over", true, func(t *testing.T, lane *tunnelFullLane) {
+			time.Sleep(3 * time.Second)
+		}},
+	} {
+		for name, timeout := range map[string]time.Duration{"": 0, " and its sender may wait": time.Second} {
+			t.Run(c.name+name, func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				synctest.Test(t, func(t *testing.T) {
+					budget := NewTransferMemoryBudget(mib(4))
+					lane := newTunnelFullLane(t, budget)
+					sent := lane.fill()
+					lane.allowUpload(9000)
+					sent = append(sent, lane.fillUploads()...)
+					start := time.Now()
+					for sequence := uint32(5000); sequence < 9000; sequence += 1000 {
+						sent = append(sent, groupRecoveryPacket(sequence, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 1000)))
+						if lane.offerTimeout(timeout, sent[len(sent)-1]) != 1 {
+							t.Fatal("premise: the line had no room")
+						}
+					}
+					lane.requireLine(4)
+					if waited := time.Since(start); waited != 0 {
+						t.Errorf("the sender waited %v", waited)
+					}
+					late := make(chan int, 1)
+					go func() {
+						late <- lane.offerTimeout(timeout, groupRecoveryPacket(9000, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 1000)))
+					}()
+					synctest.Wait()
+					c.end(t, lane)
+					if c.written {
+						if count := <-late; count != 0 {
+							t.Error("the lane took a packet that passes those in line")
+						}
+						lane.unpark()
+						lane.acknowledgeAll(sent...)
+					}
+					synctest.Wait()
+					lane.requireLine(0)
+					if err := lane.closeClient(t.Context()); err != nil {
+						t.Error(err)
+					}
+					synctest.Wait()
+					if used := budget.UsedByteCount() + budget.CountedByteCount(); used != 0 {
+						t.Errorf("the closed lane's ledger still counts %d bytes", used)
+					}
+					if started, ended := lane.started.Load(), lane.terminal.Load(); started == 0 || started != ended {
+						t.Errorf("%d of %d packets had their end reported", ended, started)
+					}
+				})
+			})
+		}
+	}
 }
 
 // A lane that closes gives up what waits in line, and what follows it there.
@@ -575,6 +811,48 @@ func TestAppsUploadsInLineEndWithTheLane(t *testing.T) {
 			t.Errorf("%d of %d packets had their end reported", ended, started)
 		}
 	})
+}
+
+// A sender that waits with an upload's packet gets whichever slot comes free first. It
+// gets only one of the uploads' while an earlier packet of its connection waits in line,
+// or while half of the others are taken when it has to leave those. It gives back the
+// one it got.
+func TestSendPackAdmissionGivesAWaitingUploadTheFirstFreeSlot(t *testing.T) {
+	upload, other := sendSchedulingKey{upload: true}, sendSchedulingKey{}
+	connection := sendSchedulingKey{valid: true}
+	for _, c := range []struct {
+		name     string
+		behind   bool
+		keepHalf bool
+		want     bool
+	}{{name: "any", want: true}, {name: "behind its own", behind: true}, {name: "half kept", keepHalf: true}} {
+		for freed, kept := range map[sendSchedulingKey]sendSchedulingKey{upload: other, other: upload} {
+			admission := newSendPackAdmission(2)
+			for _, key := range []sendSchedulingKey{upload, upload, other, other} {
+				if acquired, _, _ := admission.tryAcquire(key, false); !acquired {
+					t.Fatal("premise: a slot is missing")
+				}
+			}
+			if c.behind {
+				admission.waiters = append(admission.waiters, &sendPackAdmissionWaiter{key: upload, follows: true, pack: &SendPack{schedulingKey: connection}})
+			}
+			_, acquired, closed, waiter := admission.tryAcquireAnyKind(upload, connection, c.keepHalf, true)
+			if acquired || closed || waiter == nil {
+				t.Fatal("a sender got a slot though none was free")
+			}
+			admission.release(freed)
+			if want := freed.upload || c.want; waiter.granted != want || waiter.granted && waiter.key != freed {
+				t.Errorf("%s: the slot of the upload's kind %t went to the sender %t as %t, want %t", c.name, freed.upload, waiter.granted, waiter.key.upload, want)
+			}
+			admission.abandon(waiter)
+			for _, key := range []sendSchedulingKey{freed, kept, kept} {
+				admission.release(key)
+			}
+			if admission.count != 0 || admission.uploadCount != 0 || len(admission.byKey) != 0 {
+				t.Errorf("%s: %d slots are still taken, %d of them by uploads", c.name, admission.count, admission.uploadCount)
+			}
+		}
+	}
 }
 
 // Uploads have as many slots of their own as everything else has. So neither keeps the

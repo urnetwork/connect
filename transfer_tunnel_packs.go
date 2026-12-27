@@ -177,10 +177,12 @@ func (self *parsedPacketGroup) closesTcp() bool {
 	return closes
 }
 
-// Reports whether the group carries data of a tcp connection.
+// Reports whether the group has data of an open connection. An opening may carry data
+// too, and a reset, but neither is what an upload sends.
 func (self *parsedPacketGroup) hasTcpData() bool {
 	return slices.ContainsFunc(self.packets, func(packet parsedPacket) bool {
-		return packet.ipPath.Protocol == IpProtocolTcp && packet.ipPath.TcpPayloadByteCount != 0
+		path := packet.ipPath
+		return path.Protocol == IpProtocolTcp && !path.Syn && !path.Rst && path.TcpPayloadByteCount != 0
 	})
 }
 
@@ -224,14 +226,14 @@ func (self *multiClientChannelUpdate) mayCloseBeyondPlaces(closing *parsedPacket
 // Has a refused Pack wait beyond the places of admission when it is one of the
 // tunnel's or an app's close, or in line for a place when it is of an upload
 // (enterUploadLine). Its place in the bound ends with releaseAdmission.
-func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission) bool {
+func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission, admissionKey sendSchedulingKey) bool {
 	group, ok := self.ackTarget.(*parsedPacketGroup)
 	if !ok {
 		return false
 	}
 	bound := group.beyondPlacesBound()
 	if bound == nil {
-		return self.enterUploadLine(admission, group)
+		return self.enterUploadLine(admission, admissionKey, group)
 	}
 	if !bound.take() {
 		return false
@@ -240,7 +242,8 @@ func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission) bool {
 		bound.release()
 		return false
 	}
-	self.admission = admission
+	admissionKey.upload = false
+	self.admission, self.admissionKey = admission, admissionKey
 	self.tunnelPackBound = bound
 	return true
 }

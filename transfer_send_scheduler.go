@@ -51,7 +51,9 @@ func scheduleIpFlow(ipPath *IpPath) sendSchedulingKeyOption {
 // The data of uploads waits in line for its slots, so it would take each one as it
 // comes free, and what an app sends beside them, such as a call's packets, would find
 // none. So uploads have capacity slots of their own, and everything else has as many.
-// Neither takes the other's, however much of it there is.
+// What waits in line takes only those, however much there is. An upload's Pack that
+// finds none of them and can't wait in line takes one of the others, as any Pack does
+// (tryAcquireAnyKind).
 //
 // Safe for concurrent use.
 type sendPackAdmission struct {
@@ -95,6 +97,9 @@ type sendPackAdmissionWaiter struct {
 	key     sendSchedulingKey
 	ready   chan struct{}
 	granted bool
+	// How many slots that are not for uploads may be taken for an upload's waiter to
+	// take one too (tryAcquireAnyKind), zero for none. key has the kind it got.
+	otherLimit int
 	// A Pack that waits here without its sender (waitPack). It has no ready. One
 	// that only follows needs no slot: it is a close, or a connect, behind the
 	// Packs of its connection that wait before it.
@@ -430,7 +435,7 @@ func (self *sendPackAdmission) releaseWithLock(key sendSchedulingKey) {
 	}
 	if index := self.nextWaiterWithLock(); 0 <= index {
 		waiter := self.waiters[index]
-		self.tryTakeWithLock(waiter.key)
+		self.tryTakeForWithLock(waiter)
 		self.datagramNext = waiter.wake == nil
 		self.removeWaiterWithLock(index)
 		if waiter.pack == nil {
@@ -453,7 +458,7 @@ func (self *sendPackAdmission) nextWaiterWithLock() int {
 	next := -1
 	for index, waiter := range self.waiters {
 		// one that only follows takes no slot
-		if waiter.follows || !self.fitsWithLock(waiter.key) {
+		if _, fits := self.slotForWithLock(waiter); waiter.follows || !fits {
 			continue
 		}
 		if !self.datagramNext || self.datagramWaiterCount == 0 || waiter.wake != nil {
@@ -496,6 +501,60 @@ func (self *sendPackAdmission) waitPack(sendPack *SendPack, follows bool) (waits
 	}
 	self.waiters = append(self.waiters, waiter)
 	return true, false
+}
+
+// Takes a slot of either kind for an upload's Pack that found none of its own and can't
+// wait in line itself, or has its sender wait for the first that comes free. Only one
+// of its own while an earlier Pack of its connection waits in line: it would leave
+// before that one. keepHalf leaves half of the other slots for other Packs. taken is key
+// with the kind of the slot.
+func (self *sendPackAdmission) tryAcquireAnyKind(
+	key sendSchedulingKey,
+	connection sendSchedulingKey,
+	keepHalf bool,
+	wait bool,
+) (taken sendSchedulingKey, acquired bool, closed bool, waiter *sendPackAdmissionWaiter) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed {
+		return key, false, true, nil
+	}
+	waiter = &sendPackAdmissionWaiter{key: key}
+	if !self.packWaitsWithLock(connection) {
+		waiter.otherLimit = self.capacity
+		if keepHalf {
+			waiter.otherLimit -= self.capacity / 2
+		}
+	}
+	if self.tryTakeForWithLock(waiter) {
+		return waiter.key, true, false, nil
+	}
+	if !wait {
+		return key, false, false, nil
+	}
+	waiter.ready = make(chan struct{})
+	self.waiters = append(self.waiters, waiter)
+	return key, false, false, waiter
+}
+
+// The key with the kind of slot that a waiter can take now, false for none.
+func (self *sendPackAdmission) slotForWithLock(waiter *sendPackAdmissionWaiter) (key sendSchedulingKey, fits bool) {
+	key = waiter.key
+	if self.fitsWithLock(key) {
+		return key, true
+	}
+	key.upload = false
+	return key, self.count-self.uploadCount < waiter.otherLimit && self.fitsWithLock(key)
+}
+
+// Takes a slot for a waiter when one fits it.
+func (self *sendPackAdmission) tryTakeForWithLock(waiter *sendPackAdmissionWaiter) bool {
+	key, fits := self.slotForWithLock(waiter)
+	if fits {
+		waiter.key = key
+		self.tryTakeWithLock(key)
+	}
+	return fits
 }
 
 // Whether half of the places that are not for uploads are taken, or more.

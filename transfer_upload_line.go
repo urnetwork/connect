@@ -23,8 +23,16 @@
 //
 // The line fills each place as it comes free. So it waits for places of its own, as
 // many as the lane has for an app's other packets, such as a call's
-// (sendPackAdmission). What waited, and all data of a connection that uploads, takes
-// only those.
+// (sendPackAdmission). What waited takes only those. Other data of a connection that
+// uploads takes them first. Data that finds none and can't wait in line either is a
+// packet like any other: it takes one of the other places when one is free, and only
+// then is it refused. That is data past the window that the app was told, of a
+// connection whose window the device can't lower, or data that comes while the line is
+// full. The last takes one only until half of them are taken: the line is full when many
+// uploads go on at once, and a call beside them would find no place. While an earlier
+// packet of its connection waits in line, data stays refused, because it would leave
+// before that one. A sender that waits instead of being refused waits for whichever
+// place comes free first, or behind that earlier packet.
 //
 // A connection counts as an upload only once it has sent something. Until then its data
 // takes the places for other packets, as a short request does, which would wait behind
@@ -144,15 +152,17 @@ func (self *SendPack) uploadPromise(admission *sendPackAdmission, group *parsedP
 	return &parent.uploadLineBound, appByteCount, byteCount, lane.lineByteCount(parent, int64(len(group.packets)), byteCount)
 }
 
-// Whether the Pack takes one of the places that uploads have of their own: it has data
-// of a connection that uploads, or of one that may come to and half of the other places
-// are taken, or an earlier one of its connection waits in line, which it must not pass.
-func (self *SendPack) takesUploadPlace(admission *sendPackAdmission) bool {
+// Whether the Pack has data that may be an upload's.
+func (self *SendPack) hasUploadData(admission *sendPackAdmission) bool {
 	group, ok := self.ackTarget.(*parsedPacketGroup)
-	if !ok || self.NoBudget || admission.uploadRoom == nil || !group.hasTcpData() {
-		return false
-	}
-	update := group.collapseAdmission.update
+	return ok && !self.NoBudget && admission.uploadRoom != nil && group.hasTcpData()
+}
+
+// Whether such a Pack takes one of the places that uploads have of their own: its
+// connection uploads, or it may come to and half of the other places are taken, or an
+// earlier one of its connection waits in line, which it must not pass.
+func (self *SendPack) takesUploadPlace(admission *sendPackAdmission) bool {
+	update := self.ackTarget.(*parsedPacketGroup).collapseAdmission.update
 	if update != nil && (update.uploads(time.Now()) || admission.halfTaken() && update.mayUpload()) {
 		return true
 	}
@@ -172,7 +182,7 @@ func (self *SendSequence) takesPromised(sendPack *SendPack) bool {
 
 // Lets a Pack that found no place wait in line for one when it is an upload's and has
 // its room. Pack then hands it to the line (waitInUploadLine).
-func (self *SendPack) enterUploadLine(admission *sendPackAdmission, group *parsedPacketGroup) bool {
+func (self *SendPack) enterUploadLine(admission *sendPackAdmission, admissionKey sendSchedulingKey, group *parsedPacketGroup) bool {
 	bound, appByteCount, byteCount, maxByteCount := self.uploadPromise(admission, group)
 	packetCount := int32(len(group.packets))
 	if bound == nil || !bound.take(int64(packetCount), byteCount, maxByteCount) {
@@ -182,9 +192,18 @@ func (self *SendPack) enterUploadLine(admission *sendPackAdmission, group *parse
 		bound.release(int64(packetCount), byteCount)
 		return false
 	}
-	self.admission = admission
+	// for the slot it gets later: the line has those of uploads
+	admissionKey.upload = true
+	self.admission, self.admissionKey = admission, admissionKey
 	self.uploadLineBound, self.uploadLineByteCount, self.uploadLineMessageByteCount, self.uploadLinePacketCount = bound, int32(appByteCount), int32(byteCount), packetCount
 	return true
+}
+
+// Whether a Pack that the line refused may wait there at another time: its app was told
+// that it may send it, and only the room was missing.
+func (self *SendPack) waitsWhenTheLineHasRoom(admission *sendPackAdmission) bool {
+	bound, _, _, _ := self.uploadPromise(admission, self.ackTarget.(*parsedPacketGroup))
+	return bound != nil
 }
 
 // Ends the Pack's part in the bound: it has a place now, or never gets one.
