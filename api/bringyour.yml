@@ -4654,6 +4654,12 @@ paths:
         by card what `POST /compute/refund` would return of it now,
         `refundable_nano_usd`, and until when it can be asked for,
         `refund_until_ms`; both are absent where nothing can go back.
+
+        `extensions` has the times in which nothing could spend the
+        network's credit and that made it last longer, newest first: each
+        one's `start_time_ms`, `end_time_ms` and `day_count`, the days the
+        credit's end moved. They are those that ended in the month, or with
+        `part=lots` in the months answered. Absent for none.
       operationId: computeStatement
       security:
         - BearerAuth: []
