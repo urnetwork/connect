@@ -76,8 +76,8 @@ func readTestingTcpConnSizes(t *testing.T, conn *net.TCPConn) testingTcpSocketSi
 }
 
 // Every TCP socket the dialers of a ConnectSettings open, by the address each
-// dials. It holds a descriptor of its own for each, so a socket can be read
-// whether its dial won, lost a race or ended.
+// dials. It holds a descriptor of its own for each, so a connected socket can be
+// read whether its dial won, lost a race or ended.
 type testingDialedSockets struct {
 	stateLock sync.Mutex
 	fds       map[string][]int
@@ -126,15 +126,32 @@ func (self *testingDialedSockets) count(address string) int {
 	return len(self.fds[address])
 }
 
-// Requires at least one socket dialed to the address, and the sizes on each.
-func (self *testingDialedSockets) requireSizes(t *testing.T, what string, address string, want testingTcpSocketSizes) {
+// The sockets dialed to the address whose connection stands. A dial that lost its
+// race may end before it connects, and until then a socket has the size that Linux
+// gives every new one, not the one for its connection.
+func (self *testingDialedSockets) connected(t *testing.T, address string) []int {
 	t.Helper()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if len(self.fds[address]) == 0 {
-		t.Fatalf("%s: no socket was dialed to %s", what, address)
+	fds := []int{}
+	for _, fd := range self.fds[address] {
+		if _, err := unix.Getpeername(fd); err == nil {
+			fds = append(fds, fd)
+		} else if err != unix.ENOTCONN {
+			t.Fatalf("read the peer of a socket to %s: %v", address, err)
+		}
 	}
-	for i, fd := range self.fds[address] {
+	return fds
+}
+
+// Requires at least one connected socket to the address, and the sizes on each.
+func (self *testingDialedSockets) requireSizes(t *testing.T, what string, address string, want testingTcpSocketSizes) {
+	t.Helper()
+	fds := self.connected(t, address)
+	if len(fds) == 0 {
+		t.Fatalf("%s: no socket is connected to %s", what, address)
+	}
+	for i, fd := range fds {
 		if sizes := readTestingTcpSocketSizes(t, fd); sizes != want {
 			t.Errorf("%s: socket %d to %s has %+v, want %+v", what, i, address, sizes, want)
 		}
@@ -151,9 +168,7 @@ func testingSystemTcpSocketSizes(t *testing.T, address string) testingTcpSocketS
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	sockets.stateLock.Lock()
-	defer sockets.stateLock.Unlock()
-	return readTestingTcpSocketSizes(t, sockets.fds[address][0])
+	return readTestingTcpSocketSizes(t, sockets.connected(t, address)[0])
 }
 
 // An h1 transport's first connection and its reconnect, over a strategy of its
