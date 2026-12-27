@@ -3815,6 +3815,9 @@ type dohQueryResult struct {
 	Capped bool
 	// One server's response that is no answer (dohServerResponded).
 	Failed bool
+	// One server's NOERROR response that it truncated. Without records it is
+	// no Miss but a failure (see parseDohWire).
+	Truncated bool
 	// The DoH url that answered: for one server's result that server, and
 	// for a fan-out's the server whose records won the race, or the first
 	// that reported its Miss.
@@ -4104,6 +4107,8 @@ type dohFailedServers struct {
 	stateLock sync.Mutex
 	// each once, the one that failed last at the end
 	dohUrls []string
+	// one of them truncated its answer (dohQueryResult.Truncated)
+	truncated bool
 }
 
 type dohFailedServersKey struct{}
@@ -4129,6 +4134,25 @@ func (self *dohFailedServers) add(dohUrl string) {
 		return failedUrl == dohUrl
 	})
 	self.dohUrls = append(self.dohUrls, dohUrl)
+}
+
+// A server has truncated its answer to the question.
+func (self *dohFailedServers) setTruncated() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.truncated = true
+}
+
+func (self *dohFailedServers) anyTruncated() bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.truncated
 }
 
 // The order of an attempt's servers with those that failed the question at the
@@ -4762,6 +4786,9 @@ func (self *dohClient) queryResultPass(
 							// before the collector has the result, so the
 							// question's next attempt sees it
 							failedServers.add(dohUrl)
+							if result.Truncated {
+								failedServers.setTruncated()
+							}
 							result.Failed = true
 						}
 						select {
@@ -5519,8 +5546,9 @@ func dnsResponseWithTtls(response []byte, ttl func(uint32) uint32) ([]byte, bool
 
 // How a raw DNS response is cached: positive for a NOERROR with answer
 // records, with the least ttl among them; otherwise (NXDOMAIN, or NODATA) a
-// miss. ok is false for one that does not parse, and for one that is neither
-// a NOERROR nor an NXDOMAIN.
+// miss. ok is false for one that does not parse, for one that is neither a
+// NOERROR nor an NXDOMAIN, and for a truncated NOERROR: the client asks again
+// over TCP for what was cut off, and the cache would give it the same again.
 func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool) {
 	var p dnsmessage.Parser
 	header, err := p.Start(response)
@@ -5529,6 +5557,9 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 	switch header.RCode {
 	case dnsmessage.RCodeSuccess:
+		if header.Truncated {
+			return 0, false, false
+		}
 	case dnsmessage.RCodeNameError:
 		// a miss, whatever chain it carries
 		return 0, false, true
@@ -5867,7 +5898,8 @@ func dohGuardedResult(result *dohQueryResult) *dohQueryResult {
 
 // Parses an RFC 8484 wire-format DNS response, extracting the A or AAAA answers matching qType,
 // or the TXT values. NXDOMAIN, and a NOERROR with no matching answer, is a Miss; any other RCODE
-// is a failure (empty, not a Miss).
+// is a failure (empty, not a Miss), and so is a truncated NOERROR with no matching answer: what
+// was cut off says what the name has.
 //
 // It also classifies the response: Filtered is set when the response carries a policy extended
 // dns error under any RCODE (dnsPolicyEdeCode: a Quad9 malware block, a country withdrawal), or is
@@ -5890,6 +5922,8 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 		return result
 	}
 	nxdomain := header.RCode == dnsmessage.RCodeNameError
+	// for every way out below: the message may end inside a record
+	result.Truncated = header.Truncated
 	// an nxdomain is a Miss whatever its sections hold; a section that does
 	// not parse ends the read before any extended error
 	nxdomainResult := func(filtered bool, blocked bool) *dohQueryResult {
@@ -5976,7 +6010,7 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 	}
 	result.Filtered = policyEde || (unspecified && !specified && len(result.Txts) == 0)
 	if len(result.AddrTtls) == 0 && len(result.Txts) == 0 {
-		result.Miss = true
+		result.Miss = !header.Truncated
 	}
 	return result
 }

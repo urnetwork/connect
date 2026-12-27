@@ -90,6 +90,48 @@ func (self *resetPipeConn) CloseWrite() error {
 	return &net.OpError{Op: "close", Net: "tcp", Err: os.NewSyscallError("shutdown", syscall.ENOTCONN)}
 }
 
+// The half-closable in-memory socket with a read deadline that fires. As a
+// host's socket does, and net.Pipe does not, it takes a deadline after its peer
+// has closed, until it is closed itself.
+type readDeadlinePipeConn struct {
+	*halfClosePipeConn
+}
+
+func (self *readDeadlinePipeConn) SetReadDeadline(t time.Time) error {
+	select {
+	case <-self.closed:
+		return net.ErrClosed
+	default:
+	}
+	if err := self.read.SetReadDeadline(t); err != io.ErrClosedPipe {
+		return err
+	}
+	return nil
+}
+
+// The flow's end of an upstream that vanishes when the test closes it. The
+// system gives up on such a connection: the read that waits fails with its
+// timeout, and every later one returns EOF, as a host's socket does. Only the
+// flow's one reader reads.
+type lostPipeConn struct {
+	readDeadlinePipeConn
+	lost bool
+}
+
+func newLostPipe() (net.Conn, net.Conn) {
+	socket, upstream := newHalfClosePipe()
+	return &lostPipeConn{readDeadlinePipeConn: readDeadlinePipeConn{halfClosePipeConn: socket.(*halfClosePipeConn)}}, upstream
+}
+
+func (self *lostPipeConn) Read(b []byte) (int, error) {
+	n, err := self.read.Read(b)
+	if err == io.EOF && !self.lost {
+		self.lost = true
+		return n, &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ETIMEDOUT)}
+	}
+	return n, err
+}
+
 // The flow's first SYN. Not the retirement fixture's 1000, whose generation
 // carries that fixture's own acknowledgement hooks.
 const tcpHalfCloseSyn = uint32(5000)
@@ -137,6 +179,10 @@ func newTcpHalfCloseFixtureWithOptions(t *testing.T, options tcpProviderRetireme
 	case *halfClosePipeConn:
 		fixture.socket = socket
 	case *resetPipeConn:
+		fixture.socket = socket.halfClosePipeConn
+	case *readDeadlinePipeConn:
+		fixture.socket = socket.halfClosePipeConn
+	case *lostPipeConn:
 		fixture.socket = socket.halfClosePipeConn
 	}
 	controls := fixture.base.takeControls()
@@ -759,4 +805,35 @@ func TestTcpDirectUpstreamAnswersAfterTheSourceFin(t *testing.T) {
 	for 0 < len(packets) {
 		next()
 	}
+}
+
+// A site that vanishes in the middle of its response has not finished it. The
+// source gets a reset, never a FIN, which would pass the part that arrived for
+// the whole.
+func TestProviderTcpSourceLearnsOfALostUpstream(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	MessagePoolReturn(MessagePoolGet(1))
+	synctest.Test(t, func(t *testing.T) {
+		f := newTcpHalfCloseFixtureWithSocketPair(t, newLostPipe, 0)
+		const request = "request"
+		const part = "part of the response"
+		// the part arrives under the deadline of an earlier read
+		time.Sleep(f.flow.tcpBufferSettings.ReadTimeout / 4)
+		f.request(request)
+		if n, err := f.upstream.Write([]byte(part)); n != len(part) || err != nil {
+			t.Fatalf("upstream response write = (%d, %v)", n, err)
+		}
+		synctest.Wait()
+		controls := f.base.takeControls()
+		if len(controls) != 1 || controls[0].payloadByteCount != len(part) {
+			t.Fatalf("the part of the response reached the source as %+v", controls)
+		}
+		f.send(tcpFlagAck, tcpHalfCloseSyn+1+uint32(len(request)), nil)
+		synctest.Wait()
+
+		f.upstream.Close()
+		synctest.Wait()
+		f.requireReset("after the upstream was lost", f.base.takeControls(), tcpHalfCloseSyn+1+uint32(len(part)))
+		f.requireRetired("after the upstream was lost")
+	})
 }

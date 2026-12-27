@@ -2454,7 +2454,9 @@ type UdpBufferSettings struct {
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
 	// nil resolves to the local user nat `Log`
-	Log          Logger
+	Log Logger
+	// How long a flow with its own reader may be quiet both ways before it
+	// ends. Positive.
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 	IdleTimeout  time.Duration
@@ -4414,16 +4416,18 @@ func (self *UdpSequence) runSocket(opened net.Conn) {
 			var n int
 			for {
 				// The readiness wait and the read share one bound. An expiry of
-				// a deadline installed before this read began waits again.
+				// a deadline installed before this read began waits again, and
+				// so does one that finds the source sending: a flow on which
+				// only the source sends keeps its socket, and so its port.
 				lease, err = self.awaitReturnRead(socket, buffer)
 				if err != nil {
-					if readDeadline.retry(readStart, err) {
+					if readDeadline.retry(self.quietStartTime(readStart), err) {
 						continue
 					}
 					return
 				}
 				n, err = socket.Read(buffer)
-				if n == 0 && err != nil && readDeadline.retry(readStart, err) {
+				if n == 0 && err != nil && readDeadline.retry(self.quietStartTime(readStart), err) {
 					lease.abort()
 					continue
 				}
@@ -4886,6 +4890,9 @@ type TcpBufferSettings struct {
 	// nil resolves to the local user nat `Log`
 	Log Logger
 	// ConnectTimeout     time.Duration
+	// How long a flow may be quiet both ways while a read waits for its
+	// upstream, before it ends and its source gets a reset. Only bytes count: a
+	// source that acknowledges or keeps its connection alive is quiet. Positive.
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 	// coalesce pure acks for up to this duration.
@@ -5953,6 +5960,9 @@ type ioDeadline struct {
 	// installed on the socket; zero before the first operation and after a
 	// failed install
 	deadline time.Time
+	// called when the socket has taken a part of a write that goes on; nil for
+	// none
+	progress func()
 }
 
 func newIoDeadline(timeout time.Duration, setDeadline func(time.Time) error) *ioDeadline {
@@ -5978,13 +5988,20 @@ func (self *ioDeadline) restart() (time.Time, error) {
 	return now, self.install(now.Add(self.timeout))
 }
 
+// Whether err is the expiry of a socket's deadline. The system giving up on the
+// connection reads as a timeout too, and is not: the next read of that socket
+// returns EOF, as if the peer had closed in order.
+func isDeadlineExpiry(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout() && !errors.Is(err, syscall.ETIMEDOUT)
+}
+
 // Reports whether an operation that began at start and failed with err should
 // try again, having installed the full bound start+timeout: err is a deadline
 // expiry, and the deadline that expired was earlier than that bound. Any other
 // failure, and an expiry at the full bound, is the operation's result.
 func (self *ioDeadline) retry(start time.Time, err error) bool {
-	var netErr net.Error
-	if !errors.As(err, &netErr) || !netErr.Timeout() {
+	if !isDeadlineExpiry(err) {
 		return false
 	}
 	bound := start.Add(self.timeout)
@@ -6026,9 +6043,12 @@ func (self *ioDeadline) writeWithProgress(socket net.Conn, buffers net.Buffers) 
 		if err == nil {
 			return n, nil
 		}
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() && 0 < wn {
+		if 0 < wn && isDeadlineExpiry(err) {
 			// progress inside this deadline window: the peer is alive and
 			// draining, so give the remainder a fresh window
+			if self.progress != nil {
+				self.progress()
+			}
 			if start, err = self.restart(); err != nil {
 				return n, err
 			}
@@ -6541,6 +6561,9 @@ func (self *TcpSequence) receiveBatch(packets [][]byte, recoveryMode receiveReco
 	}
 }
 
+// How long the reader waits at EOF for a write that is under way.
+const tcpWriteErrorTimeout = 100 * time.Millisecond
+
 func (self *TcpSequence) Run() {
 	defer self.memory.release()
 	var readPackets *tcpReturnReadQueue
@@ -6936,6 +6959,28 @@ func (self *TcpSequence) Run() {
 		}()
 		socket.Close()
 	}
+	// A connection that fails gives its error to one call only. When a write
+	// takes it, the reader's next read returns EOF, as if the upstream had
+	// closed in order, and a part of a response would pass for the whole. Such a
+	// write is about to close the upstream, so at EOF the reader first gives a
+	// write that is under way a moment.
+	//
+	// Set from before a write until a failure of it has closed the upstream.
+	var writeUnderWay atomic.Bool
+	isUpstreamFin := func() bool {
+		for end := time.Now().Add(tcpWriteErrorTimeout); writeUnderWay.Load() && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		// some sockets read EOF once the flow has closed them, which is not the
+		// upstream's FIN
+		return !self.upstreamClosed.Load()
+	}
+	// The reader has waited past its read's own deadline because the source
+	// sent, and the upstream has said nothing since. Set by the reader until
+	// the upstream speaks or closes. A flow that then falls quiet both ways
+	// reaches the idle timer and the read deadline together, and the source may
+	// still wait for an answer, so the idle timer has the reader end the flow.
+	var readWaitsOnSource atomic.Bool
 	// Closes the upload after the source's FIN: the writer half-closes the
 	// upstream. An upstream that cannot half-close, or that has already failed,
 	// is closed. False when the flow ends for another reason.
@@ -6985,6 +7030,9 @@ func (self *TcpSequence) Run() {
 		bufferStorage := make([][]byte, 0, self.tcpBufferSettings.WriteBatchSize)
 		// the writer owns the socket's write deadline
 		writeDeadline := newIoDeadline(self.tcpBufferSettings.WriteTimeout, socket.SetWriteDeadline)
+		// an upload that the upstream takes slowly is active before the whole
+		// write is through
+		writeDeadline.progress = self.UpdateLastActivityTime
 
 		for {
 			batch = batch[:0]
@@ -7027,6 +7075,7 @@ func (self *TcpSequence) Run() {
 			// `WriteTo` retries partial writes until fully written, a timeout, or an error.
 			buffers := net.Buffers(bufferStorage)
 
+			writeUnderWay.Store(true)
 			n, err := writeDeadline.writeWithProgress(socket, buffers)
 
 			if err == nil {
@@ -7049,9 +7098,16 @@ func (self *TcpSequence) Run() {
 			clear(batch)
 			clear(bufferStorage)
 			if err != nil {
-				// timeout or socket error
-				closeUpstream()
+				// After EPIPE, where the upstream ended its response before it
+				// closed, the reader goes on to the end of that response.
+				if !errors.Is(err, syscall.EPIPE) {
+					// timeout or socket error
+					closeUpstream()
+				}
 				uploadClosed = true
+			}
+			writeUnderWay.Store(false)
+			if uploadClosed {
 				return
 			}
 			if closed {
@@ -7149,13 +7205,26 @@ func (self *TcpSequence) Run() {
 				return
 			}
 
+			// An upload whose upstream answers at its end keeps the flow: while
+			// the source sends, the deadline runs from its last bytes. An
+			// upstream that vanished under a source that goes on sending ends
+			// the flow at the write deadline, or when the system gives up on
+			// bytes that nobody acknowledges.
 			n, err := socket.Read(buffer)
-			for n == 0 && readDeadline.retry(readStart, err) {
+			for n == 0 {
+				quietStart := self.quietStartTime(readStart)
+				if !readDeadline.retry(quietStart, err) {
+					break
+				}
+				if readStart.Before(quietStart) {
+					readWaitsOnSource.Store(true)
+				}
 				n, err = socket.Read(buffer)
 			}
-			// some sockets read EOF once the flow has closed them, which is not
-			// the upstream's FIN
-			upstreamFin := err == io.EOF && !self.upstreamClosed.Load()
+			upstreamFin := err == io.EOF && isUpstreamFin()
+			if 0 < n || upstreamFin {
+				readWaitsOnSource.Store(false)
+			}
 
 			if err != nil {
 				if self.log.V(1).Enabled() {
@@ -8074,6 +8143,14 @@ send:
 					done = true
 				}
 			}()
+			if done && readWaitsOnSource.Swap(false) {
+				// The reader resets the source. The reset has as long to reach
+				// it as a write has to make progress, then the flow ends
+				// without it.
+				closeUpstream()
+				armIdleTimer(self.tcpBufferSettings.WriteTimeout)
+				continue
+			}
 			if done {
 				// close the sequence
 				if self.log.V(2).Enabled() {
@@ -9393,6 +9470,7 @@ func newAdmittedRemoteUserNatProvider(client *Client, localUserNat *LocalUserNat
 		userNatProvider.ingressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 		userNatProvider.egressIpv4Fragments.maxRetainedBytes = natProviderFragmentBytes
 	}
+	client.boundWindowsByLine()
 	userNatProvider.sourceRetirementOwnerId = localUserNat.newSourceRetirementOwner()
 	userNatProvider.startReturnSenders()
 	userNatProvider.datagramSender = newProviderDatagramSender(userNatProvider)
@@ -13270,6 +13348,16 @@ func (self *userLimited) LastActivityTime() time.Time {
 
 func (self *userLimited) UpdateLastActivityTime() {
 	self.lastActivityNanos.Store(monotonicNanos())
+}
+
+// When the quiet began that a read of the upstream waits through: at the
+// read's start, or at the flow's last activity since, which can only be bytes
+// that the source sent and the socket took.
+func (self *userLimited) quietStartTime(readStart time.Time) time.Time {
+	if lastActivityTime := self.LastActivityTime(); readStart.Before(lastActivityTime) {
+		return lastActivityTime
+	}
+	return readStart
 }
 
 const lruEvictionSampleSize = 32
