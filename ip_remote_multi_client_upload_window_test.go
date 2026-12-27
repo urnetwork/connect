@@ -922,9 +922,9 @@ func TestUploadWindowStaysWhereItIsWithoutNewRoom(t *testing.T) {
 		flow.send(room, 0, 1000)
 		room.usedByteCount.Store(1032 * uploadUnitPacketByteCount)
 		const end = 1000 * uploadTestSegmentByteCount
-		// down to half of the upload's part, which it always keeps
+		// down to the few packets that an upload may always send
 		acked := uint32(0)
-		for acked < 500*uploadTestSegmentByteCount {
+		for acked < (1000-uploadMinPacketCount)*uploadTestSegmentByteCount {
 			acked += uploadTestSegmentByteCount
 			told := acked + uint32(flow.hear(acked, 0xffff))<<scale
 			if want := min(uint32(end), acked+0xffff<<scale); told < want || want+1<<scale <= told {
@@ -1083,14 +1083,14 @@ func TestUploadsCountTheSameWhenTheClockIsSet(t *testing.T) {
 }
 
 // An upload is promised what its lane has room for now: a packet the exit has not
-// confirmed yet still takes room, though the app was told that it arrived. It
-// keeps half its part whatever else fills the lane.
+// confirmed yet still takes room, though the app was told that it arrived. Where
+// nothing is free, what it has on the way is all.
 func TestUploadWindowCountsWhatTheLaneStillHolds(t *testing.T) {
 	flow := newUploadUnitFlow(t, nil, 4, 1)
 	acked := uint32(0)
 	for _, c := range []struct{ used, waiting, want int64 }{
 		// the upload may use all of its part, where there is room
-		{0, 0, 468}, {400, 0, 268}, {380, 40, 248}, {400, 40, 234}, {500, 32, 234}, {0, 0, 468},
+		{0, 0, 468}, {400, 0, 268}, {380, 40, 248}, {400, 40, 228}, {500, 32, 200}, {0, 0, 468},
 	} {
 		// 200 packets are on the way, and nothing of the last promise is left
 		acked += 700 * uploadTestSegmentByteCount
@@ -1159,7 +1159,7 @@ func TestUploadWindowCountsTheMessagesThatMayWait(t *testing.T) {
 		{20, 0, 0, 1000, false, 468, "large messages, so the lane's window counts"},
 		{2, 0, 0, 1000, true, free(2, 2, 0) - 32, "half of the line"},
 		{1, 100, 100, 100, false, 100 + free(1, 1, 100) - 32, "places and the line partly taken"},
-		{1, 50, 300, 100, false, (50 + 300 - 32) / 2, "small messages have taken all, so half of its part"},
+		{1, 50, 300, 100, false, 100, "small messages have taken all, so what is on the way"},
 	} {
 		parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}
 		if c.beside {
@@ -1182,11 +1182,15 @@ func TestUploadWindowCountsTheMessagesThatMayWait(t *testing.T) {
 
 // An app uses at once all that it is told it may send. The line takes it, beside what the
 // lane has unconfirmed and what waits, whatever size the waiting packets have: small ones
-// take more of the memory for their bytes than large ones.
+// take more of the memory for their bytes than large ones. This holds however much of what
+// the lane has unconfirmed the exit has acknowledged to the app already. Before, the app
+// was told that it may always send half of its part.
 func TestUploadIsToldNoMoreThanTheLineTakes(t *testing.T) {
 	const packet = uploadTestSegmentByteCount + 52
-	for _, c := range []struct{ messagePackets, unconfirmed, waiting, waitingByteCount int64 }{
-		{16, 300, 0, packet}, {16, 300, 512, packet}, {16, 450, 512, 100}, {16, 300, 96, 2000}, {1, 300, 200, packet}, {1, 100, 300, 100},
+	// onTheWay is what the app has sent and knows no acknowledgement of
+	for _, c := range []struct{ messagePackets, unconfirmed, waiting, waitingByteCount, onTheWay int64 }{
+		{16, 300, 0, packet, 500}, {16, 300, 512, packet, 500}, {16, 450, 512, 100, 500}, {16, 300, 96, 2000, 500},
+		{1, 300, 200, packet, 500}, {1, 100, 300, 100, 500}, {16, 800, 96, packet, 96}, {16, 600, 320, packet, 320},
 	} {
 		// the memory for 1032 of the upload's packets
 		retained := packet + uploadPacketRetainedByteCount + uploadMessageByteCount/c.messagePackets
@@ -1208,12 +1212,11 @@ func TestUploadIsToldNoMoreThanTheLineTakes(t *testing.T) {
 		if line(c.waiting, c.waitingByteCount) != c.waiting {
 			t.Fatalf("%+v: premise: the line has no room for what waits", c)
 		}
-		// of the upload's own packets, 500 are on the way when it hears of its window
 		flow, sent := newUploadUnitFlow(t, parent, 4, 1), int64(0)
 		for ; sent < 1500; sent += c.messagePackets {
 			flow.send(room, uint32(sent*uploadTestSegmentByteCount), int(c.messagePackets))
 		}
-		flow.hear(uint32((sent-500)*uploadTestSegmentByteCount), 0xffff)
+		flow.hear(uint32((sent-c.onTheWay)*uploadTestSegmentByteCount), 0xffff)
 		upload := flow.update.upload
 		more := int64(upload.edge-upload.sent) / uploadTestSegmentByteCount
 		if taken := line(more, packet); more < c.messagePackets || taken < more {

@@ -26,9 +26,9 @@ import (
 // the way. Beyond what it has sent it is promised no more than its part of what is
 // free in the room now beside all that waits for the lane, because the exit confirms
 // a packet some milliseconds after it acknowledged it to the app: the faster the line
-// and the shorter the round trip, the more of the room such packets take. It keeps at
-// least half its part, so that another sender without a window, such as a QUIC
-// upload, can't take all of it.
+// and the shorter the round trip, the more of the room such packets take. Where nothing
+// is free it is promised nothing more, beside the few packets that every upload may send,
+// until the exit has confirmed some: what it sent then would be refused.
 //
 // What was said once holds: the edge an app is promised never moves back. So the first
 // window, in the answer to the SYN, is a small one already. And the edge stays close
@@ -333,7 +333,7 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 		if complete {
 			ahead = part
 		}
-		most = min(most, part, sent+ahead, max(part/2, sent+free))
+		most = min(most, part, sent+min(ahead, free))
 	}
 	packetByteCount := int64(self.packetByteCount) + uploadPacketLaneByteCount
 	total := self.laneByteCount(lane, packetByteCount)
