@@ -46,8 +46,10 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		settings.H1AckPriorityBufferSize = c.priority
 		owner := newPlatformH1RetainedBudget(settings)
 		send := settings.newH1SendLane()
+		// datagrams have a part of what ordinary messages had
+		sendByteCount := send.byteLimit + settings.largestMessageByteCount() + owner.datagrams.byteLimit
 		if settings.TransportBufferSize != 32 || settings.H1MaxMessageByteCount != 16384 ||
-			send.byteLimit+settings.largestMessageByteCount() != 131456 || send.routeDepth() != 32 ||
+			sendByteCount != 131456 || send.routeDepth() != 32 ||
 			owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
 			owner.priority.byteLimit != ByteCount(c.priority)*4108 || settings.H1MemoryReservationByteCount() != c.claim {
 			t.Fatalf("target=%d changed count/max or retained profile: claim=%d owner=%+v", c.target, settings.H1MemoryReservationByteCount(), owner)

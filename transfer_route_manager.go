@@ -109,9 +109,11 @@ type TransferCarrierProperties struct {
 	// These pointers belong to this exact h1 graph and route generation.
 	// Nil keeps legacy/custom carrier admission unchanged.
 	h1PriorityRetained *platformH1RetainedLane
-	h1ReceiveRetained  *platformH1RetainedLane
-	h1ReceiveDone      <-chan struct{}
-	Unreliable         bool
+	// Takes the datagrams that go before the route's messages, on a device.
+	h1Datagrams       *h1DatagramQueue
+	h1ReceiveRetained *platformH1RetainedLane
+	h1ReceiveDone     <-chan struct{}
+	Unreliable        bool
 	// ReceiveReliability describes the exact physical lane feeding a receive
 	// route. Hybrid carriers publish one route per lane so a complete message
 	// recovered by a reliable stream can apply bounded backpressure while a
@@ -3264,7 +3266,13 @@ func (self *MultiRouteSelector) tryWriteH1AckPriorityWithCarrierPreference(
 		if !ok {
 			continue
 		}
-		if tryWriteH1RetainedRoute(priorityRoute, snapshot.routeCarrierProperties[route].h1PriorityRetained, transferFrameBytes) {
+		properties := snapshot.routeCarrierProperties[route]
+		if properties.h1Datagrams != nil && packetPoolSize+MessagePoolMetaByteCount < cap(transferFrameBytes) {
+			// Datagrams have the bytes that an acknowledgement as long as a packet
+			// leaves. The rare longer one is an ordinary message.
+			continue
+		}
+		if tryWriteH1RetainedRoute(priorityRoute, properties.h1PriorityRetained, transferFrameBytes) {
 			// the priority lane never waits
 			self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), 0)
 			snapshot.observeDirectAffinityWrite(route)
@@ -3395,6 +3403,19 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 	scope := streamForwardingWrite{inner: transferFrameBytes}
 	if len(forwarding) > 0 {
 		scope = forwarding[0]
+	}
+	if scope.goesFirst {
+		beginTime := time.Now()
+		if handled, success, disposition, err := self.writeH1Datagram(ctx, transferFrameBytes, timeout, reliableOnly, scope); handled {
+			return success, disposition, err
+		}
+		if scope.passes {
+			return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, time.Now(), false), nil
+		}
+		if 0 < timeout {
+			// it may have waited for a connection that is gone
+			timeout = max(0, timeout-time.Since(beginTime))
+		}
 	}
 	enterTime := time.Now()
 	preferredBlockedObserved := false

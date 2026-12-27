@@ -233,8 +233,10 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 							properties.h1PriorityRetained = &owner.priority
 							properties.h1ReceiveRetained = &owner.receive
 							properties.h1ReceiveDone = ctx.Done()
-							if queue := settings.h1RetainedQueueByteCount(settings.TransportBufferSize); owner.receive.byteLimit != queue || owner.control.byteLimit != queue ||
-								properties.sendLane.byteLimit+settings.largestMessageByteCount() != queue {
+							queueByteCount := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
+							// datagrams have a part of what ordinary messages had
+							if properties.sendLane.byteLimit+settings.largestMessageByteCount()+owner.datagrams.byteLimit != queueByteCount ||
+								owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
 								b.Fatal("lane ceilings are not derived from the actual profile")
 							}
 							expectedPriorityBytes := ByteCount(0)

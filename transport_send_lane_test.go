@@ -173,6 +173,70 @@ func TestTransportSendLaneKeepsRoomForTheWaitingWriter(t *testing.T) {
 	})
 }
 
+// Who only asks for room again later leaves it to a writer that waits, and is
+// told once that writer has what it needs and there is room left.
+func TestTransportSendLaneTellsThoseWhoAskAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const byteLimit = 1000
+		lane := newTransportSendLane(byteLimit, 1)
+		ask := func(want bool) <-chan struct{} {
+			t.Helper()
+			held, again := lane.holdOrSubscribe(byteLimit)
+			if held != want || held != (again == nil) {
+				t.Fatalf("held the room: %t, want %t", held, want)
+			}
+			return again
+		}
+		requireTold := func(again <-chan struct{}, want bool) {
+			t.Helper()
+			select {
+			case <-again:
+				if !want {
+					t.Fatal("told of room that a waiting writer has")
+				}
+			default:
+				if want {
+					t.Fatal("not told of the room")
+				}
+			}
+		}
+		ask(true)
+		again := ask(false)
+		requireTold(again, false)
+
+		start := make(chan struct{})
+		writer := func(byteCount int) {
+			<-lane.room
+			<-start
+			if !lane.admitSignaled(make([]byte, byteCount)) {
+				t.Error("the waiting writer found no room")
+			}
+			lane.passSignal()
+		}
+		go writer(byteLimit)
+		synctest.Wait()
+		lane.release(byteLimit)
+		requireTold(again, true)
+		again = ask(false)
+		start <- struct{}{}
+		synctest.Wait()
+		// the writer's message fills the queue
+		requireTold(again, false)
+
+		go writer(1)
+		synctest.Wait()
+		lane.release(byteLimit)
+		requireTold(again, true)
+		again = ask(false)
+		start <- struct{}{}
+		synctest.Wait()
+		requireTold(again, true)
+		ask(true)
+		lane.release(byteLimit)
+		lane.release(1)
+	})
+}
+
 // A selector over routeCount connections of its own, some of which limit their
 // queue in bytes and all of which are full.
 type sendLaneSelectorFixture struct {
@@ -727,7 +791,8 @@ func TestPlatformSendLimitLeavesTheOtherQueues(t *testing.T) {
 }
 
 // What a connection claims covers the limit of its send queue, the one message
-// past it and the slots for its messages, beside the unchanged rest.
+// past it and the slots for its messages, beside the unchanged rest. On H1 the
+// datagrams keep their share.
 func TestPlatformClaimsFollowTheSendLimit(t *testing.T) {
 	const largestByteCount = 16*1024 + MessagePoolMetaByteCount
 	settingsWithLimit := func(byteLimit ByteCount) *PlatformTransportSettings {
@@ -745,14 +810,17 @@ func TestPlatformClaimsFollowTheSendLimit(t *testing.T) {
 	for _, byteLimit := range []ByteCount{kib(8), kib(16), kib(32)} {
 		settings := settingsWithLimit(byteLimit)
 		send := byteLimit + largestByteCount + 24*ByteCount(settings.newSendLane().routeDepth())
-		if got := settings.H1MemoryReservationByteCount(); got != h1Rest+send {
-			t.Errorf("limit %d: an H1 connection claims %d bytes, want %d", byteLimit, got, h1Rest+send)
+		owner, unsetOwner := newPlatformH1RetainedBudget(settings), newPlatformH1RetainedBudget(unset)
+		if got, want := settings.H1MemoryReservationByteCount(), h1Rest+send+owner.datagrams.byteLimit; got != want {
+			t.Errorf("limit %d: an H1 connection claims %d bytes, want %d", byteLimit, got, want)
 		}
 		if got := settings.h3Ledger().application; got != h3Rest+send {
 			t.Errorf("limit %d: an H3 connection's queues claim %d bytes, want %d", byteLimit, got, h3Rest+send)
 		}
-		if owner, unsetOwner := newPlatformH1RetainedBudget(settings), newPlatformH1RetainedBudget(unset); owner.receive.byteLimit != unsetOwner.receive.byteLimit ||
-			owner.control.byteLimit != unsetOwner.control.byteLimit || owner.priority.byteLimit != unsetOwner.priority.byteLimit {
+		if owner.datagrams.byteLimit == 0 || owner.datagrams.byteLimit != unsetOwner.datagrams.byteLimit ||
+			owner.receive.byteLimit != unsetOwner.receive.byteLimit ||
+			owner.control.byteLimit != unsetOwner.control.byteLimit ||
+			owner.priority.byteLimit != unsetOwner.priority.byteLimit {
 			t.Errorf("limit %d changed another lane", byteLimit)
 		}
 	}

@@ -21,7 +21,9 @@ type transportSendLane struct {
 	// longest. That writer passes the signal on while there is room.
 	room chan struct{}
 
-	stateLock     sync.Mutex
+	stateLock sync.Mutex
+	// closed with the signal, for those who try again later instead of waiting
+	notify        chan struct{}
 	usedByteCount ByteCount
 	// a waiting writer took the signal and has not used the room yet, which
 	// nobody else takes ahead of it
@@ -77,6 +79,21 @@ func (self *transportSendLane) admitWithLock(message []byte) bool {
 	return true
 }
 
+// Holds room as tryAdmit does, for a message that is not chosen yet. release
+// gives it back. Refused, returns what tells when to try again.
+func (self *transportSendLane) holdOrSubscribe(byteCount ByteCount) (bool, <-chan struct{}) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.signaled && self.usedByteCount < self.byteLimit {
+		self.usedByteCount += byteCount
+		return true, nil
+	}
+	if self.notify == nil {
+		self.notify = make(chan struct{})
+	}
+	return false, self.notify
+}
+
 func (self *transportSendLane) hasRoom() bool {
 	if self == nil {
 		return true
@@ -95,6 +112,10 @@ func (self *transportSendLane) passSignal() {
 
 func (self *transportSendLane) signalWithLock() {
 	if self.usedByteCount < self.byteLimit {
+		if self.notify != nil {
+			close(self.notify)
+			self.notify = nil
+		}
 		select {
 		case self.room <- struct{}{}:
 		default:
@@ -165,13 +186,14 @@ func (self *PlatformTransportSettings) newSendLane() *transportSendLane {
 }
 
 // Unset, an H1 connection with accounted memory keeps the claim of
-// TransportBufferSize messages, the one past the limit included, and takes at
-// most that many.
+// TransportBufferSize messages, the one past the limit and the datagrams'
+// share included, and takes at most that many.
 func (self *PlatformTransportSettings) newH1SendLane() *transportSendLane {
 	if lane := self.newSendLane(); lane != nil || !self.h1RetainedByteAccounting {
 		return lane
 	}
-	byteLimit := max(1, self.h1RetainedQueueByteCount(self.TransportBufferSize)-self.largestMessageByteCount())
+	claim := self.h1RetainedQueueByteCount(self.TransportBufferSize) - self.h1DatagramQueueByteCount()
+	byteLimit := max(1, claim-self.largestMessageByteCount())
 	messageCount := ByteCount(max(1, self.TransportBufferSize))
 	return newTransportSendLane(byteLimit, (byteLimit-1)/messageCount+1)
 }

@@ -31,11 +31,45 @@ func (self *platformH1RetainedLane) tryReserve(byteCount ByteCount) bool {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	return self.tryReserveWithLock(byteCount)
+}
+
+// Both immediate and waiting admission use the same exact capacity check.
+func (self *platformH1RetainedLane) tryReserveWithLock(byteCount ByteCount) bool {
 	if byteCount < 0 || self.byteLimit < byteCount || self.byteLimit-byteCount < self.usedByteCount {
 		return false
 	}
 	self.usedByteCount += byteCount
 	return true
+}
+
+// Only a byte refusal subscribes. Reserve and subscribe share one lock, so a
+// return cannot slip between failure and registration. Successful admission
+// neither allocates a channel nor changes another waiter's notification.
+func (self *platformH1RetainedLane) tryReserveOrSubscribe(byteCount ByteCount) (bool, <-chan struct{}) {
+	if self == nil {
+		return true, nil
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.tryReserveWithLock(byteCount) {
+		return true, nil
+	}
+	if self.notify == nil {
+		self.notify = make(chan struct{})
+	}
+	return false, self.notify
+}
+
+// Capacity is only an advisory route choice; actual admission reserves the
+// complete root under the same lock before publishing it.
+func (self *platformH1RetainedLane) available() bool {
+	if self == nil {
+		return true
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.usedByteCount < self.byteLimit
 }
 
 // Register before rechecking admission, so a return cannot be lost between
@@ -106,6 +140,9 @@ type platformH1RetainedBudget struct {
 	receive  platformH1RetainedLane
 	control  platformH1RetainedLane
 	priority platformH1RetainedLane
+	// a part of what ordinary messages had (h1DatagramQueue), so that the two together
+	// hold no more than those did
+	datagrams platformH1RetainedLane
 }
 
 // Saturate malformed custom counts rather than allowing a wrapped graph to
@@ -169,7 +206,7 @@ func (self *PlatformTransportSettings) H1MemoryReservationByteCount() ByteCount 
 	}
 	send := queue
 	if 0 < self.TransportSendBufferByteCount {
-		send = self.sendLaneClaimByteCount()
+		send = addReceiveQueueByteCount(self.sendLaneClaimByteCount(), self.h1DatagramQueueByteCount())
 	}
 	for _, row := range []ByteCount{send, queue, queue, priority} {
 		if ByteCount(math.MaxInt64)-base < row {
@@ -178,6 +215,16 @@ func (self *PlatformTransportSettings) H1MemoryReservationByteCount() ByteCount 
 		base += row
 	}
 	return base
+}
+
+// The part of an H1 connection's send queue that datagrams have
+// (h1DatagramQueue). An ordinary message of any size still fits beside it.
+func (self *PlatformTransportSettings) h1DatagramQueueByteCount() ByteCount {
+	if self.H1AckPriorityBufferSize <= 0 || self.TransportBufferSize <= 0 {
+		return 0
+	}
+	queue := self.h1RetainedQueueByteCount(self.TransportBufferSize)
+	return min(queue*3/8, queue-self.h1RetainedQueueByteCount(0))
 }
 
 // The owner is allocated once with the transport, never on packet admission.
@@ -191,9 +238,10 @@ func newPlatformH1RetainedBudget(settings *PlatformTransportSettings) *platformH
 		priority = settings.h1RetainedQueueByteCount(count)
 	}
 	return &platformH1RetainedBudget{
-		receive:  platformH1RetainedLane{byteLimit: queue},
-		control:  platformH1RetainedLane{byteLimit: queue},
-		priority: platformH1RetainedLane{byteLimit: priority},
+		receive:   platformH1RetainedLane{byteLimit: queue},
+		control:   platformH1RetainedLane{byteLimit: queue},
+		priority:  platformH1RetainedLane{byteLimit: priority},
+		datagrams: platformH1RetainedLane{byteLimit: settings.h1DatagramQueueByteCount()},
 	}
 }
 
