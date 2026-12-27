@@ -10015,16 +10015,18 @@ func (self *SendSequence) Pack(sendPack *SendPack, timeout time.Duration) (bool,
 		return true, nil
 	default:
 	}
-	if sendPack.admission != nil && sendPack.admission.uploadRoom != nil && 0 < cap(handoff) {
+	if self.uploadRoom != nil && 0 < cap(handoff) {
 		// The channel has room for this lane's slots and for the protocol's. The
-		// slots that uploads have beside them come on top (sendPackAdmission).
+		// slots that uploads have beside them come on top (sendPackAdmission), so a
+		// Pack of any kind may find it full, and has its slot.
 		self.waitBesideChannel(sendPack)
 		queued = true
 		self.groupAdmitted(groupAdmissionTarget)
 		return true, nil
 	}
 
-	// the handoff spends what remains of the admission budget
+	// Only a lane without a queue gets here: its loop takes each Pack from the sender,
+	// which waits for what remains of the admission budget.
 	if remaining := wait.remaining(); remaining < 0 {
 		select {
 		case <-sendPack.Ctx.Done():
