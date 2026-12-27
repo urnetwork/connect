@@ -209,7 +209,7 @@ func testIosMemoryLiveH3(t *testing.T, mode TransportMode) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		if cap(route) != 4 || opened.Load() != 1 || live.Load() != 1 {
+		if cap(route) != 1+testPhoneSmallSendPlaceCount || opened.Load() != 1 || live.Load() != 1 {
 			t.Fatalf("%s: route/socket graph depth=%d opened=%d live=%d", mode, cap(route), opened.Load(), live.Load())
 		}
 		assertClaim()

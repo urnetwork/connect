@@ -33,10 +33,11 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 	for _, c := range []struct {
 		target           ByteCount
 		priority, graphs int
+		small            ByteCount
 		claim            ByteCount
 	}{
-		{target: mib(32), priority: 10, graphs: 10, claim: 644152},
-		{target: mib(64), priority: 21, graphs: 16, claim: 951484},
+		{target: mib(32), priority: 10, graphs: 10, small: testPhoneSmallSendPlaceCount, claim: 631828 + testPhoneSmallSendPlaceCount*4108},
+		{target: mib(64), priority: 21, graphs: 16, small: 15, claim: 939160 + 15*4108},
 	} {
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
 		if c.target == mib(64) && (settings.h1RetainedByteAccounting || settings.H1MemoryReservationByteCount() != kib(512)) {
@@ -48,7 +49,7 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		// the send queue has its places, and datagrams have their own room beside
 		// them
 		if settings.TransportBufferSize != 32 || settings.H1MaxMessageByteCount != 16384 ||
-			settings.sendPlacesByteCount() != 16396+3*4108 || owner.datagrams.byteLimit != 49296 ||
+			settings.sendPlacesByteCount() != 16396+c.small*4108 || owner.datagrams.byteLimit != 49296 ||
 			owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
 			owner.priority.byteLimit != ByteCount(c.priority)*4108 || settings.H1MemoryReservationByteCount() != c.claim {
 			t.Fatalf("target=%d changed count/max or retained profile: claim=%d owner=%+v", c.target, settings.H1MemoryReservationByteCount(), owner)

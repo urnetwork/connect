@@ -43,8 +43,43 @@ func testSendPlaces(t testing.TB, routes *RouteManager) *sendPlaces {
 	return places
 }
 
-// What an H3 connection claims on a phone: its places for small messages, and the rest.
-const testPhoneH3ClaimByteCount = ByteCount(874296 + smallSendPlaceCount*4108)
+// How many small messages have a place at a connection of a phone with 32 MiB, and what an
+// H3 connection claims there.
+const (
+	testPhoneSmallSendPlaceCount = 7
+	testPhoneH3ClaimByteCount    = testH3ClaimWithoutSmallPlaces + testPhoneSmallSendPlaceCount*4108
+)
+
+const testH3ClaimWithoutSmallPlaces = ByteCount(874296)
+
+// A connection has a place for more small messages the more memory there is.
+func TestPlatformSendPlacesFollowTheMemory(t *testing.T) {
+	for _, c := range []struct {
+		target ByteCount
+		phone  bool
+		want   int
+	}{
+		{target: 0, want: 15},
+		{target: mib(48), want: 11},
+		{target: mib(256), want: 15},
+		{target: mib(20), phone: true, want: testPhoneSmallSendPlaceCount},
+		{target: mib(32), phone: true, want: testPhoneSmallSendPlaceCount},
+		{target: mib(48), phone: true, want: 11},
+		{target: mib(64), phone: true, want: 15},
+	} {
+		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
+		if c.phone {
+			ApplyMobilePlatformTransportMemoryPolicy(settings, c.target)
+		}
+		if got := settings.smallSendPlaceCount(); got != c.want {
+			t.Errorf("target %d, phone %t: %d small messages have a place, want %d", c.target, c.phone, got, c.want)
+		}
+		places := newSendPlaces(settings.smallSendPlaceCount())
+		if got := [3]int{cap(places.large), cap(places.small), cap(places.newQueue())}; got != [3]int{1, c.want, 1 + c.want} {
+			t.Errorf("target %d, phone %t: the places are %v", c.target, c.phone, got)
+		}
+	}
+}
 
 // How many large and small messages have a place.
 func (self *sendPlaces) takenForTest() [2]int {
@@ -128,7 +163,7 @@ func newSendPlacesSelectorFixture(t *testing.T, ctx context.Context, routeCount 
 		var places *sendPlaces
 		route := make(Route, 1)
 		if withPlaces(index) {
-			places = newSendPlaces()
+			places = newSendPlaces(testPhoneSmallSendPlaceCount)
 			route = places.newQueue()
 			places.large <- struct{}{}
 		}
@@ -282,13 +317,14 @@ func TestPlatformSmallMessagesPassAWaitingLargeOne(t *testing.T) {
 				t.Fatalf("premise: %d and %d of the upload's messages found a place, want the first", len(taken), len(waiting))
 			}
 			results, passed := []chan error{taken, waiting}, 0
-			for range smallSendPlaceCount + 1 {
+			placeCount := cap(testSendPlaces(t, fixture.routes).small)
+			for range placeCount + 1 {
 				small := write(uploadTestSmallValue, 200)
 				passed += len(small)
 				results = append(results, small)
 			}
-			if passed != smallSendPlaceCount {
-				t.Errorf("h1plus=%t: %d small messages passed the large one, want %d", h1Plus, passed, smallSendPlaceCount)
+			if passed != placeCount {
+				t.Errorf("h1plus=%t: %d small messages passed the large one, want %d", h1Plus, passed, placeCount)
 			}
 			close(fixture.peerReadResume)
 			for _, done := range results {
@@ -315,7 +351,7 @@ func TestPlatformUploadKeepsGoingBesideSmallMessages(t *testing.T) {
 	carry := func(t *testing.T, smallWriterCount int) (large int, small int) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
-			places := newSendPlaces()
+			places := newSendPlaces(testPhoneSmallSendPlaceCount)
 			route := places.newQueue()
 			writers := sync.WaitGroup{}
 			write := func(value byte, byteCount int, every time.Duration) {
@@ -472,7 +508,7 @@ func TestPlatformH3SmallMessageBesideAnUpload(t *testing.T) {
 // gives back the place that the message took.
 func TestCopyOfAShortMessageGivesBackItsPlace(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	places := newSendPlaces()
+	places := newSendPlaces(testPhoneSmallSendPlaceCount)
 	message := MessagePoolGet(uploadTestLargeByteCount)[:200]
 	places.of(ByteCount(len(message))) <- struct{}{}
 	if taken := places.takenForTest(); taken != [2]int{0, 1} {
@@ -581,13 +617,14 @@ func TestPlatformH3MessagesKeepTheirPlacesUntilTheyAreWritten(t *testing.T) {
 				}
 			}
 			sendOne(9000, [2]int{1, 0})
-			for i := range smallSendPlaceCount - 1 {
+			placeCount := cap(places.small)
+			for i := range placeCount - 1 {
 				sendOne(3000, [2]int{1, i + 1})
 			}
 			if streamOnly {
-				sendOne(200, [2]int{1, smallSendPlaceCount})
+				sendOne(200, [2]int{1, placeCount})
 			} else {
-				sendOne(200, [2]int{1, smallSendPlaceCount - 1})
+				sendOne(200, [2]int{1, placeCount - 1})
 			}
 			close(release)
 			if took := fixture.waitFor(time.Minute, func() bool { return places.takenForTest() == [2]int{} }); took < 0 {
@@ -603,7 +640,8 @@ func TestPlatformEndedConnectionHasNoPlacesTaken(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	assertMessagePoolOwnership(t)
 	send := func(t *testing.T, routes *RouteManager) *sendPlaces {
-		for i := range 1 + smallSendPlaceCount {
+		places := testSendPlaces(t, routes)
+		for i := range 1 + cap(places.small) {
 			byteCount := 3000
 			if i == 0 {
 				byteCount = 9000
@@ -613,8 +651,7 @@ func TestPlatformEndedConnectionHasNoPlacesTaken(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		places := testSendPlaces(t, routes)
-		if got := places.takenForTest(); got != [2]int{1, smallSendPlaceCount} {
+		if got := places.takenForTest(); got != [2]int{1, cap(places.small)} {
 			t.Fatalf("the held connection has %v places taken, want all", got)
 		}
 		return places
@@ -685,7 +722,7 @@ func TestPlatformMessagesWaitAheadOfTheChoiceOfAConnection(t *testing.T) {
 		for offer(last + 1) {
 			last += 1
 		}
-		if last < smallSendPlaceCount {
+		if int(last) < cap(testSendPlaces(t, stalled.routes).small) {
 			t.Fatalf("the stalled connection took %d messages", last)
 		}
 
@@ -817,7 +854,7 @@ func TestPlatformClaimsCoverTheSendPlaces(t *testing.T) {
 	places := settings.sendPlacesByteCount()
 	message := MessagePoolGet(4096)
 	defer MessagePoolReturn(message)
-	if want := retainedMessageCapacity(16*1024) + smallSendPlaceCount*ByteCount(cap(message)); places != want {
+	if want := retainedMessageCapacity(16*1024) + testPhoneSmallSendPlaceCount*ByteCount(cap(message)); places != want {
 		t.Errorf("the places count %d bytes, want %d", places, want)
 	}
 	owner := newPlatformH1RetainedBudget(settings)

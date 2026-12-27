@@ -730,7 +730,7 @@ func judgeMemoryBoundScratchTransportConnected(t *testing.T, operation string, i
 // The h1 dials of a tunnel start: window carriers built at once on the
 // device's strategy, the iOS dial ledger and carrier budget, the platform
 // holding their upgrades: as many as the ledger's dials (two), as many as
-// the budget's claims (thirteen) and twice that. The ledger's dials reach the
+// the budget's claims (twelve) and twice that. The ledger's dials reach the
 // platform, the others wait for the ledger, or past the budget for a claim,
 // with no goroutine (whenAdmitted). Charged: the dial ledger's reservations
 // and the claims the budget admitted. Before: each carrier past the claims

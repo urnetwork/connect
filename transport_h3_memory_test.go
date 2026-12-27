@@ -74,7 +74,7 @@ func TestPlatformH3MobileComposedLedger(t *testing.T) {
 				{"DATAGRAM queues", ledger.datagrams, (8+32+1)*kib(2) + (8+32)*192},
 				{"reassembly", ledger.reassembly, kib(16) + kib(16) + 8*512},
 				{"unprocessed packets and connection state", ledger.control, 32*kib(2) + kib(128)},
-				{"application", ledger.application, (16*1024 + 12) + smallSendPlaceCount*(4096+12) + 9*(8192+12) + kib(16) + kib(4)},
+				{"application", ledger.application, (16*1024 + 12) + testPhoneSmallSendPlaceCount*(4096+12) + 9*(8192+12) + kib(16) + kib(4)},
 			} {
 				if row.got != row.want {
 					t.Errorf("%s row %d, want %d", row.name, row.got, row.want)
@@ -180,7 +180,7 @@ func TestPlatformExplicitMobilePolicyKeepsPhoneSizesAtLargerTargets(t *testing.T
 			}
 			if config.MaxConnectionReceiveWindow != uint64(kib(256)) || desktopWindow < kib(256) ||
 				settings.H3BudgetByteCount != kib(256)+settings.h3FixedMemoryByteCount() ||
-				settings.H3BudgetByteCount != testPhoneH3ClaimByteCount {
+				settings.H3BudgetByteCount != testH3ClaimWithoutSmallPlaces+ByteCount(settings.smallSendPlaceCount())*4108 {
 				t.Fatalf("mobile window %d or claim %d left the phone sizes (desktop window %d)",
 					config.MaxConnectionReceiveWindow, settings.H3BudgetByteCount, desktopWindow)
 			}
@@ -228,7 +228,7 @@ func TestPlatformMobilePolicyChargesWhatUnsetSizesResolveTo(t *testing.T) {
 	if settings.H3SocketReadBufferByteCount != kib(32) || settings.H3SocketWriteBufferByteCount != kib(16) ||
 		settings.h3SendFlightLimits() != (quicSendFlightLimits{frames: 48, datagrams: 8}) ||
 		settings.H3DatagramSettings == nil || settings.H3DatagramSettings.MaxReassemblyByteCount != 16*1024 ||
-		settings.H3BudgetByteCount != testPhoneH3ClaimByteCount {
+		settings.H3BudgetByteCount != testH3ClaimWithoutSmallPlaces+15*4108 {
 		t.Fatalf("unset sizes charged %d, not the phone's claim: %+v", settings.H3BudgetByteCount, settings)
 	}
 }
@@ -239,16 +239,15 @@ func TestPlatformMobilePolicyChargesWhatUnsetSizesResolveTo(t *testing.T) {
 // the budget admitted before R20 and admits now, and a phone that provides on
 // h3: its two pinned control paths acquired and its standby held, then its
 // consumer's window transports. Every claim charges what its configured
-// queues and buffers bound, about 0.85 MiB, so a phone holds an h3 carrier
+// queues and buffers bound, about 0.86 to 0.9 MiB, so a phone holds an h3 carrier
 // for each of six to ten peers, and its provider's three control paths and
 // two consumers fit at every target.
 func TestMobileH3ClaimsFitMoreCarriersThanBefore(t *testing.T) {
 	old := MemoryBudget()
 	defer SetMemoryBudget(old)
 	SetMemoryBudget(0)
-	const claim = testPhoneH3ClaimByteCount
 	for _, c := range []struct {
-		target ByteCount
+		target, claim ByteCount
 		// complete h3 graphs an empty budget admits, before R20 and now
 		before, fits int
 		// consumer h3 graphs admitted beside the two pins and the held standby
@@ -257,12 +256,13 @@ func TestMobileH3ClaimsFitMoreCarriersThanBefore(t *testing.T) {
 		// those consumers
 		h1BesidePins bool
 	}{
-		{mib(20), 1, 5, 3, true},
-		{mib(24), 2, 7, 5, false},
-		{mib(32), 1, 9, 7, false},
-		{mib(48), 1, 14, 12, false},
-		{mib(64), 1, 18, 16, false},
+		{mib(20), testPhoneH3ClaimByteCount, 1, 5, 3, true},
+		{mib(24), testPhoneH3ClaimByteCount, 2, 6, 4, true},
+		{mib(32), testPhoneH3ClaimByteCount, 1, 9, 7, false},
+		{mib(48), testH3ClaimWithoutSmallPlaces + 11*4108, 1, 13, 11, false},
+		{mib(64), testH3ClaimWithoutSmallPlaces + 15*4108, 1, 17, 15, false},
 	} {
+		claim := c.claim
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
 		settings.PlatformTransportBudget = NewMobilePlatformTransportBudgetForMemoryTarget(c.target)
 		ApplyMobilePlatformTransportMemoryPolicy(settings, c.target)
@@ -382,7 +382,7 @@ func TestPlatformMobileNestedCarrierAdmissionMatrix(t *testing.T) {
 		{mib(20), mib(32), mib(5) - (testPhoneH3ClaimByteCount + kib(256) + kib(144) + outer)},
 		{mib(28), mib(40), mib(7) - (testPhoneH3ClaimByteCount + kib(256) + kib(144) + outer)},
 		{mib(32), mib(32), mib(8) - (testPhoneH3ClaimByteCount + kib(256) + kib(144) + outer)},
-		{mib(64), mib(64), mib(16) - (testPhoneH3ClaimByteCount + kib(512) + kib(144) + outer)},
+		{mib(64), mib(64), mib(16) - (testH3ClaimWithoutSmallPlaces + 15*4108 + kib(512) + kib(144) + outer)},
 	} {
 		for _, mode := range []TransportMode{TransportModeH1, TransportModeH3, TransportModeH3Dns, TransportModeH3DnsPump} {
 			for _, carrier := range []string{"direct", ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns} {

@@ -13,7 +13,7 @@ import (
 // 36 KiB of reassembly, 192 KiB of unprocessed packets and connection state,
 // and 110,712 bytes of application routes and queues, beside a place of 4,108
 // for each small message to send.
-const shareTableH3FixedByteCount ByteCount = 612152 + smallSendPlaceCount*4108
+const shareTableH3FixedByteCount ByteCount = 612152 + testPhoneSmallSendPlaceCount*4108
 
 type shareTableH3Ledger struct {
 	reservation, stream, connection, fixed ByteCount

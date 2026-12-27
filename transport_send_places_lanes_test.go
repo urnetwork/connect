@@ -37,7 +37,7 @@ type sendPlacesTestLane struct {
 // its socket holds less than that (TcpSocketRoom), and has written the batch at once.
 // Without, a write lasts as long as the line needs, as on a socket that is full, or a quic
 // stream.
-func runSendPlacesTestLanes(t *testing.T, settings *ClientSettings, transportType TransportType, unsent int64, byteCounts ...int) []sendPlacesTestLane {
+func runSendPlacesTestLanes(t *testing.T, settings *ClientSettings, smallCount int, transportType TransportType, unsent int64, byteCounts ...int) []sendPlacesTestLane {
 	lanes := make([]sendPlacesTestLane, len(byteCounts))
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -47,7 +47,7 @@ func runSendPlacesTestLanes(t *testing.T, settings *ClientSettings, transportTyp
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		settings.ContractManagerSettings = DefaultContractManagerSettingsNoNetworkEvents()
 		client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
-		places := newSendPlaces()
+		places := newSendPlaces(smallCount)
 		route := places.newQueue()
 		client.RouteManager().UpdateTransportWithProperties(NewSendGatewayTransportWithType(transportType), []Route{route}, TransferCarrierProperties{sendPlaces: places})
 
@@ -177,7 +177,7 @@ func runSendPlacesTestLanes(t *testing.T, settings *ClientSettings, transportTyp
 // Calls test for a phone and a computer, with one processor and with four, on an H1
 // connection that waits for room in its socket, on one whose system does not tell of it,
 // and on H3.
-func forEachSendPlacesTestConnection(t *testing.T, test func(t *testing.T, run func(byteCounts ...int) []sendPlacesTestLane)) {
+func forEachSendPlacesTestConnection(t *testing.T, test func(t *testing.T, leastShare float64, run func(byteCounts ...int) []sendPlacesTestLane)) {
 	// the pool and its counters are not of virtual time
 	GetMessagePoolAggregateStats()
 	unsent := int64(DefaultPlatformTransportSettings().TcpSocketBuffer.UnsentByteCount)
@@ -191,17 +191,20 @@ func forEachSendPlacesTestConnection(t *testing.T, test func(t *testing.T, run f
 		{name: "h3", transportType: TransportTypeH3},
 	} {
 		for _, device := range []struct {
-			name     string
-			settings func() *ClientSettings
+			name       string
+			settings   func() *ClientSettings
+			smallCount int
+			// what an upload has of the line beside small messages
+			leastShare float64
 		}{
-			{name: "phone", settings: func() *ClientSettings { return DefaultClientSettingsWithBufferSizeAndMemoryTarget(16, mib(32)) }},
-			{name: "computer", settings: DefaultClientSettings},
+			{name: "phone", smallCount: testPhoneSmallSendPlaceCount, leastShare: 0.3, settings: func() *ClientSettings { return DefaultClientSettingsWithBufferSizeAndMemoryTarget(16, mib(32)) }},
+			{name: "computer", smallCount: DefaultPlatformTransportSettings().smallSendPlaceCount(), leastShare: 0.15, settings: DefaultClientSettings},
 		} {
 			for _, procs := range []int{1, 4} {
 				t.Run(fmt.Sprintf("%s/%s/%d", connection.name, device.name, procs), func(t *testing.T) {
 					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
-					test(t, func(byteCounts ...int) []sendPlacesTestLane {
-						return runSendPlacesTestLanes(t, device.settings(), connection.transportType, connection.unsent, byteCounts...)
+					test(t, device.leastShare, func(byteCounts ...int) []sendPlacesTestLane {
+						return runSendPlacesTestLanes(t, device.settings(), device.smallCount, connection.transportType, connection.unsent, byteCounts...)
 					})
 				})
 			}
@@ -209,13 +212,15 @@ func forEachSendPlacesTestConnection(t *testing.T, test func(t *testing.T, run f
 	}
 }
 
-// An upload keeps going beside a lane that always has a small message ready.
-func TestPlatformUploadKeepsAThirdOfTheLineBesideSmallMessages(t *testing.T) {
-	forEachSendPlacesTestConnection(t, func(t *testing.T, run func(byteCounts ...int) []sendPlacesTestLane) {
+// An upload keeps going beside a lane that always has a small message ready. An even share
+// would be half of the line. Before the places, on H1 it had 72 to 78 % on a computer, and
+// 0 to 52 % on a phone, where it stood still for up to a minute; on H3 it had 88 to 91 %.
+func TestPlatformUploadKeepsItsShareOfTheLineBesideSmallMessages(t *testing.T) {
+	forEachSendPlacesTestConnection(t, func(t *testing.T, leastShare float64, run func(byteCounts ...int) []sendPlacesTestLane) {
 		for _, small := range []int{sendPlacesTestPacket, sendPlacesTestAcks} {
 			lanes := run(sendPlacesTestUpload, small)
-			if lanes[0].share < 1.0/3 {
-				t.Errorf("beside messages of %d bytes the upload had %.1f%% of the line and stood still for %v, want a third at least", small, 100*lanes[0].share, lanes[0].longest)
+			if lanes[0].share < leastShare {
+				t.Errorf("beside messages of %d bytes the upload had %.1f%% of the line and stood still for %v, want %.0f%% at least", small, 100*lanes[0].share, lanes[0].longest, 100*leastShare)
 			}
 			t.Logf("beside messages of %d bytes: %.3v", small, lanes)
 		}
@@ -224,7 +229,7 @@ func TestPlatformUploadKeepsAThirdOfTheLineBesideSmallMessages(t *testing.T) {
 
 // Four uploads, each on a lane of its own, share the line.
 func TestPlatformUploadsOnTheirOwnLanesShareTheLine(t *testing.T) {
-	forEachSendPlacesTestConnection(t, func(t *testing.T, run func(byteCounts ...int) []sendPlacesTestLane) {
+	forEachSendPlacesTestConnection(t, func(t *testing.T, _ float64, run func(byteCounts ...int) []sendPlacesTestLane) {
 		lanes := run(sendPlacesTestUpload, sendPlacesTestUpload, sendPlacesTestUpload, sendPlacesTestUpload)
 		for index, lane := range lanes {
 			if lane.share < 1.0/8 {

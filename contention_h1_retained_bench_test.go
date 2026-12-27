@@ -226,7 +226,7 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						}
 						properties := TransferCarrierProperties{ReceiveReliability: CarrierReliabilityReliable}
 						if owner != nil {
-							properties.sendPlaces = newSendPlaces()
+							properties.sendPlaces = newSendPlaces(settings.smallSendPlaceCount())
 							properties.h1PriorityRetained = &owner.priority
 							properties.h1ReceiveRetained = &owner.receive
 							properties.h1ReceiveDone = ctx.Done()

@@ -1255,6 +1255,8 @@ type PlatformTransportSettings struct {
 	// ownership inside one carrier claim. H1 keeps its independent queue depth.
 	h3RetainedByteAccounting bool
 	h1RetainedByteAccounting bool
+	// the owner's memory target, zero without one
+	memoryTarget ByteCount
 }
 
 func DefaultPlatformTransportSettings() *PlatformTransportSettings {
@@ -3982,7 +3984,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 			var readCounter atomic.Uint64
 			var writeCounter atomic.Uint64
-			sendPlaces := newSendPlaces()
+			sendPlaces := newSendPlaces(self.settings.smallSendPlaceCount())
 			send := sendPlaces.newQueue()
 			receive := make(chan []byte, self.settings.TransportBufferSize)
 			controlSend := make(chan []byte, self.settings.TransportBufferSize)
@@ -4281,7 +4283,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					// The batch's ordinary messages keep their places until the
 					// flush that writes them. The other lanes free their slot
 					// once the batch has the bytes.
-					batchSendByteCounts := make([]ByteCount, 0, 1+smallSendPlaceCount)
+					batchSendByteCounts := make([]ByteCount, 0, platformWebSocketWriteBatchMaxMessages)
 					defer func() {
 						for _, byteCount := range batchSendByteCounts {
 							sendPlaces.release(byteCount)
@@ -5448,7 +5450,7 @@ func (self *PlatformTransport) runH3(
 				)),
 			)
 
-			sendPlaces := newSendPlaces()
+			sendPlaces := newSendPlaces(self.settings.smallSendPlaceCount())
 			send := sendPlaces.newQueue()
 			// Stream-only H3 retains its bounded burst queue. Hybrid H3
 			// gives the existing bounded queue to DATAGRAM while the reliable stream

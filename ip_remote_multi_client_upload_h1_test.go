@@ -29,7 +29,7 @@ func newUploadTestH1() *uploadTestH1 {
 	settings := DefaultPlatformTransportSettings()
 	ApplyMobilePlatformTransportMemoryPolicy(settings, mib(32))
 	settings.H1AckPriorityBufferSize = 8
-	retained, places := newPlatformH1RetainedBudget(settings), newSendPlaces()
+	retained, places := newPlatformH1RetainedBudget(settings), newSendPlaces(settings.smallSendPlaceCount())
 	h1 := &uploadTestH1{
 		ordinary:  places.newQueue(),
 		acks:      make(chan []byte, settings.H1AckPriorityBufferSize),

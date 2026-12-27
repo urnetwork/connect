@@ -1,8 +1,5 @@
 package connect
 
-// How many small messages have a place in a connection's send queue, beside a large one.
-const smallSendPlaceCount = 3
-
 // The length of a small message at most.
 const smallSendPlaceByteCount = platformH1QueueSlotByteCount - MessagePoolMetaByteCount
 
@@ -15,8 +12,8 @@ type sendPlaces struct {
 	small chan struct{}
 }
 
-func newSendPlaces() *sendPlaces {
-	return &sendPlaces{large: make(chan struct{}, 1), small: make(chan struct{}, smallSendPlaceCount)}
+func newSendPlaces(smallCount int) *sendPlaces {
+	return &sendPlaces{large: make(chan struct{}, 1), small: make(chan struct{}, smallCount)}
 }
 
 // A queue that always has room for a message with a place.
@@ -48,7 +45,14 @@ func (self *sendPlaces) releaseMessage(message []byte) {
 	self.release(ByteCount(len(message)))
 }
 
+// How many small messages have a place in a connection's send queue, beside a large one.
+// Each more lets the messages of many senders wait less beside a large one, and leaves a
+// large one less of the line.
+func (self *PlatformTransportSettings) smallSendPlaceCount() int {
+	return memoryTargetScaledCount(self.memoryTarget, 16, 8) - 1
+}
+
 // The memory that the messages with a place may have.
 func (self *PlatformTransportSettings) sendPlacesByteCount() ByteCount {
-	return addReceiveQueueByteCount(self.h1RetainedQueueByteCount(0), smallSendPlaceCount*platformH1QueueSlotByteCount)
+	return addReceiveQueueByteCount(self.h1RetainedQueueByteCount(0), ByteCount(self.smallSendPlaceCount())*platformH1QueueSlotByteCount)
 }

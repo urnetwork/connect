@@ -61,7 +61,7 @@ func TestH1ConnectionSendsAcknowledgementsThenCallsThenUploads(t *testing.T) {
 				synctest.Wait()
 				want = append(want, 1)
 				uploads := []uint64{}
-				for range smallSendPlaceCount {
+				for range cap(testSendPlaces(t, fixture.routes).small) {
 					fixture.sendMessage(t, next(1200))
 					uploads = append(uploads, uint64(number))
 				}

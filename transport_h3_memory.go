@@ -216,6 +216,7 @@ func (self *PlatformTransportSettings) h3DialTransientByteCount() ByteCount {
 // server targets retain their existing window policy unless their embedder
 // selects the mobile one, and unbudgeted defaults are unchanged.
 func applyPlatformH3MemoryPolicy(settings *PlatformTransportSettings, target ByteCount) {
+	settings.memoryTarget = target
 	settings.h3RetainedByteAccounting = 0 < target && target <= mib(32)
 	settings.h1RetainedByteAccounting = settings.h3RetainedByteAccounting
 	if !settings.h3RetainedByteAccounting {
@@ -228,10 +229,10 @@ func applyPlatformH3MemoryPolicy(settings *PlatformTransportSettings, target Byt
 // LBALTOPT2 R20). A phone has six to ten peers, each with an H3 carrier of
 // its own, beside its provider's control paths, so each carrier's queues and
 // buffers are sized for a share of the budget rather than for one carrier's
-// peak: with them every claim is about 0.85 MiB, nine fit the 8 MiB budget of
-// iOS's 32-MiB target and eighteen the 16 MiB of Android's 64. They are the
-// policy's values for the settings it is given, not settings of their own; an
-// embedder's smaller values stand.
+// peak: with them every claim is 0.86 to 0.89 MiB, nine fit the 8 MiB budget
+// of iOS's 32-MiB target and seventeen the 16 MiB of Android's 64. They are
+// the policy's values for the settings it is given, not settings of their own;
+// an embedder's smaller values stand.
 const (
 	// Connection receive credit, three quarters of it stream credit: about
 	// 21 Mbit/s of connection and 16 of stream data a carrier at 100 ms RTT.
@@ -260,11 +261,11 @@ const (
 // carrier's queues, buffers and receive credit (the mobilePlatformH3*
 // values), keeping an embedder's smaller ones. The claim is then exactly the
 // connection receive credit plus what the configured sizes bound
-// (platformH3Ledger), the same at every target, so a phone's budget holds as
-// many carriers as its bytes allow. A transport the budget cannot admit
-// carries on h1 meanwhile (transport_h3_budget_fallback.go). It must not turn
-// off retained-send, speculative-dial, socket, or application-queue
-// accounting. Call after target sizing and before starting transports.
+// (platformH3Ledger), the same at every target but for the places of messages
+// to send (smallSendPlaceCount), so a phone's budget holds as many carriers as
+// its bytes allow. A transport the budget cannot admit carries on h1 meanwhile
+// (transport_h3_budget_fallback.go). It must not turn off retained-send,
+// speculative-dial, socket, or application-queue accounting. Call after target sizing and before starting transports.
 // Applying it twice changes nothing. Desktop/server constructors retain their
 // existing policy unless their embedder explicitly selects this one.
 func ApplyMobilePlatformTransportMemoryPolicy(settings *PlatformTransportSettings, target ByteCount) {
@@ -287,6 +288,7 @@ func ApplyMobilePlatformTransportMemoryPolicy(settings *PlatformTransportSetting
 	}
 	settings.h3RetainedByteAccounting = true
 	settings.h1RetainedByteAccounting = true
+	settings.memoryTarget = target
 	settings.H3SocketReadBufferByteCount = phone(settings.H3SocketReadBufferByteCount, mobilePlatformH3SocketReadBufferByteCount)
 	settings.H3SocketWriteBufferByteCount = phone(settings.H3SocketWriteBufferByteCount, mobilePlatformH3SocketWriteBufferByteCount)
 	settings.H3MaxUnprocessedPacketCount = phoneCount(settings.H3MaxUnprocessedPacketCount, mobilePlatformH3UnprocessedPacketCount)

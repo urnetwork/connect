@@ -320,9 +320,9 @@ func TestATransportThatWasHeldWhileItWaitedConnectsOnAQuietPhone(t *testing.T) {
 // One that an extender carries does. The new one used to have no connection for as long
 // as the others had theirs.
 //
-// What the others leave is less than a claim of 644,152 bytes. The phone has 8,388,608 less
-// the withheld claims, and a transport that an extender carries has 1,741,880 over quic and
-// 906,296 over tcp.
+// What the others leave is less than an H1 connection claims. The phone has 8,388,608 less
+// the withheld claims, and a transport that an extender carries has 1,758,312 over quic and
+// 922,728 over tcp.
 func TestANewTransportConnectsBesideThoseThatExtendersCarry(t *testing.T) {
 	runLastTransportOnAQuietPhone(t, lastTransportIsNew,
 		leaseTestDeviceOptions{transportCount: 5, relayedCount: 5, withheldCount: 2},
@@ -430,12 +430,11 @@ func (self *leaseTestDevice) wakes(t *testing.T, duration time.Duration) (wakeCo
 // not wake each other in turn. The phone sleeps for the hour, and one more that begins
 // to wait wakes it a few times and no more: each wake costs it battery.
 //
-// Those that are connected leave less than a claim of 644,152 bytes: 2 without an extender
-// and 4 with one over quic, at 1,741,880, or 3 without and 7 with one over tcp, at 906,296,
-// of 8,388,608.
+// Those that are connected leave less than an H1 connection claims: 2 without an extender
+// and 4 with one over quic, at 1,758,312, or 7 with one over tcp, at 922,728, of 8,388,608.
 func TestAFullPhoneOnWhichTransportsWaitSleeps(t *testing.T) {
+	const directCount = 2
 	for _, tcpExtender := range []bool{false, true} {
-		directCount := map[bool]int{false: 2, true: 3}[tcpExtender]
 		options := leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, extenderOnlyCount: 11 - directCount, heldCount: 1, tcpExtender: tcpExtender}
 		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 			waits := func() (waitingCount int, proven bool) {
