@@ -16,6 +16,20 @@ type udpReturnReadConsumer interface {
 	abort()
 }
 
+// A consumer that can tell when the datagram it owns has its place in the send
+// queue (lease.releasePlace). The flow's next datagram is then read while this one
+// waits there to be written, so that all that a server sent to an app while others
+// had their turns leaves in the flow's next one. A consumer that doesn't tell keeps
+// the next read waiting until it calls released.
+type udpReturnReadPlacingConsumer interface {
+	leased(lease *udpReturnReadLease)
+}
+
+// How many datagrams of a flow may wait in the send queue at once: as many as a
+// message carries (SendBufferChunkSettings.H1KnownMaxFrames). Each has paid for
+// itself (providerUdpReadCredit).
+const udpReturnReadPlacedMaxCount = 8
+
 type udpReturnReadPrepare func(sequence *UdpSequence, readBytes int, released func()) (udpReturnReadConsumer, bool)
 
 var errUdpReturnReadPaused = errors.New("UDP return read awaits admitted ownership")
@@ -31,8 +45,9 @@ func (*udpReturnReadPause) Unwrap() error { return errUdpReturnReadPaused }
 
 // The provider's read credit pays one datagram's packets (providerUdpReadCredit),
 // and a flow on its own reader pays its packetization in its claim
-// (natUdpFallbackFlowMemoryByteCount). This lease prevents another read from
-// overwriting that owner while a shared provider worker retains it. It adds
+// (natUdpFallbackFlowMemoryByteCount). This lease holds back the flow's next read
+// until its datagram has a place in the send queue, so the datagrams of a flow keep
+// their order, and then counts in the flow's limit until it is written. It adds
 // neither a packet queue nor a goroutine.
 type udpReturnReadLease struct {
 	sequence     *UdpSequence
@@ -40,7 +55,9 @@ type udpReturnReadLease struct {
 	mutex        sync.Mutex
 	producerDone bool
 	consumerDone bool
-	finished     bool
+	// it no longer holds back the next read, and counts in returnReadPlacedCount
+	placed   bool
+	finished bool
 }
 
 func (self *UdpSequence) prepareReturnRead(readBytes int) (*udpReturnReadLease, error) {
@@ -65,6 +82,11 @@ func (self *UdpSequence) prepareReturnRead(readBytes int) (*udpReturnReadLease, 
 	if !self.returnReadPending.CompareAndSwap(false, true) {
 		return nil, pause
 	}
+	// only the pending read's datagram adds to the count
+	if udpReturnReadPlacedMaxCount <= self.returnReadPlacedCount.Load() {
+		self.returnReadPending.Store(false)
+		return nil, pause
+	}
 	if !self.startRetirementOperation() {
 		self.returnReadPending.Store(false)
 		return nil, context.Canceled
@@ -82,7 +104,39 @@ func (self *UdpSequence) prepareReturnRead(readBytes int) (*udpReturnReadLease, 
 		return nil, nil
 	}
 	lease.consumer = consumer
+	if placing, ok := consumer.(udpReturnReadPlacingConsumer); ok {
+		placing.leased(lease)
+	}
 	return lease, nil
+}
+
+// Whether earlier datagrams of the flow are in the send queue.
+func (lease *udpReturnReadLease) behindPlaced() bool {
+	return lease != nil && 0 < lease.sequence.returnReadPlacedCount.Load()
+}
+
+// The datagram has its place in the send queue: the next one may be read.
+func (lease *udpReturnReadLease) releasePlace() {
+	if lease == nil {
+		return
+	}
+	lease.mutex.Lock()
+	if lease.finished || lease.placed {
+		lease.mutex.Unlock()
+		return
+	}
+	lease.placed = true
+	lease.sequence.returnReadPlacedCount.Add(1)
+	lease.mutex.Unlock()
+	lease.sequence.returnReadPending.Store(false)
+	lease.sequence.notifyReturnReadCapacity()
+}
+
+func (self *UdpSequence) notifyReturnReadCapacity() {
+	self.returnReadCapacity.notify()
+	if shard := self.returnReadPollShard(); shard != nil {
+		shard.returnReadCapacity.notify()
+	}
 }
 
 func (lease *udpReturnReadLease) finish(notify bool) {
@@ -92,14 +146,17 @@ func (lease *udpReturnReadLease) finish(notify bool) {
 		return
 	}
 	lease.finished = true
+	placed := lease.placed
 	lease.mutex.Unlock()
-	lease.sequence.returnReadPending.Store(false)
+	if placed {
+		// the pending read, if there is one, is a later lease's
+		lease.sequence.returnReadPlacedCount.Add(-1)
+	} else {
+		lease.sequence.returnReadPending.Store(false)
+	}
 	lease.sequence.finishRetirementOperation()
 	if notify {
-		lease.sequence.returnReadCapacity.notify()
-		if shard := lease.sequence.returnReadPollShard(); shard != nil {
-			shard.returnReadCapacity.notify()
-		}
+		lease.sequence.notifyReturnReadCapacity()
 	}
 }
 

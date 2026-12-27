@@ -431,8 +431,8 @@ func TestDohLiveResponseReadClosesBody(t *testing.T) {
 		wantErr    error
 	}{
 		{
-			name:       "complete",
-			bodyReader: bytes.NewReader([]byte{0x01, 0x02}).Read,
+			// the body is the answer to the request
+			name: "complete",
 		},
 		{
 			name: "non-context read error",
@@ -448,6 +448,13 @@ func TestDohLiveResponseReadClosesBody(t *testing.T) {
 			client := &dohClient{httpClient: &http.Client{Transport: dohRoundTripperFunc(func(
 				request *http.Request,
 			) (*http.Response, error) {
+				if body.read == nil {
+					answer, err := testingDohEmptyAnswer(request)
+					if err != nil {
+						return nil, err
+					}
+					body.read = bytes.NewReader(answer).Read
+				}
 				response = &http.Response{
 					Status:     "200 OK",
 					StatusCode: http.StatusOK,
@@ -504,7 +511,7 @@ func TestDohRouteForConnRejectsMissingEndpoint(t *testing.T) {
 // whose endpoint disappeared, but route observation is optional and the valid
 // DoH response must still reach the resolver.
 func TestDohQueryPreservesResponseWhenRouteEndpointMissing(t *testing.T) {
-	responseWire := []byte{0x01, 0x02, 0x03, 0x04}
+	var responseWire []byte
 	remote := &net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 443}
 	transport := dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 		trace := httptrace.ContextClientTrace(request.Context())
@@ -514,6 +521,10 @@ func TestDohQueryPreservesResponseWhenRouteEndpointMissing(t *testing.T) {
 		trace.GotConn(httptrace.GotConnInfo{
 			Conn: &dohRouteConn{remote: remote},
 		})
+		var err error
+		if responseWire, err = testingDohEmptyAnswer(request); err != nil {
+			return nil, err
+		}
 		return &http.Response{
 			Status:     "200 OK",
 			StatusCode: http.StatusOK,
@@ -536,7 +547,7 @@ func TestDohQueryPreservesResponseWhenRouteEndpointMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query failed: %v", err)
 	}
-	if !bytes.Equal(data, responseWire) {
+	if len(data) == 0 || !bytes.Equal(data, responseWire) {
 		t.Fatalf("response = %v, want %v", data, responseWire)
 	}
 	if route != nil {

@@ -417,7 +417,7 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	if handshake != nil {
 		// the wait for the answer scales with the same round trip, and still
 		// leaves the fallback half the dial's time
-		if scaled := timing.answerTimeout(responseTimeout, handshake.tcpRoundTrip()); responseTimeout < scaled {
+		if scaled := timing.answerTimeout(responseTimeout, handshake.connectRoundTrip()); responseTimeout < scaled {
 			if deadline, ok := ctx.Deadline(); ok {
 				scaled = min(scaled, time.Until(deadline)/2)
 			}

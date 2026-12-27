@@ -22,17 +22,18 @@ func TestDnsTldDefaults(t *testing.T) {
 	if LegacyDnsTld != "ur.xyz." {
 		t.Errorf("LegacyDnsTld = %q", LegacyDnsTld)
 	}
-	// the switch: staged ahead of the listeners (whodis deploy order, step 1),
-	// clients still encode with the legacy tld and pump to the legacy host,
-	// while every listener and extender of this build decodes both. The
-	// client flip sets DefaultDnsTld to WhodisDnsTld and DefaultDnsPumpHost to
-	// WhodisDnsPumpHost, and changes only these two checks of the test.
-	if DefaultDnsTld != LegacyDnsTld {
-		t.Errorf("DefaultDnsTld = %q, expected %q", DefaultDnsTld, LegacyDnsTld)
+	// clients encode with the whodis tld first and pump to its host, and with
+	// the legacy tld where that one goes unanswered, such as at a listener
+	// from before it, while every listener and extender of this build decodes
+	// both
+	if DefaultDnsTld != WhodisDnsTld {
+		t.Errorf("DefaultDnsTld = %q, expected %q", DefaultDnsTld, WhodisDnsTld)
 	}
-	// the pump host flips with it, once whodis.ww.dev answers
-	if DefaultDnsPumpHost != LegacyDnsPumpHost {
-		t.Errorf("DefaultDnsPumpHost = %q, expected %q", DefaultDnsPumpHost, LegacyDnsPumpHost)
+	if tlds := DefaultDnsTlds(); len(tlds) != 2 || string(tlds[0]) != WhodisDnsTld || string(tlds[1]) != LegacyDnsTld {
+		t.Errorf("DefaultDnsTlds = %q", tlds)
+	}
+	if DefaultDnsPumpHost != WhodisDnsPumpHost {
+		t.Errorf("DefaultDnsPumpHost = %q, expected %q", DefaultDnsPumpHost, WhodisDnsPumpHost)
 	}
 	// an extender with no record may be one from before ww.dev., which
 	// decodes only the legacy tld
@@ -49,8 +50,8 @@ func TestDnsTldDefaults(t *testing.T) {
 		"platform transport": DefaultPlatformTransportSettings().DnsTlds,
 		"client strategy":    DefaultClientStrategySettings().DnsTlds,
 	} {
-		if len(tlds) != 1 || string(tlds[0]) != DefaultDnsTld {
-			t.Errorf("%s dns tlds = %q, expected %q", name, tlds, DefaultDnsTld)
+		if !slices.EqualFunc(tlds, DefaultDnsTlds(), bytes.Equal) {
+			t.Errorf("%s dns tlds = %q, expected %q", name, tlds, DefaultDnsTlds())
 		}
 	}
 	if tld := DefaultExtenderActivatorSettings().DnsTld; tld != DefaultDnsTld {
@@ -91,12 +92,12 @@ func TestPlatformTransportDnsTldFallsBackToTheDefault(t *testing.T) {
 	settings := DefaultPlatformTransportSettings()
 	settings.DnsTlds = nil
 	transport := &PlatformTransport{settings: settings}
-	if tld := string(transport.randomDnsTld()); tld != DefaultDnsTld {
+	if tld := string(transport.nextDnsTld(dnsTldPathListener).tld); tld != DefaultDnsTld {
 		t.Errorf("tld = %q, expected %q", tld, DefaultDnsTld)
 	}
-	settings.DnsTlds = [][]byte{[]byte(LegacyDnsTld)}
-	if tld := string(transport.randomDnsTld()); tld != LegacyDnsTld {
-		t.Errorf("tld = %q, expected %q", tld, LegacyDnsTld)
+	settings.DnsTlds = [][]byte{[]byte("x.example.")}
+	if tld := string(transport.nextDnsTld(dnsTldPathListener).tld); tld != "x.example." {
+		t.Errorf("tld = %q, expected the settings' own", tld)
 	}
 }
 

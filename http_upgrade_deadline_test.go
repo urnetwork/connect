@@ -727,7 +727,7 @@ func TestH1HandshakeContextMovesItsDeadlineWithItsProgress(t *testing.T) {
 		if deadline, _ := ctx.Deadline(); !deadline.Equal(startTime.Add(15 * time.Second)) {
 			t.Errorf("a handshake whose tcp connected at 5 s after 2 s has the deadline %s, want the bound, 15 s", deadline.Sub(startTime))
 		}
-		if roundTrip := handshake.tcpRoundTrip(); roundTrip != 2*time.Second {
+		if roundTrip := handshake.connectRoundTrip(); roundTrip != 2*time.Second {
 			t.Errorf("the handshake measured a round trip of %s, want 2 s", roundTrip)
 		}
 		if count := heard.Load(); count != 4 {
@@ -744,6 +744,32 @@ func TestH1HandshakeContextMovesItsDeadlineWithItsProgress(t *testing.T) {
 		if err := ctx.Err(); err != context.DeadlineExceeded {
 			t.Errorf("the handshake ended with %v, want a deadline", err)
 		}
+
+		// an extender's QUIC connection moves the deadline once, unheard by the
+		// dial's observer
+		startTime = time.Now()
+		heard.Store(0)
+		ctx, handshake = newH1HandshakeContext(parent, timing, 5*time.Second)
+		defer handshake.close()
+		time.Sleep(time.Second)
+		noteH1CarrierConnect(ctx, time.Second)
+		time.Sleep(time.Second)
+		noteH1CarrierConnect(ctx, 2*time.Second)
+		if deadline, _ := ctx.Deadline(); !deadline.Equal(startTime.Add(9 * time.Second)) {
+			t.Errorf("a handshake whose extender connected at 1 s has the deadline %s, want 9 s", deadline.Sub(startTime))
+		}
+		if roundTrip := handshake.connectRoundTrip(); roundTrip != time.Second {
+			t.Errorf("the handshake measured a round trip of %s, want 1 s", roundTrip)
+		}
+		if count := heard.Load(); count != 0 {
+			t.Errorf("the dial's observer heard %d events of the extender's connection", count)
+		}
+		<-ctx.Done()
+		if elapsed := time.Since(startTime); elapsed != 9*time.Second {
+			t.Errorf("the handshake ended at %s, want 9 s", elapsed)
+		}
+		// a dial that is no h1 handshake's
+		noteH1CarrierConnect(context.Background(), time.Second)
 
 		// a dial that ends first
 		dialCtx, dialCancel := context.WithCancel(context.Background())

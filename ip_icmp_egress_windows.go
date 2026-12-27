@@ -296,8 +296,13 @@ func (self *icmpEngine) completeApc(key uintptr, ioStatusBlock uintptr, reserved
 			flow.deliver(tx.sequenceNumber, nil)
 			return 0
 		}
-		payload := unsafe.Slice((*byte)(unsafe.Pointer(reply.data)), int(reply.dataSize))
-		flow.deliver(tx.sequenceNumber, payload)
+		// the data lies in the reply buffer: take it from there by its offset
+		replyDataOffset := reply.data - uintptr(unsafe.Pointer(&tx.reply[0]))
+		if uintptr(len(tx.reply)) < replyDataOffset ||
+			uintptr(len(tx.reply))-replyDataOffset < uintptr(reply.dataSize) {
+			return 0
+		}
+		flow.deliver(tx.sequenceNumber, tx.reply[replyDataOffset:replyDataOffset+uintptr(reply.dataSize)])
 	} else {
 		r1, _, _ := icmpProcIcmp6ParseReplies.Call(
 			uintptr(unsafe.Pointer(&tx.reply[0])),

@@ -20,8 +20,9 @@ package connect
 //   - HandshakeTimeout from the resolution of its target's name: a cold DoH
 //     lookup, which takes the round trips of its own connection, uses none of
 //     the time of the tcp, the tls and the upgrade after it;
-//   - once its tcp connected, handshakeRoundTrips of that connection's round
-//     trip from the connect;
+//   - once its tcp connected, or the QUIC connection of the extender it goes
+//     through (dialExtenderQuic), handshakeRoundTrips of that connection's
+//     round trip from the connect;
 // and never past maxTimeout from its start. The h1+ upgrade's wait for the
 // platform's answer, half the handshake timeout, takes half the round trips
 // the same way.
@@ -64,6 +65,8 @@ type h1DialTiming struct {
 }
 
 type h1DialTimingContextKey struct{}
+
+type h1HandshakeContextKey struct{}
 
 // The dials made with the returned context are timed by timing. Nil leaves
 // ctx as it is.
@@ -136,12 +139,13 @@ func earlierTime(a time.Time, b time.Time) time.Time {
 
 // The context of one handshake under its scaled deadline. Done closes, and Err
 // reads context.DeadlineExceeded, once the deadline passes, which the
-// resolution of the handshake's target and its first tcp connection move
-// later; or with the parent's error when the parent ends first; or
-// context.Canceled at close. Deadline reads the deadline in force, the
-// parent's when that is sooner, and is final once the tcp connected. The
-// handshake's dial reports to it through the observer its context carries,
-// as well as to the parent's. Safe for concurrent use.
+// resolution of the handshake's target and its first connection move later; or
+// with the parent's error when the parent ends first; or context.Canceled at
+// close. Deadline reads the deadline in force, the parent's when that is
+// sooner, and is final once the connection is up. The handshake's dial reports
+// to it through the observer its context carries, as well as to the parent's,
+// and an extender's QUIC connection to it alone (noteH1CarrierConnect). Safe
+// for concurrent use.
 type h1HandshakeContext struct {
 	parent     context.Context
 	timing     *h1DialTiming
@@ -185,12 +189,33 @@ func newH1HandshakeContext(parent context.Context, timing *h1DialTiming, timeout
 		self.end(parent.Err())
 	})
 	parentObserver := tunDialObserver(parent)
-	return WithTunDialObserver(self, func(event TunDialEvent) {
+	ctx := context.WithValue(self, h1HandshakeContextKey{}, self)
+	return WithTunDialObserver(ctx, func(event TunDialEvent) {
 		if parentObserver != nil {
 			parentObserver(event)
 		}
 		self.observe(event)
 	}), self
+}
+
+// Notes that the handshake which dials in ctx has its connection now, one that is
+// no tcp connection and whose own handshake took roundTrip: its deadline moves as
+// with a tcp connection. The dial's observers do not hear of it. What they pace,
+// the dial's spare attempt and the transport's h3 carriers, goes on as for an
+// attempt that reports no progress. Nothing for a ctx of no such handshake.
+func noteH1CarrierConnect(ctx context.Context, roundTrip time.Duration) {
+	handshake, _ := ctx.Value(h1HandshakeContextKey{}).(*h1HandshakeContext)
+	if handshake == nil {
+		return
+	}
+	now := time.Now()
+	handshake.stateLock.Lock()
+	defer handshake.stateLock.Unlock()
+	if handshake.connectTime.IsZero() {
+		handshake.connectTime = now
+		handshake.roundTrip = roundTrip
+		handshake.moveDeadlineWithLock()
+	}
 }
 
 // Notes the handshake's progress: the first answer for its target's name,
@@ -222,15 +247,20 @@ func (self *h1HandshakeContext) observe(event TunDialEvent) {
 	default:
 		return
 	}
+	self.moveDeadlineWithLock()
+}
+
+// Sets the deadline from the progress noted.
+func (self *h1HandshakeContext) moveDeadlineWithLock() {
 	if self.err == nil && !self.deadline.IsZero() {
 		// the timer finds the later deadline when it fires
 		self.deadline = self.timing.handshakeDeadline(self.startTime, self.timeout, self.answerTime, self.connectTime, self.roundTrip)
 	}
 }
 
-// The round trip of the handshake's first tcp connection, zero before it
-// connected or for one whose start it did not see.
-func (self *h1HandshakeContext) tcpRoundTrip() time.Duration {
+// The round trip of the handshake's first connection, zero before it connected or
+// for one whose start it did not see.
+func (self *h1HandshakeContext) connectRoundTrip() time.Duration {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return self.roundTrip

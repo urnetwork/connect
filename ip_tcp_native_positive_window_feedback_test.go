@@ -141,6 +141,20 @@ func (self *nativePositiveWitness) wait(label string, ready func() bool) {
 	}
 }
 
+// The send loop gives a packet's place in the queue back once its write has
+// returned. The receiver can claim the delivery before that, and three more
+// packets sent at once would then find only two places.
+func (self *nativePositiveWitness) awaitNoPlaceTaken(sequence *SendSequence) {
+	self.t.Helper()
+	for !sequence.protocolAdmission.empty() {
+		select {
+		case <-self.f.ctx.Done():
+			self.t.Fatal("a written packet kept its place in the queue", self.f.ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 // Nil/default bridge behavior is unchanged in all existing custody roots.
 func newNativePositiveWitness(t *testing.T, manualControl bool) *nativePositiveWitness {
 	w := &nativePositiveWitness{t: t, changed: make(chan struct{}, 1), zeroReady: make(chan persistNativeHeader, 1),
@@ -634,6 +648,7 @@ func checkNativePositiveFeedback(t *testing.T, manualReoffer, receiptOrderingCon
 		}
 		if i < 3 {
 			w.wait("three actual pressure delivery claims", func() bool { return w.claimCount >= index+1 && w.written >= index+1 })
+			w.awaitNoPlaceTaken(first.offer.wire.sequence)
 		}
 	}
 	full := w.cut()

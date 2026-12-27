@@ -886,6 +886,8 @@ type LocalUserNat struct {
 	egressRealism egressRealismCounters
 	// flows held, peaks, refusals and evictions (FlowStats), shared likewise
 	flowCounters natFlowCounters
+	// what each source may ping, shared likewise
+	icmpEchoLimiter *icmpEchoLimiter
 
 	sendPackets      chan *SendPacket
 	reliableCapacity receiveCapacitySignal
@@ -1039,6 +1041,7 @@ func newAdmittedLocalUserNat(ctx context.Context, clientTag string, settings *Lo
 		sendPackets:                     make(chan *SendPacket, settings.SequenceBufferSize),
 		runDone:                         make(chan struct{}),
 		settings:                        settings,
+		icmpEchoLimiter:                 newIcmpEchoLimiter(settings.IcmpBufferSettings.EchoLimit),
 		receiveCallbacks:                NewCallbackList[ReceivePacketFunction](),
 		receiveTransferCallbacks:        NewCallbackList[receiveTransferPacketFunction](),
 		receivePacketsCallbacks:         NewCallbackList[ReceivePacketsFunction](),
@@ -1129,16 +1132,34 @@ func (self *LocalUserNat) releaseSourceRetirementOwner(ownerId uint64) {
 	}
 	delete(self.sourceRetirementOwnerIds, ownerId)
 	for sourceId := range ownerSourceIds {
-		sourceOwnerIds := self.sourceRetirementSourceIds[sourceId]
-		delete(sourceOwnerIds, ownerId)
-		if len(sourceOwnerIds) != 0 {
-			continue
-		}
-		delete(self.sourceRetirementSourceIds, sourceId)
-		delete(self.sourceRetirementDoneIds, sourceId)
-		for _, callback := range self.sourceRetirementCallbacks {
-			callback(sourceId, false)
-		}
+		self.releaseSourceRetirementWithLock(ownerId, sourceId)
+	}
+}
+
+// Releases the owner's claim on one source and keeps its others.
+func (self *LocalUserNat) releaseSourceRetirement(ownerId uint64, sourceId Id) {
+	self.sourceRetirementLock.Lock()
+	defer self.sourceRetirementLock.Unlock()
+	ownerSourceIds := self.sourceRetirementOwnerIds[ownerId]
+	if !ownerSourceIds[sourceId] {
+		return
+	}
+	delete(ownerSourceIds, sourceId)
+	self.releaseSourceRetirementWithLock(ownerId, sourceId)
+}
+
+// Drops one owner of the source, and readmits it after its last. The caller
+// removed the source from the owner's own claims.
+func (self *LocalUserNat) releaseSourceRetirementWithLock(ownerId uint64, sourceId Id) {
+	sourceOwnerIds := self.sourceRetirementSourceIds[sourceId]
+	delete(sourceOwnerIds, ownerId)
+	if len(sourceOwnerIds) != 0 {
+		return
+	}
+	delete(self.sourceRetirementSourceIds, sourceId)
+	delete(self.sourceRetirementDoneIds, sourceId)
+	for _, callback := range self.sourceRetirementCallbacks {
+		callback(sourceId, false)
 	}
 }
 
@@ -1883,6 +1904,8 @@ func (self *LocalUserNat) runSendShard(sendPackets chan *SendPacket) {
 	icmp6Buffer := newIcmp6BufferWithTransferKey(self.ctx, self.receiveTransfer, self.settings.IcmpBufferSettings)
 	icmp4Buffer.flowCounters = &self.flowCounters.icmp
 	icmp6Buffer.flowCounters = &self.flowCounters.icmp
+	icmp4Buffer.echoLimiter = self.icmpEchoLimiter
+	icmp6Buffer.echoLimiter = self.icmpEchoLimiter
 	sourceRetirementUnsub := self.addSourceRetirementCallback(func(sourceId Id, retired bool) []<-chan struct{} {
 		var doneChannels []<-chan struct{}
 		doneChannels = append(doneChannels, udp4Buffer.setSourceRetired(sourceId, retired)...)
@@ -3184,7 +3207,12 @@ type UdpBuffer[BufferId comparable] struct {
 	sharedLifecycleOnce            sync.Once
 	sharedLifecycleWake            chan struct{}
 	sharedLifecycleWaitGroup       sync.WaitGroup
-	sequenceWaitGroup              sync.WaitGroup
+	// each flow's own work: its socket's opener, or its reader and send loop
+	sequenceWaitGroup sync.WaitGroup
+	// each flow on its own reader until the last of its operations has
+	// finished, its queued packets among them. Joined after the
+	// receiveDispatcher, whose final drain finishes those left in its queues.
+	sequenceRetirementWaitGroup sync.WaitGroup
 	// the owning NAT's kernel receive-drop counter, handed to each sequence
 	// for its socket close; nil leaves the drops uncounted
 	kernelReceiveDropCount *atomic.Uint64
@@ -3424,13 +3452,16 @@ func (self *UdpBuffer[BufferId]) udpSend(
 		} else {
 			sequence.ensureSendItems()
 			self.sequenceWaitGroup.Add(1)
+			self.sequenceRetirementWaitGroup.Add(1)
 			go HandleError(func() {
-				defer self.sequenceWaitGroup.Done()
+				defer self.sequenceRetirementWaitGroup.Done()
 				defer func() {
 					sequence.Close()
 					<-sequence.retirementOperations.Done()
 					close(sequence.retirementDone)
 				}()
+				// the flow publishes no packet from here
+				defer self.sequenceWaitGroup.Done()
 				defer func() {
 					self.mutex.Lock()
 					defer self.mutex.Unlock()
@@ -3525,6 +3556,12 @@ func (self *UdpBuffer[BufferId]) udpSend(
 // receive-dispatch shard has released its queued packet owners. The local NAT
 // joins its send dispatcher before calling this method, so sequence admission
 // is already terminal.
+//
+// A flow finishes only with the last of its queued packets, and a packet its
+// reader queued as the dispatch shard's worker ended waits for the
+// dispatcher's final drain. So the readers are joined first, then the
+// dispatcher, and the flows last: joined before that drain, such a flow and
+// the drain waited for each other, and the local NAT never finished closing.
 func (self *UdpBuffer[BufferId]) waitForLifecycle() {
 	self.sequenceWaitGroup.Wait()
 	self.sharedLifecycleWaitGroup.Wait()
@@ -3532,6 +3569,7 @@ func (self *UdpBuffer[BufferId]) waitForLifecycle() {
 		self.socketReadPoller.waitForLifecycle()
 	}
 	self.receiveDispatcher.waitForLifecycle()
+	self.sequenceRetirementWaitGroup.Wait()
 }
 
 // removeSequenceWithLock removes a UDP sequence from both indexes before
@@ -3672,7 +3710,9 @@ type UdpSequence struct {
 	receiveTransferPacketsCallback receiveTransferPacketsBatchFunction
 	prepareReturnReadCallback      udpReturnReadPrepare
 	providerReturnCapacity         *receiveCapacitySignal
-	returnReadPending              atomic.Bool
+	returnReadPending              atomic.Bool                            // a read, or a datagram without a place in the send queue yet
+	returnReadPlacedCount          atomic.Int32                           // the datagrams that have one and are not written
+	returnReadLast                 atomic.Pointer[providerDatagramReturn] // the last one that came to its sender, until it is done
 	returnReadCapacity             receiveCapacitySignal
 	receiveDispatcher              *udpReceiveDispatcher
 	receiveShard                   int
@@ -5018,6 +5058,13 @@ type TcpBufferSettings struct {
 	// itself, isolated from origin and upstream network variability. False
 	// refuses those flows; they are never dialed either way.
 	EnableSyntheticSpeed bool
+	// FlowClosedObserver is a nil-by-default integration seam that learns of
+	// each flow whose two directions have both closed, before the flow's
+	// context ends. The key is that of the flow's returns
+	// (RemoteUserNatProviderSettings.ReturnSendObserver). A flow that ends in
+	// any other way is not reported. It must not block; a panic is recovered
+	// and logged.
+	FlowClosedObserver func(RemoteUserNatProviderReturnFlowKey)
 	// Tests may hold a newly admitted sequence before it can consume its first
 	// pooled packet. Nil is a production no-op.
 	beforeSequenceRunForTest func()
@@ -6863,6 +6910,11 @@ func (self *TcpSequence) Run() {
 	var closedDirectionCount atomic.Int32
 	closeDirection := func() {
 		if closedDirectionCount.Add(1) == 2 {
+			if observer := self.tcpBufferSettings.FlowClosedObserver; observer != nil {
+				HandleError(func() {
+					observer(remoteUserNatProviderReturnFlowKey(self.source.SourceId, self.ipPath.Reverse()))
+				})
+			}
 			self.cancel()
 		}
 	}
@@ -8573,9 +8625,10 @@ type RemoteUserNatProviderSettings struct {
 	// logged without stopping return processing.
 	ReturnSendObserver func(RemoteUserNatProviderReturnSendObservation)
 
-	// SourceLifecycleSaturated reports once when permanent Reliability
-	// tombstones consume the source bound. The owner must schedule replacement
-	// and return promptly; provider callbacks never join their own Client tree.
+	// SourceLifecycleSaturated reports once, when a source is to be noted as
+	// gone, every note is taken, and no noted source is cleaned up yet. The
+	// owner must schedule replacement and return promptly; provider callbacks
+	// never join their own Client tree.
 	SourceLifecycleSaturated func()
 
 	// ShareLimiter, when set, paces every return the provider sends to the
@@ -8621,6 +8674,23 @@ type RemoteUserNatProviderReturnSendObservation struct {
 	PacketCount     int
 	PacketByteCount ByteCount
 	Sent            bool
+	// Whether a TCP flow's own worker returns the item, and so offers it until
+	// it is sent, or until the flow, its source or the provider ends. Any other
+	// item is refused as soon as there is no room for it. Started only.
+	Retained bool
+	// What the item's first packet carries when it is TCP. Started only.
+	Tcp RemoteUserNatProviderReturnTcp
+}
+
+// RemoteUserNatProviderReturnTcp is what one TCP segment asks and
+// acknowledges. Zero for a packet that is not TCP.
+type RemoteUserNatProviderReturnTcp struct {
+	Syn               bool
+	Ack               bool
+	Fin               bool
+	Rst               bool
+	AckSequenceNumber uint32
+	PayloadByteCount  int
 }
 
 // Cumulative admission and downstream-capacity failures remain separate from
@@ -8744,15 +8814,15 @@ func (self *RemoteUserNatProvider) nextReturnSendToken() uint64 {
 	}
 }
 
-// Observer-only parsing normalizes IPv4 into the first four address bytes and
-// IPv6 into all sixteen. The IP version keeps those representations distinct.
+// Observers only. Normalizes IPv4 into the first four address bytes and IPv6
+// into all sixteen. The IP version keeps those representations distinct. A nil
+// path is a packet that could not be parsed.
 func remoteUserNatProviderReturnFlowKey(
 	destinationId Id,
-	packet []byte,
+	ipPath *IpPath,
 ) RemoteUserNatProviderReturnFlowKey {
 	key := RemoteUserNatProviderReturnFlowKey{DestinationId: destinationId}
-	ipPath, err := ParseIpPath(packet)
-	if err != nil || ipPath == nil || destinationId == (Id{}) ||
+	if ipPath == nil || destinationId == (Id{}) ||
 		ipPath.SourcePort < 0 || 65535 < ipPath.SourcePort ||
 		ipPath.DestinationPort < 0 || 65535 < ipPath.DestinationPort {
 		return key
@@ -8790,17 +8860,27 @@ func (self *RemoteUserNatProvider) beginReturnSendObservation(item *providerRetu
 	}
 	item.observer = observer
 	item.observerToken = self.nextReturnSendToken()
-	item.observerFlowKey = remoteUserNatProviderReturnFlowKey(
-		item.source.SourceId,
-		item.firstPacket(),
-	)
-	safeReturnSendObserve(observer, RemoteUserNatProviderReturnSendObservation{
+	ipPath, _ := ParseIpPath(item.firstPacket())
+	item.observerFlowKey = remoteUserNatProviderReturnFlowKey(item.source.SourceId, ipPath)
+	observation := RemoteUserNatProviderReturnSendObservation{
 		Phase:           RemoteUserNatProviderReturnSendPhaseStarted,
 		Token:           item.observerToken,
 		FlowKey:         item.observerFlowKey,
 		PacketCount:     item.packetCount(),
 		PacketByteCount: item.packetByteCount,
-	})
+		Retained:        item.recoveryMode.waitsForProviderReturnAdmission(),
+	}
+	if ipPath != nil && ipPath.Protocol == IpProtocolTcp {
+		observation.Tcp = RemoteUserNatProviderReturnTcp{
+			Syn:               ipPath.Syn,
+			Ack:               ipPath.Ack,
+			Fin:               ipPath.Fin,
+			Rst:               ipPath.Rst,
+			AckSequenceNumber: ipPath.AckSequenceNumber,
+			PayloadByteCount:  ipPath.TcpPayloadByteCount,
+		}
+	}
+	safeReturnSendObserve(observer, observation)
 }
 
 // Completion is the final exported observer publication for one admitted item.
@@ -8883,8 +8963,9 @@ func (self *providerReturnItem) sendContext(fallback context.Context) context.Co
 }
 
 // One source gate linearizes callback admission with a terminal Reliability
-// verdict. Healthy gates are reclaimed at the final admission; terminal gates
-// remain for the provider generation lifetime.
+// verdict. Healthy gates are reclaimed at the final admission; a terminal gate
+// is the note that its source is gone, and remains until the provider needs
+// the note for another source (takeCleanedSourceWithLock).
 type providerSourceLifecycle struct {
 	sourceId   Id
 	ctx        context.Context
@@ -8894,8 +8975,11 @@ type providerSourceLifecycle struct {
 	// Whether it holds one of the places, or only what a return brought with its
 	// workspace (acquireReturnSourceLifecycle). Guarded by the provider's lock.
 	placed bool
-	// Terminal lifecycles are their own pending cleanup nodes, so the status
-	// path allocates no second capacity-sized queue.
+	// nothing of a terminal source is left in the NAT or in Transfer
+	cleaned bool
+	// Terminal lifecycles are their own pending cleanup nodes, and after it the
+	// nodes of the line in which they are forgotten, so the status path
+	// allocates no second capacity-sized queue.
 	retirementNext *providerSourceLifecycle
 	// the source's acknowledgement evidence, kept by the provider across the
 	// source's lifecycles (THROUGHPUTFIX §10); nil on a terminal lifecycle
@@ -9094,12 +9178,17 @@ type RemoteUserNatProvider struct {
 	// lifecycle, bounded by MaxSourceCount with the same arbitrary eviction,
 	// removed on an authoritative disconnect
 	sourceAckEvidences map[Id]*sourceAckEvidence
-	// sourceLifecycles contains only active healthy sources and permanent
-	// terminal tombstones. Healthy entries disappear at their final admission;
-	// terminal entries never expire or evict within this provider generation.
+	// sourceLifecycles contains only active healthy sources and the terminal
+	// notes of sources that are gone. Healthy entries disappear at their final
+	// admission; a terminal entry stays until another source needs its note.
 	// The two kinds are bounded apart (sourcePlacesTakenWithLock).
 	sourceLifecycles    map[Id]*providerSourceLifecycle
 	terminalSourceCount int
+	// the noted sources that are cleaned up, in the order they were
+	cleanedSourceHead *providerSourceLifecycle
+	cleanedSourceTail *providerSourceLifecycle
+	// notes given to another source
+	forgottenSourceCount atomic.Uint64
 	// the healthy sources and those whose release is in progress, by what they
 	// hold (providerSourceLifecycle.placed)
 	sourcePlaceCount      int
@@ -9123,9 +9212,6 @@ type RemoteUserNatProvider struct {
 	unreachableSourceReleaseWorkers sync.WaitGroup
 	// runContendedSourceRelease, when ReturnSendContendedAbandonTimeout is on
 	contendedSourceReleaseWorker sync.WaitGroup
-	// transient retirement owners of sources that turned terminal during
-	// their release, kept for the generation like the terminal tombstone
-	unreachableTerminalOwnerIds []uint64
 	// the packet stats epoch worker started (on the first callback)
 	packetStatsStarted bool
 
@@ -9432,7 +9518,7 @@ func (self *RemoteUserNatProvider) runSourceRetirementWorker() {
 }
 
 // Whether every place for a healthy source is taken. A tombstone takes none:
-// its source never comes back, so it must not crowd out those who do. The two
+// its source is gone, so it must not crowd out those who are not. The two
 // kinds are bounded apart.
 func (self *RemoteUserNatProvider) sourcePlacesTakenWithLock() bool {
 	return self.sourceLifecycleMaxCount() <= self.sourcePlaceCount
@@ -9617,8 +9703,10 @@ func (self *RemoteUserNatProvider) releaseSourceLifecycle(
 // Receives one status on the provider-owned inline callback. Exact Reliability closes
 // only the source gate and context synchronously; all protocol cancellation
 // and joins run on a tracked source worker, so a stuck source cannot stall
-// later status delivery. The verdict always finds room, so it is never lost; see
-// sourcePlacesTakenWithLock.
+// later status delivery. The verdict finds room beside the healthy sources
+// (sourcePlacesTakenWithLock). When every note is taken, the source that was
+// cleaned up first gives up its own; only when none is cleaned up yet must the
+// owner replace this generation.
 func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	if status == nil || status.Error == nil ||
 		*status.Error != protocol.ContractError_Reliability {
@@ -9632,6 +9720,7 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	}
 	sourceId := destination.DestinationId
 	var sourceLifecycle *providerSourceLifecycle
+	var forgottenLifecycle *providerSourceLifecycle
 	var saturationCallback func()
 	wakeRetirement := false
 	notifySaturated := false
@@ -9642,6 +9731,16 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			self.sourceLifecycles = map[Id]*providerSourceLifecycle{}
 		}
 		sourceLifecycle = self.sourceLifecycles[sourceId]
+		if (sourceLifecycle == nil || !sourceLifecycle.terminal) &&
+			!self.sourceLifecycleSaturated &&
+			self.sourceLifecycleMaxCount() <= self.terminalSourceCount {
+			forgottenLifecycle = self.takeCleanedSourceWithLock()
+			if forgottenLifecycle == nil {
+				self.sourceLifecycleSaturated = true
+				notifySaturated = true
+				missed = self.takeSourcePlaceMissedWithLock()
+			}
+		}
 		if sourceLifecycle == nil {
 			// a saturated generation admits no unknown source anyway
 			if !self.sourceLifecycleSaturated {
@@ -9664,16 +9763,10 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 			sourceLifecycle.admissions.close()
 			sourceLifecycle.cancel()
 			if !self.unreachableSourceReleases[sourceId] {
-				missed = self.freeSourcePlaceWithLock(sourceLifecycle)
+				missed = self.freeSourcePlaceWithLock(sourceLifecycle) || missed
 			}
 		} else {
 			sourceLifecycle = nil
-		}
-		if !self.sourceLifecycleSaturated &&
-			self.sourceLifecycleMaxCount() <= self.terminalSourceCount {
-			self.sourceLifecycleSaturated = true
-			notifySaturated = true
-			missed = self.takeSourcePlaceMissedWithLock() || missed
 		}
 		if sourceLifecycle != nil {
 			if self.sourceRetirementNotify == nil {
@@ -9698,6 +9791,9 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 	if wakeRetirement {
 		self.wakeSourceRetirementWorkers()
 	}
+	if forgottenLifecycle != nil {
+		self.forgetSource(forgottenLifecycle)
+	}
 	self.wakeSourcePlaceWaiters(missed)
 	if saturationCallback != nil {
 		// Ownership transfers to the external provider owner. This callback
@@ -9705,6 +9801,44 @@ func (self *RemoteUserNatProvider) contractStatus(status *ContractStatus) {
 		// closing this provider, so Close must not join the handoff.
 		go self.runSaturationCallback(saturationCallback)
 	}
+}
+
+// Puts a noted source that is cleaned up at the end of the line in which notes
+// are given up.
+func (self *RemoteUserNatProvider) lineUpCleanedSourceWithLock(sourceLifecycle *providerSourceLifecycle) {
+	if self.cleanedSourceTail == nil {
+		self.cleanedSourceHead = sourceLifecycle
+	} else {
+		self.cleanedSourceTail.retirementNext = sourceLifecycle
+	}
+	self.cleanedSourceTail = sourceLifecycle
+}
+
+// Takes the note of the source that was cleaned up first. Its entry goes on
+// refusing the source until forgetSource. Nil when none is cleaned up.
+func (self *RemoteUserNatProvider) takeCleanedSourceWithLock() *providerSourceLifecycle {
+	sourceLifecycle := self.cleanedSourceHead
+	if sourceLifecycle == nil {
+		return nil
+	}
+	self.cleanedSourceHead = sourceLifecycle.retirementNext
+	sourceLifecycle.retirementNext = nil
+	if self.cleanedSourceHead == nil {
+		self.cleanedSourceTail = nil
+	}
+	self.terminalSourceCount -= 1
+	return sourceLifecycle
+}
+
+// Readmits a source whose note was taken. The NAT readmits it first, so no
+// packet the provider admits is refused there. If the source is still gone, its
+// next return asks for a contract once, and the answer notes it again.
+func (self *RemoteUserNatProvider) forgetSource(sourceLifecycle *providerSourceLifecycle) {
+	self.localUserNat.releaseSourceRetirement(self.sourceRetirementOwnerId, sourceLifecycle.sourceId)
+	self.stateLock.Lock()
+	delete(self.sourceLifecycles, sourceLifecycle.sourceId)
+	self.stateLock.Unlock()
+	self.forgottenSourceCount.Add(1)
 }
 
 // Publishes the LocalUserNat tombstone before waiting for already-admitted
@@ -9734,6 +9868,13 @@ func (self *RemoteUserNatProvider) retireSourceLifecycle(
 		self.afterSendSourceRetirementForTest(sourceId)
 	}
 	self.senderDisconnected(sourceId)
+	self.stateLock.Lock()
+	sourceLifecycle.cleaned = true
+	// a release in progress still holds the source, and lines it up when it ends
+	if !self.unreachableSourceReleases[sourceId] {
+		self.lineUpCleanedSourceWithLock(sourceLifecycle)
+	}
+	self.stateLock.Unlock()
 	if self.afterSourceRetirementForTest != nil {
 		self.afterSourceRetirementForTest(sourceId)
 	}
@@ -9806,18 +9947,23 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 	go HandleError(func() {
 		defer self.unreachableSourceReleaseWorkers.Done()
 		ownerId := self.retireUnreachableSource(sourceId, sourceLifecycle)
-		keepOwner := false
 		missed := false
 		self.stateLock.Lock()
+		if sourceLifecycle.terminal && ownerId != 0 {
+			// A Reliability status retired this generation during the release.
+			// The note's own claim starts before the transient one ends, so the
+			// NAT doesn't readmit the source in between, and nothing of the
+			// release is left to outlive the note.
+			self.stateLock.Unlock()
+			self.localUserNat.retireSourceForOwner(self.sourceRetirementOwnerId, sourceId)
+			self.localUserNat.releaseSourceRetirementOwner(ownerId)
+			ownerId = 0
+			self.stateLock.Lock()
+		}
 		delete(self.unreachableSourceReleases, sourceId)
 		if sourceLifecycle.terminal {
-			// A Reliability status retired this generation during the release.
-			// Its tombstone lasts the provider generation, so the transient
-			// claim does too: releasing it here could readmit the NAT source
-			// before the terminal retirement claims it.
-			if ownerId != 0 {
-				self.unreachableTerminalOwnerIds = append(self.unreachableTerminalOwnerIds, ownerId)
-				keepOwner = true
+			if sourceLifecycle.cleaned {
+				self.lineUpCleanedSourceWithLock(sourceLifecycle)
 			}
 			missed = self.freeSourcePlaceWithLock(sourceLifecycle)
 		} else if self.sourceLifecycles[sourceId] == sourceLifecycle {
@@ -9826,9 +9972,7 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 			missed = self.freeSourcePlaceWithLock(sourceLifecycle)
 		}
 		self.stateLock.Unlock()
-		if ownerId != 0 && !keepOwner {
-			self.localUserNat.releaseSourceRetirementOwner(ownerId)
-		}
+		self.localUserNat.releaseSourceRetirementOwner(ownerId)
 		self.wakeSourcePlaceWaiters(missed)
 		if self.afterUnreachableSourceReleaseForTest != nil {
 			self.afterUnreachableSourceReleaseForTest(sourceId)
@@ -10443,6 +10587,12 @@ func (self *RemoteUserNatProvider) PacketStats() *PacketStats {
 // snapshot; callers that need a transaction boundary must stop packet flow.
 func (self *RemoteUserNatProvider) CongestionDropStats() ProviderCongestionDrops {
 	return self.congestionDrops.snapshot()
+}
+
+// ForgottenSourceCount returns how many sources noted as gone gave up their note
+// to another source since the provider started.
+func (self *RemoteUserNatProvider) ForgottenSourceCount() uint64 {
+	return self.forgottenSourceCount.Load()
 }
 
 // AddPacketStatsCallback registers a listener fired on the event epoch when the
@@ -12065,13 +12215,6 @@ func (self *RemoteUserNatProvider) Close() {
 		// the contended worker begins releases, so it stops before their join
 		self.contendedSourceReleaseWorker.Wait()
 		self.unreachableSourceReleaseWorkers.Wait()
-		self.stateLock.Lock()
-		unreachableTerminalOwnerIds := self.unreachableTerminalOwnerIds
-		self.unreachableTerminalOwnerIds = nil
-		self.stateLock.Unlock()
-		for _, ownerId := range unreachableTerminalOwnerIds {
-			self.localUserNat.releaseSourceRetirementOwner(ownerId)
-		}
 		self.localUserNat.releaseSourceRetirementOwner(self.sourceRetirementOwnerId)
 		self.smtpIngressGuard.close()
 		if self.memoryBudget() != nil {
@@ -12085,6 +12228,8 @@ func (self *RemoteUserNatProvider) Close() {
 		self.sourceDiagnostics = nil
 		self.sourceAckEvidences = nil
 		self.sourceLifecycles = nil
+		self.cleanedSourceHead = nil
+		self.cleanedSourceTail = nil
 		for id, subscription := range self.packetStatsSubscriptions {
 			self.packetStatsCallbacks.Remove(id)
 			subscription.close()

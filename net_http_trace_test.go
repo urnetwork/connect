@@ -43,11 +43,15 @@ func traceTestDohLookup(ctx context.Context, captureRoute bool) (*DohRoute, erro
 					trace.GotFirstResponseByte()
 				}
 			}
+			answer, err := testingDohEmptyAnswer(request)
+			if err != nil {
+				return nil, err
+			}
 			return &http.Response{
 				Status:     "200 OK",
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
-				Body:       io.NopCloser(bytes.NewReader([]byte{1, 2, 3, 4})),
+				Body:       io.NopCloser(bytes.NewReader(answer)),
 				Request:    request,
 			}, nil
 		})},

@@ -428,9 +428,10 @@ func TestRebindRecoveryClassifiedFromRemoveClient(t *testing.T) {
 	}
 }
 
-// Source anchors: the mechanism is only real if removeClient consults the
-// toggle and routes through the gather and the metrics -- a helper that is
-// correct but uncalled is the failure mode this suite pins against.
+// Source anchors: the mechanism is only real if removeClient, whose body is
+// takeFlowsOffClient, consults the toggle and routes through the gather and the
+// metrics -- a helper that is correct but uncalled is the failure mode this suite
+// pins against.
 func TestRebindRemoveClientSourceAnchors(t *testing.T) {
 	source, err := readSource("ip_remote_multi_client.go")
 	if err != nil {
@@ -439,6 +440,13 @@ func TestRebindRemoveClientSourceAnchors(t *testing.T) {
 	body, ok := functionBody(source, "func (self *RemoteUserNatMultiClient) removeClient(")
 	if !ok {
 		t.Fatal("could not find removeClient")
+	}
+	if !strings.Contains(body, "self.takeFlowsOffClient(client, true)") {
+		t.Error("removeClient does not take the exit's flows off it")
+	}
+	body, ok = functionBody(source, "func (self *RemoteUserNatMultiClient) takeFlowsOffClient(")
+	if !ok {
+		t.Fatal("could not find takeFlowsOffClient")
 	}
 	if !strings.Contains(body, "QuicRebindOnExitLoss") {
 		t.Error("removeClient does not consult QuicRebindOnExitLoss: the rebind cannot be toggled for A/B")
@@ -451,6 +459,17 @@ func TestRebindRemoveClientSourceAnchors(t *testing.T) {
 	}
 	if !strings.Contains(body, "exitLostRebound(") {
 		t.Error("removeClient does not record rebinds, so the mechanism is invisible to measurement")
+	}
+	if !strings.Contains(body, "self.movesOnExitLoss(update)") {
+		t.Error("removeClient does not ask which flows move")
+	}
+	movedFlowSource, err := readSource("ip_remote_multi_client_moved_flow.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, ok = functionBody(movedFlowSource, "func (self *RemoteUserNatMultiClient) movesOnExitLoss(")
+	if !ok {
+		t.Fatal("could not find movesOnExitLoss")
 	}
 	if !strings.Contains(body, "update.receivedInbound.Load()") {
 		t.Error("removeClient does not gate the rebind on established flows")

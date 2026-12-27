@@ -101,6 +101,9 @@ type reraceExitSpec struct {
 	// place of its echo, as an origin answers a request with a download. Nil,
 	// or no packets, echoes the segment.
 	respond func(path *IpPath, payload []byte) [][]byte
+	// Whether the provider answers qualification probes as it answers the
+	// app's packets. False leaves them unanswered.
+	answerProbes bool
 }
 
 // Carries one provider's frames to one source client until ctx ends, owning
@@ -249,8 +252,9 @@ func (self *reraceExit) receive(source TransferPath, frames []*protocol.Frame, p
 				payload: slices.Clone(payload),
 			})
 		}()
-		if probeEgressPath(path) {
-			// qualification probes go unanswered, which records nothing
+		if probeEgressPath(path) && !self.answerProbes {
+			// unanswered qualification probes record nothing by default: the
+			// device's link has no heartbeats that show it delivers
 			continue
 		}
 		if self.respond != nil && path.Protocol == IpProtocolTcp && !path.Syn && 0 < len(payload) {
