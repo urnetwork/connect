@@ -4186,10 +4186,11 @@ func (self *dohFailedServers) candidates(ordered []string, maxServers int) []str
 }
 
 // Whether a DoH server responded, given the error of its request: with a DNS
-// message, or with an HTTP status in its place.
+// message, or with an HTTP status or another body in its place.
 func dohServerResponded(err error) bool {
 	var statusErr *dohStatusError
-	return err == nil || errors.As(err, &statusErr)
+	var noAnswerErr *dohNoAnswerError
+	return err == nil || errors.As(err, &statusErr) || errors.As(err, &noAnswerErr)
 }
 
 // The servers one fan-out launches: the first maxServers of ordered (see
@@ -5102,6 +5103,9 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
+	if !dohResponseAnswers(data, wire) {
+		return nil, nil, &dohNoAnswerError{logUrl: logUrl}
+	}
 	return data, route.Load(), nil
 }
 
@@ -5552,10 +5556,10 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 }
 
-// Whether a raw DNS response is a well-formed answer worth forwarding: a NOERROR (records or
-// NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the caller tries the next server). A
-// response from a built-in endpoint must also not be policy-filtered (dnsResponseFiltered);
-// forwardRaw checks that per endpoint.
+// Whether a raw DNS response that answers its question (dohResponseAnswers) is worth
+// forwarding: a NOERROR (records or NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the
+// caller tries the next server). A response from a built-in endpoint must also not be
+// policy-filtered (dnsResponseFiltered); forwardRaw checks that per endpoint.
 func dnsResponseUsable(response []byte) bool {
 	if len(response) < 12 {
 		return false
