@@ -8823,9 +8823,7 @@ type SendSequence struct {
 	currentPackGoesFirst bool
 	// The connection of that pack (windowLineFlow), for its item.
 	currentLineFlow windowLineFlow
-	// what the loop holds at an H1 connection for its next message that doesn't go first
-	ordinaryRoom h1OrdinaryRoom
-	windowPacer  windowBurstPacer
+	windowPacer     windowBurstPacer
 	// At most one due retry may be selected while the current write owns
 	// the physical waiter. This record owns no bytes or service reservation.
 	pendingRecovery *sendRecoverySelection
@@ -11977,7 +11975,6 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
-		self.ordinaryRoom.release()
 		if reserve := self.rewriteReserve.Load(); reserve != nil {
 			reserve.drain()
 		}
@@ -12414,20 +12411,8 @@ sendSequenceLoop:
 		// can take the overflow; otherwise a full flight is written reliable-only
 		// (see writeMaybeWrappedBytes) instead of stalling the sequence.
 		flightGates := self.unreliableFlightGates(flightPolicy)
-		// On an H1 connection that carries datagrams too, what doesn't go first is taken
-		// once the connection has room for it. The loop goes on with the datagrams until
-		// then, instead of waiting inside the write.
-		self.ordinaryRoom.release()
-		var ordinaryRoomNotify <-chan struct{}
-		if scheduler.datagramsFirst && !flightPolicy.flowIsolation && scheduler.datagramCount < scheduler.count {
-			selector, _ := self.contractMultiRouteWriter.(*MultiRouteSelector)
-			ordinaryRoomNotify = selector.takeH1OrdinaryRoom(&self.ordinaryRoom, sendTime)
-		}
-		waitsForRoom := func(sendPack *SendPack) bool {
-			return ordinaryRoomNotify != nil && sendPack.ordinaryOfApp()
-		}
 		flightEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && !waitsForRoom(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
 				self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				!flightGates ||
 				self.flightController.canSendForKey(sendPack.schedulingKey))
@@ -12449,7 +12434,7 @@ sendSequenceLoop:
 			// Nor can what may not pass a held Pack of its own flow, such as the
 			// FIN after a held acknowledgement. In turn order a Pack is met
 			// behind another of its flow only when that one is held.
-			if !scheduler.canPassTcpLifecycle(candidate) || waitsForRoom(candidate) {
+			if !scheduler.canPassTcpLifecycle(candidate) {
 				return true
 			}
 			if !self.noAckPackHeldAtContract(candidate, sendTime) {
@@ -12528,9 +12513,6 @@ sendSequenceLoop:
 					self.retainedSendPackFits(candidate)
 			})
 			passesLine = sendPack != nil
-		}
-		if sendPack == nil || sendPack.goesFirst {
-			self.ordinaryRoom.release()
 		}
 		// The Pack that the memory is for when nothing could be taken: the one
 		// that is written next.
@@ -13282,7 +13264,6 @@ sendSequenceLoop:
 		case <-memoryCapacityNotify:
 		case <-memoryWaiterReady:
 		case <-flightPolicy.notify:
-		case <-ordinaryRoomNotify:
 		case protocolPack, ok := <-self.protocolPacks:
 			if !ok {
 				return
@@ -13855,9 +13836,6 @@ func (self *SendSequence) updateContractForMode(
 		}
 	}
 
-	// While it waits, other lanes have the room it took on the connection. The message
-	// that opens the contract is written first, and takes what it needs.
-	self.ordinaryRoom.release()
 	self.sendBufferSettings.providerEvaluation.beginContractWait(self.destination)
 	createStartTime := time.Now()
 	var ok bool
@@ -17268,8 +17246,6 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 		}
 	}
 	writeWithLifetime := func(bytes []byte) (transferWriteDisposition, error) {
-		// the write takes what it needs of it
-		self.ordinaryRoom.release()
 		observed := false
 		timingStarted, timingWithdrawn := false, false
 		localWritePending := false

@@ -620,17 +620,9 @@ type PlatformTransportSettings struct {
 	// not block; nil retains normal production behavior.
 	AuthFrameObserver func(authFrameBytes []byte)
 	// TransportBufferSize is how many messages each queue of a connection
-	// holds: received ones on their way to the client, control answers, and
-	// ones to send unless TransportSendBufferByteCount bounds that queue. Zero
-	// hands each message over directly.
+	// holds for received messages on their way to the client and control answers.
+	// Zero hands each message over directly.
 	TransportBufferSize int
-	// TransportSendBufferByteCount bounds what one H1 or H3 connection has
-	// taken to send and not written yet, in bytes. As long as it is less, the
-	// connection takes one more message, whatever its size. A message it has
-	// taken stays with it; one that finds no room waits before a connection is
-	// chosen, so that another connection can take it. Zero bounds the queue by
-	// TransportBufferSize.
-	TransportSendBufferByteCount ByteCount
 	// H1AckPriorityBufferSize enables a separate bounded writer lane used only
 	// by Transfer acknowledgements. Zero (the server/default policy) leaves the
 	// lane absent. Mobile embedders can spend a handful of channel slots so ACK
@@ -654,6 +646,10 @@ type PlatformTransportSettings struct {
 	// dial waits for the platform's answer before it falls back to WebSocket
 	// (H1UpgradeSettings). Nil uses DefaultH1UpgradeSettings.
 	H1Upgrade *H1UpgradeSettings
+	// The buffers of every TCP socket this transport's dials open: an h1
+	// connection's, and an extender's that carries one of either mode
+	// (tcp_socket_buffer.go). The zero value leaves them to the system.
+	TcpSocketBuffer TcpSocketBufferSettings
 	// H1ConnectionStats reports the currently negotiated H1 carriers. Unlike
 	// H1PlusStats, these are live gauges, scoped by the owner of this collector.
 	H1ConnectionStats *H1ConnectionStats
@@ -1173,6 +1169,9 @@ type PlatformTransportSettings struct {
 	// Nil outside package tests. A barrier here can hold a receive worker before
 	// it releases channel and pooled-message ownership.
 	beforeReceiveWorkerCleanupForTest func()
+	// Nil outside package tests. Stands in for the h1 writer's wait for room in
+	// its socket, and is given the room the writer found below its connection.
+	h1SocketRoomForTest func(room *TcpSocketRoom) func(ctx context.Context, maxWait time.Duration) bool
 	// Nil outside package tests. A barrier here holds a routed hybrid stream
 	// write after lane dispatch so DATAGRAM progress can be verified
 	// independently of the reliable writer.
@@ -1256,6 +1255,8 @@ type PlatformTransportSettings struct {
 	// ownership inside one carrier claim. H1 keeps its independent queue depth.
 	h3RetainedByteAccounting bool
 	h1RetainedByteAccounting bool
+	// the owner's memory target, zero without one
+	memoryTarget ByteCount
 }
 
 func DefaultPlatformTransportSettings() *PlatformTransportSettings {
@@ -1339,6 +1340,11 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		QuicVersionPolicy:                         QuicVersionPolicyPreferV2,
 		H3DatagramSettings:                        DefaultH3DatagramSettings(),
 		H3QuicPacketStats:                         &H3QuicPacketStats{HandshakeOnly: true},
+
+		// Like the places above it (sendPlaces), the socket has room for little: what
+		// waits stays where a more urgent message can go ahead of it, or another
+		// connection can take it.
+		TcpSocketBuffer: TcpSocketBufferSettings{UnsentByteCount: kib(16)},
 
 		// enough ready messages per stream write to amortize it, in a buffer
 		// that fits the mobile ledger's application row with the route queues
@@ -3978,12 +3984,12 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 			var readCounter atomic.Uint64
 			var writeCounter atomic.Uint64
-			sendLane := self.settings.newH1SendLane()
-			send := newSendRoute(sendLane, self.settings.TransportBufferSize)
+			sendPlaces := newSendPlaces(self.settings.smallSendPlaceCount())
+			send := sendPlaces.newQueue()
 			receive := make(chan []byte, self.settings.TransportBufferSize)
 			controlSend := make(chan []byte, self.settings.TransportBufferSize)
 			var receiveLane, controlLane *platformH1RetainedLane
-			sendLanes := h1SendLanes{ordinary: sendLane}
+			sendLanes := h1SendLanes{ordinary: sendPlaces}
 			if retained := self.h1RetainedBudget; retained != nil {
 				receiveLane, controlLane = &retained.receive, &retained.control
 				sendLanes.acks, sendLanes.datagrams = &retained.priority, &retained.datagrams
@@ -4002,7 +4008,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			}
 			datagrams := newH1DatagramQueue(ackPriorityBufferSize, self.settings.TransportBufferSize, sendLanes.datagrams)
 
-			drain := func(c chan []byte, lane messageLane) {
+			drain := func(c chan []byte, lane messageRoom) {
 				for {
 					select {
 					case message, ok := <-c:
@@ -4022,13 +4028,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			//       have an extra inefficiency on the packet path
 			if DebugCloseSend {
 				// use zero buffer here so that the transport can stop accepting and not drop messages
-				sendLane, sendLanes.ordinary = nil, nil
+				sendPlaces, sendLanes.ordinary = nil, nil
 				exportedSend = make(chan []byte)
 				startConnectionWorker(func() {
 					defer func() {
 						handleCancel()
 						close(send)
-						drain(send, sendLane)
+						drain(send, sendPlaces)
 					}()
 					for {
 						select {
@@ -4040,7 +4046,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							}
 							select {
 							case <-handleCtx.Done():
-								returnLaneMessage(message, sendLane)
+								returnLaneMessage(message, sendPlaces)
 								return
 							case send <- message:
 							}
@@ -4049,7 +4055,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				}, func() {
 					handleCancel()
 					close(send)
-					drain(send, sendLane)
+					drain(send, sendPlaces)
 				})
 			} else {
 				exportedSend = send
@@ -4071,7 +4077,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 			self.routeManager.UpdateTransportWithProperties(sendTransport, []Route{exportedSend}, TransferCarrierProperties{
 				MaxMessageByteCount: int(self.h1MaxMessageByteCount()),
-				sendLane:            sendLane,
+				sendPlaces:          sendPlaces,
 				h1PriorityRetained:  sendLanes.acks,
 				h1Datagrams:         datagrams,
 				sendRoom:            sendRoom,
@@ -4155,7 +4161,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				h1Progress.event("h1_closed", nil, true, nil)
 				// No producer can enqueue after the join, so one deterministic
 				// drain releases every pooled message still sitting in either lane.
-				drain(send, sendLane)
+				drain(send, sendPlaces)
 				drain(ackPrioritySend, sendLanes.acks)
 				if datagrams != nil {
 					drain(datagrams.queue, sendLanes.datagrams)
@@ -4219,7 +4225,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					}
 					return nil
 				}
-				write := func(message []byte, lane messageLane) error {
+				write := func(message []byte, lane messageRoom) error {
 					defer lane.releaseMessage(message)
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
 						MessagePoolReturn(message)
@@ -4227,7 +4233,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					}
 					return writeMessage(message)
 				}
-				writePayload := func(message []byte, lane messageLane) error {
+				writePayload := func(message []byte, lane messageRoom) error {
 					if err := write(message, lane); err != nil {
 						return err
 					}
@@ -4274,14 +4280,18 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
 						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, datagrams, firstMessage, firstKind, self.settings.WriteTimeout, func() { writeCounter.Add(1) }, sendLanes)
 					}
-					// The batch's ordinary messages count to the send queue
-					// until the flush that writes them. The other lanes free
-					// their slot once the batch has the bytes.
-					batchSendByteCount := ByteCount(0)
-					defer func() { sendLane.release(batchSendByteCount) }()
+					// The batch's ordinary messages keep their places until the
+					// flush that writes them. The other lanes free their slot
+					// once the batch has the bytes.
+					batchSendByteCounts := make([]ByteCount, 0, platformWebSocketWriteBatchMaxMessages)
+					defer func() {
+						for _, byteCount := range batchSendByteCounts {
+							sendPlaces.release(byteCount)
+						}
+					}()
 					writeBatchMessage := func(message []byte, kind h1SendKind) error {
 						if kind == h1SendOrdinary {
-							batchSendByteCount += sendLane.charge(message)
+							batchSendByteCounts = append(batchSendByteCounts, ByteCount(len(message)))
 						} else {
 							defer sendLanes.lane(kind).releaseMessage(message)
 						}
@@ -4359,7 +4369,21 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					return
 				}
 
+				socketRoom := self.settings.TcpSocketBuffer.Room(ws.UnderlyingConn())
+				waitForSocketRoom := socketRoom.Wait
+				if self.settings.h1SocketRoomForTest != nil {
+					waitForSocketRoom = self.settings.h1SocketRoomForTest(socketRoom)
+				}
+
 				for {
+					// Nothing is taken from a route before the socket has room
+					// for it (tcp_socket_room.go). Only this goroutine writes
+					// messages, so the room is still there when one comes. A
+					// line that has none for a read timeout has ended, also
+					// when the reader still hears the peer.
+					if !waitForSocketRoom(handleCtx, self.settings.ReadTimeout) {
+						return
+					}
 					// A nonblocking pass makes priority deterministic when the
 					// ordinary route is continuously readable. The blocking
 					// selects below also include the lane so a newly arriving ACK
@@ -4432,8 +4456,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							}
 							if len(message) <= 16 {
 								self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
-								returnLaneMessage(message, sendLane)
-							} else if writePayload(message, sendLane) != nil {
+								returnLaneMessage(message, sendPlaces)
+							} else if writePayload(message, sendPlaces) != nil {
 								return
 							}
 							pinger.wrote()
@@ -5426,8 +5450,8 @@ func (self *PlatformTransport) runH3(
 				)),
 			)
 
-			sendLane := self.settings.newSendLane()
-			send := newSendRoute(sendLane, self.h3TransportBufferSize())
+			sendPlaces := newSendPlaces(self.settings.smallSendPlaceCount())
+			send := sendPlaces.newQueue()
 			// Stream-only H3 retains its bounded burst queue. Hybrid H3
 			// gives the existing bounded queue to DATAGRAM while the reliable stream
 			// route is unbuffered: its reader may retain exactly one already-read
@@ -5443,7 +5467,7 @@ func (self *PlatformTransport) runH3(
 				unreliableReceive = make(chan []byte, unreliableReceiveBufferSize)
 			}
 
-			drain := func(c chan []byte, lane *transportSendLane) {
+			drain := func(c chan []byte, lane messageRoom) {
 				for {
 					select {
 					case message, ok := <-c:
@@ -5469,7 +5493,7 @@ func (self *PlatformTransport) runH3(
 				receiveTransport = NewReceiveGatewayTransportWithType(transportType)
 			}
 
-			sendCarrierProperties := TransferCarrierProperties{sendLane: sendLane, sendRoom: sendRoom}
+			sendCarrierProperties := TransferCarrierProperties{sendPlaces: sendPlaces, sendRoom: sendRoom}
 			if connStream.useH3Datagrams {
 				sendCarrierProperties.Unreliable = true
 				sendCarrierProperties.UnreliableFlowIsolation = true
@@ -5558,37 +5582,21 @@ func (self *PlatformTransport) runH3(
 				connectionWaitGroup.Wait()
 				// Route removal and the worker join leave no producer that can
 				// enqueue after these deterministic pooled-message drains.
-				drain(send, sendLane)
-				drain(reliableReceive, nil)
+				drain(send, sendPlaces)
+				drain(reliableReceive, (*platformH1RetainedLane)(nil))
 				if unreliableReceive != nil {
-					drain(unreliableReceive, nil)
+					drain(unreliableReceive, (*platformH1RetainedLane)(nil))
 				}
 			}()
 			// Hybrid H3 dispatches the two physical lanes before either writer can
-			// block. The extra queue transfers pooled-message ownership under both
-			// count and retained-backing-byte limits. Legacy stream-only H3 consumes
-			// the published route directly.
+			// block: the stream's queue has room for every message with a place, so
+			// none that goes through the stream keeps a DATAGRAM behind it waiting.
+			// Legacy stream-only H3 consumes the published route directly.
 			var streamSend chan []byte
-			var streamSendBudget *H3HybridStreamSendBudget
 			streamInput := (<-chan []byte)(send)
 			if connStream.useH3Datagrams {
-				streamQueueMessageCount := min(
-					self.h3DatagramSettings.HybridStreamQueueMessageCount,
-					max(1, self.h3TransportBufferSize()),
-				)
-				streamSend = make(chan []byte, streamQueueMessageCount)
-				streamSendBudget = NewH3HybridStreamSendBudget(
-					streamQueueMessageCount,
-					self.h3DatagramSettings.HybridStreamQueueByteCount(),
-					self.h3DatagramStats,
-				)
+				streamSend = sendPlaces.newQueue()
 				streamInput = streamSend
-			}
-			releaseStreamMessage := func(message []byte) {
-				if streamSendBudget != nil {
-					streamSendBudget.Release(H3HybridStreamRetainedByteCount(message))
-				}
-				returnLaneMessage(message, sendLane)
 			}
 
 			// Allocated only if this generation actually selects the reliable data
@@ -5661,7 +5669,7 @@ func (self *PlatformTransport) runH3(
 					}
 				}
 				for _, message := range messages {
-					releaseStreamMessage(message)
+					returnLaneMessage(message, sendPlaces)
 				}
 				// the next batch reuses the storage; hold no returned message
 				clear(messages)
@@ -5721,7 +5729,7 @@ func (self *PlatformTransport) runH3(
 					handleCancel()
 					if streamSend != nil {
 						for message := range streamSend {
-							releaseStreamMessage(message)
+							returnLaneMessage(message, sendPlaces)
 						}
 					}
 				}()
@@ -5733,7 +5741,7 @@ func (self *PlatformTransport) runH3(
 				var pendingMessage []byte
 				defer func() {
 					if pendingMessage != nil {
-						releaseStreamMessage(pendingMessage)
+						returnLaneMessage(pendingMessage, sendPlaces)
 					}
 				}()
 				for {
@@ -5792,36 +5800,6 @@ func (self *PlatformTransport) runH3(
 					defer handleCancel()
 					defer close(streamSend)
 
-					offerStream := func(message []byte) bool {
-						retainedByteCount := H3HybridStreamRetainedByteCount(message)
-						if streamSendBudget.MaxByteCount() < retainedByteCount &&
-							len(message) <= streamSendBudget.MaxByteCount()-MessagePoolMetaByteCount {
-							compactMessage := MessagePoolCopy(message)
-							sendLane.replaceMessage(message, compactMessage)
-							MessagePoolReturn(message)
-							message = compactMessage
-							retainedByteCount = H3HybridStreamRetainedByteCount(message)
-						}
-						if !streamSendBudget.Acquire(handleCtx, retainedByteCount) {
-							returnLaneMessage(message, sendLane)
-							if handleCtx.Err() == nil {
-								logH3WriteError(fmt.Errorf(
-									"H3 hybrid stream message retained bytes %d exceed queue limit %d",
-									retainedByteCount,
-									streamSendBudget.MaxByteCount(),
-								))
-							}
-							return false
-						}
-						select {
-						case <-handleCtx.Done():
-							streamSendBudget.Release(retainedByteCount)
-							returnLaneMessage(message, sendLane)
-							return false
-						case streamSend <- message:
-							return true
-						}
-					}
 					for {
 						select {
 						case <-handleCtx.Done():
@@ -5838,7 +5816,7 @@ func (self *PlatformTransport) runH3(
 							if useDatagram {
 								useStream, err := sendDatagramMessage(message)
 								if err != nil {
-									returnLaneMessage(message, sendLane)
+									returnLaneMessage(message, sendPlaces)
 									logH3WriteError(err)
 									return
 								}
@@ -5846,7 +5824,7 @@ func (self *PlatformTransport) runH3(
 									if self.settings.H3SendLaneObserver != nil {
 										self.settings.H3SendLaneObserver(message, true)
 									}
-									returnLaneMessage(message, sendLane)
+									returnLaneMessage(message, sendPlaces)
 									writeCounter.Add(1)
 									if self.log.V(2).Enabled() {
 										self.log.Infof("[ts]%s->datagram\n", clientId)
@@ -5854,9 +5832,7 @@ func (self *PlatformTransport) runH3(
 									continue
 								}
 							}
-							if !offerStream(message) {
-								return
-							}
+							streamSend <- message
 						}
 					}
 				}, handleCancel)

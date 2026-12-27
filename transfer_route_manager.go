@@ -103,9 +103,9 @@ type TransferCarrierProperties struct {
 	// including encryption but excluding this carrier's own framing header.
 	// Zero is unknown; it must not invent a default ceiling for custom routes.
 	MaxMessageByteCount int
-	// What the route's connection has taken to send. Nil leaves the route's
-	// depth as the queue's only bound.
-	sendLane *transportSendLane
+	// The places of the route's queue. Nil leaves the route's depth as the
+	// queue's only bound.
+	sendPlaces *sendPlaces
 	// These pointers belong to this exact h1 graph and route generation.
 	// Nil keeps legacy/custom carrier admission unchanged.
 	h1PriorityRetained *platformH1RetainedLane
@@ -2187,45 +2187,36 @@ func (self *routeSnapshot) transportType(route Route) TransportType {
 	return TransportTypeUnknown
 }
 
-// Sends without waiting, through the route's queue when it has one. Takes the
-// message on success.
+// Sends without waiting, through the route's queue when it has one, and with a
+// place when it has those. Takes the message on success.
 func (self *routeSnapshot) tryWrite(route Route, message []byte) bool {
-	lane := self.routeCarrierProperties[route].sendLane
-	return lane.tryAdmit(message) && self.sendAdmitted(route, lane, message)
-}
-
-// Sends a message its lane let in. Takes the message on success.
-func (self *routeSnapshot) sendAdmitted(route Route, lane *transportSendLane, message []byte) bool {
 	if queue := self.routeQueues[route]; queue != nil {
-		if queue.TrySend(message) {
-			return true
-		}
-	} else {
+		return queue.TrySend(message)
+	}
+	if place := self.routeCarrierProperties[route].sendPlaces.of(ByteCount(len(message))); place != nil {
 		select {
-		case route <- message:
+		case place <- struct{}{}:
+			route <- message
 			return true
 		default:
+			return false
 		}
 	}
-	lane.releaseMessage(message)
-	return false
+	select {
+	case route <- message:
+		return true
+	default:
+		return false
+	}
 }
 
-// What a writer waits for on the route: a slot of its channel or, when the
-// route's connection limits its queue in bytes, the signal that there is room.
-func (self *routeSnapshot) waitWrite(route Route) (Route, <-chan struct{}) {
-	if lane := self.routeCarrierProperties[route].sendLane; lane != nil {
-		return nil, lane.room
+// What a message that waits for the route sends on: a place, or the route itself
+// when it has none.
+func (self *routeSnapshot) waitsAt(route Route, message []byte) (Route, chan struct{}) {
+	if place := self.routeCarrierProperties[route].sendPlaces.of(ByteCount(len(message))); place != nil {
+		return nil, place
 	}
 	return route, nil
-}
-
-// Follows the signal that the route's connection has room, which may be older
-// than the message that filled it again. Takes the message on success.
-func (self *routeSnapshot) writeSignaled(route Route, message []byte) bool {
-	lane := self.routeCarrierProperties[route].sendLane
-	defer lane.passSignal()
-	return lane.admitSignaled(message) && self.sendAdmitted(route, lane, message)
 }
 
 // Follows a send on the route, before the writer releases the snapshot, so a
@@ -2306,9 +2297,7 @@ func (self *MultiRouteSelector) transferRouteActive(route Route) bool {
 	return ok
 }
 
-// The immutable snapshot supplies count and, for a connection that limits its
-// send queue in bytes, byte capacity. This is advisory only; the actual send
-// takes the room.
+// The immutable snapshot supplies the count. This is advisory only.
 // A queue route's channel is its tail, which is empty while the route has room
 // for a message.
 func (self *MultiRouteSelector) reliableRouteHasCapacity() bool {
@@ -2320,7 +2309,7 @@ func (self *MultiRouteSelector) reliableRouteHasCapacity() bool {
 		if snapshot.routeCarrierProperties[route].Unreliable {
 			continue
 		}
-		if len(route) < cap(route) && snapshot.routeCarrierProperties[route].sendLane.hasRoom() {
+		if len(route) < cap(route) {
 			return true
 		}
 	}
@@ -3540,13 +3529,11 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		// reflect.Select requires. Unused route slots are nil channels, whose
 		// select cases never fire, so 0/1/2 routes all share one static select.
 		if len(activeRoutes) <= 2 {
-			var route0, route1 Route
-			var room0, room1 <-chan struct{}
-			if 1 <= len(activeRoutes) {
-				route0, room0 = snapshot.waitWrite(activeRoutes[0])
-			}
-			if 2 <= len(activeRoutes) {
-				route1, room1 = snapshot.waitWrite(activeRoutes[1])
+			var routes, direct [2]Route
+			var places [2]chan struct{}
+			for i, route := range activeRoutes {
+				routes[i] = route
+				direct[i], places[i] = snapshot.waitsAt(route, transferFrameBytes)
 			}
 			var timeoutChan <-chan time.Time
 			var expired bool
@@ -3555,7 +3542,6 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, enterTime, true), nil
 			}
 			var selectedRoute Route
-			signaled := false
 			select {
 			case <-ctx.Done():
 				snapshot.releaseWriter()
@@ -3567,24 +3553,21 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				// new routes, try again
 				snapshot.releaseWriter()
 				continue
-			case route0 <- transferFrameBytes:
-				selectedRoute = route0
-			case route1 <- transferFrameBytes:
-				selectedRoute = route1
-			case <-room0:
-				selectedRoute, signaled = activeRoutes[0], true
-			case <-room1:
-				selectedRoute, signaled = activeRoutes[1], true
+			case direct[0] <- transferFrameBytes:
+				selectedRoute = routes[0]
+			case direct[1] <- transferFrameBytes:
+				selectedRoute = routes[1]
+			case places[0] <- struct{}{}:
+				selectedRoute = routes[0]
+				selectedRoute <- transferFrameBytes
+			case places[1] <- struct{}{}:
+				selectedRoute = routes[1]
+				selectedRoute <- transferFrameBytes
 			case <-timeoutChan:
 				snapshot.releaseWriter()
 				return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, enterTime, true), nil
 			}
-			if !signaled {
-				snapshot.sent(selectedRoute)
-			} else if !snapshot.writeSignaled(selectedRoute, transferFrameBytes) {
-				snapshot.releaseWriter()
-				continue
-			}
+			snapshot.sent(selectedRoute)
 			self.updateSendStats(selectedRoute, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 			snapshot.observeDirectAffinityWrite(selectedRoute)
 			snapshot.releaseWriter()
@@ -3598,7 +3581,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		// select cases are in order:
 		// - ctx.Done
 		// - self.ctx.Done
-		// - route writes, or the signals that their connections have room...
+		// - route writes...
 		// - transport update
 		// - timeout (may not exist)
 
@@ -3628,20 +3611,17 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		// add all the route
 		routeStartIndex := len(selectCases)
 		if 0 < len(activeRoutes) {
-			sendValue := reflect.ValueOf(transferFrameBytes)
+			sendValue, placeValue := reflect.ValueOf(transferFrameBytes), reflect.ValueOf(struct{}{})
 			for _, route := range activeRoutes {
-				if _, room := snapshot.waitWrite(route); room != nil {
-					selectCases = append(selectCases, reflect.SelectCase{
-						Dir:  reflect.SelectRecv,
-						Chan: reflect.ValueOf(room),
-					})
-					continue
-				}
-				selectCases = append(selectCases, reflect.SelectCase{
+				selectCase := reflect.SelectCase{
 					Dir:  reflect.SelectSend,
 					Chan: reflect.ValueOf(route),
 					Send: sendValue,
-				})
+				}
+				if _, place := snapshot.waitsAt(route, transferFrameBytes); place != nil {
+					selectCase.Chan, selectCase.Send = reflect.ValueOf(place), placeValue
+				}
+				selectCases = append(selectCases, selectCase)
 			}
 		}
 
@@ -3682,12 +3662,10 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				// a route
 				routeIndex := chosenIndex - routeStartIndex
 				route := activeRoutes[routeIndex]
-				if selectCases[chosenIndex].Dir == reflect.SelectSend {
-					snapshot.sent(route)
-				} else if !snapshot.writeSignaled(route, transferFrameBytes) {
-					snapshot.releaseWriter()
-					continue
+				if _, place := snapshot.waitsAt(route, transferFrameBytes); place != nil {
+					route <- transferFrameBytes
 				}
+				snapshot.sent(route)
 				self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(route)
 				snapshot.releaseWriter()

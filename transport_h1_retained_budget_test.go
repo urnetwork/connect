@@ -33,10 +33,11 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 	for _, c := range []struct {
 		target           ByteCount
 		priority, graphs int
+		small            ByteCount
 		claim            ByteCount
 	}{
-		{target: mib(32), priority: 10, graphs: 10, claim: 697592},
-		{target: mib(64), priority: 21, graphs: 16, claim: 1004924},
+		{target: mib(32), priority: 10, graphs: 10, small: testPhoneSmallSendPlaceCount, claim: 631828 + testPhoneSmallSendPlaceCount*4108},
+		{target: mib(64), priority: 21, graphs: 16, small: 15, claim: 939160 + 15*4108},
 	} {
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
 		if c.target == mib(64) && (settings.h1RetainedByteAccounting || settings.H1MemoryReservationByteCount() != kib(512)) {
@@ -45,11 +46,10 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		ApplyMobilePlatformTransportMemoryPolicy(settings, c.target)
 		settings.H1AckPriorityBufferSize = c.priority
 		owner := newPlatformH1RetainedBudget(settings)
-		send := settings.newH1SendLane()
-		// datagrams have a part of what ordinary messages had
-		sendByteCount := send.byteLimit + settings.largestMessageByteCount() + owner.datagrams.byteLimit
+		// the send queue has its places, and datagrams have their own room beside
+		// them
 		if settings.TransportBufferSize != 32 || settings.H1MaxMessageByteCount != 16384 ||
-			sendByteCount != 131456 || send.routeDepth() != 32 ||
+			settings.sendPlacesByteCount() != 16396+c.small*4108 || owner.datagrams.byteLimit != 49296 ||
 			owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
 			owner.priority.byteLimit != ByteCount(c.priority)*4108 || settings.H1MemoryReservationByteCount() != c.claim {
 			t.Fatalf("target=%d changed count/max or retained profile: claim=%d owner=%+v", c.target, settings.H1MemoryReservationByteCount(), owner)
@@ -88,12 +88,6 @@ func TestPlatformH1RetainedNarrowAndOverflowProfiles(t *testing.T) {
 		owner := newPlatformH1RetainedBudget(settings)
 		message := MessagePoolGet(16 * 1024)
 		cost := ByteCount(cap(message))
-		send := settings.newH1SendLane()
-		if !send.tryAdmit(message) {
-			t.Errorf("count=%d valid maximum root refused by the send queue", count)
-		} else {
-			send.releaseMessage(message)
-		}
 		for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control} {
 			if !lane.tryReserve(cost) {
 				t.Errorf("count=%d valid maximum root refused", count)
@@ -193,31 +187,32 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 	settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(mib(32))
 	settings.TransportBufferSize, settings.H1AckPriorityBufferSize = 1, 1
 	owner := newPlatformH1RetainedBudget(settings)
-	send := settings.newH1SendLane()
+	receive := &owner.receive
 	message := MessagePoolGet(16 * 1024)[:1]
 	cost := ByteCount(cap(message))
-	if !send.tryAdmit(message) || send.usedByteCount != cost || send.tryAdmit(message) {
+	if !receive.tryReserve(cost) || receive.tryReserve(1) {
 		t.Fatal("ordinary lane did not charge the complete root")
 	}
-	for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control, &owner.priority} {
+	for _, lane := range []*platformH1RetainedLane{&owner.control, &owner.priority} {
 		if !lane.tryReserve(cost) {
 			t.Fatal("ordinary pressure consumed a sibling lane")
 		}
 		lane.release(cost)
 	}
-	returnLaneMessage(message, send)
-	if send.usedByteCount != 0 {
+	returnLaneMessage(message, receive)
+	if receive.usedByteCount != 0 {
 		t.Fatal("maximum-size root retained lane credit after return")
 	}
 
 	// The maximum frame is larger than the current pool classes. Exercise
 	// reference counting separately with an actual pooled root, not a gc alias.
 	message = MessagePoolGet(8192)[:1]
+	pooledCost := ByteCount(cap(message))
 	messageOwned, creditHeld := true, false
 	var share []byte
 	defer func() {
 		if creditHeld {
-			send.releaseMessage(message)
+			receive.release(pooledCost)
 		}
 		if messageOwned {
 			MessagePoolReturn(message)
@@ -246,7 +241,7 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 		defer shard.stateLock.Unlock()
 		return binary.BigEndian.Uint16(root[pool.size+10:])
 	}
-	if referenceCount() != 1 || !send.tryAdmit(message) {
+	if referenceCount() != 1 || !receive.tryReserve(pooledCost) {
 		t.Fatal("initial pooled root ownership or lane admission changed")
 	}
 	creditHeld = true
@@ -254,9 +249,9 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 	if pooled, shared := MessagePoolCheck(share); !pooled || !shared || referenceCount() != 2 {
 		t.Fatal("read-only share did not retain the same pooled root")
 	}
-	returnLaneMessage(message, send)
+	returnLaneMessage(message, receive)
 	messageOwned, creditHeld = false, false
-	if pooled, shared := MessagePoolCheck(share); !pooled || !shared || referenceCount() != 1 || send.usedByteCount != 0 {
+	if pooled, shared := MessagePoolCheck(share); !pooled || !shared || referenceCount() != 1 || receive.usedByteCount != 0 {
 		t.Fatal("lane return did not settle just its own pooled reference")
 	}
 	returned := MessagePoolReturn(share)
@@ -282,13 +277,12 @@ func TestPlatformH1RetainedPhysicalWriterAndControl(t *testing.T) {
 		})
 		stopH1BackpressurePeerReads(t, fixture)
 		message := MessagePoolGet(16 * 1024)
-		cost := ByteCount(cap(message))
 		fixture.sendMessage(t, message)
 		synctest.Wait()
 		owner := fixture.transport.h1RetainedBudget
-		send := testSendLane(t, fixture.routes)
-		if fixture.client.writesInProgress.Load() != 1 || sendLaneTestByteCount(send) != cost || len(fixture.send) != 0 {
-			t.Fatal("dequeue prematurely returned the blocked writer's root credit")
+		places := testSendPlaces(t, fixture.routes)
+		if fixture.client.writesInProgress.Load() != 1 || places.takenForTest() != [2]int{1, 0} || len(fixture.send) != 0 {
+			t.Fatal("dequeue prematurely returned the blocked writer's place")
 		}
 		ack := MessagePoolGet(64)
 		ackCost := ByteCount(cap(ack))
@@ -300,15 +294,15 @@ func TestPlatformH1RetainedPhysicalWriterAndControl(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if h1RetainedTestByteCount(&owner.priority) != ackCost || h1RetainedTestByteCount(&owner.control) == 0 || sendLaneTestByteCount(send) != cost {
+		if h1RetainedTestByteCount(&owner.priority) != ackCost || h1RetainedTestByteCount(&owner.control) == 0 || places.takenForTest() != [2]int{1, 0} {
 			t.Fatal("physical data/control/acknowledgement ownership was not simultaneous")
 		}
 		if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if sendLaneTestByteCount(send) != 0 {
-			t.Fatal("joined writer cancellation retained root credit")
+		if places.takenForTest() != [2]int{} {
+			t.Fatal("joined writer cancellation kept a place")
 		}
 		for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control, &owner.priority} {
 			if lane.usedByteCount != 0 {

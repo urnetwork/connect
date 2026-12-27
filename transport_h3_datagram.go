@@ -94,10 +94,11 @@ type H3DatagramSettings struct {
 	// stream.
 	HybridDatagramMessageByteCount int
 	// HybridStreamQueueMessageCount and HybridStreamQueuePayloadByteCount
-	// bound the queue that hands a hybrid connection's reliable-lane messages
+	// bound the queue that hands a server connection's reliable-lane messages
 	// to its stream writer, so lane separation cannot become another large
 	// per-connection buffer. Reservations stay live until the stream writer
-	// returns the message. Both must be positive.
+	// returns the message. Both must be positive. A client's queue has room for
+	// the messages that have a place in its send queue.
 	HybridStreamQueueMessageCount     int
 	HybridStreamQueuePayloadByteCount int
 }

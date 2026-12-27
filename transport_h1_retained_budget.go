@@ -86,10 +86,6 @@ func (self *platformH1RetainedLane) notifyChannel() <-chan struct{} {
 	return self.notify
 }
 
-func (self *platformH1RetainedLane) releaseMessage(message []byte) {
-	self.release(ByteCount(cap(message)))
-}
-
 // Return permission only after the corresponding root has left this owner.
 // Reservations for different shares are conservative permissions; this does
 // not claim they are different physical allocations or return either share.
@@ -107,6 +103,10 @@ func (self *platformH1RetainedLane) release(byteCount ByteCount) {
 		close(self.notify)
 		self.notify = nil
 	}
+}
+
+func (self *platformH1RetainedLane) releaseMessage(message []byte) {
+	self.release(ByteCount(cap(message)))
 }
 
 // Whether every reservation has come back.
@@ -204,10 +204,7 @@ func (self *PlatformTransportSettings) H1MemoryReservationByteCount() ByteCount 
 	if count := min(max(0, self.H1AckPriorityBufferSize), max(0, self.TransportBufferSize)); 0 < count {
 		priority = self.h1RetainedQueueByteCount(count)
 	}
-	send := queue
-	if 0 < self.TransportSendBufferByteCount {
-		send = addReceiveQueueByteCount(self.sendLaneClaimByteCount(), self.h1DatagramQueueByteCount())
-	}
+	send := addReceiveQueueByteCount(self.sendPlacesByteCount(), self.h1DatagramQueueByteCount())
 	for _, row := range []ByteCount{send, queue, queue, priority} {
 		if ByteCount(math.MaxInt64)-base < row {
 			return ByteCount(math.MaxInt64)
@@ -260,6 +257,19 @@ func (self *platformH1ReceiveCredit) release() {
 	lane.release(byteCount)
 }
 
+// What a queue's messages have until the connection has written them. The methods
+// take nil.
+type messageRoom interface {
+	releaseMessage(message []byte)
+}
+
+// A successful physical send takes one admitted share and returns its lane's
+// permission only after returning that share. No other lane is consulted.
+func returnLaneMessage(message []byte, lane messageRoom) {
+	MessagePoolReturn(message)
+	lane.releaseMessage(message)
+}
+
 // Takes the message on success; a failed immediate offer rolls back only its
 // permission and leaves the exact original share with the caller.
 func tryWriteH1RetainedRoute(route Route, lane *platformH1RetainedLane, message []byte) bool {
@@ -275,6 +285,14 @@ func tryWriteH1RetainedRoute(route Route, lane *platformH1RetainedLane, message 
 		return false
 	}
 }
+
+const (
+	h1WriteRetry = iota
+	h1WriteCallerClosed
+	h1WriteSelectorClosed
+	h1WriteTimeout
+	h1WriteAccepted
+)
 
 // The exact reliable reader can retain its single already-read root while
 // waiting for bytes or channel capacity. Cancellation returns that root; the

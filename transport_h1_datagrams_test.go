@@ -61,7 +61,7 @@ func TestH1ConnectionSendsAcknowledgementsThenCallsThenUploads(t *testing.T) {
 				synctest.Wait()
 				want = append(want, 1)
 				uploads := []uint64{}
-				for range 4 {
+				for range cap(testSendPlaces(t, fixture.routes).small) {
 					fixture.sendMessage(t, next(1200))
 					uploads = append(uploads, uint64(number))
 				}
@@ -90,8 +90,7 @@ func TestH1ConnectionSendsAcknowledgementsThenCallsThenUploads(t *testing.T) {
 					want = append(want, uint64(number))
 				}
 				settings := fixture.transport.settings
-				sendLane := settings.newH1SendLane()
-				if held, limit := sendLane.byteLimit+settings.largestMessageByteCount()+h1RetainedTestByteCount(&owner.priority)+h1RetainedTestByteCount(&owner.datagrams),
+				if held, limit := settings.sendPlacesByteCount()+h1RetainedTestByteCount(&owner.priority)+h1RetainedTestByteCount(&owner.datagrams),
 					settings.h1RetainedQueueByteCount(settings.TransportBufferSize)+owner.priority.byteLimit; limit < held {
 					t.Errorf("a connection may hold %d bytes of ordinary messages, acknowledgements and datagrams, more than the %d that it has for them", held, limit)
 				}
@@ -283,22 +282,4 @@ func TestCallsPacketThatFindsNoPlaceInTimeStaysWithItsLane(t *testing.T) {
 		}
 		MessagePoolReturn(<-datagrams.queue)
 	})
-}
-
-// Datagrams count for a while after the last one, whatever the phone sets its clock to.
-func TestDatagramsCountTheSameWhenTheClockIsSet(t *testing.T) {
-	for _, back := range []time.Duration{0, time.Hour, -time.Hour} {
-		clock, datagrams := newTestHostClock(t), &h1DatagramQueue{}
-		if datagrams.active(clock.Now()) {
-			t.Error("datagrams count before the first one")
-		}
-		datagrams.notePlaced(clock.Now())
-		clock.setBack(back)
-		if clock.awake(h1DatagramActiveTime / 2); !datagrams.active(clock.Now()) {
-			t.Errorf("set back by %v: a datagram of just now doesn't count", back)
-		}
-		if clock.awake(h1DatagramActiveTime / 2); datagrams.active(clock.Now()) {
-			t.Errorf("set back by %v: an old datagram counts", back)
-		}
-	}
 }

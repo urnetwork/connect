@@ -378,12 +378,9 @@ func TestPlatformTransportH3DatagramRoundTrip(t *testing.T) {
 		case <-testCtx.Done():
 			t.Fatalf("DATAGRAM did not pass held hybrid stream write: %v", testCtx.Err())
 		}
-		heldStats := transport.DatagramStats()
-		if heldStats.HybridStreamQueueCurrentMessageCount != 1 ||
-			heldStats.HybridStreamQueueCurrentByteCount == 0 ||
-			uint64(DefaultH3DatagramSettings().HybridStreamQueueByteCount()) < heldStats.HybridStreamQueueCurrentByteCount ||
-			heldStats.HybridStreamQueueMaximumByteCount != heldStats.HybridStreamQueueCurrentByteCount {
-			t.Fatalf("held hybrid stream queue stats=%+v", heldStats)
+		places := testSendPlaces(t, routeManager)
+		if taken := places.takenForTest(); taken[0]+taken[1] < 1 {
+			t.Fatal("the held message has no place")
 		}
 		releaseStreamWriteOnce.Do(func() {
 			close(releaseStreamWrite)
@@ -437,14 +434,10 @@ func TestPlatformTransportH3DatagramRoundTrip(t *testing.T) {
 		stats := transport.DatagramStats()
 		if stats.SentMessageCount != 1 || stats.ReceivedMessageCount != 1 ||
 			stats.SentFragmentCount != 1 || stats.ReceivedFragmentCount != 1 ||
-			stats.StreamSentMessageCount != 1 || stats.StreamReceivedMessageCount != 1 ||
-			stats.HybridStreamQueueCurrentMessageCount != 0 ||
-			stats.HybridStreamQueueCurrentByteCount != 0 ||
-			stats.HybridStreamQueueMaximumMessageCount != 1 ||
-			uint64(DefaultH3DatagramSettings().HybridStreamQueueByteCount()) < stats.HybridStreamQueueMaximumByteCount ||
-			stats.HybridStreamQueueOversizeCount != 0 {
+			stats.StreamSentMessageCount != 1 || stats.StreamReceivedMessageCount != 1 {
 			t.Fatalf("client hybrid stats=%+v", stats)
 		}
+		places.requireFree(t)
 		if err := transport.CloseAndWait(testCtx); err != nil {
 			t.Fatal(err)
 		}
