@@ -40673,6 +40673,11 @@ components:
               period_end_time:
                 type: string
                 format: date-time
+              ended:
+                description: |
+                  Stripe ended the subscription, and only its paid time runs on. A
+                  plan can be bought again with `POST /network/team-checkout`.
+                type: boolean
               metered:
                 description: Transfer past the pool is billed rather than stopped.
                 type: boolean
