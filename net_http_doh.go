@@ -468,6 +468,13 @@ type DohSettings struct {
 	// up to RequestTimeout, on servers that do not answer over a path that
 	// works. nil leaves such a fan-out and dial without a cap to their end.
 	DohPathProven func() context.Context
+	// DohErrorCap reports the cap of a fan-out from the moment one of its
+	// servers sends a response that is no answer (dohServerResponded) while no
+	// other cap applies: an error, too, comes over a path that carries, so the
+	// servers still silent beside it are not waited for as for a path that is
+	// forming. Other fan-outs keep their time: their servers may only be slow.
+	// Zero or negative, or nil, changes nothing at an error.
+	DohErrorCap func() time.Duration
 	// How long a server whose request ended unanswered at a deadline (its
 	// fan-out's, a tcp dial's or a tls handshake's) is launched after every
 	// server that did not, within its tier (see launchOrder). Such a request
@@ -3806,6 +3813,8 @@ type dohQueryResult struct {
 	// The fan-out reached its cap (DohSettings.DohRequestCap) with neither
 	// records nor a miss: the servers it waited on are stalled.
 	Capped bool
+	// One server's response that is no answer (dohServerResponded).
+	Failed bool
 	// The DoH url that answered: for one server's result that server, and
 	// for a fan-out's the server whose records won the race, or the first
 	// that reported its Miss.
@@ -4177,10 +4186,11 @@ func (self *dohFailedServers) candidates(ordered []string, maxServers int) []str
 }
 
 // Whether a DoH server responded, given the error of its request: with a DNS
-// message, or with an HTTP status in its place.
+// message, or with an HTTP status or another body in its place.
 func dohServerResponded(err error) bool {
 	var statusErr *dohStatusError
-	return err == nil || errors.As(err, &statusErr)
+	var noAnswerErr *dohNoAnswerError
+	return err == nil || errors.As(err, &statusErr) || errors.As(err, &noAnswerErr)
 }
 
 // The servers one fan-out launches: the first maxServers of ordered (see
@@ -4254,12 +4264,13 @@ func dohFanOutTimeout(settings *DohSettings) (time.Duration, bool) {
 type dohFanOutLimit struct {
 	settings *DohSettings
 	timeout  time.Duration
-	// whether timeout, or since the path's answer capTimer, is the owner's cap
+	// whether timeout, or since the path's answer or a server's error
+	// capTimer, is the owner's cap
 	capped bool
 	// ends at the path's next answer; nil once it did, or with none to wait for
 	proven   <-chan struct{}
 	capTimer *time.Timer
-	// receives when the cap that applied at the path's answer ends the fan-out
+	// receives when the cap of capTimer ends the fan-out
 	expired <-chan time.Time
 }
 
@@ -4284,10 +4295,26 @@ func newDohFanOutLimit(settings *DohSettings) dohFanOutLimit {
 func (self *dohFanOutLimit) pathProven() {
 	self.proven = nil
 	if requestCap, capped := dohFanOutTimeout(self.settings); capped {
-		self.capped = true
-		self.capTimer = time.NewTimer(requestCap)
-		self.expired = self.capTimer.C
+		self.startCap(requestCap)
 	}
+}
+
+// A server of the fan-out sent a response that is no answer: its cap
+// (DohSettings.DohErrorCap) starts, unless one applies already.
+func (self *dohFanOutLimit) serverFailed() {
+	if self.capped || self.settings.DohErrorCap == nil {
+		return
+	}
+	if errorCap := self.settings.DohErrorCap(); 0 < errorCap && errorCap < self.settings.RequestTimeout {
+		self.proven = nil
+		self.startCap(errorCap)
+	}
+}
+
+func (self *dohFanOutLimit) startCap(requestCap time.Duration) {
+	self.capped = true
+	self.capTimer = time.NewTimer(requestCap)
+	self.expired = self.capTimer.C
 }
 
 func (self *dohFanOutLimit) stop() {
@@ -4735,6 +4762,7 @@ func (self *dohClient) queryResultPass(
 							// before the collector has the result, so the
 							// question's next attempt sees it
 							failedServers.add(dohUrl)
+							result.Failed = true
 						}
 						select {
 						case receiveResults <- result:
@@ -4799,6 +4827,9 @@ func (self *dohClient) queryResultPass(
 		case result := <-receiveResults:
 			received += 1
 			stalls.completed(result.Server)
+			if result.Failed {
+				limit.serverFailed()
+			}
 			if len(mergedResult.AddrTtls) == 0 {
 				// the first records are the result's own map, which its
 				// request no longer touches, not a copy of it
@@ -5071,6 +5102,9 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	data, err := readDohResponseBody(response.Body, response.ContentLength)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
+	}
+	if !dohResponseAnswers(data, wire) {
+		return nil, nil, &dohNoAnswerError{logUrl: logUrl}
 	}
 	return data, route.Load(), nil
 }
@@ -5415,7 +5449,11 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 				queryCancel()
 				return dohForwardResult{response: result.data, usable: true, server: result.server}
 			}
-			responded = responded || result.responded
+			if result.responded {
+				// and is no answer: a usable one has returned
+				responded = true
+				limit.serverFailed()
+			}
 		}
 	}
 	return dohForwardResult{unreached: !responded}
@@ -5518,10 +5556,10 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 }
 
-// Whether a raw DNS response is a well-formed answer worth forwarding: a NOERROR (records or
-// NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the caller tries the next server). A
-// response from a built-in endpoint must also not be policy-filtered (dnsResponseFiltered);
-// forwardRaw checks that per endpoint.
+// Whether a raw DNS response that answers its question (dohResponseAnswers) is worth
+// forwarding: a NOERROR (records or NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the
+// caller tries the next server). A response from a built-in endpoint must also not be
+// policy-filtered (dnsResponseFiltered); forwardRaw checks that per endpoint.
 func dnsResponseUsable(response []byte) bool {
 	if len(response) < 12 {
 		return false
