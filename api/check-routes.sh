@@ -1,6 +1,7 @@
 #!/usr/bin/env zsh
 #
-# Pin bringyour.yml to the API, EVS, GKM and sockets route tables.
+# Pin bringyour.yml and sidecar.yml to the route tables of the services they
+# document.
 #
 #   ./check-routes.sh /path/to/urnetwork/server
 #
@@ -12,9 +13,9 @@
 # Extracts every router.NewRoute("METHOD", "/path", ...) and
 # router.NewStreamingRoute("METHOD", "/path", ...) registration the api
 # service serves (api/api.go plus the oauth authorization server routes it
-# appends) and every method+path the spec documents, normalizes the two into
-# the same shape, and exits non-zero if either side has something the other
-# does not. A streaming route (one whose request body the server reads at the
+# appends) and every method+path the two specs document, normalizes the two
+# into the same shape, and exits non-zero if either side has something the
+# other does not. A streaming route (one whose request body the server reads at the
 # client's pace) is a route like any other here.
 #
 # An operation marked `x-status: planned` documents a route a later server
@@ -24,7 +25,12 @@
 # server's api/spec_conformance_test.go TestSpecRoutesImplemented holds the
 # markers to the route table the same way.
 #
-# Two groups of routes are documented elsewhere, and bringyour.yml must NOT
+# The two specs are one table. bringyour.yml is here; Sidecar's routes, those api
+# serves among them, are in <server>/../sidecar/api/sidecar.yml, without which
+# this check can't tell what api may serve, so it fails. A path in both is drift,
+# whatever serves it: a path has one home.
+#
+# Two groups of routes are documented elsewhere, and neither spec may
 # list them: a path of theirs found there is drift. Each is checked against
 # its own document instead, looked up beside the server checkout; when that
 # document is not reachable its half of the check is skipped with a note
@@ -40,7 +46,7 @@
 #     registered route. The default check leaves it to the server's
 #     api/spec_conformance_test.go.
 #
-# The /gkm/* routes are another exception, the other way round: bringyour.yml
+# The /gkm/* routes are another exception, the other way round: sidecar.yml
 # documents them, but server/cli/gkm serves them on its own host from sidecar's
 # gkmservice package, so api must not register them: a gkm path in its table is
 # drift. They are checked against that package's route table instead, looked up
@@ -52,16 +58,15 @@
 # checkout without the sidecar repo beside the server, that half of the check is
 # skipped with a note rather than failed.
 #
-# More generally, a path whose own `servers:` entry names none of the document's
+# More generally, a path whose own `servers:` entry names none of its document's
 # top-level servers is served on another host: /gkm/'s, /evs/'s at evs,
-# /socket/'s at sockets, and compute's /v1/ routes at compute (DESIGN-COMPUTE
-# §14.3). Its operations are not api's, planned or not, so they are left out of
+# /socket/'s at sockets, /dns/'s at dns, compute's /v1/ routes at compute
+# (DESIGN-COMPUTE §14.3) and the model gateway's at the person's own computer. Its operations are not api's, planned or not, so they are left out of
 # the comparison with api's table, and api registering one is drift. Each such
 # host holds them to its own table: gkm's here, below, evs's in server/evshost's
-# route table test, which reads this file against the engine's routes, and
-# compute's in computeservice's TestComputeRoutesMatchOpenApi, which holds the
-# engine's whole route table to the operations this file gives compute's host,
-# both ways, beside api's /v1/seed.bin under the same prefix.
+# route table test, which reads sidecar.yml against the engine's routes, and the
+# others in sidecar's own Test...RoutesMatchOpenApi, which hold a service's whole
+# route table to the operations sidecar.yml gives its host, both ways.
 #
 # The source-only check uses zsh, awk, grep, sed, sort and comm.
 #
@@ -117,21 +122,28 @@ fi
 competition_spec=${server_dir:a:h}/sn/api/competition.yml
 operator_spec=${server_dir:a:h}/sn/api/operator.yml
 gkm_routes=${server_dir:a:h}/sidecar/gkmservice/routes.go
+sidecar_spec=${server_dir:a:h}/sidecar/api/sidecar.yml
+if [[ ! -f $sidecar_spec ]]; then
+    print -u2 "${0:t}: spec not found: $sidecar_spec"
+    exit 2
+fi
 
 # the "METHOD /path" lines sn/api/operator.yml alone documents
 operator_owned='^[A-Z]+ /sn/(ctf(/.*)?|openapi[.]yml)$'
 if (( ! source_only )); then
     export URNETWORK_CONNECT_OPENAPI_SPEC="$spec"
+    export URNETWORK_SIDECAR_OPENAPI_SPEC="$sidecar_spec"
     export URNETWORK_COMPETITION_OPENAPI_SPEC="$competition_spec"
     export GOWORK=off
     "${PYTHON:-python3}" -B "$script_dir/test_spec.py" || exit $?
+    "${PYTHON:-python3}" -B "${sidecar_spec:h}/test_spec.py" || exit $?
     (
         cd "$server_dir" && go test -count=1 ./api ./evshost \
-            -run '^Test(Spec|CompetitionSpec|EngineRoutesAreBringyourYmlsEvsOperations$|EveryRouteIsClassified$)'
+            -run '^Test(Spec|CompetitionSpec|EngineRoutesAreSidecarYmlsEvsOperations$|EveryRouteIsClassified$)'
     ) || exit $?
     (
-        cd "${server_dir:a:h}/sidecar" && go test -count=1 ./gkmservice ./socketsservice ./computeservice \
-            -run '^Test(Gkm|Sockets|Compute)RoutesMatchOpenApi$'
+        cd "${server_dir:a:h}/sidecar" && go test -count=1 . ./gkmservice ./socketsservice ./computeservice ./dnsservice ./sidecartest/specroutes \
+            -run '^Test((Gkm|Sockets|Compute|Dns|Gateway)RoutesMatchOpenApi|SpecPair)$'
     )
     exit $?
 fi
@@ -237,8 +249,10 @@ done
     | sort -u > $work/routes.all
 
 # --- the specs -------------------------------------------------------------
-spec_paths $spec > $work/spec.all
-other_host_paths $spec > $work/paths.other
+spec_paths $spec > $work/spec.connect
+spec_paths $sidecar_spec > $work/spec.sidecar
+sort -u $work/spec.connect $work/spec.sidecar > $work/spec.all
+{ other_host_paths $spec; other_host_paths $sidecar_spec } | sort -u > $work/paths.other
 # a first file awk reads must not be empty, so it holds a line no path matches
 print -- '-' >> $work/paths.other
 grep -v -e ' /competition/' -e ' /gkm/' $work/spec.all | grep -Ev "$operator_owned" | off_paths $work/paths.other - > $work/spec
@@ -246,7 +260,7 @@ grep ' /competition/' $work/spec.all > $work/spec.competition
 grep -E "$operator_owned" $work/spec.all > $work/spec.operator_listed
 grep -v ' /gkm/' $work/spec.all | on_paths $work/paths.other - > $work/spec.other
 # every planned operation, and those of api's own table
-spec_planned $spec > $work/planned
+{ spec_planned $spec; spec_planned $sidecar_spec } | sort -u > $work/planned
 grep -v -e ' /competition/' -e ' /gkm/' $work/planned | grep -Ev "$operator_owned" | off_paths $work/paths.other - > $work/spec.planned
 
 # api's own routes, apart from the competition's, the operator's, gkm's and
@@ -264,7 +278,10 @@ report() {
     drifted=1
 }
 
-# --- bringyour.yml ---------------------------------------------------------
+# --- bringyour.yml and sidecar.yml -----------------------------------------
+in_both=$(comm -12 <(awk '{ print $2 }' $work/spec.connect | sort -u) <(awk '{ print $2 }' $work/spec.sidecar | sort -u))
+[[ -n $in_both ]] && report "in bringyour.yml and in sidecar.yml" "$in_both"
+
 missing_from_spec=$(comm -23 $work/routes $work/spec)
 comm -13 $work/routes $work/spec > $work/unregistered
 # a planned operation the server does not register yet is listed, not drift
@@ -273,10 +290,10 @@ planned_unregistered=$(comm -12 $work/unregistered $work/spec.planned)
 # a planned operation the server registers has a stale marker
 planned_registered=$(comm -12 $work/routes $work/spec.planned)
 
-[[ -n $missing_from_spec ]] && report "registered but NOT in bringyour.yml" "$missing_from_spec"
-[[ -n $missing_from_server ]] && report "in bringyour.yml but NOT registered" "$missing_from_server"
+[[ -n $missing_from_spec ]] && report "registered but NOT in bringyour.yml or sidecar.yml" "$missing_from_spec"
+[[ -n $missing_from_server ]] && report "in bringyour.yml or sidecar.yml but NOT registered" "$missing_from_server"
 [[ -n $planned_registered ]] && \
-    report "marked x-status: planned but registered (remove the marker from bringyour.yml)" "$planned_registered"
+    report "marked x-status: planned but registered (remove the marker from its spec)" "$planned_registered"
 
 if [[ -n $planned_unregistered ]]; then
     print "planned (x-status: planned), not registered yet:"
@@ -288,19 +305,19 @@ fi
 registered_other=$(cat $work/routes.other)
 [[ -n $registered_other ]] && report "registered by api but served on another host" "$registered_other"
 
-# a competition path in bringyour.yml is drift on its own: they belong to
+# a competition path in either spec is drift on its own: they belong to
 # sn/api/competition.yml and must not be dual-listed
 listed_competition=$(cat $work/spec.competition)
 [[ -n $listed_competition ]] && \
-    report "in bringyour.yml but belongs in sn/api/competition.yml" "$listed_competition"
+    report "in bringyour.yml or sidecar.yml but belongs in sn/api/competition.yml" "$listed_competition"
 
 # likewise the routes sn/api/operator.yml owns
 listed_operator=$(cat $work/spec.operator_listed)
 [[ -n $listed_operator ]] && \
-    report "in bringyour.yml but belongs in sn/api/operator.yml" "$listed_operator"
+    report "in bringyour.yml or sidecar.yml but belongs in sn/api/operator.yml" "$listed_operator"
 
 # --- gkmservice's route table ----------------------------------------------
-grep ' /gkm/' $work/spec.all > $work/spec.gkm
+grep ' /gkm/' $work/spec.sidecar > $work/spec.gkm
 gkm_spec_count=$(grep -c . $work/spec.gkm)
 
 # a gkm path in api's table is drift on its own, whatever gkmservice holds
@@ -319,8 +336,8 @@ if [[ -f $gkm_routes ]]; then
     gkm_missing=$(comm -23 $work/routes.gkm $work/spec.gkm)
     gkm_extra=$(comm -13 $work/routes.gkm $work/spec.gkm | comm -23 - $work/planned)
 
-    [[ -n $gkm_missing ]] && report "in gkmservice's route table but NOT in bringyour.yml" "$gkm_missing"
-    [[ -n $gkm_extra ]] && report "in bringyour.yml but NOT in gkmservice's route table" "$gkm_extra"
+    [[ -n $gkm_missing ]] && report "in gkmservice's route table but NOT in sidecar.yml" "$gkm_missing"
+    [[ -n $gkm_extra ]] && report "in sidecar.yml but NOT in gkmservice's route table" "$gkm_extra"
 
     print "gkm: $gkm_route_count routes in gkmservice's table, $gkm_spec_count documented operations ($gkm_planned_count planned)"
 else
