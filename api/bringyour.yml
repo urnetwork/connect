@@ -19675,6 +19675,49 @@ paths:
         "503":
           description: Teams are not available.
 
+  /network/member-invite-read:
+    post:
+      tags: [Network]
+      summary: Read which team an invite is for
+      description: |
+        The team's name, the role, the address of whoever made the invite and
+        when it ends, for a person to see before they join with an account of
+        theirs. The invite's whole bearer in the body is the only credential:
+        no sign-in is asked for, and none is used. It changes nothing.
+
+        A bearer that is none, an id that no invite has, a secret that isn't
+        the invite's, an invite that was taken back and one whose maker may
+        invite nobody any more are all answered the same, `invite_invalid`.
+        The address that the invite is for is never answered. `accepted` says
+        that its person joined already: the same person may accept again.
+
+        At most 60 reads in 10 minutes from one address, and 60 of one invite.
+      operationId: networkMemberInviteRead
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReadNetworkMemberInviteArgs"
+      responses:
+        "200":
+          description: The invite, or a refusal in `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadNetworkMemberInviteResult"
+        "402":
+          description: The team is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "429":
+          description: Too many reads. `Retry-After` says when to try again.
+        "503":
+          description: Teams are not available.
+
   /network/member-invite-accept:
     post:
       tags: [Network]
@@ -40923,6 +40966,43 @@ components:
           properties:
             message:
               type: string
+            code:
+              type: string
+              enum: [invite_invalid, invite_expired, invite_other_email, invite_inviter_sign_in, invite_already_member, invite_keys_used]
+    ReadNetworkMemberInviteArgs:
+      type: object
+      required: [invite_bearer]
+      properties:
+        invite_bearer:
+          description: "`ur-invite-<invite_id>-<secret>`, never the link's fragment."
+          type: string
+    ReadNetworkMemberInviteResult:
+      type: object
+      properties:
+        network_name:
+          description: The team's name.
+          type: string
+        invited_role:
+          description: The role the invite names.
+          type: string
+        inviter_email:
+          description: The address of the member who made the invite. Absent where the server knows none.
+          type: string
+        expire_time:
+          type: string
+          format: date-time
+        accepted:
+          description: Its person joined with it already, and the membership stands.
+          type: boolean
+        error:
+          type: object
+          required: [message, code]
+          properties:
+            message:
+              type: string
+            code:
+              type: string
+              enum: [invite_invalid, invite_expired, invite_inviter_sign_in]
     NetworkMemberInviteJoinArgs:
       type: object
       required:
