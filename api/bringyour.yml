@@ -26451,6 +26451,7 @@ components:
           type: string
           enum:
             - not_providing
+            - client_limit
             - not_connected
             - location_invalid
             - network_only
@@ -26478,8 +26479,8 @@ components:
             The numbers find-providers2 admits and orders the provider by, in
             display order. The mode-level numbers (`weight_*`, `tier_*`) are
             left out when the provider is in no pool (not_providing,
-            not_connected, location_invalid, not_eligible, egress_no_success,
-            egress_low_success).
+            client_limit, not_connected, location_invalid, not_eligible,
+            egress_no_success, egress_low_success).
           type: array
           items:
             $ref: "#/components/schemas/ProviderRankingNumber"
@@ -26493,6 +26494,33 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
+
+    ProviderCheckTrial:
+      description: |
+        The provider's latest network check trial. A device that comes to
+        provide has one: while it runs, and once it passed, the device takes
+        no place of the account's client limit. After a failed trial it takes
+        one, until a later trial passes. Decided with the admission and
+        cached with it. Absent while the provider has no trial.
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - running
+            - passed
+            - failed
+        next_trial_time:
+          description: |
+            after a failed trial only: from when on the next one may start. It
+            starts while the device is connected, or as it connects, so a time
+            in the past means with its next connection.
+          type: string
+          format: date-time
 
     ProviderStatusProvided:
       description: |
@@ -26567,7 +26595,9 @@ components:
 
         - `not_providing`: providing is off on the device; turn it on
           (`not_providing`).
-        - `not_connected`: the device isn't connected (`not_connected`).
+        - `not_connected`: the device isn't connected (`not_connected`), or
+          the client limit closed its connection because it failed its network
+          checks and the account had no free client slot (`client_limit`).
         - `location_invalid`: the device connects from more than one
           address, or its location is unknown (`location_invalid`).
         - `network_only`: the device provides only to the network's own
@@ -26771,6 +26801,7 @@ components:
           type: string
           enum:
             - not_providing
+            - client_limit
             - not_connected
             - location_invalid
             - network_only
@@ -26805,6 +26836,8 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
 
     ProviderRankingNumberCompact:
       description: |
