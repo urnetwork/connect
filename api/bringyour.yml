@@ -40991,6 +40991,10 @@ components:
         expire_time:
           type: string
           format: date-time
+        name_changed_ms:
+          description: When the team's name went to this network from another, in Unix milliseconds. Absent where it did not lately.
+          type: integer
+          format: int64
         accepted:
           description: Its person joined with it already, and the membership stands.
           type: boolean
