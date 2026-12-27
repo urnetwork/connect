@@ -26494,6 +26494,33 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
+
+    ProviderCheckTrial:
+      description: |
+        The provider's latest network check trial. A device that comes to
+        provide has one: while it runs, and once it passed, the device takes
+        no place of the account's client limit. After a failed trial it takes
+        one, until a later trial passes. Decided with the admission and
+        cached with it. Absent while the provider has no trial.
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - running
+            - passed
+            - failed
+        next_trial_time:
+          description: |
+            after a failed trial only: from when on the next one may start. It
+            starts while the device is connected, or as it connects, so a time
+            in the past means with its next connection.
+          type: string
+          format: date-time
 
     ProviderStatusProvided:
       description: |
@@ -26809,6 +26836,8 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
 
     ProviderRankingNumberCompact:
       description: |
