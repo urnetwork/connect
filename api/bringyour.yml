@@ -16524,7 +16524,9 @@ components:
         has failed with its outcome unknown, so report it as failed and stop
         sending its key; trying again is a new operation, with a new key. Do
         not send one key with two different requests, or two copies of a
-        request with one key at once.
+        request with one key at once. A server that answers with
+        `X-UR-Idempotency: 1` runs a request once for each key even when a
+        second copy arrives while the first runs.
 
         A key is 16 to 255 printable ASCII characters (`!` to `~`); a random
         UUID is a good key. The server also takes the key in
