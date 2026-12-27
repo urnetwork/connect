@@ -13261,8 +13261,8 @@ paths:
         measurability, so before the first snapshot no network is eligible.
         `bound`/`hotkey`/`uid` reflect an active head binding. A binding
         that is on record and starts with a later epoch is not `bound` yet:
-        `bound_from_epoch` names its first epoch, and `claim_prompt` is false
-        from then on. `chain_id`,
+        `bound_from_epoch` names its first epoch, `bound_from_time` when that
+        epoch starts, and `claim_prompt` is false from then on. `chain_id`,
         `netuid` and `coordinator` name the deployment a fleet manifest
         binds to. `source` is "server" until validators publish consensus
         scores on chain; a chain outage degrades to the estimate, never an
@@ -28313,6 +28313,13 @@ components:
             The first epoch of the network's head binding while it has not
             started; absent when `bound`, and when no binding is on record.
           type: integer
+        bound_from_time:
+          description: |
+            When `bound_from_epoch` starts, estimated at 12 seconds a block.
+            Absent without that field, while the estimate is not known, and
+            past the year 9999.
+          type: string
+          format: date-time
         bind_from_epochs:
           description: |
             The first epochs a new binding of the network's clients can have,
@@ -29206,6 +29213,13 @@ components:
             On the caller's own row: the first epoch of the network's head
             binding while it has not started; absent otherwise.
           type: integer
+        bound_from_time:
+          description: |
+            When `bound_from_epoch` starts, estimated at 12 seconds a block.
+            Absent without that field, while the estimate is not known, and
+            past the year 9999.
+          type: string
+          format: date-time
         is_me:
           description: The row is the caller's own network; false without a bearer token.
           type: boolean
