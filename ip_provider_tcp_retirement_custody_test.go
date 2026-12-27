@@ -72,8 +72,14 @@ type tcpProviderRetirementOptions struct {
 	// Builds each generation's in-memory socket pair, the sequence's end first.
 	// Nil is a net.Pipe pair.
 	socketPair func() (net.Conn, net.Conn)
+	// How many generations the fixture has sockets for. Zero is two.
+	socketCount int
 	// Adjusts the NAT's settings after the fixture has set its own.
 	configureNat func(*LocalUserNatSettings)
+	// Adjusts the settings of the provider and of its client, also after the
+	// fixture has set its own.
+	configureProvider func(*RemoteUserNatProviderSettings)
+	configureClient   func(*ClientSettings)
 }
 
 func newTcpProviderRetirementFixtureWithOptions(t *testing.T, options tcpProviderRetirementOptions) *tcpProviderRetirementFixture {
@@ -83,6 +89,10 @@ func newTcpProviderRetirementFixtureWithOptions(t *testing.T, options tcpProvide
 	socketPair := options.socketPair
 	if socketPair == nil {
 		socketPair = net.Pipe
+	}
+	socketCount := options.socketCount
+	if socketCount == 0 {
+		socketCount = 2
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	fixture := &tcpProviderRetirementFixture{
@@ -99,10 +109,13 @@ func newTcpProviderRetirementFixtureWithOptions(t *testing.T, options tcpProvide
 	clientSettings.EncryptionSettings.Mode = EncryptionModeOff
 	clientSettings.SendBufferSettings.LogicalDataLaneCount = 1
 	clientSettings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+	if options.configureClient != nil {
+		options.configureClient(clientSettings)
+	}
 	fixture.client = NewClient(ctx, NewId(), NewNoContractClientOob(), clientSettings)
 
-	sockets := make(chan net.Conn, 2)
-	for range 2 {
+	sockets := make(chan net.Conn, socketCount)
+	for range socketCount {
 		sequenceSocket, upstream := socketPair()
 		fixture.sequenceSockets = append(fixture.sequenceSockets, sequenceSocket)
 		fixture.upstreams = append(fixture.upstreams, upstream)
@@ -146,6 +159,9 @@ func newTcpProviderRetirementFixtureWithOptions(t *testing.T, options tcpProvide
 	providerSettings.SecurityPolicyGenerator = DisableSecurityPolicyWithStats
 	providerSettings.WriteTimeout = -1
 	providerSettings.ReturnSendAbandonTimeout = 0
+	if options.configureProvider != nil {
+		options.configureProvider(providerSettings)
+	}
 	fixture.provider = NewRemoteUserNatProvider(fixture.client, fixture.nat, providerSettings)
 
 	id := sendSequenceId{Destination: fixture.source.SourceId, EncryptionRole: sequenceTlsRoleClient}
@@ -323,28 +339,36 @@ func (self *tcpProviderRetirementFixture) releasePressure() []tcpProviderRetirem
 // Returns scalar controls and releases each Transfer-owned pooled share once.
 func (self *tcpProviderRetirementFixture) takeControls() []tcpProviderRetirementPacket {
 	self.t.Helper()
+	return self.takeControlsFrom(self.transfer)
+}
+
+// As takeControls, from any send sequence whose own consumer is not running.
+func (self *tcpProviderRetirementFixture) takeControlsFrom(transfer *SendSequence) []tcpProviderRetirementPacket {
+	self.t.Helper()
 	var controls []tcpProviderRetirementPacket
 	for {
+		var pack *SendPack
 		select {
-		case pack := <-self.transfer.packs:
-			func() {
-				defer pack.releaseRaw()
-				defer pack.returnFrames()
-				packet := providerCallbackQueuePacketBytes(self.t, pack)
-				var path IpPath
-				if _, err := parseIpPathWithPayloadBorrowed(packet, &path); err != nil {
-					self.t.Fatalf("decode admitted TCP control: %v", err)
-				}
-				controls = append(controls, tcpProviderRetirementPacket{
-					syn: path.Syn, ack: path.Ack, fin: path.Fin, rst: path.Rst,
-					sequenceNumber:   path.SequenceNumber,
-					ackNumber:        path.AckSequenceNumber,
-					payloadByteCount: path.TcpPayloadByteCount,
-				})
-			}()
+		case pack = <-transfer.packs:
+		case pack = <-transfer.protocolPacks:
 		default:
 			return controls
 		}
+		func() {
+			defer pack.releaseRaw()
+			defer pack.returnFrames()
+			packet := providerCallbackQueuePacketBytes(self.t, pack)
+			var path IpPath
+			if _, err := parseIpPathWithPayloadBorrowed(packet, &path); err != nil {
+				self.t.Fatalf("decode admitted TCP control: %v", err)
+			}
+			controls = append(controls, tcpProviderRetirementPacket{
+				syn: path.Syn, ack: path.Ack, fin: path.Fin, rst: path.Rst,
+				sequenceNumber:   path.SequenceNumber,
+				ackNumber:        path.AckSequenceNumber,
+				payloadByteCount: path.TcpPayloadByteCount,
+			})
+		}()
 	}
 }
 

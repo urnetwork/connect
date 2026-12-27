@@ -140,8 +140,7 @@ func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvalu
 			"provider", args.Destination.Tail(),
 			"action", "refuse",
 		))
-		self.returnStrictPassCandidate(owner)
-		self.generatorMonitor.NotifyAll()
+		self.replacePassCandidate(owner)
 		return false
 	}
 	// Listed before an exit the user named became due, as a candidate the
@@ -158,8 +157,7 @@ func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvalu
 			"provider", args.Destination.Tail(),
 			"action", "refuse",
 		))
-		self.returnStrictPassCandidate(owner)
-		self.generatorMonitor.NotifyAll()
+		self.replacePassCandidate(owner)
 		return false
 	}
 	// Listed before its provider failed in this window: the cool-off
@@ -187,6 +185,7 @@ func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvalu
 			"provider", args.Destination.Tail(),
 			"action", "refuse",
 		))
+		self.replacePassCandidate(owner)
 		return false
 	}
 	var cancel context.CancelFunc
@@ -591,7 +590,7 @@ func (self *multiClientWindow) requestDiscoveryDemand(update *multiClientChannel
 		offered, compatible := func() (bool, bool) {
 			client.stateLock.Lock()
 			defer client.stateLock.Unlock()
-			return client.ctx.Err() == nil && client.endErr == nil && !client.warning && !client.quarantined,
+			return client.ctx.Err() == nil && client.endErr == nil && !client.warnedWithLock() && !client.quarantined,
 				client.supportsFlow(need.ipVersion, need.ipProtocol)
 		}()
 		if offered {

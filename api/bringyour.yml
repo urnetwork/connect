@@ -1957,9 +1957,11 @@ paths:
       description: |
         The single sign-on providers the api can complete, in the order the
         apps and ur.io stack their buttons: `google`, `apple`, `microsoft`,
-        `x`. Google and Apple are always listed; Microsoft and X only once
-        their server configuration is complete. The apps show a provider's
-        button only when it is listed. An api without this route (404)
+        `x`. Google and Apple are listed; Microsoft and X only once their
+        server configuration is complete. A provider that is switched off for
+        now is in `off` instead: a sign-in, a new network and an added sign-in
+        method with it are refused, and the apps grey its button. A provider
+        that is in neither list has no button. An api without this route (404)
         completes Google and Apple only.
       operationId: authSignInMethods
       security: []
@@ -2082,6 +2084,21 @@ paths:
         x402 sells an agent now, and that a person can add a plan at
         https://ur.io. The messages quoted below are the ones people's
         clients get.
+
+        Hosted proxies are part of Pro. A network that has none in its plan
+        (`plan.hosted_proxies` on `/network/proxies` is `pro_required`) is
+        refused a new one: 200 with `error.reason` `proxy_pro_required`,
+        `error.upgrade_required`, `error.client_limit_exceeded` false and the
+        message "Hosted proxies and the browser extension come with UR Pro,
+        together with 10 TiB a month. Get UR Pro at ur.io. Running many
+        proxies? Ask about the Embed plan: ur.io/embed". Nothing is created, and
+        neither limit below is spent. A re-auth of a hosted proxy's own client
+        is refused the same way. The refusal removes no proxy: those the
+        network holds work again once it has Pro or an Embed plan's allowance.
+        A free network created before
+        hosted proxies became part of Pro that had an email address or phone
+        number by then keeps the free plan's for 30 days, under the limits
+        below.
 
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
@@ -3600,6 +3617,9 @@ paths:
         the public fields and `has_preshared_key`; `client_private_key` and
         `config` are empty and `preshared_key` is absent. To download a
         config again, make a new one with `/network/proxy/wg-config`.
+
+        `plan.hosted_proxies` is `pro_required` for a network whose plan has
+        no hosted proxies. The list shows the proxies it holds all the same.
 
         SOCKS, WireGuard and OpenVPN are part of Pro. Each proxy's
         `pro_features` lists the Pro-only features it used in the last 14 days
@@ -5815,6 +5835,83 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/trial-answer:
+    post:
+      tags: [Subscription]
+      summary: Answer the question after a refused trial
+      description: |
+        Each card and each account gets one free trial, and a free trial needs a
+        card. When a trial doesn't start for one of these reasons,
+        /subscription/verify-stripe-checkout answers `invalid` with
+        `trial_question`: nothing was charged, and the customer is asked whether
+        to subscribe now. This takes the answer.
+
+        `subscribe` true charges the payment method the customer chose exactly
+        `amount_due` and starts the plan, without its details being entered
+        again. Send it only after the customer said yes to that amount. `status`
+        is `subscribed` once it is paid. It is `confirm` when the bank wants to
+        confirm the payment: open `confirm_url`, Stripe's page for this invoice,
+        and report the same `subscription_id` to
+        /subscription/verify-stripe-checkout again, which then answers for the
+        paid plan. A declined payment charges nothing (`card_declined`); the
+        customer can try again or pay another way.
+
+        `subscribe` false charges nothing and removes the payment method, unless
+        another plan is paid with it. `status` is `closed`, and the network stays
+        on its plan.
+
+        Sending an answer again charges nothing more, also after a lost answer.
+        The question can be answered until `answer_before`; after that, start a
+        new purchase.
+
+        A refusal returns `error` with a 200 (PurchaseError).
+      operationId: stripeTrialAnswer
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripeTrialAnswerArgs"
+            examples:
+              subscribe:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: true
+                  amount_due: {amount_micros: 40000000, currency: USD}
+              not_now:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: false
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripeTrialAnswerResult"
+              examples:
+                subscribed:
+                  value:
+                    status: subscribed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                closed:
+                  value:
+                    status: closed
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
+
   /subscription/stripe/plan-change/preview:
     post:
       tags: [Subscription]
@@ -5897,6 +5994,9 @@ paths:
       operationId: stripePlanChange
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5910,6 +6010,9 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -5927,8 +6030,16 @@ paths:
                     error:
                       code: card_declined
                       message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/cancel:
     post:
@@ -6278,6 +6389,15 @@ paths:
         refused trial's subscription is already canceled). Cards that pass
         the check, or whose bank returns no CVC result, start the trial as
         before.
+
+        Each card and each account gets one free trial. When either had one
+        before, the trial does not start, nothing is charged, and the report
+        answers `invalid` with `error.code` `trial_used` and `trial_question`.
+        A free trial needs a card: with another payment method, such as Amazon
+        Pay or Link's own, the report answers `trial_needs_card` in the same
+        way. Ask the customer, and send the answer to
+        /subscription/stripe/trial-answer. Once the customer said yes, a report
+        of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
@@ -6852,7 +6972,9 @@ paths:
         for this account. The purchase spends the account's deposit, so an
         Embed network's client JWT, which its operator hands to the users of
         its app, is refused (403); a network JWT or an API key is served, and
-        so is a client JWT of any other network. The same hotkey serves
+        so is a client JWT of any other network, except for a balance code
+        (delivery `code`): a device's client JWT buys none
+        (`sign_in_required`). The same hotkey serves
         every later purchase; each purchase has its own 32-byte
         `reference`, which names it here and in
         its status (a spend on chain carries none).
@@ -6912,9 +7034,10 @@ paths:
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
         says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
-        `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
-        account belongs to another coldkey), `rate_limited` or
-        `start_failed`.
+        `invalid_email`, `sign_in_required` (a client JWT asked for delivery
+        `code`; ask with a network JWT or an API key),
+        `deposit_coldkey_mismatch` (every hotkey of the account belongs to
+        another coldkey), `rate_limited` or `start_failed`.
 
         Gift codes (a year of Pro each) are bought from the same deposit with
         /pay/gift/gamma-intent.
@@ -8957,10 +9080,9 @@ paths:
       tags: [Account]
       summary: Account Revoke API Key
       description: |
-        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
-        key signs in nowhere from now on, its OAuth tokens end at the hosted
-        MCP within a minute, and every client and proxy it opened is removed
-        now. The key's row stays, revoked, so its usage keeps its name. A key
+        One-switch revoke of an agent key: the key signs in nowhere from now
+        on, its OAuth tokens end at the hosted MCP within a minute, and every
+        client and proxy it opened is removed now. The key's row stays, revoked, so its usage keeps its name. A key
         may revoke itself and no other. A key that expires, or is removed, ends
         its clients and proxies too, within a minute.
       operationId: accountRevokeApiKey
@@ -8991,7 +9113,7 @@ paths:
         spend caps in dollars and transfer caps in GiB, a day and a month,
         the locations its proxies may use (two-letter country codes or
         location ids), an expiry, and its x402 payment cap, at most $100 a
-        payment (sidecar DESIGN-MCP.md §51.5). A revoke already set stays set.
+        payment. A revoke already set stays set.
       operationId: accountSetApiKeyPolicy
       security:
         - BearerAuth: []
@@ -9016,9 +9138,9 @@ paths:
       tags: [Account]
       summary: Account Agent Key Usage
       description: |
-        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
-        §51.12): bytes, enclave hours, model calls, compute charges, searches
-        and x402 purchases with their settlement ids. Never a site, a
+        Usage per agent key per UTC day, counts only: bytes, enclave hours,
+        model calls, compute charges, searches and x402 purchases with their
+        settlement ids. Never a site, a
         destination, content, a DNS query or an address. A caller signed in
         with a key, or a token minted for one, sees that key's alone; the
         network signed in sees every key's. Rows are kept 400 days.
@@ -11144,8 +11266,9 @@ paths:
         Buy gift codes with Gamma: makes the order and a Gamma purchase for
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
-        the same bearer (a network JWT or an API key; an Embed network's
-        client JWT is refused with 403, as there). The request is that of
+        a network JWT or an API key. An Embed network's client JWT is refused
+        with 403, as there, and any other client JWT with `sign_in_required`,
+        as there for a balance code. The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
         cards and the friend emails; plus `coldkey`, as /pay/gamma/intent
@@ -11218,7 +11341,8 @@ paths:
         minting is off while the deposit cannot already pay:
         `mint_unavailable_reason` says why), `item_unavailable` (gift orders
         cannot be paid with Gamma now, or the order is over the cap),
-        `deposit_coldkey_mismatch` (every hotkey of the account belongs to
+        `sign_in_required` (a client JWT; ask with a network JWT or an API
+        key), `deposit_coldkey_mismatch` (every hotkey of the account belongs to
         another coldkey; ask again with `coldkey`), `rate_limited` (too many
         attempts from this address or this account, or too many open Gamma
         purchases), `payment_in_progress` (without an idempotency key, or with
@@ -14847,7 +14971,8 @@ paths:
         forgets the report and does not send it again. A report says what
         happened with at least one of an exception type, code, name or class, a
         signal, a termination reason, a hang duration, or a frame with its
-        `binary_name` or `binary_uuid`; the app, os and device alone do not.
+        `binary_name`, `binary_uuid` or `function`; the app, os and device
+        alone do not.
         Budgeted per caller address (30 calls an hour): over budget
         the response is 429 with a Retry-After header. On a 429, a 503 or no
         answer the client tries the report three times, 15 s apart, and then
@@ -15285,7 +15410,8 @@ paths:
         payment sheet start it with. It is 0 for none: the purchase is then
         charged at once. The monthly plan has none, and nor has a network with
         Pro it already paid for (`paid_time_end` in the balance), whose year
-        starts where that ends.
+        starts where that ends. Each account gets one free trial, at any store:
+        after it, `yearly_trial_used` is true and the number is 0.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -16407,7 +16533,9 @@ components:
         has failed with its outcome unknown, so report it as failed and stop
         sending its key; trying again is a new operation, with a new key. Do
         not send one key with two different requests, or two copies of a
-        request with one key at once.
+        request with one key at once. A server that answers with
+        `X-UR-Idempotency: 1` runs a request once for each key even when a
+        second copy arrives while the first runs.
 
         A key is 16 to 255 printable ASCII characters (`!` to `~`); a random
         UUID is a good key. The server also takes the key in
@@ -17554,6 +17682,18 @@ components:
               - apple
               - microsoft
               - x
+        "off":
+          description: |
+            The providers that are switched off for now, in the same order.
+            None of them is in `methods`. Missing when none is off.
+          type: array
+          items:
+            type: string
+            enum:
+              - google
+              - apple
+              - microsoft
+              - x
     AuthLoginResult:
       type: object
       required: []
@@ -17923,9 +18063,9 @@ components:
           $ref: "#/components/schemas/NetworkAcquisition"
         agent:
           description: |
-            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
-            §51.5): by `wallet_auth` or a seedphrase only. The network is
-            agent_only until a person attaches. Free sign-ups are under the
+            An agent's own sign-up, with no person: by `wallet_auth` or a
+            seedphrase only. The network is agent_only until a person
+            attaches. Free sign-ups are under the
             per-source limit, unchanged.
           type: boolean
         agent_payment:
@@ -17933,9 +18073,8 @@ components:
 
     NetworkCreateAgentPayment:
       description: |
-        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
-        an x402 payment for `sku_id`, a Team month, a data pack or compute
-        credit (never the Pro month). Without `payment` the sign-up is
+        A paid agent sign-up: an x402 payment for `sku_id`, one of the skus
+        `GET /x402/skus` lists for agents. Without `payment` the sign-up is
         answered 402 with the sku's terms in its body (`x402`, the v1 terms;
         `payment_required`, the v2 terms). With it, once the sign-up's
         credentials are proven, the payment settles in place of the
@@ -18673,8 +18812,20 @@ components:
             - message
           properties:
             client_limit_exceeded:
-              description: A hard cap or a rate limit was hit.
+              description: |
+                A hard cap or a rate limit was hit. False when `reason` is
+                `proxy_pro_required`.
               type: boolean
+            reason:
+              description: |
+                Which plan rule refused, for the refusals a client tells
+                apart. Decide on it first, then on `upgrade_required`.
+                - `proxy_pro_required`: hosted proxies are part of Pro, and
+                  the network has neither Pro nor an Embed plan's allowance.
+                  Offer Pro, and keep the network's proxies: they work again
+                  once it has Pro.
+                Absent for every other refusal. More values may follow.
+              type: string
             upgrade_required:
               description: |
                 A plan limit that UR Pro lifts refused the request: the free
@@ -20304,6 +20455,22 @@ components:
                 issued, and the credentials a proxy already holds stop
                 working at the proxy. While false, every plan uses them.
               type: boolean
+            hosted_proxies:
+              description: |
+                - `pro_required`: the network's plan has no hosted proxies.
+                  Its proxies are refused, and so is a new one, until it has
+                  Pro or an Embed plan's allowance. This removes none.
+                - `grace`: the network keeps the free plan's hosted proxy
+                  until `hosted_proxies_end_time`.
+                - `included`: the network's plan has hosted proxies.
+
+                More values may follow.
+              type: string
+            hosted_proxies_end_time:
+              description: |
+                When a `grace` ends, in UTC. Absent for the other values.
+              type: string
+              format: date-time
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
@@ -22205,6 +22372,8 @@ components:
         /solana/payment-intent, /pay/data/checkout, /pay/data/solana-intent,
         /pay/crypto/quote, /pay/crypto/intent, /pay/data/crypto-intent,
         /pay/crypto/requote, /pay/gift/checkout and /pay/gift/crypto-intent),
+        or why the answer to a trial question did not start a plan
+        (/subscription/stripe/trial-answer),
         or why a crypto invoice's status needs attention (/pay/crypto/status),
         or why /pay/gift/gamma-cancel did not cancel, or why a reported card
         purchase will never credit (/subscription/verify-stripe-checkout).
@@ -22286,6 +22455,13 @@ components:
             (/subscription/verify-stripe-checkout) answers it, with status
             `invalid`. The buyer checks the card details and tries again with
             a new payment sheet or checkout session.
+            `trial_used`: the trial did not start because its card or its
+            account already had one; nothing was charged. Only the purchase
+            report answers it, with status `invalid`, and with `trial_question`
+            while the customer can still say yes.
+            `trial_needs_card`: the trial did not start because the payment
+            method is not a card; nothing was charged. It is answered like
+            `trial_used`. With a card the trial still starts.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
@@ -23465,7 +23641,11 @@ components:
           enum: [ios, macos, android, windows, linux]
         source:
           type: string
-          enum: [metrickit]
+          enum: [metrickit, go, java, native]
+          description: |
+            What the report was made from: `metrickit`, Apple's own report;
+            `go`, the crash output of the Go runtime; `java`, an uncaught Java
+            or Kotlin exception; `native`, a crash of the app's native code.
         kind:
           type: string
           enum: [crash, hang]
@@ -23548,7 +23728,21 @@ components:
         offset:
           type: integer
           minimum: 0
-          description: the frame's offset into its binary's text segment
+          description: the frame's offset into its binary's text segment, 0 for a frame that names its function
+        function:
+          type: string
+          description: |
+            The function's name, in place of a binary and an offset, such as
+            `example.com/app.(*Client).run`. Never a path: one that starts with
+            a slash is left out.
+        file:
+          type: string
+          description: the name of the function's source file, never a path; kept only with `function`
+        line:
+          type: integer
+          minimum: 1
+          maximum: 10000000
+          description: the line in `file`; kept only with it
         sample_count:
           type: integer
         sub_frames:
@@ -23679,6 +23873,14 @@ components:
         stripe_version:
           type: string
           description: the Stripe API version the mobile SDK requires for its ephemeral key
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripePaymentSheetResult:
       type: object
@@ -23772,6 +23974,16 @@ components:
             network; 0 is no trial, and the purchase is charged at once.
             While `paid_time_end` is set in the balance it is 0. The monthly
             plan has none.
+        yearly_trial_used:
+          type: boolean
+          description: |
+            true once the account had its free trial, at any store. Say so on
+            the plan card in place of the trial. Absent from older servers.
+        yearly_skip_trial:
+          type: boolean
+          description: |
+            True when Checkout and the payment sheet accept skip_trial. Absent
+            from older servers.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -26280,6 +26492,7 @@ components:
           type: string
           enum:
             - not_providing
+            - client_limit
             - not_connected
             - location_invalid
             - network_only
@@ -26307,8 +26520,8 @@ components:
             The numbers find-providers2 admits and orders the provider by, in
             display order. The mode-level numbers (`weight_*`, `tier_*`) are
             left out when the provider is in no pool (not_providing,
-            not_connected, location_invalid, not_eligible, egress_no_success,
-            egress_low_success).
+            client_limit, not_connected, location_invalid, not_eligible,
+            egress_no_success, egress_low_success).
           type: array
           items:
             $ref: "#/components/schemas/ProviderRankingNumber"
@@ -26322,6 +26535,33 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
+
+    ProviderCheckTrial:
+      description: |
+        The provider's latest network check trial. A device that comes to
+        provide has one: while it runs, and once it passed, the device takes
+        no place of the account's client limit. After a failed trial it can
+        take one, until a later trial passes. Decided with the admission and
+        cached with it. Absent while the provider has no trial.
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - running
+            - passed
+            - failed
+        next_trial_time:
+          description: |
+            after a failed trial only: from when on the next one may start. It
+            starts while the device is connected, or as it connects, so a time
+            in the past means with its next connection.
+          type: string
+          format: date-time
 
     ProviderStatusProvided:
       description: |
@@ -26396,7 +26636,9 @@ components:
 
         - `not_providing`: providing is off on the device; turn it on
           (`not_providing`).
-        - `not_connected`: the device isn't connected (`not_connected`).
+        - `not_connected`: the device isn't connected (`not_connected`), or
+          the client limit closed its connection because it failed its network
+          checks and the account had no free client slot (`client_limit`).
         - `location_invalid`: the device connects from more than one
           address, or its location is unknown (`location_invalid`).
         - `network_only`: the device provides only to the network's own
@@ -26600,6 +26842,7 @@ components:
           type: string
           enum:
             - not_providing
+            - client_limit
             - not_connected
             - location_invalid
             - network_only
@@ -26634,6 +26877,8 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
 
     ProviderRankingNumberCompact:
       description: |
@@ -26882,8 +27127,8 @@ components:
     AgentKeyPolicyArgs:
       type: object
       description: |
-        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
-        optional; an absent cap is no cap.
+        An agent key's policy. Every field is optional; an absent cap is no
+        cap.
       properties:
         spend_cap_day_usd:
           type: number
@@ -31050,6 +31295,85 @@ components:
             The second the amount was worked out for. Send it back unchanged.
         error:
           $ref: "#/components/schemas/StripePlanChangeError"
+    StripeTrialQuestion:
+      type: object
+      description: |
+        What to ask the customer after a trial that didn't start: subscribe now,
+        for `amount_due`? The answer goes to /subscription/stripe/trial-answer.
+      required:
+        - subscription_id
+        - reason
+        - plan
+        - amount_due
+        - renew_price
+        - answer_before
+      properties:
+        subscription_id:
+          type: string
+          description: Send it back with the answer.
+        reason:
+          type: string
+          description: |
+            `card`: the card already had a free trial. `account`: the account
+            already had one. `no_card`: the payment method is not a card.
+          enum:
+            - card
+            - account
+            - no_card
+        plan:
+          type: string
+          description: The plan the customer chose.
+        amount_due:
+          description: |
+            What a yes charges now, with the welcome offer if the trial had it.
+            Send it back unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        renew_price:
+          description: What each later period costs.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        answer_before:
+          type: string
+          format: date-time
+          description: Until when the question can be answered.
+    StripeTrialAnswerArgs:
+      type: object
+      required:
+        - subscription_id
+        - subscribe
+      properties:
+        subscription_id:
+          type: string
+          description: As the question named it.
+        subscribe:
+          type: boolean
+          description: "true: the customer said yes to `amount_due`."
+        amount_due:
+          description: As the question named it. Required to subscribe.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripeTrialAnswerResult:
+      type: object
+      description: What became of the answer, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `subscribed`: it is paid, and the plan runs. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`. `closed`: no plan,
+            and nothing was charged.
+          enum:
+            - subscribed
+            - confirm
+            - closed
+        confirm_url:
+          type: string
+          description: Stripe's page for the plan's invoice, with `confirm`.
+        error:
+          description: |
+            Nothing was charged, except with `payment_unknown`: a payment was
+            started, and Stripe has not said how it ended; read the plan again
+            before another attempt. `quote_expired`: the amount is no longer the
+            one shown; report the purchase again for the new one.
+          $ref: "#/components/schemas/PurchaseError"
     StripePlanChangeArgs:
       type: object
       required:
@@ -31679,6 +32003,14 @@ components:
             the customer is on never navigates. Only valid with `ui_mode`
             "embedded". Empty means the embedded flow redirects to the
             configured return url, and hosted behaves as always.
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripeCreateCheckoutSessionResult:
       type: object
@@ -33023,9 +33355,17 @@ components:
             /subscription/verify-stripe-checkout sets it: `incorrect_cvc`, a
             Stripe trial whose card failed its CVC check when it was
             attached; show `message` and offer a new payment sheet or
-            checkout. Absent otherwise, and from older servers; a client that
-            does not read it stops at `invalid`.
+            checkout. `trial_used`, a Stripe trial whose card or account already
+            had one, and `trial_needs_card`, one whose payment method is not a
+            card; ask `trial_question`, or show `message` when there is none.
+            Absent otherwise, and from older servers; a client that does
+            not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        trial_question:
+          description: |
+            Beside `error.code` `trial_used` or `trial_needs_card`: what to ask
+            the customer. Absent when it can no longer be answered.
+          $ref: "#/components/schemas/StripeTrialQuestion"
         invoice_id:
           description: |
             The invoice a card purchase stands on, on a
@@ -33071,6 +33411,13 @@ components:
           type: boolean
         byte_count:
           type: integer
+        note:
+          description: |
+            What the sku leaves out that its buyer may expect: a data pack or
+            compute credit adds no hosted proxy, and what does. The terms of
+            these skus say the same in `error` before anything is paid.
+            Absent otherwise.
+          type: string
 
     X402SkusResult:
       type: object
@@ -33162,6 +33509,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/X402Accept"
+        reason:
+          description: |
+            Which plan rule asks for the payment, as `error.reason` names it
+            in the JSON refusal (`proxy_pro_required`). Absent for a limit.
+          type: string
 
     X402ResourceInfo:
       type: object
@@ -35615,6 +35967,9 @@ components:
             to `mint_liquidity_exceeded`, `SlippageTooHigh` (less than the
             mint's minimum) to `mint_slippage`, `TaoUsdPriceUnavailable` and
             `GammaDisabled` to `asset_unavailable`.
+            /pay/gamma/intent for delivery `code`, and /pay/gift/gamma-intent:
+            `sign_in_required`, a device's client JWT buys no codes and no
+            gifts; ask with a network JWT or an API key.
             /pay/gamma/status, and /pay/gift/gamma-intent for a gift asked for
             again: `payment_in_progress`, an earlier Gamma payment of the
             account is still being processed. In a status, this purchase
@@ -35623,6 +35978,6 @@ components:
             describes each: `gift_sales_closed`, `invalid_quantity`,
             `invalid_recipients`, `invalid_send_on`, `message_too_long`,
             `gift_note_has_link` and `gift_daily_limit`.
-          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
+          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress, sign_in_required]
         message:
           type: string

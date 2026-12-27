@@ -135,11 +135,9 @@ const (
 	// the ww.dev Cloudflare zone, kept by hand with the lb set's IPv4
 	// addresses, since warp derives no record under ww.dev for connect.
 	WhodisDnsPumpHost = "whodis.ww.dev"
-	// The pump host clients dial. It switches with DefaultDnsTld, and only
-	// once WhodisDnsPumpHost answers: a build with LegacyDnsPumpHost here
-	// changes nothing on the wire. Staged on LegacyDnsPumpHost with
-	// DefaultDnsTld (whodis deploy order, step 1).
-	DefaultDnsPumpHost = LegacyDnsPumpHost
+	// The pump host clients dial with DefaultDnsTld. A dial that falls back to
+	// the legacy tld goes to LegacyDnsPumpHost (dnsPumpHostForTld).
+	DefaultDnsPumpHost = WhodisDnsPumpHost
 )
 
 // Whether the host is one of the operator's live public pump hosts, which no
@@ -588,8 +586,24 @@ type PlatformTransportSettings struct {
 	// on a host that alignment only makes bursts. A host that runs many
 	// transports, such as the proxy, sets it to PingTimeout to spread its
 	// pings evenly. Non-positive aligns.
-	PingJitter         time.Duration
-	TransportGenerator func() (sendTransport Transport, receiveTransport Transport)
+	PingJitter time.Duration
+	// SchedulerPauseDetector, when set, tells the transport's writers when the
+	// host slept. Their ping timers stand still while it sleeps, and the
+	// platform's read limit runs on: a phone that naps for most of each half
+	// minute is cut off and dials again, over and over. Told of a sleep, a
+	// writer whose last write lies HostSleepPingTimeout back pings at once.
+	// The owner shares one detector among all its transports and clients. Nil,
+	// the default, is for a host that never sleeps, such as a server.
+	SchedulerPauseDetector *SchedulerPauseDetector
+	// HostSleepPingTimeout is how long after its last write, the host's sleep
+	// counted, a writer pings once its host has slept. Half the platform's
+	// 30 s read limit leaves the next nap as much again. It is also no shorter
+	// than the platform's longest heartbeat interval (15 s): the platform
+	// matches the shortest gap between a client's pings, so a shorter one here
+	// would have it send, and wake a sleeping phone, more often. Non-positive
+	// leaves the ping to PingTimeout awake.
+	HostSleepPingTimeout time.Duration
+	TransportGenerator   func() (sendTransport Transport, receiveTransport Transport)
 	// SendRouteObserver borrows route identity for deterministic topology
 	// observation. It must not block or send directly: writes use the route
 	// selector so carrier admission cannot be bypassed. Nil is the default.
@@ -996,14 +1010,14 @@ type PlatformTransportSettings struct {
 	// space with no alt deployment.
 	AltUrl string
 
-	// The encoding tlds of the dns carriers (h3dns, h3dnspump), one picked
-	// at random per attempt (randomDnsTld). The default is DefaultDnsTld;
-	// the operator's listeners decode it and LegacyDnsTld both
-	// (DefaultDnsListenerTlds), and each carrier also decodes replies under
-	// either (PacketTranslationSettings.DnsResponseTlds). A tld is only an
-	// encoding: the carriers send to the listener's address, so a tld needs
-	// no delegation, and DnsPumpHost stays the pump's destination whatever
-	// the tld. Empty takes DefaultDnsTld.
+	// The encoding tlds of the dns carriers (h3dns, h3dnspump), in order: a
+	// dial takes the first that did not go unanswered on this network
+	// (transport_dns_tld.go). The default is DefaultDnsTlds; the operator's
+	// listeners decode both (DefaultDnsListenerTlds), and each carrier also
+	// decodes replies under either
+	// (PacketTranslationSettings.DnsResponseTlds). A tld is only an encoding:
+	// the carriers send to the listener's address, so a tld needs no
+	// delegation. Empty takes DefaultDnsTlds.
 	DnsTlds        [][]byte
 	V2H1Auth       bool
 	FramerSettings *FramerSettings
@@ -1158,6 +1172,9 @@ type PlatformTransportSettings struct {
 	// Nil outside package tests. Called each time a carrier writer arms its
 	// ping timer, so a test can count the timer operations its writes cost.
 	pingTimerArmForTest func()
+	// Nil outside package tests. Replaces time.Now for the ping pacers, so a
+	// test can have the host sleep.
+	hostNowForTest func() time.Time
 	// Nil outside package tests. Pauses after successful stream I/O, before
 	// its worker accounts for completion, to exercise scheduling gaps.
 	afterH3StreamIoForTest func(write bool)
@@ -1244,6 +1261,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		AuthTimeout:             5 * time.Second,
 		ReconnectTimeout:        5 * time.Second,
 		PingTimeout:             5 * time.Second,
+		HostSleepPingTimeout:    15 * time.Second,
 		WriteTimeout:            10 * time.Second,
 		ReadTimeout:             30 * time.Second, // also MultiClientSettings.BlackholeTimeout's default
 		TransportBufferSize:     32,
@@ -1286,7 +1304,7 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3Port:          443,
 		DnsPort:         DefaultDnsPort,
 		DnsPumpHost:     DefaultDnsPumpHost,
-		DnsTlds:         [][]byte{[]byte(DefaultDnsTld)},
+		DnsTlds:         DefaultDnsTlds(),
 		// servers are migrated on 2025-06-12. We can remove this and always use true.
 		V2H1Auth: true,
 		// H1+ is opt-out (H1PLUS.md)
@@ -1645,6 +1663,9 @@ type PlatformTransport struct {
 	// lastKickNanos is when the last kick landed (unix nanos, zero if never),
 	// for the lower Auto modes' post-kick hold (holdAfterKick).
 	lastKickNanos atomic.Int64
+	// sleepEndTakenTime is when a re-dial last skipped its spread because the
+	// host had slept (takeSleepEnd), zero if never.
+	sleepEndTakenTime atomicHostTime
 	// unsubNetworkChange removes this transport from the process
 	// network-change listeners when the run loop exits.
 	unsubNetworkChange func()
@@ -1673,9 +1694,11 @@ type PlatformTransport struct {
 	// routing refuses its family. Nil for a family-agnostic transport, which
 	// holds nothing.
 	routeHold *pinnedRouteHold
-	// failBackoff paces a family-agnostic transport's retries after
-	// consecutive failed dials. See dialRetryAfter.
-	failBackoff *pinnedDialBackoff
+	// failBackoff paces a family-agnostic transport's h1 retries after
+	// consecutive failed h1 dials, and h3FailBackoffs those of each mode of the
+	// h3 family after its own. See dialRetryAfter.
+	failBackoff    *pinnedDialBackoff
+	h3FailBackoffs map[TransportMode]*pinnedDialBackoff
 	// unresolvable is a pinned transport's mark that its most recent dial
 	// attempt failed because the hostname does not resolve; the group reads
 	// it to release the standby early. See noteDialError.
@@ -1706,6 +1729,19 @@ type PlatformTransport struct {
 	// how far past the wall-clock ping boundaries this transport pings, drawn
 	// from PingJitter at construction. Immutable.
 	pingOffset time.Duration
+}
+
+// The ping pacer of one carrier writer, which stops it when it exits.
+func (self *PlatformTransport) newWriterPingPacer() *pingPacer {
+	pacer := newPingPacer(
+		self.settings.PingTimeout,
+		self.settings.PingTimeout,
+		self.pingOffset,
+		self.settings.hostNowForTest,
+		self.settings.pingTimerArmForTest,
+	)
+	pacer.watchHostSleep(self.settings.SchedulerPauseDetector, self.settings.HostSleepPingTimeout)
+	return pacer
 }
 
 // The strategy's key exchange policy (net_key_exchange.go), nil without one.
@@ -1799,6 +1835,8 @@ func (self *PlatformTransport) Kick() {
 // the device learned of tcp on the old one says nothing of the new one, while the
 // redial of a single transport leaves that to the others as it is.
 func (self *PlatformTransport) networkChanged() {
+	// before the kick, which ends the dials that hold the memory
+	self.leaveDialMemoryForH1Dials()
 	self.kick((*platformTransportBudgetReservation).startOnNewNetwork)
 }
 
@@ -2446,6 +2484,7 @@ func NewPlatformTransportWithTargetMode(
 		reconnectMaxTimeout = 60 * time.Second
 	}
 	transport.failBackoff = newDialFailureBackoff(settings.ReconnectTimeout, reconnectMaxTimeout)
+	transport.h3FailBackoffs = newH3FailBackoffs(settings.ReconnectTimeout, reconnectMaxTimeout)
 	if transport.pinned() {
 		transport.routeHold = newPinnedRouteHold(settings.PinnedNoRouteHoldTimeout, settings.PinnedNoRouteHoldMaxTimeout)
 	}
@@ -3785,7 +3824,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// path that went away, says nothing about the backend either, and
 			// neither does one the owner's or the family's hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
-				self.noteDialFailure(err)
+				self.noteDialFailure(TransportModeH1, err)
 				if !rateLimited {
 					self.setH1DialFailed(true)
 				}
@@ -3805,15 +3844,16 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			}
 			// a dial the platform refused waits out the platform, not the
 			// network (transport_refusal_hold.go)
-			if rateLimited || platformDialRefused(err) || refusal != 0 {
+			refused := rateLimited || platformDialRefused(err) || refusal != 0
+			if refused {
 				runner.set(platformRunnerRefused)
 			}
 			self.yieldH1CarrierRoom(carrierWait)
-			retryDelay := self.dialRetryDelay(reconnect, err)
+			retryDelay := self.dialRetryDelay(TransportModeH1, reconnect, err)
 			if rateLimited {
 				self.noteH1DialDue(h1DialGeneration, time.Now().Add(retryDelay))
 			}
-			switch self.waitDial(ctx, afterDelay(retryDelay), kickGeneration) {
+			switch self.waitDialRetry(ctx, afterDelay(retryDelay), refused, kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:
@@ -4116,13 +4156,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				defer handleCancel()
 
 				speedTest := false
-				pinger := newPingPacer(
-					self.settings.PingTimeout,
-					self.settings.PingTimeout,
-					self.pingOffset,
-					time.Now(),
-					self.settings.pingTimerArmForTest,
-				)
+				pinger := self.newWriterPingPacer()
 				defer pinger.stop()
 				writePing := func() error {
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
@@ -4133,7 +4167,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if err != nil {
 						return err
 					}
-					pinger.pinged(time.Now())
+					pinger.pinged()
 					return nil
 				}
 
@@ -4190,7 +4224,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					if err := write(message, controlLane); err != nil {
 						return err
 					}
-					pinger.wrote(time.Now())
+					pinger.wrote()
 					return nil
 				}
 				writeSendMessage := func(message []byte, priority bool) error {
@@ -4331,7 +4365,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 									return
 								}
 							}
-							pinger.wrote(time.Now())
+							pinger.wrote()
 							continue
 						default:
 						}
@@ -4345,7 +4379,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 						case <-handleCtx.Done():
 							return
 						case <-pinger.timer.C:
-							if pinger.fired(time.Now()) && writePing() != nil {
+							if pinger.fired() && writePing() != nil {
 								return
 							}
 						case message, ok := <-controlSend:
@@ -4362,7 +4396,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							} else if writePayload(message, sendLane) != nil {
 								return
 							}
-							pinger.wrote(time.Now())
+							pinger.wrote()
 						case message := <-ackPrioritySend:
 							if len(message) <= 16 {
 								self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
@@ -4370,7 +4404,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							} else if writePayload(message, priorityLane) != nil {
 								return
 							}
-							pinger.wrote(time.Now())
+							pinger.wrote()
 						}
 					} else {
 						select {
@@ -4388,15 +4422,15 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							if err != nil || !sendOpen {
 								return
 							}
-							pinger.wrote(time.Now())
+							pinger.wrote()
 						case message := <-ackPrioritySend:
 							sendOpen, err := writeReadySendBatch(message, true)
 							if err != nil || !sendOpen {
 								return
 							}
-							pinger.wrote(time.Now())
+							pinger.wrote()
 						case <-pinger.timer.C:
-							if pinger.fired(time.Now()) && writePing() != nil {
+							if pinger.fired() && writePing() != nil {
 								return
 							}
 						case message, ok := <-controlSend:
@@ -5156,7 +5190,7 @@ func (self *PlatformTransport) runH3(
 			// neither does one a hold canceled.
 			if ctx.Err() == nil && refusal == 0 && !kickedDuringDial && !heldDuringDial {
 				if !attemptCanceled {
-					self.noteDialFailure(err)
+					self.noteDialFailure(ptMode, err)
 					// the h3 resolve error reaches here typed, unlike the
 					// h1 strategy's exhaustion
 					self.noteDialError(err)
@@ -5173,10 +5207,11 @@ func (self *PlatformTransport) runH3(
 			}
 			// a dial the platform refused waits out the platform, not the
 			// network (transport_refusal_hold.go)
-			if platformDialRefused(err) || refusal != 0 {
+			refused := platformDialRefused(err) || refusal != 0
+			if refused {
 				runner.set(platformRunnerRefused)
 			}
-			switch self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration) {
+			switch self.waitDialRetry(ctx, self.dialRetryAfter(ptMode, reconnect, err), refused || platformRateLimited(err), kickGeneration) {
 			case dialWaitClosed:
 				return
 			case dialWaitKicked:
@@ -5640,13 +5675,7 @@ func (self *PlatformTransport) runH3(
 				}()
 
 				// writes only note their time; the timer re-arms when it fires
-				pinger := newPingPacer(
-					self.settings.PingTimeout,
-					self.settings.PingTimeout,
-					self.pingOffset,
-					time.Now(),
-					self.settings.pingTimerArmForTest,
-				)
+				pinger := self.newWriterPingPacer()
 				defer pinger.stop()
 
 				var pendingMessage []byte
@@ -5668,11 +5697,10 @@ func (self *PlatformTransport) runH3(
 							}
 							message = nextMessage
 						case <-pinger.timer.C:
-							now := time.Now()
-							if !pinger.fired(now) {
+							if !pinger.fired() {
 								continue
 							}
-							writeDeadline := now.Add(time.Duration(slowMultiple) * self.settings.WriteTimeout)
+							writeDeadline := time.Now().Add(time.Duration(slowMultiple) * self.settings.WriteTimeout)
 							streamWriter.SetWriteDeadline(writeDeadline)
 							self.h3StreamDeadlineInstalledForTest(true, writeDeadline)
 							// Reuse the reliable writer's scratch if already allocated;
@@ -5686,7 +5714,7 @@ func (self *PlatformTransport) runH3(
 								notePathTimeout(err)
 								return
 							}
-							pinger.pinged(time.Now())
+							pinger.pinged()
 							continue
 						}
 					}
@@ -5703,7 +5731,7 @@ func (self *PlatformTransport) runH3(
 					if self.log.V(2).Enabled() {
 						self.log.Infof("[ts]%s->stream\n", clientId)
 					}
-					pinger.wrote(time.Now())
+					pinger.wrote()
 				}
 			}, handleCancel)
 

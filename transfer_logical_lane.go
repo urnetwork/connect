@@ -15,7 +15,10 @@ func (self sendSchedulingKey) logicalLaneForCount(count int) uint32 {
 	if !self.valid || count <= 0 {
 		return 0
 	}
-	count = min(count, maxLogicalDataLaneCount)
+	return 1 + uint32(self.hash()%uint64(min(count, maxLogicalDataLaneCount)))
+}
+
+func (self sendSchedulingKey) hash() uint64 {
 	hash := uint64(14695981039346656037)
 	add := func(value byte) {
 		hash ^= uint64(value)
@@ -33,7 +36,7 @@ func (self sendSchedulingKey) logicalLaneForCount(count int) uint32 {
 	add(byte(self.ipFlow.destinationPort >> 8))
 	add(byte(self.ipFlow.destinationPort))
 	add(self.ipFlow.ipVersion)
-	return 1 + uint32(hash%uint64(count))
+	return hash
 }
 
 // Nonzero lanes share one fixed amount of channel headroom. Dividing by the

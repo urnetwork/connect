@@ -31,6 +31,13 @@ type udpDeadlineTestFlow struct {
 
 func newUdpDeadlineTestFlow(t *testing.T, settings *UdpBufferSettings) *udpDeadlineTestFlow {
 	t.Helper()
+	return newUdpDeadlineTestFlowWithSetup(t, settings, nil, nil)
+}
+
+// As newUdpDeadlineTestFlow, over the test's own wrapping of the flow's socket,
+// and with setup applied to the flow before it runs. Nil leaves either as it is.
+func newUdpDeadlineTestFlowWithSetup(t *testing.T, settings *UdpBufferSettings, wrapSocket func(net.Conn) net.Conn, setup func(*UdpSequence)) *udpDeadlineTestFlow {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	pipe, upstream := net.Pipe()
 	f := &udpDeadlineTestFlow{
@@ -39,11 +46,15 @@ func newUdpDeadlineTestFlow(t *testing.T, settings *UdpBufferSettings) *udpDeadl
 		upstream: upstream,
 		runDone:  make(chan struct{}),
 	}
+	var socket net.Conn = f.local
+	if wrapSocket != nil {
+		socket = wrapSocket(socket)
+	}
 	settings.Log = NewNoopLogger()
 	settings.SharedSocketLifecycle = false
 	settings.DialContextSettings = &DialContextSettings{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			return f.local, nil
+			return socket, nil
 		},
 	}
 	f.sequence = NewUdpSequence(ctx, func(TransferPath, protocol.ProvideMode, *IpPath, []byte) {},
@@ -51,6 +62,9 @@ func newUdpDeadlineTestFlow(t *testing.T, settings *UdpBufferSettings) *udpDeadl
 		net.IPv4(192, 0, 2, 10).To4(), 40001, net.IPv4(203, 0, 113, 20).To4(), 443, settings)
 	if f.sequence == nil {
 		t.Fatal("could not admit a UDP flow")
+	}
+	if setup != nil {
+		setup(f.sequence)
 	}
 	go func() {
 		defer close(f.runDone)

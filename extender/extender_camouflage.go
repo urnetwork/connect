@@ -44,6 +44,9 @@ import (
 // Relay buffer of one spliced direction, the reverse proxy's buffer size.
 const extenderCamouflageSpliceBufferByteCount = 4096
 
+// The most borrowed sites one hello is tried on (P3).
+const extenderCamouflageSpliceMaxTargetCount = 3
+
 // The tcp carrier camouflage of one extender (P). Safe for concurrent use.
 type extenderCamouflage struct {
 	server   *ExtenderServer
@@ -54,7 +57,8 @@ type extenderCamouflage struct {
 	staticPrivateKey *ecdh.PrivateKey
 	staticPublicKey  []byte
 	// the 8-byte short id of the identity key both ends compute (P1)
-	shortId []byte
+	shortId           []byte
+	identityPublicKey []byte
 
 	replay *extenderCamouflageReplaySet
 
@@ -72,6 +76,8 @@ type extenderCamouflage struct {
 	coverageIncomplete bool
 	spliceCount        int
 	spliceTargetCounts map[string]int
+	// the splices each target began in the hour from its first one
+	spliceTargetHours map[string]*extenderCamouflageTargetHour
 	// the cumulative per-borrowed-name splice load (EXTENDER-UPDATE2 §3.3):
 	// begins and relayed bytes, so a fleet telemetry can sum one target's load
 	// across extenders. Keyed on the lower-cased borrowed name.
@@ -94,6 +100,7 @@ func newExtenderCamouflage(server *ExtenderServer, settings *ExtenderSettings) (
 		settings:           settings,
 		borrowNames:        normalizedBorrowNames(settings.CamouflageBorrowNames),
 		spliceTargetCounts: map[string]int{},
+		spliceTargetHours:  map[string]*extenderCamouflageTargetHour{},
 		targetLoadCounts:   map[string]*extenderCamouflageTargetLoad{},
 		replay:             newExtenderCamouflageReplaySet(settings),
 	}
@@ -109,6 +116,7 @@ func newExtenderCamouflage(server *ExtenderServer, settings *ExtenderSettings) (
 		camouflage.staticPrivateKey = staticPrivateKey
 		camouflage.staticPublicKey = staticPrivateKey.PublicKey().Bytes()
 		camouflage.shortId = connect.ExtenderKeyId(publicKey)
+		camouflage.identityPublicKey = publicKey
 	}
 	return camouflage, nil
 }
@@ -237,9 +245,16 @@ func (self *ExtenderServer) camouflageDemultiplex(ctx context.Context, conn net.
 		return newConnWithInitialBytes(conn, readBytes, ""), false, false
 	}
 	if !ok {
+		self.camouflageTerminatedCount.Add(1)
+		if self.camouflageSpliceEnabled() {
+			// tls.Server may read what the peek did not, such as a hello over the
+			// size bound, and show it the extender's own certificate. The bytes go
+			// to no site either: they end here without an answer.
+			conn.Close()
+			return nil, false, true
+		}
 		// not a parseable ClientHello: terminate it as today, the peeked bytes
 		// replayed so tls.Server sees whatever the peer sent
-		self.camouflageTerminatedCount.Add(1)
 		return newConnWithInitialBytes(conn, readBytes, ""), false, false
 	}
 
@@ -250,31 +265,31 @@ func (self *ExtenderServer) camouflageDemultiplex(ctx context.Context, conn net.
 	}
 
 	// unauthenticated: splice to the real borrowed site when the runtime splice
-	// posture and the record gate allow it and a target is reachable (P3,
-	// EXTENDER-UPDATE2 §3.2, §3.3), else terminate as today. splice counts the
-	// connection when it begins, since the relay then blocks until it ends.
+	// posture and the record gate allow it (P3, EXTENDER-UPDATE2 §3.2, §3.3),
+	// else terminate as today. splice counts the connection when it begins,
+	// since the relay then blocks until it ends. A hello it does not take ends
+	// here without an answer: the extender's own certificate would tell a prober
+	// what this is.
 	if self.camouflageSpliceEnabled() {
 		switch camouflage.splice(ctx, conn, readBytes, parsed.ServerName) {
 		case extenderCamouflageSpliced:
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeSpliced)
-			return nil, false, true
 		case extenderCamouflageSpliceNoTarget:
-			// splice on but no borrowed target was reachable (none configured,
-			// or every candidate dial failed): the hello is terminated and
-			// shown the old self-signed probe response. This is the degraded
-			// fallback of §3.3, counted apart from the Phase-A terminate so a
-			// deployment in it is visible and not reported as coverage.
+			// no borrowed target was reachable (none verified, or every candidate
+			// dial failed): the degraded state of §3.3, counted apart from the
+			// Phase-A terminate so a deployment in it is visible and not reported
+			// as coverage
 			self.camouflageSpliceFallbackTerminatedCount.Add(1)
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeSpliceFallbackTerminated)
-			return newConnWithInitialBytes(conn, readBytes, ""), false, false
+			conn.Close()
 		default:
-			// a per-target or total cap refused this hello while other
-			// connections are being spliced (P3): a working bound, not a
-			// coverage failure, so it is the ordinary terminate.
+			// a bound refused this hello (P3): a working bound, not a coverage
+			// failure, so it counts with the terminated ones
 			self.camouflageTerminatedCount.Add(1)
 			camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeTerminated)
-			return newConnWithInitialBytes(conn, readBytes, ""), false, false
+			conn.Close()
 		}
+		return nil, false, true
 	}
 	self.camouflageTerminatedCount.Add(1)
 	camouflage.reportOutcome(parsed, ExtenderCamouflageOutcomeTerminated)
@@ -367,10 +382,9 @@ func (self *extenderCamouflage) preferredEphemeral(parsed *utls.PubClientHelloMs
 }
 
 // splice relays an unauthenticated hello to the real borrowed site (P3). It
-// returns true when the connection was spliced and false when none of the
-// candidate borrowed sites was reachable or a cap refused the splice, in which
-// case the caller terminates the connection instead. A spliced byte is never
-// added to the O1 relay counters (P10).
+// owns the connection only when it was spliced. When none of the candidate
+// borrowed sites was reachable, or a cap refused the splice, the caller ends the
+// connection. A spliced byte is never added to the O1 relay counters (P10).
 func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn, initialBytes []byte, serverName string) extenderCamouflageSpliceResult {
 	targets := self.spliceTargets(serverName)
 	if len(targets) == 0 {
@@ -378,12 +392,12 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 		return extenderCamouflageSpliceNoTarget
 	}
 	network := forwardNetwork(clientConn.RemoteAddr().String())
-	dialAttempted := false
 	for _, target := range targets {
 		// the per-target and total caps are reserved before the dial, so a
-		// refusal never opens a connection to the site (P3)
+		// refusal never opens a connection to the site (P3). it ends the hello,
+		// so a site at its cap takes no other site with it
 		if !self.beginSplice(target) {
-			continue
+			return extenderCamouflageSpliceCapRefused
 		}
 		siteConn, err := self.spliceDial(ctx, network, target)
 		if err != nil || siteConn == nil {
@@ -392,7 +406,6 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 			}
 			self.endSplice(target)
 			self.server.camouflageSpliceDialFailedCount.Add(1)
-			dialAttempted = true
 			// a borrowed site the extender cannot reach falls to another
 			// reachable borrowed target of the same family (P3)
 			continue
@@ -406,14 +419,8 @@ func (self *extenderCamouflage) splice(ctx context.Context, clientConn net.Conn,
 		self.endSplice(target)
 		return extenderCamouflageSpliced
 	}
-	if dialAttempted {
-		// a reachable target was tried and failed: no splice target succeeded,
-		// the degraded fallback of §3.3
-		return extenderCamouflageSpliceNoTarget
-	}
-	// every candidate was refused by a cap before any dial: a working bound,
-	// since other connections hold those slots and are being spliced
-	return extenderCamouflageSpliceCapRefused
+	// every target was tried and none was reachable: the degraded state of §3.3
+	return extenderCamouflageSpliceNoTarget
 }
 
 // What a splice attempt came to (§3.3): spliced, refused by a bound (other
@@ -426,12 +433,12 @@ const (
 	extenderCamouflageSpliceNoTarget
 )
 
-// The borrowed sites to try, in order (P3): the sni first when it is a verified
-// borrowed name, then the other verified names, so a reachable real site is
-// found even when the sni's own site is down. An sni that is not a verified
-// borrowed name still falls to the verified names, so a prober with an arbitrary
-// sni is spliced to a real modern-tls site rather than shown the self-signed
-// tell.
+// The borrowed sites to try, in order (P3), at most
+// extenderCamouflageSpliceMaxTargetCount: the sni first when it is a verified
+// borrowed name, then other verified names, so a reachable real site is found
+// even when the sni's own site is down. The others come in the order of this
+// extender's front name score (connect.ExtenderCamouflageFrontName), which
+// spreads what a fleet sends for any other sni over the whole list.
 func (self *extenderCamouflage) spliceTargets(serverName string) []string {
 	serverName = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(serverName), "."))
 	// replaced whole (setBorrowNames) and never written through, so the slice
@@ -441,18 +448,52 @@ func (self *extenderCamouflage) spliceTargets(serverName string) []string {
 	if serverName != "" && slices.Contains(borrowNames, serverName) {
 		targets = append(targets, serverName)
 	}
-	for _, borrowName := range borrowNames {
-		if borrowName != serverName {
-			targets = append(targets, borrowName)
+	remaining := slices.DeleteFunc(slices.Clone(borrowNames), func(borrowName string) bool {
+		return borrowName == serverName
+	})
+	for len(targets) < extenderCamouflageSpliceMaxTargetCount && 0 < len(remaining) {
+		target := connect.ExtenderCamouflageFrontName(self.identityPublicKey, remaining)
+		if target == "" {
+			break
 		}
+		targets = append(targets, target)
+		remaining = slices.DeleteFunc(remaining, func(borrowName string) bool { return borrowName == target })
 	}
 	return targets
+}
+
+// The splices one target began since start.
+type extenderCamouflageTargetHour struct {
+	start time.Time
+	count int
+}
+
+// Counts a splice into its target's hour, false when the hour is full. The hour
+// is a fixed one from the target's first splice, so up to twice the count can
+// fall around its end. A target keeps its hour when a pass drops and restores
+// its name.
+func (self *extenderCamouflage) takeTargetHourWithLock(target string, now time.Time) bool {
+	maxCount := self.settings.ExtenderCamouflageSpliceMaxPerTargetPerHour
+	if maxCount <= 0 {
+		return true
+	}
+	hour := self.spliceTargetHours[target]
+	if hour == nil || !now.Before(hour.start.Add(time.Hour)) || now.Before(hour.start) {
+		hour = &extenderCamouflageTargetHour{start: now}
+		self.spliceTargetHours[target] = hour
+	}
+	if maxCount <= hour.count {
+		return false
+	}
+	hour.count += 1
+	return true
 }
 
 // Reserves a total and a per-target splice slot (P3). False when either cap is
 // full, which refuses the splice to that target.
 func (self *extenderCamouflage) beginSplice(target string) bool {
 	settings := self.settings
+	now := self.now()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.closed {
@@ -462,6 +503,9 @@ func (self *extenderCamouflage) beginSplice(target string) bool {
 		return false
 	}
 	if 0 < settings.ExtenderCamouflageSpliceMaxPerTarget && settings.ExtenderCamouflageSpliceMaxPerTarget <= self.spliceTargetCounts[target] {
+		return false
+	}
+	if !self.takeTargetHourWithLock(target, now) {
 		return false
 	}
 	self.spliceCount += 1
@@ -599,9 +643,10 @@ func (self *extenderCamouflage) spliceDohCache() *connect.DohCache {
 // relaySplice copies the spliced bytes both ways until either side ends or a
 // bound is hit (P3): the peeked ClientHello is written to the site first, then
 // each direction is copied with the A5 per-connection byte bound and idle
-// timeout. Owns and joins cancellation from before the first write, including
-// failed and partial hello writes. None of it touches the O1 relay counters
-// (P10). It returns the bytes relayed each way, summed, for the per-target load
+// timeout, what the client sends within its own smaller bound, and the whole
+// within the maximum duration. Owns and joins cancellation from before the first
+// write, including failed and partial hello writes. None of it touches the O1
+// relay counters (P10). It returns the bytes relayed each way, summed, for the per-target load
 // (§3.3); the initial hello is not counted, as it is not relay traffic.
 //
 // Native deadlines bound each socket read or write, including the hello,
@@ -613,6 +658,10 @@ func (self *extenderCamouflage) relaySplice(ctx context.Context, clientConn net.
 
 	var relayedByteCount atomicInt64
 	relayCtx, relayCancel := context.WithCancel(ctx)
+	if maxDuration := self.settings.ExtenderCamouflageSpliceMaxDuration; 0 < maxDuration {
+		relayCancel()
+		relayCtx, relayCancel = context.WithTimeout(ctx, maxDuration)
+	}
 	var relayWorkers sync.WaitGroup
 	connectionsClosed := make(chan struct{})
 	context.AfterFunc(relayCtx, func() {
@@ -655,10 +704,11 @@ func (self *extenderCamouflage) relaySplice(ctx context.Context, clientConn net.
 		return relayedByteCount.get()
 	}
 
-	copyDirection := func(dst net.Conn, src net.Conn) {
+	copyDirection := func(dst net.Conn, src net.Conn, maxDirectionByteCount int64) {
 		defer relayWorkers.Done()
 		defer relayCancel()
 		buffer := make([]byte, extenderCamouflageSpliceBufferByteCount)
+		directionByteCount := int64(0)
 		for {
 			select {
 			case <-relayCtx.Done():
@@ -677,6 +727,10 @@ func (self *extenderCamouflage) relaySplice(ctx context.Context, clientConn net.
 					// splice, never counting the byte as O1 relay traffic
 					return
 				}
+				directionByteCount += int64(n)
+				if 0 < maxDirectionByteCount && maxDirectionByteCount < directionByteCount {
+					return
+				}
 				if !writeAll(dst, buffer[:n]) {
 					return
 				}
@@ -686,9 +740,14 @@ func (self *extenderCamouflage) relaySplice(ctx context.Context, clientConn net.
 			}
 		}
 	}
+	// the hello is already with the site and counts toward the client's bound
+	clientMaxByteCount := self.settings.ExtenderCamouflageSpliceMaxClientByteCount
+	if 0 < clientMaxByteCount {
+		clientMaxByteCount = max(clientMaxByteCount-int64(len(initialBytes)), 1)
+	}
 	relayWorkers.Add(2)
-	go connect.HandleError(func() { copyDirection(siteConn, clientConn) }, relayCancel)
-	go connect.HandleError(func() { copyDirection(clientConn, siteConn) }, relayCancel)
+	go connect.HandleError(func() { copyDirection(siteConn, clientConn, clientMaxByteCount) }, relayCancel)
+	go connect.HandleError(func() { copyDirection(clientConn, siteConn, 0) }, relayCancel)
 	<-relayCtx.Done()
 	return relayedByteCount.get()
 }
