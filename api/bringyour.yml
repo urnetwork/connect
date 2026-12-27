@@ -17862,6 +17862,40 @@ paths:
         "503":
           description: Sign-in through an IdP is not available.
 
+  /network/domains:
+    get:
+      x-internal: true
+      tags: [Network]
+      summary: List the network's own domains
+      description: |
+        The DNS domains that the caller's network added, in name order,
+        verified or waiting to verify, each with the TXT record that proves it,
+        as `POST /network/domain-add` answered it. It names no other network's
+        domain and changes nothing. At most 100 are listed; `more_domains` says
+        that others follow.
+
+        It answers whom `POST /network/domain-add` lets add a domain, on every
+        plan: the owner of a network that is no team, and a team's Owners. Any
+        other member of a team is refused by the role gate
+        (`RolePermissionRefused`), and any other caller 403 with a plain text
+        message; a team's Admins read its domains with
+        `GET /network/team-settings`. A one-command admin token does not reach
+        it. 503 while teams are not available.
+      operationId: networkDomains
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: The network's domains.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkDomainsResult"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
   /network/domain-add:
     post:
       x-internal: true
@@ -39608,6 +39642,20 @@ components:
           properties:
             message:
               type: string
+
+    NetworkDomainsResult:
+      type: object
+      required:
+        - domains
+      properties:
+        domains:
+          description: Every domain the network added, in name order, verified or waiting to verify.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkDomain"
+        more_domains:
+          description: Domains follow the last one listed.
+          type: boolean
 
     NetworkSsoDiscoverArgs:
       type: object
