@@ -423,6 +423,78 @@ func TestAppsUploadsKeepToThePlacesWhenMemoryIsShort(t *testing.T) {
 	})
 }
 
+// The exit has room for everything and acknowledges the app's data up to a sequence
+// number. Returns the number up to which the app may send then, as its tcp reads it.
+func (self *tunnelFullLane) hearUpload(ack uint32) uint32 {
+	self.t.Helper()
+	packet := groupRecoveryPacket(1, ack, 0xffff, tcpFlagAck, nil)
+	path, err := ParseIpPath(packet)
+	if err != nil {
+		self.t.Fatal(err)
+	}
+	self.update.limitUpload(self.selected, tcpControlFromIpPath(path), packet)
+	if path, err = ParseIpPath(packet); err != nil {
+		self.t.Fatal(err)
+	}
+	return ack + uint32(path.TcpWindowSize)<<uploadTestScale
+}
+
+// The exit acknowledges an upload's packets to the app before the lane knows that they
+// arrived. So they still hold the lane's memory, while many of the next ones wait for
+// the lane. The app then sends at once all that it was told it may send, and nothing is
+// refused. Before, it was told the room of those that waited a second time. The refused
+// ones were lost to its tcp, which sent them again one by one, and the upload stood still.
+func TestAppsUploadIsNotToldTheRoomOfWhatWaits(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// of the 264 packets that the memory holds in messages of one, how many the
+		// lane has written, how many wait for it, and how many more the app may send at least
+		written, waiting, more int
+	}{
+		{"few wait", 20, 20, 192},
+		{"as many wait as are written", 100, 100, 32},
+		{"most wait", 60, 140, 32},
+		{"what waits needs all the memory", 60, 200, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				held := ByteCount(1040 + uploadPacketRetainedByteCount + uploadMessageByteCount)
+				budget := NewTransferMemoryBudgetWithParent(264*held, NewTransferMemoryBudget(mib(4)))
+				lane := newTunnelFullLane(t, budget)
+				waiting := lane.fill()
+				lane.boundLine(2 * fullLine)
+				room := lane.sequence().uploadRoom
+				lane.allowUpload(1000 + uint32(1000*c.waiting))
+				lane.update.sequenceRecovery.peerWindowScale = uploadTestScale
+				upload := lane.update.upload
+				upload.room, upload.messagePacketCount = room, uploadMessageCount
+				room.uploads.add(&upload.laneCounted, time.Now())
+				lane.parent.uploads.add(&upload.allCounted, time.Now())
+				room.usedByteCount.Store(int64(c.written) * (1040 + uploadPacketLaneByteCount))
+				if !budget.TryReserve(ByteCount(c.written) * held) {
+					t.Fatal("premise: the memory has no room for what the lane has written")
+				}
+				waiting = append(waiting, lane.upload(3000, upload.edge)...)
+				if len(waiting) != c.waiting {
+					t.Fatalf("premise: %d packets wait for the lane, want %d", len(waiting), c.waiting)
+				}
+				// the exit has all that the lane has written, up to the first that waits
+				upload.ack, upload.sent = 0, upload.edge
+				told := int(lane.hearUpload(1000)-upload.sent) / 1000
+				burst := lane.upload(upload.sent, upload.sent+uint32(1000*told))
+				if told < c.more || len(burst) != told {
+					t.Errorf("the app was told that it may send %d packets more, want at least %d, and the lane took %d", told, c.more, len(burst))
+				}
+				budget.Release(ByteCount(c.written) * held)
+				lane.unpark()
+				lane.acknowledgeAll(append(waiting, burst...)...)
+				lane.requireLine(0)
+			})
+		})
+	}
+}
+
 // A question of the tunnel at a lane with a line of an upload's messages leaves as
 // early as without the line: behind the places at the latest.
 func TestTunnelDnsQuestionPassesTheUploadsInLine(t *testing.T) {

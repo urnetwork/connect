@@ -24,10 +24,11 @@ import (
 // The active uploads divide a room evenly, less uploadReservePacketCount for
 // requests and for what has no window. That is an upload's part, the most it has on
 // the way. Beyond what it has sent it is promised no more than its part of what is
-// free in the room now, because the exit confirms a packet some milliseconds after
-// it acknowledged it to the app: the faster the line and the shorter the round
-// trip, the more of the room such packets take. It keeps at least half its part, so
-// that another sender without a window, such as a QUIC upload, can't take all of it.
+// free in the room now beside all that waits for the lane, because the exit confirms
+// a packet some milliseconds after it acknowledged it to the app: the faster the line
+// and the shorter the round trip, the more of the room such packets take. It keeps at
+// least half its part, so that another sender without a window, such as a QUIC
+// upload, can't take all of it.
 //
 // What was said once holds: the edge an app was told never moves back. So the first
 // window, in the answer to the SYN, is a small one already. And the edge stays close
@@ -350,7 +351,12 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 		if lane.budget != nil {
 			retainedByteCount := int64(self.packetByteCount) + uploadPacketRetainedByteCount +
 				uploadMessageByteCount*uploadMessageCount/int64(self.messagePacketCount)
-			fit(lane.budget.TotalByteCount(), lane.budget.Available(), retainedByteCount, uploads)
+			// the packets in line may be of any size
+			bound, waitingByteCount := &parent.uploadLineBound, int64(self.packetByteCount)
+			if count := bound.packetCount.Load(); 0 < count {
+				waitingByteCount = bound.byteCount.Load() / count
+			}
+			fit(lane.budget.TotalByteCount(), lane.freeByteCount(bound, waitingByteCount, 0, 0), retainedByteCount, uploads)
 		}
 	}
 	return uint32(min(uploadMaxWindowByteCount, max(uploadStateByteCount, max(uploadMinPacketCount, most)*int64(self.payloadByteCount))))

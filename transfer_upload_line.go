@@ -119,6 +119,19 @@ func (self *multiClientChannelUpdate) insideUploadWindow(group *parsedPacketGrou
 	return byteCount, int64(int32(edge - recovery.ack))
 }
 
+// What the memory for unconfirmed messages has free beside all that waits for the loop
+// on this lane, some of it in line, or in line on any, and messageCount more messages
+// with byteCount, in packets of packetByteCount on average: below zero without room for
+// them. What waits has its room yet to take, so nothing else may count on that.
+func (self *uploadLaneRoom) freeByteCount(bound *uploadLineBound, packetByteCount int64, byteCount int64, messageCount int64) int64 {
+	waiting := max(self.waitingByteCount.Load(), bound.byteCount.Load()) + byteCount
+	messages := max(self.waitingUploadCount.Load(), int64(bound.count.Load())) + messageCount
+	// the line counts a message's packets before their bytes, so the average may be zero
+	packetByteCount = max(1, packetByteCount)
+	packets := (waiting + packetByteCount - 1) / packetByteCount
+	return int64(self.budget.Available()) - waiting - packets*uploadPacketRetainedByteCount - messages*uploadMessageByteCount
+}
+
 // The most that may be in line when packetCount packets with byteCount come, with what
 // the messages hold beside their packets: none without the memory for all of it now.
 // Packets have the average size of all that is in line then, so a short last one finds
@@ -135,14 +148,10 @@ func (self *uploadLaneRoom) lineByteCount(parent *RemoteUserNatMultiClient, pack
 		alone = min(alone, uploadPartPacketCount(total, packetPoolSize, 1))
 	}
 	if self.budget != nil {
-		retainedPacketByteCount := packetByteCount + uploadPacketRetainedByteCount
-		// what waits for the loop on this lane, some of it in line, or in line on any
-		waiting := max(self.waitingByteCount.Load(), bound.byteCount.Load()) + byteCount
-		messages := max(self.waitingUploadCount.Load(), int64(bound.count.Load())) + 1
-		if self.budget.Available() < (waiting+lanePacketByteCount-1)/lanePacketByteCount*retainedPacketByteCount+messages*uploadMessageByteCount {
+		if self.freeByteCount(bound, packetByteCount, byteCount, 1) < 0 {
 			return 0
 		}
-		alone = min(alone, uploadPartPacketCount(self.budget.TotalByteCount(), retainedPacketByteCount, 1))
+		alone = min(alone, uploadPartPacketCount(self.budget.TotalByteCount(), packetByteCount+uploadPacketRetainedByteCount, 1))
 	}
 	messageByteCount := lanePacketByteCount + uploadMessageByteCount
 	return min(math.MaxInt64/messageByteCount, alone) * messageByteCount
