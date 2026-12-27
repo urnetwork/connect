@@ -171,6 +171,122 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 	})
 }
 
+// An upload has used up the bound of a slow line, and more of it waits in line. A call's
+// packets still leave at once, and so does another connection's short request, once the H1
+// connection has room for it. What the lane took of that room it gives back each time, and
+// the upload goes on when its messages arrive.
+func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const bound = 8 * 1024
+		lane := newTunnelFullLane(t, nil)
+		h1 := newUploadTestH1()
+		defer unregisterH1AckPriorityRoute(h1.ordinary)
+		lane.client.RouteManager().UpdateTransportWithProperties(lane.transport, []Route{h1.ordinary}, h1.properties())
+		send := &h1.retained.send
+		// what the connection sends of one kind, and what the peer may confirm of it
+		underWay := []*protocol.Ack{}
+		take := func(queue <-chan []byte, retained *platformH1RetainedLane) (packets [][]byte) {
+			for synctest.Wait(); len(queue) != 0; synctest.Wait() {
+				message := <-queue
+				pack := decodeSendPackLifecycleWirePack(t, message)
+				for _, frame := range pack.Frames {
+					packets = append(packets, bytes.Clone(frame.MessageBytes))
+				}
+				if !pack.Nack {
+					underWay = append(underWay, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId})
+				}
+				returnH1RetainedMessage(message, retained)
+			}
+			return
+		}
+		require := func(what string, got [][]byte, want [][]byte) {
+			t.Helper()
+			if !slices.EqualFunc(got, want, bytes.Equal) {
+				t.Errorf("%s: the connection has %d packets, want %d in their order", what, len(got), len(want))
+			}
+			if used := h1RetainedTestByteCount(send); used != 0 {
+				t.Errorf("%s: the lane keeps %d bytes of the connection's room", what, used)
+			}
+		}
+		call := func(what string) {
+			t.Helper()
+			packets := lane.call(1)
+			if len(packets) != 1 {
+				t.Errorf("%s: the lane had no place for a packet of the call", what)
+			}
+			if got := take(h1.datagrams.queue, &h1.retained.datagrams); !slices.EqualFunc(got, packets, bytes.Equal) {
+				t.Errorf("%s: %d packets of the call left, want %d", what, len(got), len(packets))
+			}
+		}
+
+		upload := lane.upload(3000, 4000)
+		sequence := lane.laneZero()
+		lane.client.boundWindowsByLine()
+		sequence.windowLine.Store(&windowLine{bounded: true, limit: bound, answeredAt: time.Now()})
+		lane.unpark()
+		call("before the bound is used up")
+		left := take(h1.ordinary, send)
+		lane.allowUpload(1000 + 1000*100)
+		lane.countUpload()
+		for sequenceNumber := uint32(4000); sequenceNumber < 20000; sequenceNumber += 1000 {
+			upload = append(upload, lane.upload(sequenceNumber, sequenceNumber+1000)...)
+			left = append(left, take(h1.ordinary, send)...)
+		}
+		if _, held := sequence.resendQueue.QueueSize(); len(upload) != 17 || len(left) == 0 || len(upload) < len(left)+5 || held < bound {
+			t.Fatalf("premise: %d of %d packets of the upload left, and %d bytes are under way", len(left), len(upload), held)
+		}
+		if lane.parent.uploadLineBound.count.Load() == 0 {
+			t.Fatal("premise: nothing waits in line")
+		}
+		require("the bound is used up", nil, nil)
+		call("the bound is used up")
+
+		if !send.tryReserve(send.byteLimit) {
+			t.Fatal("premise: the connection holds something already")
+		}
+		request := lane.startWith(1, 0, func(path *IpPath, update *multiClientChannelUpdate) []byte {
+			return ipOosTcpPacketSequence(path, tcpFlagAck, 1000, bytes.Repeat([]byte{7}, 200))
+		})
+		if len(request) != 1 {
+			t.Fatal("the lane had no place for the request")
+		}
+		if got := take(h1.ordinary, send); len(got) != 0 {
+			t.Errorf("%d packets are on the connection without room for them", len(got))
+		}
+		call("the request waits for the connection")
+		// one that waits in the lane as well leaves before the request
+		datagrams := &h1.retained.datagrams
+		if !datagrams.tryReserve(datagrams.byteLimit) {
+			t.Fatal("premise: the connection holds a packet of the call already")
+		}
+		waiting := lane.call(1)
+		if got := take(h1.datagrams.queue, datagrams); len(waiting) != 1 || len(got) != 0 {
+			t.Fatalf("premise: %d packets of the call left without room for them, %d are in the lane", len(got), len(waiting))
+		}
+		datagrams.release(datagrams.byteLimit)
+		if got := take(h1.datagrams.queue, datagrams); !slices.EqualFunc(got, waiting, bytes.Equal) {
+			t.Errorf("%d packets of the call left before the request, want the 1 that waited", len(got))
+		}
+		send.release(send.byteLimit)
+		require("the request", take(h1.ordinary, send), request)
+		call("the request has left")
+
+		for len(underWay) != 0 {
+			ack := underWay[0]
+			underWay = underWay[1:]
+			if !lane.client.sendBuffer.Ack(lane.peer, ack, 0) {
+				t.Fatal("the lane refused the peer's confirmation")
+			}
+			left = append(left, take(h1.ordinary, send)...)
+		}
+		require("the upload", left, upload)
+		lane.requireLine(0)
+		lane.requireNoPlaceTaken()
+	})
+}
+
 // The lanes of a client to several peers, on the one H1 connection of a phone.
 type h1TestLanes struct {
 	t      *testing.T

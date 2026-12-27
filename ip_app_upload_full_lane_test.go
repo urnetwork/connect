@@ -805,6 +805,35 @@ func TestAppsCloseStaysBehindItsUploadInLine(t *testing.T) {
 	}
 }
 
+// A slow line's bound leaves each connection only a few places. When it ends, what an
+// upload has in line gets its places at once, though none comes free meanwhile, and its
+// close goes with it.
+func TestAppsUploadInLineGetsItsPlacesWhenTheLinesBoundEnds(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) { settings.SequenceBufferSize = 8 })
+		lane.allowUpload(1000 + 1000*100)
+		lane.countUpload()
+		sent := lane.upload(3000, 4000)
+		admission := lane.laneZero().packAdmission
+		admission.limitFlows(2)
+		sent = append(sent, lane.upload(4000, 11000)...)
+		closing := groupRecoveryPacket(11000, 500, 64, tcpFlagAck|tcpFlagFin, nil)
+		if len(sent) != 8 || lane.offer(closing) != 1 {
+			t.Fatalf("premise: the lane took %d packets, want 8, or refused the close", len(sent))
+		}
+		lane.requireLine(5)
+		admission.limitFlows(0)
+		lane.requireLine(0)
+		if len(admission.waiters) != 0 || admission.uploadCount != 8 {
+			t.Errorf("the upload has %d places and %d messages still wait, want 8 and none", admission.uploadCount, len(admission.waiters))
+		}
+		lane.unpark()
+		lane.acknowledgeAll(append(sent, closing)...)
+		lane.requireNoPlaceTaken()
+	})
+}
+
 // A sender that waits for a place, and an upload's messages in line, get the places
 // in the order they came.
 func TestAppsUploadsInLineKeepTheOrderOfTheSendersThatWait(t *testing.T) {

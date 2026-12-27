@@ -964,6 +964,8 @@ func defaultSendBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteC
 	settings := &SendBufferSettings{
 		ChunkSettings:         DefaultSendBufferChunkSettings(),
 		LiveDiagnostics:       false,
+		windowLineTime:        1 * time.Second,
+		windowLineSilence:     90 * time.Second,
 		CreateContractTimeout: 30 * time.Second,
 		// Retry a failed/absent contract promptly. A same-network peer connect can
 		// briefly return NoPermission while the target's provide registration is
@@ -1366,6 +1368,9 @@ type SendPack struct {
 	pureTcpAck bool
 	// First pin selected the independent non-H1 policy; later narrowing keeps it.
 	groupPureTcpAckPolicy bool
+	// The lower bits of the sequence number that it waits for at the line's bound
+	// (passesWindowLine), zero for none; in spare flag padding.
+	lineWaitsFor uint32
 	// Logical-group chunk limits are pinned when the first chunk enters its
 	// SendSequence. H1 can safely carry a larger WebSocket message; pinning
 	// keeps completion accounting stable if carrier availability changes while
@@ -2734,6 +2739,9 @@ type Client struct {
 	resendBudgetContentionMonitor        *Monitor
 	resendBudgetRefusalCount             atomic.Uint64
 
+	// set once by the provider of an exit (boundWindowsByLine)
+	windowsBoundByLine atomic.Bool
+
 	routeManager             *RouteManager
 	contractManager          *ContractManager
 	webRtcManager            *WebRtcManager
@@ -4076,6 +4084,15 @@ func (self *SendPack) nextSerializedMessageByteCount() ByteCount {
 		maxMessageByteCount,
 	)
 	return MessageByteCount(self.Frames[self.groupFrameIndex:end])
+}
+
+// nextSerializedMessageFrameCount returns how many frames that unit has.
+func (self *SendPack) nextSerializedMessageFrameCount() int {
+	if !self.logicalGroup {
+		return len(self.frameList())
+	}
+	maxFrames, maxMessageByteCount := self.groupChunkLimits()
+	return nextSendGroupChunkEndWithLimits(self.Frames, self.groupFrameIndex, maxFrames, maxMessageByteCount) - self.groupFrameIndex
 }
 
 // returnFrames frees every frame's message bytes back to the pool
@@ -6260,6 +6277,18 @@ type SendBufferSettings struct {
 	// rate/drain waits over the transport's own flow control. True is reserved
 	// for explicit controller experiments, never inferred from transport type.
 	ApplicationPacing bool
+	// An exit whose client's acknowledgements all take this much longer than
+	// the shortest round trip holds no more than what was acknowledged in that
+	// time (transfer_window_line.go). A second is longer than a connection takes
+	// to send a lost packet again, and short beside the time an app waits for a
+	// name. Non-positive disables.
+	windowLineTime time.Duration
+	// The bound ends when nothing was acknowledged for this long. A phone that
+	// wakes up earlier finds the bound still there. It is shorter than
+	// RemoteUserNatProviderSettings.ReturnSendAbandonTimeout: until then what
+	// waits here is written, so a silent client is kept as long as without it.
+	windowLineSilence time.Duration
+
 	// Opt-in owner samples for diagnostic runs. False allocates no observer;
 	// performance qualification keeps this disabled. Reads request samples.
 	LiveDiagnostics bool
@@ -8792,6 +8821,8 @@ type SendSequence struct {
 	currentPackDeadline time.Time
 	// whether it is a datagram that goes first (sendPackScheduler.goesBefore)
 	currentPackGoesFirst bool
+	// The connection of that pack (windowLineFlow), for its item.
+	currentLineFlow windowLineFlow
 	// what the loop holds at an H1 connection for its next message that doesn't go first
 	ordinaryRoom h1OrdinaryRoom
 	windowPacer  windowBurstPacer
@@ -8996,6 +9027,8 @@ type SendSequence struct {
 	deliveredServiceByteTotal ByteCount
 	// Admission retains capacity independently of the adaptive service rate.
 	windowSize sendWindowSizeState
+	// only at an exit, from the first acknowledgement on
+	windowLine atomic.Pointer[windowLine]
 	// Quality reset excludes an in-flight estimate; ACK publication retains
 	// its own leaf-lock timestamp barrier instead of waiting on this lock.
 	windowQualityLock             sync.RWMutex
@@ -9578,8 +9611,13 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		return true, nil
 	}
 	timeout := wait.remaining()
+	place := sendPack.place()
 	admissionKey := sendPack.schedulingKey
-	if sendPack.NoBudget || !self.flowIsolation.Load() {
+	// On a bounded line what waits for the window has the slots of its flow. The
+	// datagrams of a flow share one slot anyway, and keep their place in line when
+	// the bound comes or ends.
+	flowLimited := place == nil && admission.limitsFlows()
+	if sendPack.NoBudget || !self.flowIsolation.Load() && !flowLimited {
 		// A carrier without explicit flow isolation gets the complete legacy
 		// admission capacity; only H3 reserves one slot for another flow.
 		admissionKey = sendSchedulingKey{}
@@ -9589,7 +9627,7 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 	admissionKey.datagram = sendPack.datagram()
 	var acquired, closed bool
 	var waiter *sendPackAdmissionWaiter
-	if place := sendPack.place(); place != nil && timeout == 0 {
+	if place != nil && timeout == 0 {
 		acquired, closed = admission.tryAcquireInPlace(admissionKey, sendPack.schedulingKey, place)
 		sendPack.sharesPlace = acquired && sendPack.schedulingKey.valid
 	} else if !uploadData {
@@ -10506,6 +10544,9 @@ func (self *SendSequence) processLogicalGroupChunk(
 	item, effectiveAck, groupMemoryBytes, prepareErr := self.prepareSendItem(
 		frames, acks, sendPack.Ack, nil, disposition, true,
 	)
+	if item != nil {
+		item.lineFlow = self.currentLineFlow
+	}
 	if prepareErr != nil {
 		self.rollbackUnwrittenContractDebit(messageByteCount)
 		if self.ctx.Err() == nil && (errors.Is(prepareErr, ErrSendPackNotAdmitted) ||
@@ -12298,16 +12339,16 @@ sendSequenceLoop:
 			minimumRetainedByteCount = (&sendItem{}).retainedMemoryByteCount(
 				self.retainedSendFrameByteCount(0, 0), 0, self.sendBufferSettings.ProtocolVersion < 2)
 		}
-		sendWindowByteCount := self.sendWindowEstimate(sendTime).Window
+		windowEstimate := self.sendWindowEstimate(sendTime)
 		if self.uploadRoom != nil {
-			self.uploadRoom.windowByteCount.Store(sendWindowByteCount)
+			self.uploadRoom.windowByteCount.Store(windowEstimate.Window)
 			_, usedByteCount := self.resendQueue.QueueSize()
 			self.uploadRoom.usedByteCount.Store(usedByteCount)
 		}
 		resendCapacity, resendWindowAdmits := self.resendQueue.canAddOutcome(
 			0,
 			minimumRetainedByteCount,
-			sendWindowByteCount,
+			windowEstimate.Window,
 			0,
 		)
 		// the window admits what the shared pool has no room for
@@ -12352,7 +12393,18 @@ sendSequenceLoop:
 		// Bytes that a queued next message reserved past a root cut are for it
 		// alone: nothing else enters beside it.
 		nextMessagePasses = nextMessagePasses && 0 < self.resendMemoryGrant
-		self.resendCapacityUnavailable.Store(!resendCapacity || nextMessagePasses)
+		// The line bounds what is written, not who comes in: here the connections
+		// take turns, at a closed gate they do not. Each has what its next message
+		// can take, so the rest of a download waits outside as at a closed gate.
+		senderCapacity, flowPackCount := resendCapacity, 0
+		if window := windowEstimate.windowBeforeLine; 0 < window {
+			flowPackCount, _ = self.readyDrainChunkLimits(flightPolicy)
+			if !resendCapacity && reliableAdmission && cohortAdmission {
+				senderCapacity, _ = self.resendQueue.canAddOutcome(0, minimumRetainedByteCount, window, 0)
+			}
+		}
+		self.packAdmission.limitFlows(flowPackCount)
+		self.resendCapacityUnavailable.Store(!senderCapacity || nextMessagePasses)
 		self.publishNextMessageOffer(resendBudgetRefused && reliableAdmission && cohortAdmission)
 		preparedFlightAvailable := reliableAdmission && cohortAdmission &&
 			self.resendQueue.preparedWindowAvailable(self.sendWindowEstimate(sendTime).Window)
@@ -12468,6 +12520,15 @@ sendSequenceLoop:
 			// Only a genuine NoAck bypass suppresses contract promotion.
 			bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 		}
+		passesLine := false
+		if sendPack == nil && senderCapacity && !resendCapacity && !nextMessagePasses {
+			// only the line's bound is used up
+			sendPack = scheduler.TakePastTurn(held, func(candidate *SendPack) bool {
+				return flightEligible(candidate) && self.passesWindowLine(candidate, windowEstimate.Window) &&
+					self.retainedSendPackFits(candidate)
+			})
+			passesLine = sendPack != nil
+		}
 		if sendPack == nil || sendPack.goesFirst {
 			self.ordinaryRoom.release()
 		}
@@ -12531,6 +12592,15 @@ sendSequenceLoop:
 			}
 			self.currentPackDeadline = sendPack.deadline
 			self.currentPackGoesFirst = sendPack.goesFirst
+			self.currentLineFlow = 0
+			if self.client.windowsBoundByLine.Load() {
+				if !sendPack.NoBudget {
+					self.currentLineFlow = sendPack.schedulingKey.windowLineFlow()
+				}
+				if senderCapacity && !resendCapacity {
+					self.currentLineFlow |= windowLineFlowPassed
+				}
+			}
 			processingPacks[0] = sendPack
 			// The first selected Pack is the earliest point at which opening a
 			// destination writer is useful. Refresh its carrier policy here so the
@@ -12588,7 +12658,7 @@ sendSequenceLoop:
 				// without that reserve go on with the flows next in turn. H1 drains
 				// only Packs that are already ready; it never waits to fill a batch,
 				// so a sparse request or TCP ACK keeps its original latency.
-				for !bypassedRecoveryAdmission &&
+				for !bypassedRecoveryAdmission && !passesLine &&
 					sendPackCount < len(sendPacks) &&
 					frameCount < maxFrames {
 					var nextSendPack *SendPack
@@ -12783,6 +12853,9 @@ sendSequenceLoop:
 					item, effectiveAck, groupMemoryBytes, prepareErr := self.prepareSendItem(
 						frames, acks, sendPack.Ack, nil, sendGroupDisposition{}, true,
 					)
+					if item != nil {
+						item.lineFlow = self.currentLineFlow
+					}
 					if prepareErr != nil {
 						self.rollbackUnwrittenContractDebit(messageByteCount)
 						if self.ctx.Err() == nil && (errors.Is(prepareErr, errPreparedSendCanceled) ||
@@ -15029,6 +15102,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 		acks:               acks,
 		forceUnwrapped:     forceUnwrapped,
 		contractControl:    len(sendFrames) == 0 && (setContract || aheadContract != nil),
+		lineFlow:           item.lineFlow,
 		noBudget:           item.noBudget,
 		deliverImmediately: ack && item.deliverImmediately,
 		schedulingKey:      schedulingKey,
@@ -15908,6 +15982,8 @@ type SendWindowEstimate struct {
 	// Missing evidence preserves the last learned window; Reason names the gap.
 	Sized  bool
 	Reason string
+	// While the line bounds Window, what it is without that. Zero otherwise.
+	windowBeforeLine ByteCount
 	// Serialization can qualify growth before a small opening has delivered
 	// enough whole flights for the cumulative-rate history to qualify Sized.
 	ServiceSized bool
@@ -15974,21 +16050,21 @@ type SendWindowEstimate struct {
 // is taken on it too.
 func (self *SendSequence) sendWindowEstimate(now time.Time) SendWindowEstimate {
 	now = self.client.feedbackTime(now)
-	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now))
+	return self.reasonResendBudgetBound(self.boundWindowByLine(self.boundWindowByLatency(self.estimateSendWindow(now, true, false), now), now))
 }
 
 // Report current evidence without allowing a statistics consumer to change
 // which service rate a later physical drain probe will preserve.
 func (self *SendSequence) sendWindowSnapshot(now time.Time) SendWindowEstimate {
 	now = self.client.feedbackTime(now)
-	return self.reasonResendBudgetBound(self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false))
+	return self.reasonResendBudgetBound(self.boundWindowByLine(self.boundWindowByLatencyWithObservation(self.estimateSendWindow(now, false, false), now, false), now))
 }
 
 // A generation-bound H1-only write uses physical pacing evidence even when
 // the aggregate route set must retain mixed-carrier window and group bounds.
 func (self *SendSequence) sendWindowPacingEstimate(now time.Time) SendWindowEstimate {
 	now = self.client.feedbackTime(now)
-	return self.reasonResendBudgetBound(self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now))
+	return self.reasonResendBudgetBound(self.boundWindowByLine(self.boundWindowByLatency(self.estimateSendWindow(now, true, true), now), now))
 }
 
 // A sequence the shared resend budget alone holds names the budget as its
@@ -16765,6 +16841,8 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	serviceByteCount := ByteCount(0)
 	serviceCredit := windowServiceAckCredit{}
 	firstSentAtNanos := int64(math.MaxInt64)
+	// the last of the writes that were not repeated
+	latestSentAtNanos := int64(0)
 	// §34.3: an acknowledgement is cumulative, so every lane it touches has
 	// had its oldest unacknowledged item acknowledged. Collect those lanes
 	// and promote their new heads once the acknowledged prefix is gone.
@@ -16824,6 +16902,9 @@ func (self *SendSequence) receiveAckFeedbackAt(
 
 		cumulativeByteCount += implicitItem.MessageByteCount()
 		firstSentAtNanos = min(firstSentAtNanos, implicitItem.pacingSentAtNanos)
+		if implicitItem.sendCount == 1 && !implicitItem.selectiveAcked && implicitItem.lineFlow&windowLineFlowPassed == 0 {
+			latestSentAtNanos = max(latestSentAtNanos, implicitItem.pacingSentAtNanos)
+		}
 		if !implicitItem.deliveryObserved {
 			if self.windowPacer.service != nil {
 				serviceByteCount += implicitItem.pacingByteCount
@@ -16917,6 +16998,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		}
 	}
 	self.observeAckedBytesForWrite(cumulativeByteCount, serviceByteCount, serviceCredit, deliveryTime, firstSentAtNanos)
+	self.observeWindowLine(cumulativeByteCount, latestSentAtNanos, deliveryTime)
 	if self.log.V(2).Enabled() {
 		a, b := self.resendQueue.QueueSize()
 		self.log.Infof("[s]ack %d/%d (stop %d %dB %d) %s->%s...%s s(%s)\n", ackSequenceNumber, self.nextSequenceNumber-1, a, b, len(self.sendItems), self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
@@ -16969,6 +17051,7 @@ func (self *SendSequence) releaseRetainedSendItems(err error) {
 		item.acks.invoke(err)
 		self.returnSendItem(item)
 	}
+	self.closeWindowLine()
 	if self.ackWindow != nil {
 		self.ackWindow.close()
 	}
@@ -17885,7 +17968,10 @@ type sendItem struct {
 	rewriteSettled bool
 	// Two captured/current receiver-withdrawal bits, under queue.stateLock.
 	pendingEvictionPhases uint8
-	schedulingKey         sendSchedulingKey
+	// The connection of the message on an exit, also where schedulingKey is
+	// empty; in spare flag padding.
+	lineFlow      windowLineFlow
+	schedulingKey sendSchedulingKey
 	// carrierRoute is the route of the newest successful write, any carrier;
 	// acknowledgement progress is reported per route from it (M6 watchdog).
 	carrierRoute Route
