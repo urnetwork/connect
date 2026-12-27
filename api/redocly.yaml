@@ -1,7 +1,9 @@
-# Lint configuration for bringyour.yml.
+# Lint configuration for bringyour.yml and for sidecar's api/sidecar.yml, in the
+# sidecar checkout beside this one.
 #
 # The recommended ruleset is kept as-is, including every structural rule. Run:
-#   npx -y @redocly/cli lint bringyour.yml
+#   npx -y @redocly/cli lint bringyour
+#   npx -y @redocly/cli lint sidecar
 #
 # Its operation-summary rule keeps the operations readable: Redoc and ur.io's
 # api.md title an operation by its `summary` and fall back to the operationId,
@@ -44,8 +46,9 @@
 #
 #   rule/description-no-deployment-files -- a description does not name the
 #     deployment's vault or config files (`pro.yml`); it says what is
-#     configured instead. The cross-reference to the competition spec,
-#     `sn/api/competition.yml`, is the one yml name allowed.
+#     configured instead. The cross-references to the competition spec,
+#     `sn/api/competition.yml`, and to Sidecar's, `sidecar/api/sidecar.yml`,
+#     are the yml names allowed.
 extends:
   - recommended
 
@@ -106,10 +109,12 @@ rules:
       type: any
       property: description
     assertions:
-      notPattern: '/(?<!sn\/api\/)\b[\w-]+\.ya?ml\b/'
+      notPattern: '/(?<!sn\/api\/)(?<!sidecar\/api\/)\b[\w-]+\.ya?ml\b/'
     message: Do not name a deployment vault or config file; say what is configured.
     severity: error
 
 apis:
   bringyour:
     root: bringyour.yml
+  sidecar:
+    root: ../../sidecar/api/sidecar.yml
