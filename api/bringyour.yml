@@ -17732,7 +17732,9 @@ paths:
         requiring one. The team's Owner, signed in lately. Records an admin event
         and sends the Owners and Admins a security notice. A one-command admin
         token with the `all` scope does it once (`ur admin idp remove`): a retry
-        of the same token answers the first result and changes nothing.
+        of the same token answers the first result and changes nothing. With
+        `plan` it changes nothing and answers what the removal would do, its
+        refusal too. Both answers name whose access the IdP's end bears on.
       operationId: networkIdpRemove
       security:
         - BearerAuth: []
@@ -41403,6 +41405,9 @@ components:
         idp_id:
           description: udid
           type: string
+        plan:
+          description: Answers what the removal would do, and removes nothing.
+          type: boolean
 
     NetworkSsoRequiredArgs:
       type: object
@@ -41424,8 +41429,53 @@ components:
             $ref: "#/components/schemas/NetworkIdpLateMember"
         more_late_members:
           type: boolean
+        scim_removed:
+          description: Of a removal or its plan. The team's SCIM token goes with the IdP.
+          type: boolean
+        freed_member_count:
+          description: Of a removal or its plan. Members whose access no longer ends at a `reauth_deadline`.
+          type: integer
+        unlinked_member_count:
+          description: Of a removal or its plan. Members whose access ends at their `reauth_deadline` unless they sign in through the team's next IdP.
+          type: integer
+        lapsed_member_count:
+          description: Of a removal or its plan. Members past their `reauth_deadline`, who stay out.
+          type: integer
+        members:
+          description: Of a removal or its plan. The members whom the counts count, the freed first, then the unlinked and the lapsed.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkIdpRemoveMember"
+        more_members:
+          description: The counts hold more than `members` names.
+          type: boolean
         error:
           $ref: "#/components/schemas/NetworkIdpChangeError"
+
+    NetworkIdpRemoveMember:
+      type: object
+      required:
+        - member_id
+        - role
+        - access
+        - reauth_deadline
+      properties:
+        member_id:
+          description: udid
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [owner, admin, network_admin, it_admin, billing_admin, auditor, member]
+        access:
+          description: What the removal leaves of the member's access. `open` has no end any more, `bounded` ends at `reauth_deadline`, `over` has ended.
+          type: string
+          enum: [open, bounded, over]
+        reauth_deadline:
+          description: The deadline before the removal.
+          type: string
+          format: date-time
 
     NetworkIdpLateMember:
       type: object
