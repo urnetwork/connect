@@ -7,6 +7,8 @@ package extender
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -281,6 +283,79 @@ func TestExtenderCamouflageSpliceEndsUnreadableBytesWithoutAnAnswer(t *testing.T
 				t.Fatalf("the visitor was not answered with the splice off: %v", err)
 			}
 		})
+	}
+}
+
+// With the splice off, or held back by its gate, an extender answers bytes it
+// cannot read as a hello exactly as one without the camouflage (P3): switching
+// the recognition on shows a prober nothing new.
+func TestExtenderCamouflageWithoutTheSpliceAnswersUnreadableBytesAsWithoutIt(t *testing.T) {
+	seed := mustSeed(t)
+	recorder := &spliceDialRecorder{}
+	bounded := func(change func(settings *ExtenderSettings)) *extenderFixture {
+		return newExtenderFixture(t, "127.0.0.1", spliceBoundsSettings(seed, []string{"only.example"}, recorder.dial, func(settings *ExtenderSettings) {
+			settings.ExtenderCamouflageHelloMaxByteCount = 64
+			change(settings)
+		}))
+	}
+	without := newExtenderFixture(t, "127.0.0.1", func(settings *ExtenderSettings) {
+		settings.IdentityKeySeed = seed
+	})
+	postures := map[string]*extenderFixture{
+		"splice off": bounded(func(settings *ExtenderSettings) {
+			settings.ExtenderCamouflageSplice = false
+		}),
+		"splice held back by its gate": bounded(func(settings *ExtenderSettings) {
+			settings.CamouflageSpliceGate = func() bool { return false }
+		}),
+	}
+
+	answer := func(fixture *extenderFixture, firstBytes []byte) []byte {
+		t.Helper()
+		answerBytes, err := io.ReadAll(openVisitor(t, fixture, firstBytes))
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			t.Fatal("the connection was left open")
+		}
+		return answerBytes
+	}
+	// what a client that takes any certificate learns from its handshake
+	handshake := func(fixture *extenderFixture) string {
+		t.Helper()
+		conn := tls.Client(openVisitor(t, fixture, nil), &tls.Config{
+			ServerName:         "only.example",
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"h2", "http/1.1"},
+		})
+		if err := conn.Handshake(); err != nil {
+			t.Fatalf("the hello over the size bound was not answered: %v", err)
+		}
+		state := conn.ConnectionState()
+		leaf := state.PeerCertificates[0]
+		return fmt.Sprintf("%x %x %q %d %s %s %v", state.Version, state.CipherSuite, state.NegotiatedProtocol,
+			len(state.PeerCertificates), leaf.Subject, leaf.Issuer, leaf.DNSNames)
+	}
+
+	cases := map[string][]byte{
+		// a handshake record that holds an empty message of type 2
+		"another handshake message": {22, 0x03, 0x01, 0, 4, 2, 0, 0, 0},
+		"application data":          {23, 0x03, 0x01, 0, 0},
+		"no tls at all":             []byte("GET /"),
+	}
+	for posture, fixture := range postures {
+		for label, firstBytes := range cases {
+			if got, want := answer(fixture, firstBytes), answer(without, firstBytes); !bytes.Equal(got, want) {
+				t.Errorf("%s, %s: answered %x, without the camouflage %x", posture, label, got, want)
+			}
+		}
+		if got, want := handshake(fixture), handshake(without); got != want {
+			t.Errorf("%s, a hello over the size bound: %s, without the camouflage %s", posture, got, want)
+		}
+		if count := fixture.server.CamouflageStats().TerminatedCount; count != int64(len(cases)+1) {
+			t.Errorf("%s: terminated count = %d, expected %d", posture, count, len(cases)+1)
+		}
+	}
+	if dialed := recorder.dialedNames(); len(dialed) != 0 {
+		t.Errorf("dialed %v with the splice off", dialed)
 	}
 }
 
