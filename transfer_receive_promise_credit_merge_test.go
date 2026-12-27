@@ -39,14 +39,15 @@ func TestReceiveDeliveryPromisedDataHeadUsesExistingCredit(t *testing.T) {
 		}
 		synctest.Wait()
 		held := sequence.receiveQueue.GetByMessageId(laterId)
-		if held == nil || !held.committed || held.memoryBudget != budget ||
-			sequence.holdPromise.reservedByteCount != held.queueByteCount {
+		promised := sequence.holdPromise.reservedByteCount
+		if held == nil || !held.committed || held.memoryBudget != budget || promised < held.queueByteCount {
 			t.Fatal("successor did not prepay its missing data head")
 		}
-		// Real decoded custody pays the original, its equal-size predecessor
-		// and the separate no-contract repair owner before issuing a SACK.
+		// Real decoded custody pays the original, its predecessor as a whole
+		// packet with a contract, and the separate no-contract repair owner
+		// before issuing a SACK.
 		repairBytes := assertReliableIngressRepairCustody(t, sequence, held)
-		if repairBytes != 1024 || budget.UsedByteCount() != 2*held.queueByteCount+repairBytes ||
+		if repairBytes != 1024 || budget.UsedByteCount() != held.queueByteCount+promised+repairBytes ||
 			!held.deliveryPrepared || held.deliveryPrepaid <= 0 {
 			t.Fatal("successor did not separately fund DATA, downstream custody and repair metadata")
 		}
@@ -73,8 +74,10 @@ func TestReceiveDeliveryPromisedDataHeadUsesExistingCredit(t *testing.T) {
 			len(sequence.deliveryQueue.items) != 2 {
 			t.Fatal("prepaid data head was refused at the full root instead of taking its promised owner")
 		}
-		if root.UsedByteCount() != root.TotalByteCount() || root.reservedByteCount.Load() != reserved ||
-			root.releasedByteCount.Load() != released || sequence.heldHeadRepair.reservedByteCount != repairBytes ||
+		// the equal-size head leaves only what the promise had above its size
+		surplus := promised - held.queueByteCount
+		if root.UsedByteCount() != root.TotalByteCount()-surplus || root.reservedByteCount.Load() != reserved ||
+			root.releasedByteCount.Load() != released+int64(surplus) || sequence.heldHeadRepair.reservedByteCount != repairBytes ||
 			sequence.heldHeadRepair.eligibleCount != 1 {
 			t.Fatal("head admission released or re-reserved promised memory")
 		}

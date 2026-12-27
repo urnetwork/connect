@@ -20,11 +20,10 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
-// Sets the silent-route hedge's head start, silence and keyed POST switch.
-func setSilentRouteTestSettings(settings *ClientStrategySettings, headStart time.Duration, silence time.Duration, keyedPosts bool) {
+// Sets the silent-route hedge's head start and silence.
+func setSilentRouteTestSettings(settings *ClientStrategySettings, headStart time.Duration, silence time.Duration) {
 	settings.SilentRouteHedgeDelay = headStart
 	settings.SilentRouteTimeout = silence
-	settings.HedgeKeyedPosts = keyedPosts
 }
 
 // Stamps the pooled socket as having received data now.
@@ -267,26 +266,26 @@ func TestSilentRouteWatchJudgesTheSocketTheRequestWasGiven(t *testing.T) {
 }
 
 // Which requests another route may send after an attempt may have written
-// them: GETs, and POSTs that carry an idempotency key the servers
-// deduplicate on once the switch is on. Nothing else.
+// them: GETs, and POSTs that carry an idempotency key to a server that runs
+// each key once. Nothing else.
 func TestHttpRequestHedgeable(t *testing.T) {
 	for _, c := range []struct {
-		name       string
-		method     string
-		header     string
-		value      string
-		keyedPosts bool
-		hedgeable  bool
+		name         string
+		method       string
+		header       string
+		value        string
+		runsKeysOnce bool
+		hedgeable    bool
 	}{
 		{name: "GET", method: http.MethodGet, hedgeable: true},
 		{name: "HEAD", method: http.MethodHead, hedgeable: true},
-		{name: "POST without a key", method: http.MethodPost, keyedPosts: true, hedgeable: false},
-		{name: "keyed POST, switch off", method: http.MethodPost, header: "X-UR-Idempotency-Key", value: "synthetic", hedgeable: false},
-		{name: "keyed POST", method: http.MethodPost, header: "X-UR-Idempotency-Key", value: "synthetic", keyedPosts: true, hedgeable: true},
-		{name: "POST with the standard key", method: http.MethodPost, header: "Idempotency-Key", value: "synthetic", keyedPosts: true, hedgeable: true},
-		{name: "POST with an empty key", method: http.MethodPost, header: "X-UR-Idempotency-Key", value: "", keyedPosts: true, hedgeable: false},
-		{name: "POST with a key the servers ignore", method: http.MethodPost, header: "X-Idempotency-Key", value: "synthetic", keyedPosts: true, hedgeable: false},
-		{name: "keyed PUT", method: http.MethodPut, header: "X-UR-Idempotency-Key", value: "synthetic", keyedPosts: true, hedgeable: false},
+		{name: "POST without a key", method: http.MethodPost, runsKeysOnce: true, hedgeable: false},
+		{name: "keyed POST to a server that says nothing", method: http.MethodPost, header: "X-UR-Idempotency-Key", value: "synthetic", hedgeable: false},
+		{name: "keyed POST", method: http.MethodPost, header: "X-UR-Idempotency-Key", value: "synthetic", runsKeysOnce: true, hedgeable: true},
+		{name: "POST with the standard key", method: http.MethodPost, header: "Idempotency-Key", value: "synthetic", runsKeysOnce: true, hedgeable: true},
+		{name: "POST with an empty key", method: http.MethodPost, header: "X-UR-Idempotency-Key", value: "", runsKeysOnce: true, hedgeable: false},
+		{name: "POST with a key the servers ignore", method: http.MethodPost, header: "X-Idempotency-Key", value: "synthetic", runsKeysOnce: true, hedgeable: false},
+		{name: "keyed PUT", method: http.MethodPut, header: "X-UR-Idempotency-Key", value: "synthetic", runsKeysOnce: true, hedgeable: false},
 	} {
 		request, err := http.NewRequest(c.method, "https://api.example/network/auth-client", strings.NewReader("{}"))
 		if err != nil {
@@ -295,7 +294,7 @@ func TestHttpRequestHedgeable(t *testing.T) {
 		if c.header != "" {
 			request.Header.Set(c.header, c.value)
 		}
-		if hedgeable := httpRequestHedgeable(request, c.keyedPosts); hedgeable != c.hedgeable {
+		if hedgeable := httpRequestHedgeable(request, c.runsKeysOnce); hedgeable != c.hedgeable {
 			t.Errorf("%s: hedgeable=%t, want %t", c.name, hedgeable, c.hedgeable)
 		}
 	}
@@ -330,15 +329,13 @@ func TestHttpIdempotencyInProgress(t *testing.T) {
 	}
 }
 
-// The defaults: a one second head start, two seconds of silence, a 15 s
-// holdoff after a lost copy doubling to 4 minutes, and keyed POSTs off until
-// every api server deduplicates.
+// The defaults: a one second head start, two seconds of silence, and a 15 s
+// holdoff after a lost copy doubling to 4 minutes.
 func TestSilentRouteHedgeDefaults(t *testing.T) {
 	settings := DefaultClientStrategySettings()
 	if settings.SilentRouteHedgeDelay != time.Second || settings.SilentRouteTimeout != 2*time.Second ||
-		settings.SilentRouteCopyHoldoff != 15*time.Second || settings.SilentRouteCopyMaxHoldoff != 4*time.Minute ||
-		settings.HedgeKeyedPosts {
-		t.Fatalf("head start=%s silence=%s holdoff=%s max holdoff=%s keyed posts=%t", settings.SilentRouteHedgeDelay,
-			settings.SilentRouteTimeout, settings.SilentRouteCopyHoldoff, settings.SilentRouteCopyMaxHoldoff, settings.HedgeKeyedPosts)
+		settings.SilentRouteCopyHoldoff != 15*time.Second || settings.SilentRouteCopyMaxHoldoff != 4*time.Minute {
+		t.Fatalf("head start=%s silence=%s holdoff=%s max holdoff=%s", settings.SilentRouteHedgeDelay,
+			settings.SilentRouteTimeout, settings.SilentRouteCopyHoldoff, settings.SilentRouteCopyMaxHoldoff)
 	}
 }

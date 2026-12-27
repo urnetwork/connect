@@ -21,7 +21,9 @@
 //     exit ColdHoldHedgeTimeout after the window started: then it builds one,
 //     a hedge against a lead candidate that is slow to answer or fails, so a
 //     cold device's first request does not wait out one candidate's
-//     evaluation and the expansion backoff after it.
+//     evaluation and the expansion backoff after it. Until the device holds an
+//     exit, each of its windows tries what failed another one last
+//     (coldHoldFailedLast).
 //   - The device's first user traffic, which the host records
 //     (UserTrafficCarried) and signals (NoteUserActivity), ends the hold for
 //     good: every window expands to its target at once. An open of the device
@@ -46,6 +48,9 @@ type windowColdHoldHooks struct {
 	// whether any normal window of the device holds an exit that takes new
 	// flows. Takes each window's lock in turn, never two at once.
 	exitHeld func() bool
+	// whether the provider failed for any normal window of the device since it
+	// last answered that window
+	providerFailed func(clientId Id) bool
 }
 
 // One resize pass's cold hold.
@@ -170,4 +175,45 @@ func (self *RemoteUserNatMultiClient) coldHoldExitHeld() bool {
 		}
 	}
 	return false
+}
+
+// Whether the provider failed for any normal window of the device since it last
+// answered that window: what the lead learned, the hedge knows. Must be called
+// with no lock held.
+func (self *RemoteUserNatMultiClient) coldHoldProviderFailed(clientId Id) bool {
+	for windowType, window := range self.windows {
+		if windowType == WindowTypeLimited || window == nil {
+			continue
+		}
+		if window.failedProviders.failed(clientId) {
+			return true
+		}
+	}
+	return false
+}
+
+// The listing as a held window tries it while the device holds no exit: a
+// provider that failed any window of the device comes after those that did not.
+// The window's own failures are last already (failedProviderOrder), but the
+// hedge starts with none, and would try the provider the lead just waited for
+// again. One asked for by name keeps its place. The list given is not changed.
+// Must be called with no lock held.
+func (self *multiClientWindow) coldHoldFailedLast(destinations []enumeratedDestination) []enumeratedDestination {
+	if self.coldHoldTarget.Load() <= 0 {
+		return destinations
+	}
+	hooks := self.coldHoldHooks.Load()
+	if hooks == nil || hooks.providerFailed == nil || hooks.exitHeld() {
+		return destinations
+	}
+	ordered := make([]enumeratedDestination, 0, len(destinations))
+	failed := []enumeratedDestination{}
+	for _, enumerated := range destinations {
+		if !enumerated.stickyRedial && !enumerated.recentExit && hooks.providerFailed(enumerated.destination.Tail()) {
+			failed = append(failed, enumerated)
+		} else {
+			ordered = append(ordered, enumerated)
+		}
+	}
+	return append(ordered, failed...)
 }

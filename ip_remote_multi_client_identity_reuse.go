@@ -245,11 +245,15 @@ func (self *ApiMultiClientGenerator) takeParkedDiscoveryIdentity(destination Mul
 }
 
 // Records a parked identity's next generation for `destination`, under a
-// fresh instance id, and returns it as client args carrying its key seed.
+// fresh instance id and with that destination's location, and returns it as
+// client args carrying its key seed.
 func (self *ApiMultiClientGenerator) reuseParkedIdentity(parked *WindowClientIdentity, clientKeySeed []byte, destination MultiHopId) *MultiClientGeneratorClientArgs {
 	identity := *parked
 	identity.InstanceId = NewId()
-	identity.Destination = destination
+	if identity.Destination != destination {
+		identity.Destination = destination
+		identity.Location = self.destinationLocations.get(destination)
+	}
 	self.identityState.Record(&identity)
 	return &MultiClientGeneratorClientArgs{
 		ClientId: identity.ClientId,

@@ -185,6 +185,29 @@ func TestAffinityFallbackUsesClusterRepresentative(t *testing.T) {
 	AssertEqual(t, fallbackPaths[1].DestinationIp.String(), "93.184.216.7")
 }
 
+// A flow to the address its cluster is named by has one donor group: the
+// representative's group is the exact destination's, and is not offered twice.
+func TestAffinityFallbackOffersTheRepresentativesOwnGroupOnce(t *testing.T) {
+	mc := lateNameClient(context.Background(), nil, true)
+	mc.settings.ClusterAffinityFallback = true
+
+	// the flow's own address is the lowest of the cluster
+	target := netip.MustParseAddr("93.184.216.34")
+	member := netip.MustParseAddr("93.184.216.77")
+	ia := &IpAssoc{}
+	ia.clusters.Store(&ipAssocClusters{
+		members: map[netip.Addr][]netip.Addr{
+			target: {member, target},
+			member: {member, target},
+		},
+	})
+	mc.ipAssoc = ia
+
+	fallbackPaths := mc.affinityFallbackIpPathsWithLock(lateNamePath(40000))
+	AssertEqual(t, len(fallbackPaths), 1)
+	AssertEqual(t, fallbackPaths[0].DestinationIp.String(), "93.184.216.34")
+}
+
 func TestDefaultMultiClientSettingsEnablesServerNameAffinityBridge(t *testing.T) {
 	AssertEqual(t, DefaultMultiClientSettings().ServerNameAffinityBridge, true)
 }

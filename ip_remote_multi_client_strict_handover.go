@@ -42,8 +42,8 @@ import (
 type strictWindowPass struct {
 	owner *multiClientEvaluationOwner
 	// how many more candidates the enumerator may hand the pass: its request
-	// count, less each candidate handed over, so a candidate is never minted
-	// ahead for a slot the pass is already filling
+	// count, less each candidate it took (chargeStrictPass), so a candidate is
+	// never minted ahead for a slot the pass is already filling
 	remainingCandidates int
 	// the warned client whose slot the pass's candidate takes, when the
 	// window is at its hard max; nil otherwise
@@ -160,9 +160,9 @@ func (self *multiClientWindow) strictDiscoveryAdmissible() bool {
 }
 
 // Hands a minted candidate to the running pass, from a discovery demand read
-// or from the ordinary listing, and charges the pass's offer budget when the
-// pass took it: a demand candidate fills one of the slots the pass asked for,
-// as an ordinary one does.
+// or from the ordinary listing, and charges the pass that took it
+// (chargeStrictPass): a demand candidate fills one of the slots the pass asked
+// for, as an ordinary one does.
 func (self *multiClientWindow) offerPassCandidate(
 	demandRead *discoveryDemandRead,
 	args *multiClientChannelArgs,
@@ -180,26 +180,50 @@ func (self *multiClientWindow) offerPassCandidate(
 		offered = self.offerDiscoveryDemandArgs(demandRead, args)
 	}
 	if offered {
-		self.noteStrictPassCandidateOffered()
+		var beforeCharge func()
+		func() {
+			self.stateLock.Lock()
+			defer self.stateLock.Unlock()
+			beforeCharge = self.beforeStrictPassChargeForTest
+		}()
+		if beforeCharge != nil {
+			beforeCharge()
+		}
+		self.chargeStrictPass(args)
 	} else {
 		args.candidateName.release()
 	}
 	return offered
 }
 
-// The enumerator handed the current pass one candidate, which uses up one of
-// the candidates the pass asked for.
-func (self *multiClientWindow) noteStrictPassCandidateOffered() {
+// The current pass took a candidate, which uses up one of the candidates it
+// asked for. Called by the pass as it takes one and by the enumerator that handed
+// it over, and the first call counts: the enumerator lists no other for the slot,
+// and never charges the next pass, which would ask for none and wait out its time
+// where the candidate failed at once and ended its pass.
+func (self *multiClientWindow) chargeStrictPass(args *multiClientChannelArgs) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	if args.strictPassCharged {
+		return
+	}
+	args.strictPassCharged = true
 	if pass := self.strictPass; pass != nil && 0 < pass.remainingCandidates {
 		pass.remainingCandidates -= 1
 	}
 }
 
+// A pass refused a candidate for what changed since it was listed. A strict pass
+// has the offer it used up again, and the enumerator, which lists no other after an
+// exit asked for by name, lists now, so the same pass gets the one that takes its
+// place. A new listing leaves out what was refused, so each change costs one.
+func (self *multiClientWindow) replacePassCandidate(owner *multiClientEvaluationOwner) {
+	self.returnStrictPassCandidate(owner)
+	self.generatorMonitor.NotifyAll()
+}
+
 // Gives back the offer a candidate the pass refused used up, so the enumerator
-// may list the one that takes its place in the same pass. The offer may be
-// charged before or after this.
+// may list the one that takes its place in the same pass.
 func (self *multiClientWindow) returnStrictPassCandidate(owner *multiClientEvaluationOwner) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -216,7 +240,7 @@ func (self *multiClientWindow) returnStrictPassCandidate(owner *multiClientEvalu
 // through its own path.
 func strictHandoverCauseEligible(cause windowWarningCause) bool {
 	switch cause {
-	case windowWarningDrain, windowWarningSilent, windowWarningQuarantine, windowWarningStarved, windowWarningUnhealthy:
+	case windowWarningDrain, windowWarningSilent, windowWarningQuarantine, windowWarningStarved, windowWarningUnhealthy, windowWarningRetire:
 		return true
 	default:
 		return false

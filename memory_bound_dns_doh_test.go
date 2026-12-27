@@ -259,13 +259,12 @@ func TestMemoryBoundDohInFlightRequestsPerOwner(t *testing.T) {
 
 // net/http keeps a dial going after its request is canceled, for reuse
 // (Transport.queueForDial, a dial context without the request's cancel). The
-// cache bounds those detached dials per origin (MaxConnsPerHost =
-// MaxConcurrentHttpRequests), so across every origin they stay at most
-// origins x MaxConcurrentHttpRequests however many queries are canceled, and
-// an underlay change (UpgradeMux.NetworkChanged closes the idle connections)
-// cancels them, so they never pile up across changes. Six changes with twelve
-// canceled queries each start six times the bound in dials; never more than
-// the bound are in flight.
+// cache lets two of those detached dials to each origin go on (dohLeftDials),
+// however many queries are canceled, and an underlay change
+// (UpgradeMux.NetworkChanged closes the idle connections) cancels them, so they
+// never pile up across changes. Six changes with twelve canceled queries each
+// start a dial to every origin for each query; after a query ended, never more
+// than two to each origin are in flight.
 func TestMemoryBoundDohDetachedDialsAcrossOriginsAndUnderlayChanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dohUrls := []string{
@@ -312,10 +311,10 @@ func TestMemoryBoundDohDetachedDialsAcrossOriginsAndUnderlayChanges(t *testing.T
 		cache := NewDohCache(settings)
 		defer cache.Close()
 
-		originBound := maxConcurrentHttpRequests(settings)
+		const originBound = 2
 		dialBound := len(dohUrls) * originBound
 		const changeCount = 6
-		queriesPerChange := 3 * originBound
+		queriesPerChange := 3 * maxConcurrentHttpRequests(settings)
 
 		peakInFlightCount := 0
 		peakDialGoroutineCount := 0
@@ -325,13 +324,13 @@ func TestMemoryBoundDohDetachedDialsAcrossOriginsAndUnderlayChanges(t *testing.T
 			inFlightCount := startedCount - finishedCount
 			for host, hostCount := range inFlightHostCounts {
 				if originBound < hostCount {
-					t.Errorf("%s: %d dials in flight to %s, past MaxConnsPerHost %d", label, hostCount, host, originBound)
+					t.Errorf("%s: %d dials in flight to %s, past %d", label, hostCount, host, originBound)
 				}
 			}
 			stateLock.Unlock()
 			peakInFlightCount = max(peakInFlightCount, inFlightCount)
 			if dialBound < inFlightCount {
-				t.Errorf("%s: %d dials in flight, past origins x MaxConcurrentHttpRequests = %d", label, inFlightCount, dialBound)
+				t.Errorf("%s: %d dials in flight, past two to each origin = %d", label, inFlightCount, dialBound)
 			}
 			dialGoroutineCount := memoryBoundBubbleGoroutines("created by net/http.(*Transport).startDialConnForLocked in goroutine")
 			peakDialGoroutineCount = max(peakDialGoroutineCount, dialGoroutineCount)
@@ -372,8 +371,8 @@ func TestMemoryBoundDohDetachedDialsAcrossOriginsAndUnderlayChanges(t *testing.T
 		cache.Close()
 		stateLock.Lock()
 		defer stateLock.Unlock()
-		if startedCount != changeCount*dialBound {
-			t.Errorf("%d dials started over %d changes, want %d per change", startedCount, changeCount, dialBound)
+		if startedPerChange := queriesPerChange * len(dohUrls); startedCount != changeCount*startedPerChange {
+			t.Errorf("%d dials started over %d changes, want %d per change", startedCount, changeCount, startedPerChange)
 		}
 		if finishedCount != startedCount {
 			t.Errorf("close joined %d of %d dials", finishedCount, startedCount)

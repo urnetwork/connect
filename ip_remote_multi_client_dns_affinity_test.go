@@ -65,7 +65,7 @@ func TestDnsExitHintDoesNotBindWhenAffinityDisabled(t *testing.T) {
 	update := newMultiClientChannelUpdate(context.Background(), path)
 	defer update.Close()
 	parent.stateLock.Lock()
-	bound := parent.inheritDnsExitHintWithLock(update, path, []IpPath{{ServerName: affinityName}})
+	bound := parent.inheritDnsExitHintWithLock(update, path, []affinityGroupPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if bound || update.client.Load() != nil {
 		t.Fatal("ordinary fresh TLS flow hard-bound to its resolver exit")
@@ -73,7 +73,7 @@ func TestDnsExitHintDoesNotBindWhenAffinityDisabled(t *testing.T) {
 
 	update.pinned = true
 	parent.stateLock.Lock()
-	bound = parent.inheritDnsExitHintWithLock(update, path, []IpPath{{ServerName: affinityName}})
+	bound = parent.inheritDnsExitHintWithLock(update, path, []affinityGroupPath{{ServerName: affinityName}})
 	parent.stateLock.Unlock()
 	if !bound || update.client.Load() != exit {
 		t.Fatal("explicitly pinned flow did not retain DNS-exit affinity")
@@ -98,7 +98,7 @@ func TestDisablingAffinityMaxTimeReleasesDnsChannelHints(t *testing.T) {
 	}
 }
 
-func TestDnsAnswersOfANameShareTheExitOfTheFirstOne(t *testing.T) {
+func TestDnsAnswerUsesTheExitThatResolvedItsAddress(t *testing.T) {
 	parent := dnsAffinityTestParent()
 	settings := parent.settings
 	exitForFirst := &multiClientChannel{ctx: context.Background(), settings: settings}
@@ -125,7 +125,7 @@ func TestDnsAnswersOfANameShareTheExitOfTheFirstOne(t *testing.T) {
 		t.Fatal("second A answer was not joined to its DoH exit")
 	}
 
-	affinityPaths := []IpPath{{ServerName: affinityNameForServerName(domain)}}
+	affinityPaths := []affinityGroupPath{{ServerName: affinityNameForServerName(domain)}}
 	firstMail := destinationServiceTestPath(4, firstAddress.String(), 465)
 	firstMailUpdate := newMultiClientChannelUpdate(context.Background(), firstMail)
 	defer firstMailUpdate.Close()
@@ -142,8 +142,8 @@ func TestDnsAnswersOfANameShareTheExitOfTheFirstOne(t *testing.T) {
 	parent.stateLock.Lock()
 	bound = parent.inheritDnsExitHintWithLock(secondMailUpdate, secondMail, affinityPaths)
 	parent.stateLock.Unlock()
-	if !bound || secondMailUpdate.client.Load() != exitForFirst {
-		t.Fatal("second SMTP address did not join the first one's exit")
+	if !bound || secondMailUpdate.client.Load() != exitForSecond {
+		t.Fatal("second SMTP address did not inherit its resolver exit")
 	}
 }
 
@@ -164,9 +164,8 @@ func TestDnsExitHintYieldsToDestinationPortFailure(t *testing.T) {
 		t.Fatal("DNS answer was not bound")
 	}
 
-	// A later answer for the same name through another exit does not take the
-	// place of the first one, so no hint is left for the flow: it races, and
-	// the race leaves out the exit that failed.
+	// A later answer for the same name supplies a safe domain-level fallback,
+	// while the exact first address remains tied to resolvedExit.
 	dohAlternate := destinationServiceTestPath(4, "8.8.8.8", 443)
 	dohAlternate.SourceIp = net.ParseIP("169.254.0.11")
 	dohAlternate.SourcePort = 53102
@@ -187,11 +186,11 @@ func TestDnsExitHintYieldsToDestinationPortFailure(t *testing.T) {
 	bound := parent.inheritDnsExitHintWithLock(
 		update,
 		mail,
-		[]IpPath{{ServerName: affinityNameForServerName(domain)}},
+		[]affinityGroupPath{{ServerName: affinityNameForServerName(domain)}},
 	)
 	parent.stateLock.Unlock()
-	if bound || update.client.Load() != nil {
-		t.Fatal("destination-specific failure left the DNS-affine SMTP flow to a hint")
+	if !bound || update.client.Load() != alternateExit {
+		t.Fatal("destination-specific failure did not move the DNS-affine SMTP flow to the alternate exit")
 	}
 }
 
@@ -227,7 +226,7 @@ func TestDnsExitHintDoesNotCrossSharedAddressHostnames(t *testing.T) {
 	bound := parent.inheritDnsExitHintWithLock(
 		mailUpdate,
 		mailA,
-		[]IpPath{{ServerName: affinityNameForServerName("mail.alpha.test")}},
+		[]affinityGroupPath{{ServerName: affinityNameForServerName("mail.alpha.test")}},
 	)
 	parent.stateLock.Unlock()
 	if !bound || mailUpdate.client.Load() != exitA {

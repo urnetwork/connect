@@ -1083,9 +1083,10 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		undiscoveredDestinations[destination] = true
 	}
 
-	// destinations with a restored identity pending reuse are dialed first
-	// (PROXYDRAIN1.md §3.5): the restarted window re-forms against the SAME
-	// providers so their NAT flows resume
+	// destinations with a restored identity pending reuse are listed among the
+	// discovered ones (PROXYDRAIN1.md §3.5), in no order of their own
+	// (ip_remote_multi_client_answer_order.go): one that is tried re-forms the
+	// restarted window against the SAME provider, so its NAT flows resume
 	identityLoadCtx := ctx
 	cancelIdentityLoad := func() {}
 	if 0 < self.settings.IdentityLoadTimeout {
@@ -1217,7 +1218,10 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			continue
 		}
 		if !requireModern {
-			destinations[destination] = DestinationStats{Location: self.undiscoveredLocation(destination, nil)}
+			destinations[destination] = DestinationStats{
+				Location:     self.undiscoveredLocation(destination, nil),
+				undiscovered: true,
+			}
 			continue
 		}
 		if modernClientIds == nil {
@@ -1233,7 +1237,10 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 			}
 		}
 		if modern {
-			destinations[destination] = DestinationStats{Location: self.undiscoveredLocation(destination, confirmedLocations)}
+			destinations[destination] = DestinationStats{
+				Location:     self.undiscoveredLocation(destination, confirmedLocations),
+				undiscovered: true,
+			}
 		} else {
 			// a destination with no restored identity forgets nothing
 			self.identityState.ForgetRestored(destination)

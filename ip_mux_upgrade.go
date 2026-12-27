@@ -75,8 +75,8 @@ type DnsUpgradeSettings struct {
 	// tunnel that is still forming needs, except after a mid-session network
 	// change (NetworkChangeAttemptTimeout). The first answer to another
 	// attempt ends that: from then on it has the warm cap, since its servers
-	// are then what does not answer, not the tunnel. Non-positive disables the
-	// cap.
+	// are then what does not answer, not the tunnel. So does an error of one of
+	// the attempt's own servers. Non-positive disables the cap.
 	WarmAttemptTimeout time.Duration
 	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
 	// after a mid-session network change (UpgradeMux.NetworkChanged once the
@@ -823,6 +823,10 @@ type UpgradeMux struct {
 	// tuple to the provider that carried it. Installed with the batch upstream;
 	// nil for generic/server uses where provider affinity is not meaningful.
 	upstreamMultiClient atomic.Pointer[RemoteUserNatMultiClient]
+
+	// when an app last asked for a name that the tunnel has to look up, zero if
+	// never. See tunnelPacketMarks.
+	appAskedTime atomicHostTime
 }
 
 // Whether the owner requires post-quantum now (DnsUpgradeSettings.PostQuantumRequired),
@@ -1162,6 +1166,14 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// an attempt or dial that started without a cap is held to the warm caps
 	// from the path's next answer
 	dohSettings.DohPathProven = self.tunnelDohNextAnswer
+	// and an attempt whose own server sent an error, which comes over a tunnel
+	// that carries, to the attempt's from then
+	dohSettings.DohErrorCap = func() time.Duration {
+		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
+			return settings.Dns.WarmAttemptTimeout
+		}
+		return 0
+	}
 	// no exit carries ipv6: the ipv6 servers are left out rather than dialed
 	// into a timeout (see SetIpv6Unroutable)
 	dohSettings.RemoteIpv6Unroutable = self.isIpv6Unroutable
@@ -1391,6 +1403,7 @@ func (self *UpgradeMux) answerDnsTcpQuery(query []byte, deliver func([]byte) boo
 
 	key := NewDohKey(question.Type.String(), domain)
 	self.firstLoad.dnsStart(key)
+	self.appAskedTime.Store(time.Now())
 	tunnelDohGeneration := self.tunnelDohGeneration.Load()
 	// the resolver or, while failed over, the failover: one of them, never
 	// both; an attempt the warm cap ended is retried at once (forwardTunnelDoh)
@@ -2691,6 +2704,7 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 	if self.answerFromCache(responder, forward, question.Type, recordType, domain) {
 		return true
 	}
+	self.appAskedTime.Store(time.Now())
 	fl, answerStale := self.attachDnsResponder(key, responder)
 	if answerStale {
 		// the flight answered stale and refreshes: so is this query, at once
@@ -4740,8 +4754,18 @@ func (self *UpgradeMux) SetUpstreamBatchClient(upstream *RemoteUserNatMultiClien
 		packet []byte,
 		timeout time.Duration,
 	) bool {
-		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, groupMarkTunnel)
+		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, self.tunnelPacketMarks(time.Now()))
 	})
+}
+
+// The marks of a packet that the tunnel's DNS connections send now. Once an app has
+// asked for a name since the host last slept, an app waits for it; before that it is
+// what an idle connection sends by itself, such as its pings.
+func (self *UpgradeMux) tunnelPacketMarks(now time.Time) groupMarks {
+	if self.appAskedTime.awake(now) {
+		return groupMarkTunnel
+	}
+	return groupMarkTunnel | groupMarkUnasked
 }
 
 // SetSettings updates the mux's DNS and HTTP policy at runtime. The tun's DohCache is

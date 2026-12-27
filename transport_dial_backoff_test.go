@@ -15,9 +15,10 @@ import (
 
 func newDialBackoffTestTransport(base time.Duration, max time.Duration) *PlatformTransport {
 	return &PlatformTransport{
-		log:           NewNoopLogger(),
-		pinnedBackoff: newPinnedDialBackoff(base, max),
-		failBackoff:   newDialFailureBackoff(base, max),
+		log:            NewNoopLogger(),
+		pinnedBackoff:  newPinnedDialBackoff(base, max),
+		failBackoff:    newDialFailureBackoff(base, max),
+		h3FailBackoffs: newH3FailBackoffs(base, max),
 	}
 }
 
@@ -80,7 +81,7 @@ func TestDialRetryAfterBacksOffOnConsecutiveFailures(t *testing.T) {
 
 	fired := func() bool {
 		select {
-		case <-transport.dialRetryAfter(expired, nil):
+		case <-transport.dialRetryAfter(TransportModeH1, expired, nil):
 			return true
 		case <-time.After(50 * time.Millisecond):
 			return false
@@ -90,11 +91,11 @@ func TestDialRetryAfterBacksOffOnConsecutiveFailures(t *testing.T) {
 	if !fired() {
 		t.Fatal("with no failures the retry must keep the reconnect timing")
 	}
-	transport.noteDialFailure(context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
 	if !fired() {
 		t.Fatal("the first failure must keep the reconnect timing")
 	}
-	transport.noteDialFailure(context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
 	if fired() {
 		t.Fatal("a second consecutive failure retried on the expired reconnect timer instead of backing off")
 	}
@@ -106,14 +107,53 @@ func TestDialRetryAfterBacksOffOnConsecutiveFailures(t *testing.T) {
 	}
 
 	// a network change resets the backoff
-	transport.noteDialFailure(context.DeadlineExceeded)
-	transport.noteDialFailure(context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
 	if fired() {
 		t.Fatal("precondition: backing off")
 	}
 	transport.noteKick()
 	if !fired() {
 		t.Fatal("a network change did not reset the backoff")
+	}
+}
+
+// A mode backs off after its own failed dials and not after those of another mode. A
+// connection of any mode and a network change end the backoff of every mode.
+func TestEachModeBacksOffAfterItsOwnFailedDials(t *testing.T) {
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+
+	modes := []TransportMode{TransportModeH1, TransportModeH3, TransportModeH3Dns, TransportModeH3DnsPump}
+	transport := newDialBackoffTestTransport(time.Hour, 4*time.Hour)
+	expired := NewReconnect(0)
+	wantBackoff := func(what string, backsOff func(mode TransportMode) bool) {
+		t.Helper()
+		for _, mode := range modes {
+			if delay := transport.dialRetryDelay(mode, expired, nil); (0 < delay) != backsOff(mode) {
+				t.Errorf("%s: %s waits %s", what, mode, delay)
+			}
+		}
+	}
+	for _, failed := range modes {
+		for range 3 {
+			transport.noteDialFailure(failed, context.DeadlineExceeded)
+		}
+		wantBackoff("after three failed dials of "+string(failed), func(mode TransportMode) bool { return mode == failed })
+		transport.noteDialSuccess()
+	}
+	never := func(TransportMode) bool { return false }
+	for _, end := range []struct {
+		what string
+		note func()
+	}{{what: "a connection", note: transport.noteDialSuccess}, {what: "a network change", note: transport.noteKick}} {
+		for _, mode := range modes {
+			for range 3 {
+				transport.noteDialFailure(mode, context.DeadlineExceeded)
+			}
+		}
+		end.note()
+		wantBackoff("after "+end.what, never)
 	}
 }
 
@@ -125,11 +165,11 @@ func TestDialRetryAfterPinnedKeepsReconnectTimer(t *testing.T) {
 
 	transport := newDialBackoffTestTransport(time.Hour, 4*time.Hour)
 	transport.ipFamily = 4
-	transport.noteDialFailure(context.DeadlineExceeded)
-	transport.noteDialFailure(context.DeadlineExceeded)
-	transport.noteDialFailure(context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
+	transport.noteDialFailure(TransportModeH1, context.DeadlineExceeded)
 	select {
-	case <-transport.dialRetryAfter(NewReconnect(0), nil):
+	case <-transport.dialRetryAfter(TransportModeH1, NewReconnect(0), nil):
 	case <-time.After(time.Second):
 		t.Fatal("pinned transport did not keep the reconnect timer")
 	}
@@ -193,10 +233,11 @@ func TestDialRetryAfterSourceAnchor(t *testing.T) {
 		if !ok {
 			t.Fatalf("could not find %s", signature)
 		}
-		// the wait also ends on a kick or a hold (waitDial)
-		waitsRetryAfter := strings.Contains(body, "self.waitDial(ctx, self.dialRetryAfter(reconnect, err), kickGeneration)")
-		waitsRetryDelay := strings.Contains(body, "retryDelay := self.dialRetryDelay(reconnect, err)") &&
-			strings.Contains(body, "self.waitDial(ctx, afterDelay(retryDelay), kickGeneration)")
+		// the wait also ends on a kick, a hold, or the first packet of an app
+		// after a sleep (waitDialRetry)
+		waitsRetryAfter := strings.Contains(body, "self.waitDialRetry(ctx, self.dialRetryAfter(ptMode, reconnect, err), refused || platformRateLimited(err), kickGeneration)")
+		waitsRetryDelay := strings.Contains(body, "retryDelay := self.dialRetryDelay(TransportModeH1, reconnect, err)") &&
+			strings.Contains(body, "self.waitDialRetry(ctx, afterDelay(retryDelay), refused, kickGeneration)")
 		if !waitsRetryAfter && !waitsRetryDelay {
 			t.Errorf("%s does not back off after a failed dial", signature)
 		}

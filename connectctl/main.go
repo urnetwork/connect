@@ -842,6 +842,9 @@ func newFamilyPlatformTransportGroup(
 	auth *connect.ClientAuth,
 ) *connect.FamilyPlatformTransportGroup {
 	platformUrl := fmt.Sprintf("%s/", connectUrl)
+	platformTransportSettings := connect.DefaultPlatformTransportSettings()
+	// a laptop that naps keeps its connections
+	platformTransportSettings.SchedulerPauseDetector = connect.NewSchedulerPauseDetector(ctx)
 	return connect.NewFamilyPlatformTransportGroup(
 		ctx,
 		connect.DefaultClientStrategySettings(),
@@ -852,7 +855,7 @@ func newFamilyPlatformTransportGroup(
 		familyServiceUrl(platformUrl, 6),
 		auth,
 		connect.TransportModeAuto,
-		connect.DefaultPlatformTransportSettings(),
+		platformTransportSettings,
 		nil,
 	)
 }

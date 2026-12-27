@@ -85,8 +85,8 @@ func TestSilentRouteGetCopyThatLostHoldsTheRouteOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		settings := silentRouteTestSettings(false)
-		strategy := newGetHedgeTestStrategy(ctx, settings)
+		settings := silentRouteTestSettings()
+		strategy := newSilentRouteTestStrategy(ctx, settings, false)
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -128,8 +128,8 @@ func TestSilentRouteKeyedPostCopyThatWonEndsTheHoldoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		settings := silentRouteTestSettings(true)
-		strategy := newGetHedgeTestStrategy(ctx, settings)
+		settings := silentRouteTestSettings()
+		strategy := newSilentRouteTestStrategy(ctx, settings, true)
 		var dark atomic.Bool
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
@@ -180,8 +180,8 @@ func TestSilentRouteGetCopyThatWonEndsTheHoldoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		settings := silentRouteTestSettings(false)
-		strategy := newGetHedgeTestStrategy(ctx, settings)
+		settings := silentRouteTestSettings()
+		strategy := newSilentRouteTestStrategy(ctx, settings, false)
 		var dark atomic.Bool
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
@@ -235,8 +235,8 @@ func TestSilentRouteConcurrentLossesCountAsOneSlowMoment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		settings := silentRouteTestSettings(false)
-		strategy := newGetHedgeTestStrategy(ctx, settings)
+		settings := silentRouteTestSettings()
+		strategy := newSilentRouteTestStrategy(ctx, settings, false)
 		var dark atomic.Bool
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -285,7 +285,7 @@ func TestSilentRouteNetworkChangeEndsTheHoldoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, nil)
 		// the old network's socket, which the change closes
 		local, remote := net.Pipe()

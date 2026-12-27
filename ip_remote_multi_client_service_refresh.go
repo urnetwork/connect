@@ -62,7 +62,7 @@ func (self *multiClientChannel) serviceRefreshCandidateWarning(attempt *serviceR
 	// The exact claim handles an intervening reservation.
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return self.warning || self.quarantined
+	return self.warnedWithLock() || self.quarantined
 }
 
 func (self *multiClientChannel) noteServiceRefreshBlocked(attempt *serviceRefreshBlockedAttempt) {
