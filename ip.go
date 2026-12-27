@@ -5981,10 +5981,12 @@ func (self *ioDeadline) restart() (time.Time, error) {
 // Reports whether an operation that began at start and failed with err should
 // try again, having installed the full bound start+timeout: err is a deadline
 // expiry, and the deadline that expired was earlier than that bound. Any other
-// failure, and an expiry at the full bound, is the operation's result.
+// failure, and an expiry at the full bound, is the operation's result. So is
+// the system giving up on the connection, which reads as a timeout too: the
+// next read of that socket returns EOF, as if the peer had closed in order.
 func (self *ioDeadline) retry(start time.Time, err error) bool {
 	var netErr net.Error
-	if !errors.As(err, &netErr) || !netErr.Timeout() {
+	if !errors.As(err, &netErr) || !netErr.Timeout() || errors.Is(err, syscall.ETIMEDOUT) {
 		return false
 	}
 	bound := start.Add(self.timeout)
