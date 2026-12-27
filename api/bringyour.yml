@@ -17605,7 +17605,9 @@ paths:
         code flow with PKCE S256, `state` and `nonce`. `client_auth` is
         `private_key_jwt` or `client_secret`; a client secret is sealed at once
         under a key only the server's vault holds, and is never answered
-        back. The issuer is an https URL whose host is public. The IdP signs
+        back. A `private_key_jwt` IdP needs the team's key first (`POST
+        /network/idp-key`). The issuer is an https URL whose host is public.
+        The IdP signs
         in to this network alone, and its identities are `(idp_id, sub)`,
         never an email. The team's Owner adds it: any other member is refused
         by the role gate (`RolePermissionRefused`). A network outside the team
@@ -17687,6 +17689,94 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/NetworkIdpSecretArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-key:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Make a team's sign-in key
+      description: |
+        Makes the key pair that the server signs in to the team's
+        `private_key_jwt` IdPs with (RS256, 2048 bits). With `next` false it is
+        the team's first one, used at once, and nothing changes where the team
+        has one. With `next` true it is the one that takes over: it is published
+        beside the used one, and signs nothing until `POST /network/idp-key-use`.
+        One waits at a time (`key_waits`). The private half is sealed and never
+        answered. The answer's `idp` holds the public ones and `key_url`, where
+        the IdP reads them.
+
+        The team's Owner, signed in lately. Records an admin event and sends the
+        Owners and Admins a security notice. A one-command admin token with the
+        `all` scope does it once (`ur admin idp key`): a retry of the same token
+        answers the first result and changes nothing.
+      operationId: networkIdpKey
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpKeyArgs"
+      responses:
+        "200":
+          description: OK, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NetworkIdpChangeResult"
+        "402":
+          description: The network is outside the team tier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaRefusal"
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "503":
+          description: Teams are not available.
+
+  /network/idp-key-use:
+    post:
+      x-internal: true
+      tags: [Network]
+      summary: Use a team's next sign-in key
+      description: |
+        The key that waits takes over, and the server signs with it from then
+        on. The one before stays published for a day (`past`, with its
+        `end_time`), for IdPs that keep a copy, and then goes. Leave a day
+        between making a key and using it, for the same reason. A key that does
+        not wait is refused (`key_gone`), and the one in use changes nothing.
+
+        The team's Owner, signed in lately. Records an admin event and sends the
+        Owners and Admins a security notice. A one-command admin token with the
+        `all` scope does it once (`ur admin idp key use`).
+      operationId: networkIdpKeyUse
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetworkIdpKeyUseArgs"
       responses:
         "200":
           description: OK, or `error`.
@@ -17831,6 +17921,44 @@ paths:
           $ref: "#/components/responses/ClientJwtRefused"
         "503":
           description: Teams are not available.
+
+  /auth/sso/keys/{network_id}:
+    get:
+      x-internal: true
+      tags: [Authentication]
+      summary: Read a team's public sign-in keys
+      description: |
+        The public keys that a team's `private_key_jwt` IdP checks the server's
+        client assertions with (RFC 7523 §2.2, OpenID Connect Core §9), as a
+        JSON Web Key Set: the used one, the next one and those that were used
+        within the last day. An assertion's header names its key's `kid`. It
+        reads no credential. Readers may keep the answer for an hour.
+      operationId: authSsoKeys
+      security: []
+      parameters:
+        - name: network_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - keys
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NetworkIdpPublicKey"
+        "404":
+          description: The network has no keys, or there is no such network.
+        "429":
+          description: Too many requests from the caller's address.
 
   /auth/sso/callback:
     get:
@@ -39615,6 +39743,10 @@ components:
         error:
           type: object
           properties:
+            code:
+              description: For an app's own words, where there are some.
+              type: string
+              enum: [key_none, key_unavailable]
             message:
               type: string
 
@@ -41236,6 +41368,85 @@ components:
         access_days:
           description: For how many days a sign-in through the provider gives access. Somebody whom the provider turned off may keep it that long, unless they are removed here or SCIM says so.
           type: integer
+        keys:
+          description: The keys that the server signs in to a private_key_jwt provider with. The used one, the next one, then the past ones.
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkTeamIdpKey"
+        key_url:
+          description: Where a provider reads the public keys, once the server can sign.
+          type: string
+
+    NetworkTeamIdpKey:
+      type: object
+      required:
+        - key_id
+        - state
+        - create_time
+        - public_key_pem
+      properties:
+        key_id:
+          description: udid
+          type: string
+        state:
+          description: A next key signs nothing yet, and a past one no more. Both are published.
+          type: string
+          enum: [next, used, past]
+        create_time:
+          type: string
+          format: date-time
+        end_time:
+          description: A past key's, when it stops being published.
+          type: string
+          format: date-time
+        public_key_pem:
+          description: The public half, for a provider that takes no address.
+          type: string
+
+    NetworkIdpPublicKey:
+      type: object
+      required:
+        - kty
+        - kid
+        - alg
+        - use
+        - n
+        - e
+      properties:
+        kty:
+          type: string
+          enum: [RSA]
+        kid:
+          description: The key's RFC 7638 thumbprint.
+          type: string
+        alg:
+          type: string
+          enum: [RS256]
+        use:
+          type: string
+          enum: [sig]
+        n:
+          type: string
+        e:
+          type: string
+
+    NetworkIdpKeyArgs:
+      type: object
+      required:
+        - next
+      properties:
+        next:
+          description: The key that takes over from the used one. False makes the team's first.
+          type: boolean
+
+    NetworkIdpKeyUseArgs:
+      type: object
+      required:
+        - key_id
+      properties:
+        key_id:
+          description: udid
+          type: string
 
     NetworkTeamIdpProvider:
       type: object
@@ -41270,7 +41481,7 @@ components:
         code:
           description: For an app's own words, where there are some.
           type: string
-          enum: [provider_gone, own_sign_in_first, no_provider]
+          enum: [provider_gone, own_sign_in_first, no_provider, key_gone, key_waits, key_none, key_limit, key_unavailable]
         message:
           type: string
 
