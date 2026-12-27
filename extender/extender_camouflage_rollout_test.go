@@ -209,7 +209,7 @@ func TestExtenderCamouflageSpliceGate(t *testing.T) {
 	}
 }
 
-// Splice on but no borrowed target reachable: the hello is terminated and the
+// Splice on but no borrowed target reachable: the connection is ended and the
 // degraded fallback-terminate counter increments, apart from the Phase-A
 // terminate, and the status reports degraded coverage, not success (§3.3). A
 // deployment in that state must not report successful camouflage coverage.
