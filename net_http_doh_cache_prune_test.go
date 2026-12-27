@@ -140,3 +140,60 @@ func TestDohCachePruneTimerFollowsTheKeptAnswers(t *testing.T) {
 		check("stored after the close", 0)
 	})
 }
+
+// An answer's lifetime runs on while the host sleeps. After a sleep past it the
+// answer is not fresh, whatever its kind; past the stale bound it is not served
+// at all, and the cache drops it. A nap within the lifetime leaves the rest of
+// it, and a wall clock set back does not lengthen it.
+func TestDohAnswerExpiresWhileTheHostSleeps(t *testing.T) {
+	const ttl = 60 * time.Second
+	const missExpiration = 60 * time.Second
+	hostClock := newTestHostClock(t)
+	storeTime := hostClock.Now()
+	results := []struct {
+		label  string
+		result *DohResult
+		// what may be served past its lifetime, for the bound
+		stale bool
+	}{
+		{"address", &DohResult{Time: storeTime, AddrExpirations: map[netip.Addr]time.Time{
+			netip.MustParseAddr("192.0.2.1"): storeTime.Add(ttl),
+		}}, true},
+		{"raw answer", &DohResult{Time: storeTime, Response: []byte{0}, Expiration: storeTime.Add(ttl)}, true},
+		{"miss", &DohResult{Time: storeTime, Miss: true}, false},
+	}
+	steps := []struct {
+		name   string
+		move   func()
+		valid  bool
+		usable bool
+		// the address's remaining lifetime
+		remaining time.Duration
+	}{
+		{"at once", func() {}, true, true, ttl},
+		{"a nap within the lifetime", func() { hostClock.sleep(ttl / 2) }, true, true, ttl / 2},
+		{"a sleep past the lifetime", func() { hostClock.sleep(ttl) }, false, true, 0},
+		{"the wall clock set back", func() { hostClock.awake(ttl + time.Second); hostClock.setBack(time.Hour) }, false, true, 0},
+		{"a sleep past the stale bound", func() { hostClock.sleep(time.Hour + dohStaleServeBound) }, false, false, 0},
+	}
+	for _, step := range steps {
+		step.move()
+		now := hostClock.Now()
+		for _, c := range results {
+			if valid := c.result.Valid(now, missExpiration); valid != step.valid {
+				t.Errorf("%s, %s: valid %t, want %t", step.name, c.label, valid, step.valid)
+			}
+			usable := c.stale && step.usable
+			if got := c.result.staleUsable(now); got != usable {
+				t.Errorf("%s, %s: stale-usable %t, want %t", step.name, c.label, got, usable)
+			}
+			// the cache keeps what may still be served, and nothing else
+			if keep := hostBefore(now, c.result.pruneTime(missExpiration)); keep != (step.valid || usable) {
+				t.Errorf("%s, %s: kept %t, want %t", step.name, c.label, keep, step.valid || usable)
+			}
+		}
+		if remaining := results[0].result.remainingTtl(now); remaining != uint32(step.remaining/time.Second) {
+			t.Errorf("%s: %ds of lifetime left, want %s", step.name, remaining, step.remaining)
+		}
+	}
+}

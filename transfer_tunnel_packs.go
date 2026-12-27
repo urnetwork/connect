@@ -57,7 +57,8 @@ func (self *tunnelPackBound) release() {
 }
 
 // The Packs that wait for their sequence beside its channel, which has room for
-// the places only. Once one waits here the next ones of its connection follow it,
+// one Pack in each place only: those beyond the places, and the datagrams of a flow
+// that share one. Once one waits here the next ones of its connection follow it,
 // whether or not they have a place, so none passes an earlier one: also a new
 // connect from the same port, which the last connection's reset would end. The zero
 // value is ready. Safe for concurrent use.
@@ -67,15 +68,16 @@ type tunnelPackQueue struct {
 	count     atomic.Int32
 }
 
-// Takes sendPack when it entered beyond the places or when an earlier one of its
-// connection waits here.
+// Takes sendPack when it entered beyond the places, when it shares its place, or
+// when an earlier one of its connection waits here.
 func (self *tunnelPackQueue) push(sendPack *SendPack) bool {
-	if sendPack.tunnelPackBound == nil && self.Len() == 0 {
+	belongs := sendPack.tunnelPackBound != nil || sendPack.sharesPlace
+	if !belongs && self.Len() == 0 {
 		return false
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if sendPack.tunnelPackBound == nil && !slices.ContainsFunc(self.packs, func(pack *SendPack) bool {
+	if !belongs && !slices.ContainsFunc(self.packs, func(pack *SendPack) bool {
 		return pack.schedulingKey == sendPack.schedulingKey
 	}) {
 		return false

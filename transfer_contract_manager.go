@@ -668,8 +668,9 @@ type ContractManagerSettings struct {
 	// its queue, for a destination that is never used again), and prevents
 	// handing out a stale contract the platform may have already force-closed
 	// server-side — keep this below the platform's unused-contract force-close
-	// window (5 minutes). <= 0 disables enqueue-age expiry; signed absolute
-	// deadlines always apply.
+	// window (5 minutes). The age counts the host's sleep, as the platform's
+	// window does. <= 0 disables enqueue-age expiry; signed absolute deadlines
+	// always apply.
 	ContractQueueExpireTimeout time.Duration
 	// The longest wait between passes of the expiry worker while contracts are
 	// queued; enqueue-age expiry shortens it to ContractQueueExpireTimeout/2. A
@@ -2594,7 +2595,7 @@ func (self *ContractManager) createContract(contractKey ContractKey, contractSeq
 		now := time.Now()
 		self.mutex.Lock()
 		defer self.mutex.Unlock()
-		if entry, ok := self.createContractRequestIds[request]; ok && !entry.inFlight && now.Sub(entry.createTime) < timeout {
+		if entry, ok := self.createContractRequestIds[request]; ok && entry.reusable(now, timeout) {
 			entry.inFlight = true
 			requestIdFirstSendTime = entry.createTime
 			return entry.requestId, true
@@ -3717,6 +3718,13 @@ type queuedContract struct {
 	expirationTimeUnixMilli *int64
 }
 
+// Whether the contract was queued before the enqueue-age cutoff by either of
+// the host's clocks. The platform's window for an unused contract runs on while
+// the host sleeps, and the monotonic clock does not.
+func (self *queuedContract) enqueuedBefore(minEnqueueTime time.Time) bool {
+	return hostPast(minEnqueueTime, self.enqueueTime)
+}
+
 // The original key also fences legacy queues that intentionally collapse
 // routing keys. Successor indices and larger reservations are not retries.
 type contractCreateRequest struct {
@@ -3732,6 +3740,12 @@ type createContractRequestId struct {
 	createTime time.Time
 	// a request that carries the id has not returned
 	inFlight bool
+}
+
+// Whether the need's next request at now may carry the id again. The timeout
+// counts the host's sleep, as the platform's record of the id does.
+func (self *createContractRequestId) reusable(now time.Time, timeout time.Duration) bool {
+	return !self.inFlight && hostElapsed(self.createTime, now) < timeout
 }
 
 // Ends the request of `request` that carried `requestId`. An answer retires
@@ -3914,7 +3928,7 @@ func (self *contractQueue) hasContract(minEnqueueTime time.Time) bool {
 
 	currentTimeUnixMilli := self.platformClock.Now().UnixMilli()
 	for _, queuedContract := range self.contracts {
-		if queuedContract.enqueueTime.Before(minEnqueueTime) ||
+		if queuedContract.enqueuedBefore(minEnqueueTime) ||
 			(queuedContract.expirationTimeUnixMilli != nil && *queuedContract.expirationTimeUnixMilli <= currentTimeUnixMilli) {
 			continue
 		}
@@ -3947,22 +3961,22 @@ func (self *contractQueue) ExpireBeforeKeepingNewest(
 	currentTimeUnixMilli := self.platformClock.Now().UnixMilli()
 	expired := []*protocol.Contract{}
 	var newestId Id
-	var newestTime time.Time
+	var newest *queuedContract
 	for contractId, queued := range self.contracts {
 		if queued.expirationTimeUnixMilli != nil && *queued.expirationTimeUnixMilli <= currentTimeUnixMilli {
 			expired = append(expired, queued.contract)
 			delete(self.contracts, contractId)
 			continue
 		}
-		if newestTime.IsZero() || newestTime.Before(queued.enqueueTime) {
+		if newest == nil || newest.enqueueTime.Before(queued.enqueueTime) {
 			newestId = contractId
-			newestTime = queued.enqueueTime
+			newest = queued
 		}
 	}
 
 	for contractId, queued := range self.contracts {
-		if queued.enqueueTime.Before(minEnqueueTime) &&
-			(contractId != newestId || !newestTime.Before(minEnqueueTime)) {
+		if queued.enqueuedBefore(minEnqueueTime) &&
+			(contractId != newestId || !newest.enqueuedBefore(minEnqueueTime)) {
 			expired = append(expired, queued.contract)
 			delete(self.contracts, contractId)
 		}
@@ -3970,13 +3984,13 @@ func (self *contractQueue) ExpireBeforeKeepingNewest(
 	return expired
 }
 
-// The enqueue age is the device's monotonic time; the signed deadline is the
-// platform's, judged on its clock (platform_clock.go).
+// The enqueue age is the device's own time, its sleep counted (enqueuedBefore);
+// the signed deadline is the platform's, judged on its clock (platform_clock.go).
 func (self *contractQueue) expireWithLock(minEnqueueTime time.Time) []*protocol.Contract {
 	var expired []*protocol.Contract
 	currentTimeUnixMilli := self.platformClock.Now().UnixMilli()
 	for contractId, queuedContract := range self.contracts {
-		if queuedContract.enqueueTime.Before(minEnqueueTime) ||
+		if queuedContract.enqueuedBefore(minEnqueueTime) ||
 			(queuedContract.expirationTimeUnixMilli != nil && *queuedContract.expirationTimeUnixMilli <= currentTimeUnixMilli) {
 			expired = append(expired, queuedContract.contract)
 			delete(self.contracts, contractId)

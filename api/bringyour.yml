@@ -2342,6 +2342,19 @@ paths:
         https://ur.io. The messages quoted below are the ones people's
         clients get.
 
+        Hosted proxies are part of Pro. A network that has none in its plan
+        (`plan.hosted_proxies` on `/network/proxies` is `pro_required`) is
+        refused a new one: 200 with `error.reason` `proxy_pro_required`,
+        `error.upgrade_required`, `error.client_limit_exceeded` false and the
+        message "Hosted proxies, including the browser extension, are part of
+        Pro. Get Pro at ur.io. Running many proxies? Ask about the Embed plan:
+        ur.io/embed". Nothing is created, and neither limit below is spent. A
+        re-auth of a hosted proxy's own client is refused the same way. The
+        refusal removes no proxy: those the network holds work again once it
+        has Pro or an Embed plan's allowance. A free network created before
+        hosted proxies became part of Pro still has the free plan's, under
+        the limits below.
+
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
         enforced, whether or not the deployment enforces concurrent clients:
@@ -3986,6 +3999,9 @@ paths:
         the public fields and `has_preshared_key`; `client_private_key` and
         `config` are empty and `preshared_key` is absent. To download a
         config again, make a new one with `/network/proxy/wg-config`.
+
+        `plan.hosted_proxies` is `pro_required` for a network whose plan has
+        no hosted proxies. The list shows the proxies it holds all the same.
 
         SOCKS, WireGuard and OpenVPN are part of Pro. Each proxy's
         `pro_features` lists the Pro-only features it used in the last 14 days
@@ -9417,10 +9433,9 @@ paths:
       tags: [Account]
       summary: Account Revoke API Key
       description: |
-        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
-        key signs in nowhere from now on, its OAuth tokens end at the hosted
-        MCP within a minute, and every client and proxy it opened is removed
-        now. The key's row stays, revoked, so its usage keeps its name. A key
+        One-switch revoke of an agent key: the key signs in nowhere from now
+        on, its OAuth tokens end at the hosted MCP within a minute, and every
+        client and proxy it opened is removed now. The key's row stays, revoked, so its usage keeps its name. A key
         may revoke itself and no other. A key that expires, or is removed, ends
         its clients and proxies too, within a minute.
       operationId: accountRevokeApiKey
@@ -9451,7 +9466,7 @@ paths:
         spend caps in dollars and transfer caps in GiB, a day and a month,
         the locations its proxies may use (two-letter country codes or
         location ids), an expiry, and its x402 payment cap, at most $100 a
-        payment (sidecar DESIGN-MCP.md §51.5). A revoke already set stays set.
+        payment. A revoke already set stays set.
       operationId: accountSetApiKeyPolicy
       security:
         - BearerAuth: []
@@ -9476,9 +9491,9 @@ paths:
       tags: [Account]
       summary: Account Agent Key Usage
       description: |
-        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
-        §51.12): bytes, enclave hours, model calls, compute charges, searches
-        and x402 purchases with their settlement ids. Never a site, a
+        Usage per agent key per UTC day, counts only: bytes, enclave hours,
+        model calls, compute charges, searches and x402 purchases with their
+        settlement ids. Never a site, a
         destination, content, a DNS query or an address. A caller signed in
         with a key, or a token minted for one, sees that key's alone; the
         network signed in sees every key's. Rows are kept 400 days.
@@ -21793,9 +21808,9 @@ components:
           $ref: "#/components/schemas/NetworkAcquisition"
         agent:
           description: |
-            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
-            §51.5): by `wallet_auth` or a seedphrase only. The network is
-            agent_only until a person attaches. Free sign-ups are under the
+            An agent's own sign-up, with no person: by `wallet_auth` or a
+            seedphrase only. The network is agent_only until a person
+            attaches. Free sign-ups are under the
             per-source limit, unchanged.
           type: boolean
         agent_payment:
@@ -21803,9 +21818,8 @@ components:
 
     NetworkCreateAgentPayment:
       description: |
-        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
-        an x402 payment for `sku_id`, a Team month, a data pack or compute
-        credit (never the Pro month). Without `payment` the sign-up is
+        A paid agent sign-up: an x402 payment for `sku_id`, one of the skus
+        `GET /x402/skus` lists for agents. Without `payment` the sign-up is
         answered 402 with the sku's terms in its body (`x402`, the v1 terms;
         `payment_required`, the v2 terms). With it, once the sign-up's
         credentials are proven, the payment settles in place of the
@@ -22663,8 +22677,20 @@ components:
             - message
           properties:
             client_limit_exceeded:
-              description: A hard cap or a rate limit was hit.
+              description: |
+                A hard cap or a rate limit was hit. False when `reason` is
+                `proxy_pro_required`.
               type: boolean
+            reason:
+              description: |
+                Which plan rule refused, for the refusals a client tells
+                apart. Decide on it first, then on `upgrade_required`.
+                - `proxy_pro_required`: hosted proxies are part of Pro, and
+                  the network has neither Pro nor an Embed plan's allowance.
+                  Offer Pro, and keep the network's proxies: they work again
+                  once it has Pro.
+                Absent for every other refusal. More values may follow.
+              type: string
             upgrade_required:
               description: |
                 A plan limit that UR Pro lifts refused the request: the free
@@ -24395,6 +24421,13 @@ components:
                 issued, and the credentials a proxy already holds stop
                 working at the proxy. While false, every plan uses them.
               type: boolean
+            hosted_proxies:
+              description: |
+                `pro_required`: the network's plan has no hosted proxies. Its
+                proxies are refused, and so is a new one, until it has Pro or
+                an Embed plan's allowance. This removes none. Absent for a
+                network that has hosted proxies. More values may follow.
+              type: string
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
@@ -31194,8 +31227,8 @@ components:
     AgentKeyPolicyArgs:
       type: object
       description: |
-        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
-        optional; an absent cap is no cap.
+        An agent key's policy. Every field is optional; an absent cap is no
+        cap.
       properties:
         spend_cap_day_usd:
           type: number
@@ -37456,6 +37489,13 @@ components:
           format: int64
           minimum: 1
           maximum: 20
+        note:
+          description: |
+            What the sku leaves out that its buyer may expect: a data pack or
+            compute credit adds no hosted proxy, and what does. The terms of
+            these skus say the same in `error` before anything is paid.
+            Absent otherwise.
+          type: string
 
     X402SkusResult:
       type: object
@@ -37547,6 +37587,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/X402Accept"
+        reason:
+          description: |
+            Which plan rule asks for the payment, as `error.reason` names it
+            in the JSON refusal (`proxy_pro_required`). Absent for a limit.
+          type: string
 
     X402ResourceInfo:
       type: object

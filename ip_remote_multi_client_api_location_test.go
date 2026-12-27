@@ -49,9 +49,9 @@ func TestRestoredIdentityShowsItsSavedLocation(t *testing.T) {
 	destinations, err := fixture.generator.NextDestinationsContext(ctx, 3, nil, "quality")
 	AssertEqual(t, err, nil)
 	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{
-		RequireMultiHopId(fixedClientId): {},
-		located.Destination:              {Location: saved},
-		older.Destination:                {},
+		RequireMultiHopId(fixedClientId): {undiscovered: true},
+		located.Destination:              {Location: saved, undiscovered: true},
+		older.Destination:                {undiscovered: true},
 	})
 }
 
@@ -85,8 +85,8 @@ func TestConfirmedDestinationsTakeTheConfirmationsLocation(t *testing.T) {
 	destinations, err := fixture.generator.NextDestinationsContext(ctx, 2, nil, "quality")
 	AssertEqual(t, err, nil)
 	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{
-		RequireMultiHopId(fixedClientId): {Location: fixedLocation},
-		restored.Destination:             {Location: fresh},
+		RequireMultiHopId(fixedClientId): {Location: fixedLocation, undiscovered: true},
+		restored.Destination:             {Location: fresh, undiscovered: true},
 	})
 }
 
