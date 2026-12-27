@@ -719,7 +719,15 @@ func TestStickyRequiredDropsAndAuditsPlaintextAfterASeal(t *testing.T) {
 	}
 
 	rig.bWire.dropControl.Store(false)
-	rig.waitEvent(t, rig.eventsA, EncryptionEventSealed)
+	// What a sends before it is sealed again is discarded. The event does not tell: it is held back while another of
+	// a's sessions to b is sealed, and one of the opening's may still be unread.
+	for rig.aSession(t).Cipher() == nil {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-rig.ctx.Done():
+			t.Fatal("a never sealed again")
+		}
+	}
 	if admitted, err := stickySend(t, rig.a, rig.bClientId, "resealed", 60*time.Second); !admitted {
 		t.Fatalf("the send after the reseal was refused: %v", err)
 	}
