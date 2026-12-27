@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -594,4 +595,297 @@ func TestWindowSearchCountsItsOwnAnswersOnly(t *testing.T) {
 	AssertEqual(t, window.settleSearch(0, 0, 0), false)
 	window.noteSearchAnswer(window.searchPass(), false)
 	AssertEqual(t, window.settleSearch(0, 0, 0), true)
+}
+
+// Waits until a pass of the window searches on though nobody else is on offer,
+// or, unanswered, until one has begun that knows of no answer yet.
+func (self windowSearchTestCase) waitSearch(t *testing.T, multi *RemoteUserNatMultiClient, answeredEmpty bool) {
+	t.Helper()
+	window := multi.windows[self.windowType]
+	searching := func() bool {
+		window.stateLock.Lock()
+		defer window.stateLock.Unlock()
+		return window.discoveryDemand.owner != nil && window.search.answeredEmpty == answeredEmpty
+	}
+	for start := time.Now(); !searching(); time.Sleep(10 * time.Millisecond) {
+		if 5*time.Minute < time.Since(start) {
+			t.Fatal("the window doesn't search")
+		}
+	}
+}
+
+// The platform has one provider for a window of two exits or more, and its exit
+// ends while the window searches for others: the window asks for the provider
+// again at once, not when the search has waited out its time.
+func TestWindowThatSearchesTakesItsEndedExitBackAtOnce(t *testing.T) {
+	windowSearchTestRun(t, func(t *testing.T, test windowSearchTestCase, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile) *RemoteUserNatMultiClient) {
+		provider := network.addProvider(true)
+		multi := connect(unfixedTestProfile(test.windowType))
+		window := multi.windows[test.windowType]
+		for _, end := range []struct {
+			name string
+			exit func()
+		}{
+			{"ended", func() { window.unorderedClients()[0].Cancel() }},
+			{"shuffled", multi.Shuffle},
+		} {
+			// in the middle of a search
+			time.Sleep(time.Minute)
+			test.waitSearch(t, multi, true)
+			time.Sleep(time.Second)
+			test.requireExits(t, "searching", multi, provider)
+			end.exit()
+			start := time.Now()
+			for window.hardMinimumClientCount(false) == 0 {
+				if 2*time.Second < time.Since(start) {
+					t.Fatalf("%s: no exit for %s, though its provider is on offer", end.name, time.Since(start))
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	})
+}
+
+// Ends the window's exits while a search is left with nobody else, and requires
+// one new search in the time a search waits.
+func (self windowSearchTestCase) requireOneSearchAfter(t *testing.T, multi *RemoteUserNatMultiClient, end func()) {
+	t.Helper()
+	window := multi.windows[self.windowType]
+	time.Sleep(time.Minute)
+	self.waitSearch(t, multi, true)
+	time.Sleep(time.Second)
+	pass := window.searchPass()
+	end()
+	time.Sleep(10 * time.Second)
+	if passCount := window.searchPass() - pass; passCount != 1 {
+		t.Errorf("%d new searches, want 1", passCount)
+	}
+}
+
+// The window's exit of the provider.
+func (self windowSearchTestCase) exitOf(t *testing.T, multi *RemoteUserNatMultiClient, provider Id) *multiClientChannel {
+	t.Helper()
+	exits := multi.windows[self.windowType].unorderedClients()
+	i := slices.IndexFunc(exits, func(exit *multiClientChannel) bool {
+		return exit.Destination().Tail() == provider
+	})
+	if i < 0 {
+		t.Fatal("the window doesn't hold the provider")
+	}
+	return exits[i]
+}
+
+// The provider is gone with its exit: the window asks for it once, with a new
+// search that then waits out its time.
+func TestWindowThatSearchesAsksOnceForAnEndedExitThatIsGone(t *testing.T) {
+	windowSearchTestRun(t, func(t *testing.T, test windowSearchTestCase, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile) *RemoteUserNatMultiClient) {
+		gone := network.addProvider(true)
+		multi := connect(windowFillTestSixProfileOf(test.windowType))
+		test.requireOneSearchAfter(t, multi, func() {
+			network.setListed(gone, false)
+			test.exitOf(t, multi, gone).Cancel()
+		})
+		test.requireExits(t, "its provider gone", multi)
+	})
+}
+
+// An exit ends while the search has no answer yet, and the platform offers
+// others: the search goes on and takes them.
+func TestWindowThatSearchesGoesOnUntilItsAnswerWhenAnExitEnds(t *testing.T) {
+	windowSearchTestRun(t, func(t *testing.T, test windowSearchTestCase, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile) *RemoteUserNatMultiClient) {
+		provider := network.addProvider(true)
+		multi := connect(windowFillTestSixProfileOf(test.windowType))
+		window := multi.windows[test.windowType]
+		time.Sleep(time.Minute)
+		test.waitSearch(t, multi, true)
+		test.waitSearch(t, multi, false)
+		pass := window.searchPass()
+		test.requireExits(t, "searching", multi, provider)
+		other := network.addProvider(true)
+		window.unorderedClients()[0].Cancel()
+		start := time.Now()
+		for !slices.Contains(slices.Collect(maps.Values(test.exits(multi))), other) {
+			if 2*time.Second < time.Since(start) {
+				t.Fatalf("no other exit for %s, though one is on offer", time.Since(start))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if passCount := window.searchPass() - pass; passCount != 0 {
+			t.Errorf("%d new searches before the other exit joined, want none", passCount)
+		}
+	})
+}
+
+// Many exits failed at once, so that the window keeps the next that fails,
+// warned, though it has ended: the searches don't end one after the other for as
+// long as it is there.
+func TestWindowThatKeepsAnEndedExitSearchesAsBefore(t *testing.T) {
+	windowSearchTestRun(t, func(t *testing.T, test windowSearchTestCase, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile) *RemoteUserNatMultiClient) {
+		gone := network.addProvider(true)
+		failed := network.addProvider(true)
+		multi := connect(windowFillTestSixProfileOf(test.windowType))
+		window := multi.windows[test.windowType]
+		test.requireOneSearchAfter(t, multi, func() {
+			network.setListed(gone, false)
+			test.exitOf(t, multi, gone).Cancel()
+			for window.verdictRemovalAllowed(time.Now()) {
+			}
+			exit := test.exitOf(t, multi, failed)
+			exit.addVerdictError(errors.New("Blackhole (test)"), time.Now())
+			exit.cancel()
+		})
+		test.requireExits(t, "the failed exit kept", multi, failed)
+	})
+}
+
+// One of the exits ends while the window searches with nobody else on offer. An
+// exit is left, of the window or of the other one that the traffic uses, so the
+// search waits out its time, and the ended exit keeps its flows until then.
+func TestWindowThatSearchesWaitsOutItsTimeWhileAnExitIsLeft(t *testing.T) {
+	windowSearchTestRun(t, func(t *testing.T, test windowSearchTestCase, network *windowSearchTestNetwork, connect func(profile *PerformanceProfile) *RemoteUserNatMultiClient) {
+		provider := network.addProvider(true)
+		multi := connect(windowFillTestSixProfileOf(test.windowType))
+		window := multi.windows[test.windowType]
+		requireNoSearch := func(what string) {
+			t.Helper()
+			// the first seconds of a search
+			time.Sleep(time.Minute)
+			test.waitSearch(t, multi, true)
+			test.waitSearch(t, multi, false)
+			test.waitSearch(t, multi, true)
+			pass := window.searchPass()
+			ended := test.exitOf(t, multi, provider)
+			ended.Cancel()
+			time.Sleep(5 * time.Second)
+			if passCount := window.searchPass() - pass; passCount != 0 {
+				t.Errorf("%s: %d new searches, want none", what, passCount)
+			}
+			if !slices.Contains(window.unorderedClients(), ended) {
+				t.Errorf("%s: the ended exit is cleared away before its search is over", what)
+			}
+		}
+		other := network.addProvider(true)
+		test.waitExitCount(t, "another exit", multi, 2)
+		requireNoSearch("another exit")
+		network.setListed(other, false)
+		test.exitOf(t, multi, other).Cancel()
+		if err := multi.SetPerformanceProfile(nil); err != nil {
+			t.Fatal(err)
+		}
+		test.waitExitCount(t, "without the other exit", multi, 1)
+		requireNoSearch("an exit of the other window")
+	})
+}
+
+// Which exits keep a search that is left with an ended one waiting.
+func TestSearchEndsForAnEndedExitOnlyWhereNoneIsLeft(t *testing.T) {
+	exit := func(ended bool, warned bool) *multiClientChannel {
+		client := reputationTestClient(DestinationStats{})
+		client.ctx, client.cancel = context.WithCancel(context.Background())
+		if ended {
+			client.cancel()
+		}
+		client.setWarning(warned, warnUnhealthy)
+		return client
+	}
+	live, warned := exit(false, false), exit(false, true)
+	ended, kept := exit(true, false), exit(true, true)
+	for name, test := range map[string]struct {
+		unanswered  bool
+		noFormation bool
+		exits       []*multiClientChannel
+		siblings    map[WindowType][]*multiClientChannel
+		profile     *PerformanceProfile
+		ends        bool
+	}{
+		"its only exit":             {exits: []*multiClientChannel{ended}, ends: true},
+		"no answer yet":             {exits: []*multiClientChannel{ended}, unanswered: true},
+		"no exit":                   {},
+		"the others not known":      {exits: []*multiClientChannel{ended}, noFormation: true},
+		"another exit":              {exits: []*multiClientChannel{ended, live}},
+		"a warned exit":             {exits: []*multiClientChannel{ended, warned}},
+		"one kept beside it":        {exits: []*multiClientChannel{ended, kept}, ends: true},
+		"only one that is kept":     {exits: []*multiClientChannel{kept}},
+		"an exit elsewhere":         {exits: []*multiClientChannel{ended}, siblings: map[WindowType][]*multiClientChannel{WindowTypeSpeed: {live}}},
+		"a warned exit elsewhere":   {exits: []*multiClientChannel{ended}, siblings: map[WindowType][]*multiClientChannel{WindowTypeSpeed: {warned}}},
+		"an ended exit elsewhere":   {exits: []*multiClientChannel{ended}, siblings: map[WindowType][]*multiClientChannel{WindowTypeSpeed: {ended}}, ends: true},
+		"an exit not in use":        {exits: []*multiClientChannel{ended}, siblings: map[WindowType][]*multiClientChannel{WindowTypeSpeed: {live}}, profile: unfixedTestProfile(WindowTypeQuality), ends: true},
+		"an exit of the limited":    {exits: []*multiClientChannel{ended}, siblings: map[WindowType][]*multiClientChannel{WindowTypeLimited: {live}}, profile: unfixedTestProfile(WindowTypeQuality)},
+		"the limited's exit, ended": {exits: []*multiClientChannel{ended}, siblings: map[WindowType][]*multiClientChannel{WindowTypeLimited: {ended}}, ends: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			formation := newWindowFormation()
+			newWindow := func(windowType WindowType, exits []*multiClientChannel) *multiClientWindow {
+				window := &multiClientWindow{windowType: windowType, performanceProfile: test.profile, clients: map[Id]*multiClientChannel{}}
+				for _, exit := range exits {
+					window.clients[NewId()] = exit
+				}
+				window.formation.Store(formation)
+				formation.windows = append(formation.windows, window)
+				return window
+			}
+			window := newWindow(WindowTypeQuality, test.exits)
+			for windowType, exits := range test.siblings {
+				newWindow(windowType, exits)
+			}
+			if test.noFormation {
+				window.formation.Store(nil)
+			}
+			window.beginSearch()
+			window.noteSearchAnswer(window.searchPass(), test.unanswered)
+			if ends := window.searchLeftWithEndedExit(); ends != test.ends {
+				t.Errorf("the search ends: %t, want %t", ends, test.ends)
+			}
+		})
+	}
+}
+
+// What an app sees of it: its exit ends while a connection attempt has no answer
+// yet, the window searches with nobody else on offer, and another exit is left.
+// The attempt goes on there with a retransmit, and the app hears of no error.
+func TestConnectionAttemptOutlivesItsExitWhereAnotherIsLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := reraceFlow(4, 0, 45100)
+		harness := newReraceHarness(t, []reraceExitSpec{
+			{name: "a", tier: 0, answer: func(candidate *IpPath) reraceAnswer {
+				if reraceSameFlow(candidate, path) {
+					return reraceSilent
+				}
+				return reraceAccept
+			}},
+			{name: "b", tier: 1},
+		}, nil)
+		// an exit is given up for its silence only while it carries others
+		reraceHealthySibling(t, harness, 4)
+		// the start of a search, which the platform answers at once
+		window := harness.multiClient.windows[WindowTypeQuality]
+		for pass := window.searchPass(); window.searchPass() == pass; time.Sleep(10 * time.Millisecond) {
+			if 5*time.Minute < time.Since(harness.start) {
+				t.Fatal("the window doesn't search")
+			}
+		}
+		windowSearchTestCase{windowType: WindowTypeQuality}.waitSearch(t, harness.multiClient, true)
+
+		start := time.Now()
+		harness.syn(path)
+		a := harness.channel("a")
+		if harness.boundTo(path) != a {
+			t.Fatal("the attempt is not with the exit of the best tier")
+		}
+		a.Cancel()
+		for _, offset := range reraceSynSchedule[1:4] {
+			if harness.waitForSynAck(path, start.Add(offset)) {
+				break
+			}
+			harness.syn(path)
+		}
+		harness.settle()
+		packets := harness.delivered(path)
+		if len(packets) != 1 {
+			t.Fatalf("the app received %d packets, want the answer alone", len(packets))
+		}
+		if _, ok := harness.synAck(path); !ok || harness.boundTo(path) != harness.channel("b") {
+			t.Fatal("the attempt did not go on at the exit that is left")
+		}
+	})
 }

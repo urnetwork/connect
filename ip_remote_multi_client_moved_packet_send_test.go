@@ -35,6 +35,7 @@ func TestMovedConnectionThatSendsAsItsNewExitEndsTakesItsPacketOnce(t *testing.T
 
 				f.exits.setSilent(false)
 				f.exits.refuseNext(refuserCount)
+				f.takeSlot(exit)
 				f.mark()
 				exit.Cancel()
 				f.sendPayload("two")
@@ -83,6 +84,7 @@ func TestMovedConnectionsSendWhileTheirNewExitIsRemoved(t *testing.T) {
 				t.Fatal("premise: no packet is kept")
 			}
 
+			f.takeSlot(exit)
 			f.mark()
 			exit.Cancel()
 			var group sync.WaitGroup

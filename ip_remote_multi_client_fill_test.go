@@ -99,8 +99,12 @@ func TestWindowWithAllThereIsIsFilled(t *testing.T) {
 
 // A window of at least six exits.
 func windowFillTestSixProfile() *PerformanceProfile {
+	return windowFillTestSixProfileOf(WindowTypeQuality)
+}
+
+func windowFillTestSixProfileOf(windowType WindowType) *PerformanceProfile {
 	return &PerformanceProfile{
-		WindowType: WindowTypeQuality,
+		WindowType: windowType,
 		WindowSize: WindowSizeSettings{WindowSizeMin: 6, WindowSizeMax: 6},
 	}
 }

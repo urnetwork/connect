@@ -44,6 +44,7 @@ func TestConnectionThatSendsAsItsExitEndsIsMoved(t *testing.T) {
 						f.open()
 					}
 					exit := f.boundTo(f.flow)
+					f.takeSlot(exit)
 					f.mark()
 					exit.Cancel()
 					if sends {
@@ -103,6 +104,7 @@ func TestConnectionTakesItsPacketToItsNewExit(t *testing.T) {
 			f.multiClient.clientUpdates[successor] = map[*multiClientChannelUpdate]bool{kept: true}
 		}()
 		f.multiClient.demotionObserve(record.clientId, record.class, false, 100)
+		f.takeSlot(exit)
 		f.mark()
 		exit.Cancel()
 		f.sendDatagram()
@@ -157,6 +159,7 @@ func TestConnectionsSendWhileTheirExitIsRemoved(t *testing.T) {
 			f := newMovedRefusalTest(t, 4, 3, nil)
 			flows := f.openSite(4)
 			exit := f.boundTo(flows[0])
+			f.takeSlot(exit)
 			f.mark()
 			exit.Cancel()
 			var group sync.WaitGroup
@@ -178,6 +181,27 @@ func TestConnectionsSendWhileTheirExitIsRemoved(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Takes the exit's slot from it, as another client under its client id does. Its
+// window then does not remove the exit, however soon it looks for ended ones, and the
+// test says when the exit is removed.
+func (self *movedRefusalTest) takeSlot(exit *multiClientChannel) {
+	self.t.Helper()
+	taken := false
+	for _, window := range self.multiClient.windows {
+		func() {
+			window.stateLock.Lock()
+			defer window.stateLock.Unlock()
+			if window.clients[exit.ClientId()] == exit {
+				delete(window.clients, exit.ClientId())
+				taken = true
+			}
+		}()
+	}
+	if !taken {
+		self.t.Fatal("premise: no window has the exit")
 	}
 }
 

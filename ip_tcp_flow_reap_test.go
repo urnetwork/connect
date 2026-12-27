@@ -1,6 +1,7 @@
 // A provider TCP flow is reaped by its own timeouts, not by kernel
-// keepalive: a silent upstream at ReadTimeout after the last read began, a
-// silent source at IdleTimeout after its last packet. Every event runs in
+// keepalive: a silent upstream at ReadTimeout after the last read began or the
+// source's last bytes, whichever is later, a silent source at IdleTimeout after
+// its last packet. Every event runs in
 // virtual time over an in-memory upstream, with the default timeouts.
 package connect
 
@@ -205,8 +206,9 @@ func (self *tcpReapTestFlow) done() bool {
 	}
 }
 
-// An upstream that accepts bytes and never answers is reaped ReadTimeout
-// after its reader began waiting, while the source keeps sending.
+// An upstream that accepts bytes and never answers is reaped, with a reset to
+// the source, ReadTimeout after the source's last bytes and not while the
+// source keeps sending.
 func TestTcpFlowSilentUpstreamIsReapedAtReadTimeout(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -215,26 +217,26 @@ func TestTcpFlowSilentUpstreamIsReapedAtReadTimeout(t *testing.T) {
 		if settings.IdleTimeout < readTimeout || readTimeout <= 0 {
 			t.Fatalf("defaults read=%s idle=%s cannot isolate the read timeout", readTimeout, settings.IdleTimeout)
 		}
-		connectedAt := time.Now()
 		f := newTcpReapTestFlow(t, settings)
 		go io.Copy(io.Discard, f.upstream)
 
-		// the source stays active, so only the silent upstream can end the flow
-		step := readTimeout / 3
-		for range 2 {
-			time.Sleep(step)
+		// past ReadTimeout from the connect
+		var lastSourceAt time.Time
+		for range 4 {
+			time.Sleep(readTimeout / 3)
 			f.send(f.newSendItem([]byte("ping")))
+			lastSourceAt = time.Now()
 			synctest.Wait()
 		}
-		time.Sleep(connectedAt.Add(readTimeout).Sub(time.Now()) - time.Nanosecond)
+		time.Sleep(lastSourceAt.Add(readTimeout).Sub(time.Now()) - time.Nanosecond)
 		synctest.Wait()
 		if !f.reset().IsZero() || f.done() {
-			t.Fatalf("the flow ended before ReadTimeout of upstream silence: reset=%s", f.reset())
+			t.Fatalf("the flow ended before ReadTimeout after the source's last bytes: reset=%s", f.reset())
 		}
 		time.Sleep(time.Nanosecond)
 		synctest.Wait()
-		if got := f.reset(); !got.Equal(connectedAt.Add(readTimeout)) {
-			t.Fatalf("the silent upstream was reset at %s after connect, want %s", got.Sub(connectedAt), readTimeout)
+		if got := f.reset(); !got.Equal(lastSourceAt.Add(readTimeout)) {
+			t.Fatalf("the silent upstream was reset %s after the source's last bytes, want %s", got.Sub(lastSourceAt), readTimeout)
 		}
 	})
 }
