@@ -3970,9 +3970,10 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			send := make(chan []byte, self.settings.TransportBufferSize)
 			receive := make(chan []byte, self.settings.TransportBufferSize)
 			controlSend := make(chan []byte, self.settings.TransportBufferSize)
-			var sendLane, receiveLane, controlLane, priorityLane *platformH1RetainedLane
+			var sendLane, receiveLane, controlLane, priorityLane, datagramLane *platformH1RetainedLane
 			if retained := self.h1RetainedBudget; retained != nil {
-				sendLane, receiveLane, controlLane, priorityLane = &retained.send, &retained.receive, &retained.control, &retained.priority
+				sendLane, receiveLane, controlLane = &retained.send, &retained.receive, &retained.control
+				priorityLane, datagramLane = &retained.priority, &retained.datagrams
 			}
 			var receiveDone <-chan struct{}
 			if receiveLane != nil {
@@ -3986,6 +3987,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if 0 < ackPriorityBufferSize {
 				ackPrioritySend = make(chan []byte, ackPriorityBufferSize)
 			}
+			datagrams := newH1DatagramQueue(ackPriorityBufferSize, self.settings.TransportBufferSize, datagramLane)
 
 			drain := func(c chan []byte, lane *platformH1RetainedLane) {
 				for {
@@ -4056,7 +4058,8 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			self.routeManager.UpdateTransportWithProperties(sendTransport, []Route{exportedSend}, TransferCarrierProperties{
 				MaxMessageByteCount: int(self.h1MaxMessageByteCount()),
 				h1SendRetained:      sendLane, h1PriorityRetained: priorityLane,
-				sendRoom: sendRoom,
+				h1Datagrams: datagrams,
+				sendRoom:    sendRoom,
 			})
 			if self.settings.SendRouteObserver != nil {
 				self.settings.SendRouteObserver(sendTransport, exportedSend, true)
@@ -4139,6 +4142,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				// drain releases every pooled message still sitting in either lane.
 				drain(send, sendLane)
 				drain(ackPrioritySend, priorityLane)
+				if datagrams != nil {
+					drain(datagrams.queue, datagramLane)
+				}
 			}()
 			if self.canBeSuperseded(TransportModeH1) {
 				startConnectionWorker(func() {
@@ -4227,11 +4233,14 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					pinger.wrote()
 					return nil
 				}
-				writeSendMessage := func(message []byte, priority bool) error {
-					lane := sendLane
-					if priority {
-						lane = priorityLane
+				sendLaneOf := func(kind h1SendKind) *platformH1RetainedLane {
+					if self.h1RetainedBudget == nil {
+						return nil
 					}
+					return self.h1RetainedBudget.lane(kind)
+				}
+				writeSendMessage := func(message []byte, kind h1SendKind) error {
+					lane := sendLaneOf(kind)
 					if len(message) <= 16 {
 						self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
 						returnH1RetainedMessage(message, lane)
@@ -4248,28 +4257,25 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					ws.UnderlyingConn().(*WebSocketWriteBatchConn)
 				writeReadySendBatch := func(
 					firstMessage []byte,
-					firstPriority bool,
+					firstKind h1SendKind,
 				) (sendOpen bool, err error) {
+					datagrams.noteTurn(firstKind, firstMessage, send)
 					if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
-						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, firstMessage, firstPriority, self.settings.WriteTimeout, func() { writeCounter.Add(1) }, self.h1RetainedBudget)
+						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, datagrams, firstMessage, firstKind, self.settings.WriteTimeout, func() { writeCounter.Add(1) }, self.h1RetainedBudget)
 					}
 					// One native deadline bounds the entire ready batch.
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
-						lane := sendLane
-						if firstPriority {
-							lane = priorityLane
-						}
-						returnH1RetainedMessage(firstMessage, lane)
+						returnH1RetainedMessage(firstMessage, sendLaneOf(firstKind))
 						return true, err
 					}
 					if writeBatchConn == nil {
-						return true, writeSendMessage(firstMessage, firstPriority)
+						return true, writeSendMessage(firstMessage, firstKind)
 					}
 
 					writeBatchConn.BeginWriteBatch()
 					h1Progress.beginWebSocketBatch()
 					defer h1Progress.finishWebSocketBatch()
-					if err = writeSendMessage(firstMessage, firstPriority); err != nil {
+					if err = writeSendMessage(firstMessage, firstKind); err != nil {
 						writeBatchConn.AbortWriteBatch()
 						return true, err
 					}
@@ -4278,7 +4284,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					batchMessageCount := 1
 					batchMessageByteCount := len(firstMessage)
 					priorityMessageCount := 0
-					if firstPriority {
+					if firstKind == h1SendAck {
 						priorityMessageCount = 1
 					}
 				drainReady:
@@ -4292,12 +4298,12 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							return false, nil
 						default:
 						}
-						message, priority, open, ready :=
-							platformWebSocketWriteBatchNextReady(
-								ackPrioritySend,
-								send,
-								priorityMessageCount,
-							)
+						message, kind, open, ready := h1NextReady(
+							ackPrioritySend,
+							datagrams,
+							send,
+							priorityMessageCount,
+						)
 						if !ready {
 							break drainReady
 						}
@@ -4305,13 +4311,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							sendOpen = false
 							break drainReady
 						}
-						if err = writeSendMessage(message, priority); err != nil {
+						if err = writeSendMessage(message, kind); err != nil {
 							writeBatchConn.AbortWriteBatch()
 							return true, err
 						}
 						batchMessageCount += 1
 						batchMessageByteCount += len(message)
-						if priority {
+						if kind == h1SendAck {
 							priorityMessageCount += 1
 						} else {
 							priorityMessageCount = 0
@@ -4360,10 +4366,20 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 									return
 								}
 							} else {
-								sendOpen, err := writeReadySendBatch(message, true)
+								sendOpen, err := writeReadySendBatch(message, h1SendAck)
 								if err != nil || !sendOpen {
 									return
 								}
+							}
+							pinger.wrote()
+							continue
+						default:
+						}
+						select {
+						case message := <-datagrams.next(send):
+							sendOpen, err := writeReadySendBatch(message, h1SendDatagram)
+							if err != nil || !sendOpen {
+								return
 							}
 							pinger.wrote()
 							continue
@@ -4405,6 +4421,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 								return
 							}
 							pinger.wrote()
+						case message := <-datagrams.next(send):
+							if writePayload(message, datagramLane) != nil {
+								return
+							}
+							pinger.wrote()
 						}
 					} else {
 						select {
@@ -4418,13 +4439,19 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							// 	panic("[t]shared should be set")
 							// }
 
-							sendOpen, err := writeReadySendBatch(message, false)
+							sendOpen, err := writeReadySendBatch(message, h1SendOrdinary)
 							if err != nil || !sendOpen {
 								return
 							}
 							pinger.wrote()
 						case message := <-ackPrioritySend:
-							sendOpen, err := writeReadySendBatch(message, true)
+							sendOpen, err := writeReadySendBatch(message, h1SendAck)
+							if err != nil || !sendOpen {
+								return
+							}
+							pinger.wrote()
+						case message := <-datagrams.next(send):
+							sendOpen, err := writeReadySendBatch(message, h1SendDatagram)
 							if err != nil || !sendOpen {
 								return
 							}
