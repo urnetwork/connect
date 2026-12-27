@@ -36,7 +36,7 @@ func BenchmarkRouteSelectorH1RetainedReadyWrite(b *testing.B) {
 				}
 				b.Fatalf("ready write: success=%t err=%v", success, err)
 			}
-			fixture.consumeWrite(b, disposition.route, fixture.propertiesKVs[disposition.route].sendLane)
+			fixture.consumeWrite(b, disposition.route, fixture.propertiesKVs[disposition.route].sendPlaces)
 		}
 		b.StopTimer()
 	})
@@ -166,18 +166,18 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						if fixture.selector.readTimer != nil || fixture.selector.writeTimer != nil {
 							b.Error("timer entered a no-timer selector benchmark")
 						}
-						drain := func(route Route, lane *platformH1RetainedLane) {
+						drain := func(route Route, lane messageRoom) {
 							for len(route) > 0 {
 								returnLaneMessage(<-route, lane)
 							}
 						}
 						for _, route := range fixture.routes {
 							properties := fixture.propertiesKVs[route]
-							lane := properties.sendLane
 							if receive {
-								lane = properties.h1ReceiveRetained
+								drain(route, properties.h1ReceiveRetained)
+							} else {
+								drain(route, properties.sendPlaces)
 							}
-							drain(route, lane)
 							if priorityRoute := fixture.priorityRouteKVs[route]; priorityRoute != nil {
 								unregisterH1AckPriorityRoute(route)
 								drain(priorityRoute, properties.h1PriorityRetained)
@@ -226,14 +226,12 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						}
 						properties := TransferCarrierProperties{ReceiveReliability: CarrierReliabilityReliable}
 						if owner != nil {
-							properties.sendLane = settings.newH1SendLane()
+							properties.sendPlaces = newSendPlaces()
 							properties.h1PriorityRetained = &owner.priority
 							properties.h1ReceiveRetained = &owner.receive
 							properties.h1ReceiveDone = ctx.Done()
 							queueByteCount := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
-							// the send queue has room for the largest message
-							if properties.sendLane.byteLimit != settings.h1RetainedQueueByteCount(0) ||
-								owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
+							if owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
 								b.Fatal("lane ceilings are not derived from the actual profile")
 							}
 							expectedPriorityBytes := ByteCount(0)
@@ -245,6 +243,9 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 							}
 						}
 						route := make(Route, settings.TransportBufferSize)
+						if !receive && accounted {
+							route = properties.sendPlaces.newQueue()
+						}
 						fixture.routes = append(fixture.routes, route)
 						fixture.propertiesKVs[route] = properties
 						var transport Transport = NewSendGatewayTransportWithType(TransportTypeH1)
@@ -267,7 +268,7 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 					for _, route := range fixture.routes {
 						actual := snapshot.routeCarrierProperties[route]
 						expected := fixture.propertiesKVs[route]
-						if actual.sendLane != expected.sendLane || actual.h1ReceiveRetained != expected.h1ReceiveRetained ||
+						if actual.sendPlaces != expected.sendPlaces || actual.h1ReceiveRetained != expected.h1ReceiveRetained ||
 							actual.h1PriorityRetained != expected.h1PriorityRetained {
 							b.Fatal("selector does not use the admitted helper's exact lanes")
 						}
@@ -282,13 +283,13 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 }
 
 // Fills the ordinary queues before timing; each admitted share keeps its
-// own conservative lane permission even though the immutable root is shared.
+// own place even though the immutable root is shared.
 func (self *h1RetainedSelectorBenchmark) fillOrdinaryRoutes(b *testing.B) {
 	for _, route := range self.routes {
-		lane := self.propertiesKVs[route].sendLane
+		snapshot := self.selector.activeRoutesSnapshot.Load()
 		for {
 			message := MessagePoolShareReadOnly(self.frame)
-			if !tryWriteH1RetainedRoute(route, lane, message) {
+			if !snapshot.tryWrite(route, message, nil) {
 				MessagePoolReturn(message)
 				break
 			}
@@ -301,7 +302,7 @@ func (self *h1RetainedSelectorBenchmark) fillOrdinaryRoutes(b *testing.B) {
 
 // Takes one selector-published share and returns it through the physical
 // writer's accounting helper. A missing publication fails instead of waiting.
-func (self *h1RetainedSelectorBenchmark) consumeWrite(b *testing.B, route Route, lane *platformH1RetainedLane) {
+func (self *h1RetainedSelectorBenchmark) consumeWrite(b *testing.B, route Route, lane messageRoom) {
 	select {
 	case message := <-route:
 		matches := len(message) == len(self.frame) && &message[0] == &self.frame[0]

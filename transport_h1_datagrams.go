@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// How long after a datagram the lanes keep from waiting inside a write (h1OrdinaryRoom).
+// How long after a datagram the lanes keep from waiting inside a write (h1PlacesBesideDatagrams).
 const h1DatagramActiveTime = time.Second
 
 // The datagrams of a device's apps that go before the other messages of an H1 connection
@@ -23,9 +23,6 @@ const h1DatagramActiveTime = time.Second
 type h1DatagramQueue struct {
 	queue    chan []byte
 	retained *platformH1RetainedLane
-	// the queue as a carrier, for a write that waits (waitH1RetainedRouteWrite)
-	routes     []Route
-	properties map[Route]TransferCarrierProperties
 	// The bytes that datagrams may still send before the next ordinary message. Only the
 	// connection's writer uses it.
 	roomByteCount ByteCount
@@ -39,12 +36,9 @@ func newH1DatagramQueue(ackPriorityBufferSize int, bufferSize int, retained *pla
 	if ackPriorityBufferSize < 2 {
 		return nil
 	}
-	queue := make(chan []byte, max(ackPriorityBufferSize/2, bufferSize*datagramTurnShare/(datagramTurnShare+1)))
 	return &h1DatagramQueue{
-		queue:      queue,
-		retained:   retained,
-		routes:     []Route{queue},
-		properties: map[Route]TransferCarrierProperties{queue: {sendLane: retained}},
+		queue:    make(chan []byte, max(ackPriorityBufferSize/2, bufferSize*datagramTurnShare/(datagramTurnShare+1))),
+		retained: retained,
 	}
 }
 
@@ -66,26 +60,11 @@ func (self *h1DatagramQueue) active(now time.Time) bool {
 	return !placedAt.IsZero() && now.Sub(placedAt.time()) < h1DatagramActiveTime
 }
 
-// The room of a lane's next ordinary message at an H1 connection that carries datagrams
-// too. The lane has it before it takes the message. A lane that waits for the room in the
-// write takes nothing else until then, and one datagram that came to it meanwhile keeps
-// every later one of its app from the places that the connection has for them. The zero
-// value holds nothing. Only the lane's loop uses it.
-type h1OrdinaryRoom struct {
-	retained  *platformH1RetainedLane
-	byteCount ByteCount
-}
-
-func (self *h1OrdinaryRoom) release() {
-	if self.retained != nil {
-		self.retained.release(self.byteCount)
-		*self = h1OrdinaryRoom{}
-	}
-}
-
-// Takes the room for a message of any size. When there is none, returns what tells of
-// some. A connection without datagrams needs none, and any other carrier.
-func (self *MultiRouteSelector) takeH1OrdinaryRoom(room *h1OrdinaryRoom, now time.Time) (wait <-chan struct{}) {
+// The places of the lane's H1 connection when it carries datagrams too, nil otherwise. The
+// lane has its place there before it takes the next ordinary message. One that waits for it
+// in the write takes nothing else until then, and one datagram that came to it meanwhile
+// keeps every later one of its app from the places that the connection has for them.
+func (self *MultiRouteSelector) h1PlacesBesideDatagrams(now time.Time) *sendPlaces {
 	if self == nil {
 		return nil
 	}
@@ -93,24 +72,11 @@ func (self *MultiRouteSelector) takeH1OrdinaryRoom(room *h1OrdinaryRoom, now tim
 	if len(snapshot.routes) != 1 {
 		return nil
 	}
-	route := snapshot.routes[0]
-	properties := snapshot.routeCarrierProperties[route]
-	retained := properties.sendLane
-	if retained == nil || !properties.h1Datagrams.active(now) {
+	properties := snapshot.routeCarrierProperties[snapshot.routes[0]]
+	if !properties.h1Datagrams.active(now) {
 		return nil
 	}
-	if cap(route) <= len(route) {
-		// the bytes of what waits there come back after its places
-		if wait = retained.notifyChannel(); cap(route) <= len(route) {
-			return wait
-		}
-	}
-	byteCount := min(retained.byteLimit, retainedMessageCapacity(ByteCount(properties.MaxMessageByteCount)))
-	taken, wait := retained.tryReserveOrSubscribe(byteCount)
-	if taken {
-		*room = h1OrdinaryRoom{retained: retained, byteCount: byteCount}
-	}
-	return wait
+	return properties.sendPlaces
 }
 
 // The queue when a datagram may be next, nil otherwise. A writer that finds nothing else
@@ -148,12 +114,12 @@ const (
 
 // What counts the messages of each queue until they are written.
 type h1SendLanes struct {
-	ordinary  *platformH1RetainedLane
+	ordinary  *sendPlaces
 	acks      *platformH1RetainedLane
 	datagrams *platformH1RetainedLane
 }
 
-func (self *h1SendLanes) lane(kind h1SendKind) *platformH1RetainedLane {
+func (self *h1SendLanes) lane(kind h1SendKind) messageRoom {
 	switch kind {
 	case h1SendAck:
 		return self.acks
@@ -205,6 +171,34 @@ func (self *MultiRouteSelector) hasH1DatagramPlace() bool {
 	return datagrams != nil && len(datagrams.queue) < cap(datagrams.queue) && datagrams.retained.available()
 }
 
+// Sends the message once it has its place. While there is no connection the queue is nil,
+// and only the rest is waited for.
+func (self *h1DatagramQueue) wait(ctx context.Context, selectorDone, changed <-chan struct{}, timeout <-chan time.Time, message []byte) (outcome int) {
+	byteCount, queue := ByteCount(cap(message)), self.queue
+	reserved, room := self.retained.tryReserveOrSubscribe(byteCount)
+	if !reserved {
+		queue = nil
+	}
+	select {
+	case <-ctx.Done():
+		outcome = h1WriteCallerClosed
+	case <-selectorDone:
+		outcome = h1WriteSelectorClosed
+	case <-changed:
+		outcome = h1WriteRetry
+	case <-timeout:
+		outcome = h1WriteTimeout
+	case <-room:
+		outcome = h1WriteRetry
+	case queue <- message:
+		return h1WriteAccepted
+	}
+	if reserved {
+		self.retained.release(byteCount)
+	}
+	return
+}
+
 // Writes a datagram that goes before the ordinary messages of the one H1 connection that
 // would carry it, and waits for its place there. Reports false for handled when there is
 // no such connection, and then the datagram is an ordinary message. Takes the message on
@@ -247,7 +241,7 @@ func (self *MultiRouteSelector) writeH1Datagram(
 			if 0 <= timeout {
 				expired = resetOrCreateCensusTimer(&self.writeTimer, remaining, TimerCensusSiteRouteWriteTimer)
 			}
-			_, outcome = waitH1RetainedRouteWrite(ctx, self.ctx.Done(), snapshot.notify, expired, datagrams.routes, datagrams.properties, message)
+			outcome = datagrams.wait(ctx, self.ctx.Done(), snapshot.notify, expired, message)
 			if self.writeTimer != nil {
 				self.writeTimer.Stop()
 			}

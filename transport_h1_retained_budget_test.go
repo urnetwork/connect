@@ -35,8 +35,8 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		priority, graphs int
 		claim            ByteCount
 	}{
-		{target: mib(32), priority: 10, graphs: 10, claim: 631828},
-		{target: mib(64), priority: 21, graphs: 16, claim: 939160},
+		{target: mib(32), priority: 10, graphs: 10, claim: 644152},
+		{target: mib(64), priority: 21, graphs: 16, claim: 951484},
 	} {
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
 		if c.target == mib(64) && (settings.h1RetainedByteAccounting || settings.H1MemoryReservationByteCount() != kib(512)) {
@@ -45,11 +45,10 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		ApplyMobilePlatformTransportMemoryPolicy(settings, c.target)
 		settings.H1AckPriorityBufferSize = c.priority
 		owner := newPlatformH1RetainedBudget(settings)
-		send := settings.newH1SendLane()
-		// the send queue has room for the largest message, and datagrams have
-		// their own beside it
+		// the send queue has its places, and datagrams have their own room beside
+		// them
 		if settings.TransportBufferSize != 32 || settings.H1MaxMessageByteCount != 16384 ||
-			send.byteLimit != 16396 || owner.datagrams.byteLimit != 49296 ||
+			settings.sendPlacesByteCount() != 16396+3*4108 || owner.datagrams.byteLimit != 49296 ||
 			owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
 			owner.priority.byteLimit != ByteCount(c.priority)*4108 || settings.H1MemoryReservationByteCount() != c.claim {
 			t.Fatalf("target=%d changed count/max or retained profile: claim=%d owner=%+v", c.target, settings.H1MemoryReservationByteCount(), owner)
@@ -88,7 +87,7 @@ func TestPlatformH1RetainedNarrowAndOverflowProfiles(t *testing.T) {
 		owner := newPlatformH1RetainedBudget(settings)
 		message := MessagePoolGet(16 * 1024)
 		cost := ByteCount(cap(message))
-		for _, lane := range []*platformH1RetainedLane{settings.newH1SendLane(), &owner.receive, &owner.control} {
+		for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control} {
 			if !lane.tryReserve(cost) {
 				t.Errorf("count=%d valid maximum root refused", count)
 			} else {
@@ -187,20 +186,20 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 	settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(mib(32))
 	settings.TransportBufferSize, settings.H1AckPriorityBufferSize = 1, 1
 	owner := newPlatformH1RetainedBudget(settings)
-	send := settings.newH1SendLane()
+	receive := &owner.receive
 	message := MessagePoolGet(16 * 1024)[:1]
 	cost := ByteCount(cap(message))
-	if !send.tryReserve(cost) || send.tryReserve(1) {
+	if !receive.tryReserve(cost) || receive.tryReserve(1) {
 		t.Fatal("ordinary lane did not charge the complete root")
 	}
-	for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control, &owner.priority} {
+	for _, lane := range []*platformH1RetainedLane{&owner.control, &owner.priority} {
 		if !lane.tryReserve(cost) {
 			t.Fatal("ordinary pressure consumed a sibling lane")
 		}
 		lane.release(cost)
 	}
-	returnLaneMessage(message, send)
-	if send.usedByteCount != 0 {
+	returnLaneMessage(message, receive)
+	if receive.usedByteCount != 0 {
 		t.Fatal("maximum-size root retained lane credit after return")
 	}
 
@@ -212,7 +211,7 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 	var share []byte
 	defer func() {
 		if creditHeld {
-			send.release(pooledCost)
+			receive.release(pooledCost)
 		}
 		if messageOwned {
 			MessagePoolReturn(message)
@@ -241,7 +240,7 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 		defer shard.stateLock.Unlock()
 		return binary.BigEndian.Uint16(root[pool.size+10:])
 	}
-	if referenceCount() != 1 || !send.tryReserve(pooledCost) {
+	if referenceCount() != 1 || !receive.tryReserve(pooledCost) {
 		t.Fatal("initial pooled root ownership or lane admission changed")
 	}
 	creditHeld = true
@@ -249,9 +248,9 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 	if pooled, shared := MessagePoolCheck(share); !pooled || !shared || referenceCount() != 2 {
 		t.Fatal("read-only share did not retain the same pooled root")
 	}
-	returnLaneMessage(message, send)
+	returnLaneMessage(message, receive)
 	messageOwned, creditHeld = false, false
-	if pooled, shared := MessagePoolCheck(share); !pooled || !shared || referenceCount() != 1 || send.usedByteCount != 0 {
+	if pooled, shared := MessagePoolCheck(share); !pooled || !shared || referenceCount() != 1 || receive.usedByteCount != 0 {
 		t.Fatal("lane return did not settle just its own pooled reference")
 	}
 	returned := MessagePoolReturn(share)
@@ -262,271 +261,6 @@ func TestPlatformH1RetainedLanesChargeRootsAndStayIndependent(t *testing.T) {
 	if pooled, _ := MessagePoolCheck(root); pooled {
 		t.Fatal("final pooled return left an owned root")
 	}
-}
-
-// Every actual selector branch, including the reflective route set, must
-// park on bytes despite empty count queues and wake on exact credit return.
-func TestPlatformH1RetainedSelectorBlockedPaths(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	synctest.Test(t, func(t *testing.T) {
-		for _, count := range []int{1, 2, 3} {
-			ctx, cancel := context.WithCancel(context.Background())
-			selector := NewMultiRouteSelector(ctx, "synthetic-h1-bytes", NewNoopLogger(), DestinationId(NewId()), false)
-			routes := make([]Route, count)
-			lanes := make([]platformH1RetainedLane, count)
-			message := MessagePoolGet(1200)
-			cost := ByteCount(cap(message))
-			for i := range routes {
-				routes[i] = make(Route, 1)
-				lanes[i].byteLimit = cost
-				if !lanes[i].tryReserve(cost) {
-					t.Fatal("synthetic prior writer claim refused")
-				}
-				selector.updateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{routes[i]}, TransferCarrierProperties{sendLane: &lanes[i]})
-			}
-			if selector.reliableRouteHasCapacity() {
-				t.Fatal("empty count queues hid byte saturation")
-			}
-			result := make(chan error, 1)
-			go func() { result <- selector.Write(ctx, message, -1) }()
-			synctest.Wait()
-			select {
-			case err := <-result:
-				t.Fatalf("byte-saturated selector completed: %v", err)
-			default:
-			}
-			lanes[count-1].release(cost)
-			synctest.Wait()
-			select {
-			case err := <-result:
-				if err != nil {
-					t.Fatal(err)
-				}
-			default:
-				t.Fatal("returned byte permission did not wake the selector")
-			}
-			select {
-			case got := <-routes[count-1]:
-				if &got[0] != &message[0] {
-					t.Fatal("selector copied the original root")
-				}
-				returnLaneMessage(got, &lanes[count-1])
-			default:
-				t.Fatal("selector bypassed the only funded route")
-			}
-			for i := range count - 1 {
-				lanes[i].release(cost)
-			}
-			selector.Close()
-			cancel()
-			for i := range lanes {
-				if lanes[i].usedByteCount != 0 {
-					t.Fatal("blocked selector leaked credit")
-				}
-			}
-		}
-	})
-}
-
-// Count-blocked selectors with spare bytes must reserve without constructing
-// byte-pressure notifications. Record the causal result after all owners join
-// so the original implementation reports every route-count case.
-func TestPlatformH1RetainedFundedSelectorDoesNotSubscribe(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	type observation struct {
-		routeCount int
-		routeIndex int
-		cost       ByteCount
-		reserved   ByteCount
-		subscribed bool
-	}
-	var observations []observation
-	synctest.Test(t, func(t *testing.T) {
-		for _, count := range []int{1, 2, 3} {
-			func() {
-				ctx, cancel := context.WithCancel(context.Background())
-				selector := NewMultiRouteSelector(ctx, "synthetic-h1-funded", NewNoopLogger(), DestinationId(NewId()), false)
-				message := MessagePoolGet(1200)
-				cost := ByteCount(cap(message))
-				lanes := make([]platformH1RetainedLane, count)
-				for i := range lanes {
-					lanes[i].byteLimit = 2 * cost
-					selector.updateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{make(Route)}, TransferCarrierProperties{sendLane: &lanes[i]})
-				}
-				result := make(chan error, 1)
-				joined := false
-				go func() { result <- selector.Write(ctx, message, -1) }()
-				defer func() {
-					cancel()
-					if !joined {
-						<-result
-					}
-					selector.Close()
-					MessagePoolReturn(message)
-				}()
-				synctest.Wait()
-				select {
-				case err := <-result:
-					joined = true
-					t.Fatalf("unbuffered selector returned before cancellation: %v", err)
-				default:
-				}
-				for i := range lanes {
-					lanes[i].stateLock.Lock()
-					observations = append(observations, observation{routeCount: count, routeIndex: i, cost: cost, reserved: lanes[i].usedByteCount, subscribed: lanes[i].notify != nil})
-					lanes[i].stateLock.Unlock()
-				}
-				cancel()
-				if err := <-result; err == nil {
-					t.Error("canceled count-blocked selector reported success")
-				}
-				joined = true
-				for i := range lanes {
-					if lanes[i].usedByteCount != 0 {
-						t.Errorf("routes=%d lane=%d cancellation retained %d bytes", count, i, lanes[i].usedByteCount)
-					}
-				}
-			}()
-		}
-	})
-	for _, observed := range observations {
-		if observed.reserved != observed.cost {
-			t.Errorf("routes=%d lane=%d count-blocked root was not prepaid: %d != %d", observed.routeCount, observed.routeIndex, observed.reserved, observed.cost)
-		}
-		if observed.subscribed {
-			t.Errorf("H1_FUNDED_SELECTOR_ALLOCATED_BYTE_NOTIFY routes=%d lane=%d", observed.routeCount, observed.routeIndex)
-		}
-	}
-}
-
-// A smaller funded reservation must not clear or close the notification of
-// an existing larger byte waiter; only its later credit return wakes that owner.
-func TestPlatformH1RetainedFundedReservationPreservesWaiter(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	message := MessagePoolGet(1200)
-	defer MessagePoolReturn(message)
-	waitingMessage := MessagePoolGet(4096)
-	defer MessagePoolReturn(waitingMessage)
-	cost := ByteCount(cap(message))
-	lane := platformH1RetainedLane{byteLimit: 2 * cost}
-	if !lane.tryReserve(cost) {
-		t.Fatal("initial synthetic owner refused")
-	}
-	defer lane.release(cost)
-	waiter := prepareH1RetainedWrite(make(Route), &lane, waitingMessage)
-	defer waiter.releaseUnless(false)
-	if waiter.reserved || waiter.route != nil || waiter.notify == nil {
-		t.Fatal("larger root did not subscribe at actual byte pressure")
-	}
-	notify := waiter.notify
-	funded := prepareH1RetainedWrite(make(Route), &lane, message)
-	defer funded.releaseUnless(false)
-	if !funded.reserved || funded.route == nil || funded.notify != nil || lane.notify != notify {
-		t.Fatal("funded reservation changed the existing waiter's subscription")
-	}
-	select {
-	case <-notify:
-		t.Fatal("funded reservation prematurely woke another byte waiter")
-	default:
-	}
-	funded.releaseUnless(false)
-	select {
-	case <-notify:
-	default:
-		t.Fatal("returned bytes did not wake the registered waiter")
-	}
-}
-
-// Canceled, timed-out, and withdrawn selections roll back every speculative
-// route credit. A valid larger-than-lane root is refused without parking.
-func TestPlatformH1RetainedSelectorRollback(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	synctest.Test(t, func(t *testing.T) {
-		for _, count := range []int{1, 2, 3} {
-			for _, reason := range []string{"cancel", "timeout", "replace", "oversize"} {
-				func() {
-					ctx, cancel := context.WithCancel(context.Background())
-					selector := NewMultiRouteSelector(ctx, "synthetic-h1-rollback", NewNoopLogger(), DestinationId(NewId()), false)
-					message := MessagePoolGet(1200)
-					cost := ByteCount(cap(message))
-					lanes := make([]platformH1RetainedLane, count)
-					transports := make([]Transport, count)
-					for i := range lanes {
-						lanes[i].byteLimit = cost
-						if reason == "oversize" {
-							lanes[i].byteLimit--
-						}
-						transports[i] = NewSendGatewayTransportWithType(TransportTypeH1)
-						selector.updateTransportWithProperties(transports[i], []Route{make(Route)}, TransferCarrierProperties{sendLane: &lanes[i]})
-					}
-					result := make(chan error, 1)
-					timeout := time.Duration(-1)
-					if reason == "timeout" {
-						timeout = time.Second
-					}
-					started := time.Now()
-					joined := false
-					go func() { result <- selector.Write(ctx, message, timeout) }()
-					defer func() {
-						cancel()
-						if !joined {
-							<-result
-						}
-						selector.Close()
-						MessagePoolReturn(message)
-					}()
-					synctest.Wait()
-					// Wait returns before the bubble advances time. The charge is
-					// inspected at that stable boundary, before advancing the timer.
-					if reason == "timeout" && !time.Now().Equal(started) {
-						t.Fatal("selector deadline advanced before the admission snapshot")
-					}
-					if reason != "oversize" {
-						for i := range lanes {
-							if h1RetainedTestByteCount(&lanes[i]) != cost {
-								t.Fatalf("%s routes=%d speculative route was not charged", reason, count)
-							}
-						}
-					}
-					switch reason {
-					case "cancel":
-						cancel()
-					case "timeout":
-						time.Sleep(time.Second)
-					case "replace":
-						for _, transport := range transports {
-							selector.updateTransportWithProperties(transport, nil, TransferCarrierProperties{})
-						}
-						synctest.Wait()
-						for i := range lanes {
-							if h1RetainedTestByteCount(&lanes[i]) != 0 {
-								t.Fatal("withdrawn route retained speculative credit")
-							}
-						}
-						cancel()
-					}
-					synctest.Wait()
-					select {
-					case err := <-result:
-						joined = true
-						if err == nil {
-							t.Fatal("failed selector reported success")
-						}
-					default:
-						t.Fatal("selector did not finish at its terminal boundary")
-					}
-					if reason == "timeout" && time.Since(started) != timeout {
-						t.Fatal("selector did not settle at its exact virtual deadline")
-					}
-					for i := range lanes {
-						if lanes[i].usedByteCount != 0 {
-							t.Fatal("failed selector leaked credit")
-						}
-					}
-				}()
-			}
-		}
-	})
 }
 
 // The ordinary physical writer holds its charge after channel dequeue. A
@@ -542,13 +276,12 @@ func TestPlatformH1RetainedPhysicalWriterAndControl(t *testing.T) {
 		})
 		stopH1BackpressurePeerReads(t, fixture)
 		message := MessagePoolGet(16 * 1024)
-		cost := ByteCount(cap(message))
 		fixture.sendMessage(t, message)
 		synctest.Wait()
 		owner := fixture.transport.h1RetainedBudget
-		send := testSendLane(t, fixture.routes)
-		if fixture.client.writesInProgress.Load() != 1 || h1RetainedTestByteCount(send) != cost || len(fixture.send) != 0 {
-			t.Fatal("dequeue prematurely returned the blocked writer's root credit")
+		places := testSendPlaces(t, fixture.routes)
+		if fixture.client.writesInProgress.Load() != 1 || places.takenForTest() != [2]int{1, 0} || len(fixture.send) != 0 {
+			t.Fatal("dequeue prematurely returned the blocked writer's place")
 		}
 		ack := MessagePoolGet(64)
 		ackCost := ByteCount(cap(ack))
@@ -560,14 +293,17 @@ func TestPlatformH1RetainedPhysicalWriterAndControl(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if h1RetainedTestByteCount(&owner.priority) != ackCost || h1RetainedTestByteCount(&owner.control) == 0 || h1RetainedTestByteCount(send) != cost {
+		if h1RetainedTestByteCount(&owner.priority) != ackCost || h1RetainedTestByteCount(&owner.control) == 0 || places.takenForTest() != [2]int{1, 0} {
 			t.Fatal("physical data/control/acknowledgement ownership was not simultaneous")
 		}
 		if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		for _, lane := range []*platformH1RetainedLane{send, &owner.receive, &owner.control, &owner.priority} {
+		if places.takenForTest() != [2]int{} {
+			t.Fatal("joined writer cancellation kept a place")
+		}
+		for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control, &owner.priority} {
 			if lane.usedByteCount != 0 {
 				t.Fatal("joined writer cancellation retained root credit")
 			}

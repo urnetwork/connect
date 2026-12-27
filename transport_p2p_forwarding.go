@@ -115,6 +115,8 @@ type streamForwardingWrite struct {
 	// The connection that took this message last and is silent. Another one of
 	// the same kind is tried before it.
 	silentRoute Route
+	// the place that the lane has for the message already
+	held *heldSendPlace
 }
 
 // The last route of the same kind changes places with the silent one. The order

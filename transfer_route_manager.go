@@ -103,9 +103,9 @@ type TransferCarrierProperties struct {
 	// including encryption but excluding this carrier's own framing header.
 	// Zero is unknown; it must not invent a default ceiling for custom routes.
 	MaxMessageByteCount int
-	// Counts what the route's connection has taken to send. Nil leaves the
-	// route's depth as the queue's only bound.
-	sendLane *platformH1RetainedLane
+	// The places of the route's queue. Nil leaves the route's depth as the
+	// queue's only bound.
+	sendPlaces *sendPlaces
 	// These pointers belong to this exact h1 graph and route generation.
 	// Nil keeps legacy/custom carrier admission unchanged.
 	h1PriorityRetained *platformH1RetainedLane
@@ -2187,23 +2187,39 @@ func (self *routeSnapshot) transportType(route Route) TransportType {
 	return TransportTypeUnknown
 }
 
-// Sends without waiting, through the route's queue when it has one. Takes the
-// message on success.
-func (self *routeSnapshot) tryWrite(route Route, message []byte) bool {
-	lane := self.routeCarrierProperties[route].sendLane
-	queue := self.routeQueues[route]
-	if queue == nil {
-		return tryWriteH1RetainedRoute(route, lane, message)
+// Sends without waiting, through the route's queue when it has one, and with the
+// place that the lane holds when it is one of the route's. Takes the message on
+// success.
+func (self *routeSnapshot) tryWrite(route Route, message []byte, held *heldSendPlace) bool {
+	if queue := self.routeQueues[route]; queue != nil {
+		return queue.TrySend(message)
 	}
-	byteCount := ByteCount(cap(message))
-	if !lane.tryReserve(byteCount) {
-		return false
-	}
-	if queue.TrySend(message) {
+	if places, byteCount := self.routeCarrierProperties[route].sendPlaces, ByteCount(cap(message)); places != nil {
+		if !held.give(places, byteCount) {
+			select {
+			case places.of(byteCount) <- struct{}{}:
+			default:
+				return false
+			}
+		}
+		route <- message
 		return true
 	}
-	lane.release(byteCount)
-	return false
+	select {
+	case route <- message:
+		return true
+	default:
+		return false
+	}
+}
+
+// What a message that waits for the route sends on: a place, or the route itself
+// when it has none.
+func (self *routeSnapshot) waitsAt(route Route, message []byte) (Route, chan struct{}) {
+	if place := self.routeCarrierProperties[route].sendPlaces.of(ByteCount(cap(message))); place != nil {
+		return nil, place
+	}
+	return route, nil
 }
 
 // Follows a send on the route, before the writer releases the snapshot, so a
@@ -2284,9 +2300,7 @@ func (self *MultiRouteSelector) transferRouteActive(route Route) bool {
 	return ok
 }
 
-// The immutable snapshot supplies count and, for a connection that bounds its
-// send queue in bytes, byte capacity.
-// This is advisory only; the actual send reserves its complete backing root.
+// The immutable snapshot supplies the count. This is advisory only.
 // A queue route's channel is its tail, which is empty while the route has room
 // for a message.
 func (self *MultiRouteSelector) reliableRouteHasCapacity() bool {
@@ -2298,7 +2312,7 @@ func (self *MultiRouteSelector) reliableRouteHasCapacity() bool {
 		if snapshot.routeCarrierProperties[route].Unreliable {
 			continue
 		}
-		if len(route) < cap(route) && snapshot.routeCarrierProperties[route].sendLane.available() {
+		if len(route) < cap(route) {
 			return true
 		}
 	}
@@ -3418,7 +3432,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		self.log.Infof("[mrw] %s->%s s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(initialRoutes))
 	}
 	for _, route := range initialRoutes {
-		if initialSnapshot.tryWrite(route, transferFrameBytes) {
+		if initialSnapshot.tryWrite(route, transferFrameBytes, scope.held) {
 			self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 			initialSnapshot.observeDirectAffinityWrite(route)
 			initialSnapshot.releaseWriter()
@@ -3444,6 +3458,8 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 			failureInitiallyBlocked: true,
 		}, nil
 	}
+	// not for a message of this size, or for another connection
+	scope.held.release()
 
 	self.writeMutex.Lock()
 	defer self.writeMutex.Unlock()
@@ -3492,7 +3508,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 
 		// non-blocking priority
 		for _, route := range activeRoutes {
-			if snapshot.tryWrite(route, transferFrameBytes) {
+			if snapshot.tryWrite(route, transferFrameBytes, scope.held) {
 				self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(route)
 				snapshot.releaseWriter()
@@ -3512,59 +3528,17 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 			}
 		}
 
-		// Every accounted route must prepay even the blocking/reflect paths.
-		// Legacy carriers retain the original selector below unchanged.
-		retainedRoutes := false
-		for _, route := range activeRoutes {
-			if snapshot.routeCarrierProperties[route].sendLane != nil {
-				retainedRoutes = true
-				break
-			}
-		}
-		if retainedRoutes {
-			timeoutChan, expired := timeoutChannel()
-			if expired {
-				snapshot.releaseWriter()
-				return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, enterTime, true), nil
-			}
-			selected, outcome := waitH1RetainedRouteWrite(ctx, self.ctx.Done(), notify, timeoutChan, activeRoutes, snapshot.routeCarrierProperties, transferFrameBytes)
-			switch outcome {
-			case h1WriteAccepted:
-				snapshot.sent(selected)
-				self.updateSendStats(selected, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
-				snapshot.observeDirectAffinityWrite(selected)
-				snapshot.releaseWriter()
-				return true, snapshot.blockedWriteDisposition(selected, transferFrameBytes, time.Since(enterTime)), nil
-			case h1WriteCallerClosed:
-				snapshot.releaseWriter()
-				return false, failedTransferWriteDisposition(transferWriteCallerFailure(ctx), enterTime, true), errors.New("Context done")
-			case h1WriteSelectorClosed:
-				snapshot.releaseWriter()
-				return false, failedTransferWriteDisposition(transferWriteFailureSelectorClosed, enterTime, true), errors.New("Done")
-			case h1WriteTimeout:
-				snapshot.releaseWriter()
-				return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, enterTime, true), nil
-			case h1WriteOversized:
-				snapshot.releaseWriter()
-				return false, failedTransferWriteDisposition(transferWriteFailureOther, enterTime, true), ErrMessageTooLarge
-			default:
-				snapshot.releaseWriter()
-				continue
-			}
-		}
-
 		// fast path for the common cases of up to two active routes (a single
 		// transport, or a transport plus a p2p route): a static select avoids
 		// the per-call reflect.SelectCase slice and reflect.ValueOf boxing that
 		// reflect.Select requires. Unused route slots are nil channels, whose
 		// select cases never fire, so 0/1/2 routes all share one static select.
 		if len(activeRoutes) <= 2 {
-			var route0, route1 Route
-			if 1 <= len(activeRoutes) {
-				route0 = activeRoutes[0]
-			}
-			if 2 <= len(activeRoutes) {
-				route1 = activeRoutes[1]
+			var routes, direct [2]Route
+			var places [2]chan struct{}
+			for i, route := range activeRoutes {
+				routes[i] = route
+				direct[i], places[i] = snapshot.waitsAt(route, transferFrameBytes)
 			}
 			var timeoutChan <-chan time.Time
 			var expired bool
@@ -3584,10 +3558,16 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				// new routes, try again
 				snapshot.releaseWriter()
 				continue
-			case route0 <- transferFrameBytes:
-				selectedRoute = route0
-			case route1 <- transferFrameBytes:
-				selectedRoute = route1
+			case direct[0] <- transferFrameBytes:
+				selectedRoute = routes[0]
+			case direct[1] <- transferFrameBytes:
+				selectedRoute = routes[1]
+			case places[0] <- struct{}{}:
+				selectedRoute = routes[0]
+				selectedRoute <- transferFrameBytes
+			case places[1] <- struct{}{}:
+				selectedRoute = routes[1]
+				selectedRoute <- transferFrameBytes
 			case <-timeoutChan:
 				snapshot.releaseWriter()
 				return false, failedTransferWriteDisposition(transferWriteFailureRouteTimeout, enterTime, true), nil
@@ -3636,13 +3616,17 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		// add all the route
 		routeStartIndex := len(selectCases)
 		if 0 < len(activeRoutes) {
-			sendValue := reflect.ValueOf(transferFrameBytes)
+			sendValue, placeValue := reflect.ValueOf(transferFrameBytes), reflect.ValueOf(struct{}{})
 			for _, route := range activeRoutes {
-				selectCases = append(selectCases, reflect.SelectCase{
+				selectCase := reflect.SelectCase{
 					Dir:  reflect.SelectSend,
 					Chan: reflect.ValueOf(route),
 					Send: sendValue,
-				})
+				}
+				if _, place := snapshot.waitsAt(route, transferFrameBytes); place != nil {
+					selectCase.Chan, selectCase.Send = reflect.ValueOf(place), placeValue
+				}
+				selectCases = append(selectCases, selectCase)
 			}
 		}
 
@@ -3683,6 +3667,9 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 				// a route
 				routeIndex := chosenIndex - routeStartIndex
 				route := activeRoutes[routeIndex]
+				if _, place := snapshot.waitsAt(route, transferFrameBytes); place != nil {
+					route <- transferFrameBytes
+				}
 				snapshot.sent(route)
 				self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(route)

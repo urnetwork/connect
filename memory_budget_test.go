@@ -105,7 +105,7 @@ func TestMemoryBudgetScaledSettings(t *testing.T) {
 	// profile: since R20 the phone sizes, 256 KiB of receive credit plus
 	// what the carrier's queues and buffers bound, so nine fit the 8-MiB
 	// budget.
-	AssertEqual(t, platformSettings.H3BudgetByteCount, ByteCount(907112))
+	AssertEqual(t, platformSettings.H3BudgetByteCount, ByteCount(919436))
 	AssertEqual(t, platformSettings.H3SocketReadBufferByteCount, kib(32))
 	AssertEqual(t, platformSettings.H3SocketWriteBufferByteCount, kib(16))
 	quicConfig := newPlatformQuicConfig(platformSettings, 1)
@@ -156,13 +156,13 @@ func TestMemoryBudgetFloors(t *testing.T) {
 
 	// The smallest supported host target can still admit one explicitly
 	// selected H3 carrier: its aggregate budget keeps the 3 MiB floor. Since
-	// R20 the mobile claim is the phone sizes', about 0.87 MiB, so the H1 an
+	// R20 the mobile claim is the phone sizes', about 0.88 MiB, so the H1 an
 	// Auto transport requires now fits beside it.
 	SetMemoryBudget(mib(8))
 	legacyPlatformBudget := DefaultPlatformTransportBudget().Stats()
 	legacyPlatformSettings := testingDefaultPlatformTransportSettings()
 	AssertEqual(t, legacyPlatformBudget.TotalByteCount, mib(3))
-	AssertEqual(t, legacyPlatformSettings.H3BudgetByteCount, ByteCount(907112))
+	AssertEqual(t, legacyPlatformSettings.H3BudgetByteCount, ByteCount(919436))
 	if legacyPlatformBudget.TotalByteCount <
 		legacyPlatformSettings.H1BudgetByteCount+legacyPlatformSettings.H3BudgetByteCount {
 		t.Fatal("8 MiB Auto budget cannot admit H1 and H3 together")

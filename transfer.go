@@ -8824,8 +8824,8 @@ type SendSequence struct {
 	// The connection of that pack (windowLineFlow), for its item.
 	currentLineFlow windowLineFlow
 	// what the loop holds at an H1 connection for its next message that doesn't go first
-	ordinaryRoom h1OrdinaryRoom
-	windowPacer  windowBurstPacer
+	ordinaryPlace heldSendPlace
+	windowPacer   windowBurstPacer
 	// At most one due retry may be selected while the current write owns
 	// the physical waiter. This record owns no bytes or service reservation.
 	pendingRecovery *sendRecoverySelection
@@ -11977,7 +11977,7 @@ func (self *SendSequence) Run() {
 			self.resendQueue.budget.Release(self.resendMemoryGrant)
 			self.resendMemoryGrant = 0
 		}
-		self.ordinaryRoom.release()
+		self.ordinaryPlace.release()
 		if reserve := self.rewriteReserve.Load(); reserve != nil {
 			reserve.drain()
 		}
@@ -12414,20 +12414,31 @@ sendSequenceLoop:
 		// can take the overflow; otherwise a full flight is written reliable-only
 		// (see writeMaybeWrappedBytes) instead of stalling the sequence.
 		flightGates := self.unreliableFlightGates(flightPolicy)
-		// On an H1 connection that carries datagrams too, what doesn't go first is taken
-		// once the connection has room for it. The loop goes on with the datagrams until
-		// then, instead of waiting inside the write.
-		self.ordinaryRoom.release()
-		var ordinaryRoomNotify <-chan struct{}
-		if scheduler.datagramsFirst && !flightPolicy.flowIsolation && scheduler.datagramCount < scheduler.count {
+		// On an H1 connection that carries datagrams too, what doesn't go first has its
+		// place there before it is taken. The loop goes on with the datagrams until then,
+		// instead of waiting inside the write. The place comes last: the message has
+		// everything else it needs, and is written with it.
+		var datagramPlaces *sendPlaces
+		if scheduler.datagramsFirst && !flightPolicy.flowIsolation {
 			selector, _ := self.contractMultiRouteWriter.(*MultiRouteSelector)
-			ordinaryRoomNotify = selector.takeH1OrdinaryRoom(&self.ordinaryRoom, sendTime)
+			datagramPlaces = selector.h1PlacesBesideDatagrams(sendTime)
 		}
-		waitsForRoom := func(sendPack *SendPack) bool {
-			return ordinaryRoomNotify != nil && sendPack.ordinaryOfApp()
+		var awaitedPlace heldSendPlace
+		hasPlace := func(sendPack *SendPack) bool {
+			if datagramPlaces == nil || !sendPack.ordinaryOfApp() {
+				return true
+			}
+			if awaitedPlace.places == nil {
+				byteCount := self.retainedSendFrameByteCount(sendPack.nextSerializedMessageByteCount(), sendPack.nextSerializedMessageFrameCount())
+				next := heldSendPlace{places: datagramPlaces, byteCount: retainedMessageCapacity(byteCount)}
+				if !self.ordinaryPlace.take(next) {
+					awaitedPlace = next
+				}
+			}
+			return awaitedPlace.places == nil
 		}
 		flightEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && !waitsForRoom(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || flightPolicy.flowIsolation &&
 				self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				!flightGates ||
 				self.flightController.canSendForKey(sendPack.schedulingKey))
@@ -12449,7 +12460,7 @@ sendSequenceLoop:
 			// Nor can what may not pass a held Pack of its own flow, such as the
 			// FIN after a held acknowledgement. In turn order a Pack is met
 			// behind another of its flow only when that one is held.
-			if !scheduler.canPassTcpLifecycle(candidate) || waitsForRoom(candidate) {
+			if !scheduler.canPassTcpLifecycle(candidate) {
 				return true
 			}
 			if !self.noAckPackHeldAtContract(candidate, sendTime) {
@@ -12463,6 +12474,10 @@ sendSequenceLoop:
 				(resendCapacity || preparedFlightAvailable && self.preparedPackFits(sendPack)) &&
 					self.retainedSendPackFits(sendPack) &&
 					(!flightGates || self.flightController.canSendForKey(sendPack.schedulingKey)))
+		}
+		// The datagrams pass what waits for its place.
+		passed := func(candidate *SendPack) bool {
+			return awaitedPlace.places != nil && candidate.ordinaryOfApp() || held(candidate)
 		}
 		var sendPack *SendPack
 		bypassedRecoveryAdmission := false
@@ -12490,9 +12505,10 @@ sendSequenceLoop:
 					}
 				}
 			} else if resendCapacity {
-				sendPack = scheduler.TakeInTurn(held, func(candidate *SendPack) bool {
+				sendPack = scheduler.TakeInTurn(passed, func(candidate *SendPack) bool {
 					return flightEligible(candidate) &&
-						(self.noAckPackCanBypassRecoveryAdmission(candidate) || self.retainedSendPackFits(candidate))
+						(self.noAckPackCanBypassRecoveryAdmission(candidate) || self.retainedSendPackFits(candidate)) &&
+						hasPlace(candidate)
 				})
 			} else {
 				// Capacity is unavailable, and a no-acknowledgement pack does not
@@ -12503,10 +12519,10 @@ sendSequenceLoop:
 				// could progress waited on packs that could not. That is the other
 				// half of the same composition defect admission had
 				// (THROUGHPUTFIX §38.11).
-				sendPack = scheduler.TakeInTurn(held, func(candidate *SendPack) bool {
+				sendPack = scheduler.TakeInTurn(passed, func(candidate *SendPack) bool {
 					return (candidate.NoBudget || self.noAckPackCanBypassRecoveryAdmission(candidate) ||
 						preparedFlightAvailable && self.preparedPackFits(candidate)) &&
-						flightEligible(candidate)
+						flightEligible(candidate) && hasPlace(candidate)
 				})
 				bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 			}
@@ -12514,7 +12530,7 @@ sendSequenceLoop:
 		if sendPack == nil {
 			sendPack = scheduler.TakeUnorderedEligible(func(candidate *SendPack) bool {
 				return (candidate.NoBudget || self.resendQueue.lifetimeBudget &&
-					self.noAckPackCanBypassRecoveryAdmission(candidate)) && flightEligible(candidate)
+					self.noAckPackCanBypassRecoveryAdmission(candidate)) && flightEligible(candidate) && hasPlace(candidate)
 			})
 			// A reliable protocol original keeps its normal contract/ACK path.
 			// Only a genuine NoAck bypass suppresses contract promotion.
@@ -12523,14 +12539,14 @@ sendSequenceLoop:
 		passesLine := false
 		if sendPack == nil && senderCapacity && !resendCapacity && !nextMessagePasses {
 			// only the line's bound is used up
-			sendPack = scheduler.TakePastTurn(held, func(candidate *SendPack) bool {
+			sendPack = scheduler.TakePastTurn(passed, func(candidate *SendPack) bool {
 				return flightEligible(candidate) && self.passesWindowLine(candidate, windowEstimate.Window) &&
-					self.retainedSendPackFits(candidate)
+					self.retainedSendPackFits(candidate) && hasPlace(candidate)
 			})
 			passesLine = sendPack != nil
 		}
-		if sendPack == nil || sendPack.goesFirst {
-			self.ordinaryRoom.release()
+		if sendPack != nil && sendPack.goesFirst {
+			self.ordinaryPlace.release()
 		}
 		// The Pack that the memory is for when nothing could be taken: the one
 		// that is written next.
@@ -13224,6 +13240,8 @@ sendSequenceLoop:
 				}
 			}
 		}
+		// the message that it was for is gone, or lacks something else again
+		self.ordinaryPlace.release()
 		select {
 		case <-self.ctx.Done():
 			if !flightWaitStart.IsZero() {
@@ -13282,7 +13300,8 @@ sendSequenceLoop:
 		case <-memoryCapacityNotify:
 		case <-memoryWaiterReady:
 		case <-flightPolicy.notify:
-		case <-ordinaryRoomNotify:
+		case awaitedPlace.place() <- struct{}{}:
+			self.ordinaryPlace = awaitedPlace
 		case protocolPack, ok := <-self.protocolPacks:
 			if !ok {
 				return
@@ -13855,9 +13874,9 @@ func (self *SendSequence) updateContractForMode(
 		}
 	}
 
-	// While it waits, other lanes have the room it took on the connection. The message
-	// that opens the contract is written first, and takes what it needs.
-	self.ordinaryRoom.release()
+	// While it waits, other lanes have the place it took on the connection. The message
+	// that opens the contract is written first, and takes one.
+	self.ordinaryPlace.release()
 	self.sendBufferSettings.providerEvaluation.beginContractWait(self.destination)
 	createStartTime := time.Now()
 	var ok bool
@@ -17220,6 +17239,8 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 				if reservation.started {
 					alreadyCounted = reservation.resend
 				}
+				// it may wait here, and takes a place when it is written
+				self.ordinaryPlace.release()
 				err := self.windowPacer.waitForServiceReservation(self.ctx, byteCount, alreadyCounted, &writeStart, &reservation)
 				paced = reservation.complete
 				if paced && !alreadyCounted {
@@ -17258,7 +17279,7 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 	reliableOnly = reliableOnlyRequested || self.reliableOnlyWrite(policy)
 	// Takes the share on success. A lifetime wake that received valid feedback
 	// retries the same unconsumed share within the original writer time budget.
-	forwarding := streamForwardingWrite{inner: transferFrameBytes}
+	forwarding := streamForwardingWrite{inner: transferFrameBytes, held: &self.ordinaryPlace}
 	if item != nil {
 		forwarding.goesFirst = !item.expectsAck && self.currentPackGoesFirst
 		forwarding.contractId = item.contractId
@@ -17268,8 +17289,7 @@ func (self *SendSequence) writeMaybeWrappedBytes(
 		}
 	}
 	writeWithLifetime := func(bytes []byte) (transferWriteDisposition, error) {
-		// the write takes what it needs of it
-		self.ordinaryRoom.release()
+		defer self.ordinaryPlace.release()
 		observed := false
 		timingStarted, timingWithdrawn := false, false
 		localWritePending := false

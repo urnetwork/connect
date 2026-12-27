@@ -937,7 +937,7 @@ func (self *SendPack) datagram() bool {
 }
 
 // Whether the Pack is any other of an app's, whose message is an ordinary one of an H1
-// connection (h1OrdinaryRoom).
+// connection (h1PlacesBesideDatagrams).
 func (self *SendPack) ordinaryOfApp() bool {
 	_, apps := self.ackTarget.(*parsedPacketGroup)
 	return apps && !self.datagram()
@@ -1015,16 +1015,24 @@ func (self *sendPackScheduler) nextInTurn(held func(*SendPack) bool) *SendPack {
 	return first
 }
 
-// Takes the Pack whose turn it is when it is eligible, and nothing otherwise.
+// Takes the Pack whose turn it is when it is eligible, and nothing otherwise. One that
+// eligible finds to be held is passed.
 func (self *sendPackScheduler) TakeInTurn(
 	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) *SendPack {
-	sendPack := self.nextInTurn(held)
-	if sendPack == nil || !eligible(sendPack) {
-		return nil
+	for {
+		sendPack := self.nextInTurn(held)
+		if sendPack == nil {
+			return nil
+		}
+		if eligible(sendPack) {
+			return self.take(sendPack)
+		}
+		if !held(sendPack) {
+			return nil
+		}
 	}
-	return self.take(sendPack)
 }
 
 // Takes the Pack that is next in the first flow where that is eligible. The flows

@@ -189,7 +189,7 @@ func connectedTransportCount(transports []*PlatformTransport) (count int) {
 }
 
 // A phone behind a QUIC extender opens 12 transports, whose h1 claims alone fill
-// its 8 MiB: as many connect as h1 and a carrier fit, which is 4. Before, no
+// its 8 MiB: as many connect as h1 and a carrier fit, which is 5. Before, no
 // carrier fit beside the 12 claims, every dial was refused, and nothing
 // connected.
 func TestTransportsBehindAnExtenderGetTheMemoryOfTheirCarriers(t *testing.T) {
@@ -199,49 +199,50 @@ func TestTransportsBehindAnExtenderGetTheMemoryOfTheirCarriers(t *testing.T) {
 		transports = append(transports, fixture.newTransport(t, strconv.Itoa(i)))
 	}
 	if !waitForCondition(10*time.Second, func() bool {
-		return 4 <= connectedTransportCount(transports)
+		return 5 <= connectedTransportCount(transports)
 	}) {
-		t.Fatalf("%d of 12 transports connected, want 4: %+v", connectedTransportCount(transports), fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("%d of 12 transports connected, want 5: %+v", connectedTransportCount(transports), fixture.settings.PlatformTransportBudget.Stats())
 	}
 	if stats := fixture.settings.PlatformTransportBudget.Stats(); stats.TotalByteCount < stats.UsedByteCount {
 		t.Fatalf("the budget is overdrawn: %+v", stats)
 	}
 }
 
-// The connections of 4 transports that hold every place break at once, while a
-// fifth waits: each of the 4 connects again, and the fifth takes no place in
+// The connections of 5 transports that hold every place break at once, while a
+// sixth waits: each of the 5 connects again, and the sixth takes no place in
 // between.
 func TestTransportsBehindAnExtenderKeepTheirPlacesAcrossABreak(t *testing.T) {
+	const placeCount = 5
 	fixture := newH1CarrierClaimFixture(t, false)
 	connections := observeTestingTransportConnections(fixture.settings)
 	transports := []*PlatformTransport{}
-	for i := range 4 {
+	for i := range placeCount {
 		transports = append(transports, fixture.newTransport(t, strconv.Itoa(i)))
 	}
 	if !waitForCondition(10*time.Second, func() bool {
-		return connectedTransportCount(transports) == 4
+		return connectedTransportCount(transports) == placeCount
 	}) {
-		t.Fatalf("%d of 4 transports connected: %+v", connectedTransportCount(transports), fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("%d of %d transports connected: %+v", connectedTransportCount(transports), placeCount, fixture.settings.PlatformTransportBudget.Stats())
 	}
 	waiter := fixture.newTransport(t, "waiter")
 	if !waitForCondition(10*time.Second, waiter.IsWaitingForBudget) {
-		t.Fatalf("the fifth transport does not wait: %+v", fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("the sixth transport does not wait: %+v", fixture.settings.PlatformTransportBudget.Stats())
 	}
 
 	fixture.closeRelayConns()
 	if !waitForCondition(20*time.Second, func() bool {
-		return 8 <= connections.Value().connected && connectedTransportCount(transports) == 4
+		return 2*placeCount <= connections.Value().connected && connectedTransportCount(transports) == placeCount
 	}) {
-		t.Fatalf("%d of 4 transports connected again: %+v %+v", connectedTransportCount(transports), connections.Value(), fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("%d of %d transports connected again: %+v %+v", connectedTransportCount(transports), placeCount, connections.Value(), fixture.settings.PlatformTransportBudget.Stats())
 	}
-	if waiter.IsConnected() || connections.Value().connected != 8 {
-		t.Fatalf("the fifth transport took a place: %+v", connections.Value())
+	if waiter.IsConnected() || connections.Value().connected != 2*placeCount {
+		t.Fatalf("the sixth transport took a place: %+v", connections.Value())
 	}
 
-	// and the place of a transport that closes is the fifth's
+	// and the place of a transport that closes is the sixth's
 	transports[0].Close()
 	if !waitForCondition(10*time.Second, waiter.IsConnected) {
-		t.Fatalf("the fifth transport did not get the closed one's place: %+v", fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("the sixth transport did not get the closed one's place: %+v", fixture.settings.PlatformTransportBudget.Stats())
 	}
 }
 

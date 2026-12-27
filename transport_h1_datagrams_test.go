@@ -61,7 +61,7 @@ func TestH1ConnectionSendsAcknowledgementsThenCallsThenUploads(t *testing.T) {
 				synctest.Wait()
 				want = append(want, 1)
 				uploads := []uint64{}
-				for range 4 {
+				for range smallSendPlaceCount {
 					fixture.sendMessage(t, next(1200))
 					uploads = append(uploads, uint64(number))
 				}
@@ -90,7 +90,7 @@ func TestH1ConnectionSendsAcknowledgementsThenCallsThenUploads(t *testing.T) {
 					want = append(want, uint64(number))
 				}
 				settings := fixture.transport.settings
-				if held, limit := settings.newH1SendLane().byteLimit+h1RetainedTestByteCount(&owner.priority)+h1RetainedTestByteCount(&owner.datagrams),
+				if held, limit := settings.sendPlacesByteCount()+h1RetainedTestByteCount(&owner.priority)+h1RetainedTestByteCount(&owner.datagrams),
 					settings.h1RetainedQueueByteCount(settings.TransportBufferSize)+owner.priority.byteLimit; limit < held {
 					t.Errorf("a connection may hold %d bytes of ordinary messages, acknowledgements and datagrams, more than the %d that it has for them", held, limit)
 				}
