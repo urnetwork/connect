@@ -231,8 +231,8 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 							properties.h1ReceiveRetained = &owner.receive
 							properties.h1ReceiveDone = ctx.Done()
 							queueByteCount := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
-							// datagrams have a part of what ordinary messages had
-							if properties.sendLane.byteLimit+owner.datagrams.byteLimit != queueByteCount ||
+							// the send queue has room for the largest message
+							if properties.sendLane.byteLimit != settings.h1RetainedQueueByteCount(0) ||
 								owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
 								b.Fatal("lane ceilings are not derived from the actual profile")
 							}
@@ -281,17 +281,20 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 	}
 }
 
-// Seed complete ordinary queues before timing; each admitted share keeps its
+// Fills the ordinary queues before timing; each admitted share keeps its
 // own conservative lane permission even though the immutable root is shared.
 func (self *h1RetainedSelectorBenchmark) fillOrdinaryRoutes(b *testing.B) {
 	for _, route := range self.routes {
 		lane := self.propertiesKVs[route].sendLane
-		for range cap(route) {
+		for {
 			message := MessagePoolShareReadOnly(self.frame)
 			if !tryWriteH1RetainedRoute(route, lane, message) {
 				MessagePoolReturn(message)
-				b.Fatal("profile cannot prefill an ordinary route with 1200-byte shares")
+				break
 			}
+		}
+		if len(route) == 0 {
+			b.Fatal("an ordinary route took no 1200-byte share")
 		}
 	}
 }

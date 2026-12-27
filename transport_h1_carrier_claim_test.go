@@ -245,13 +245,13 @@ func TestTransportsBehindAnExtenderKeepTheirPlacesAcrossABreak(t *testing.T) {
 	}
 }
 
-// Extenders are all that five transports may use, and there is memory for four. The
-// four connections break at once, and the extender does not answer for a while, so
-// each redial fails. For H1CarrierPlaceTimeout the four keep their memory all the
+// Extenders are all that six transports may use, and there is memory for five. The
+// five connections break at once, and the extender does not answer for a while, so
+// each redial fails. For H1CarrierPlaceTimeout the five keep their memory all the
 // same, and are connected again when the extender is back. When it stays away for
-// longer, the fifth has a turn.
+// longer, the sixth has a turn.
 func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
-	const count, placeCount = 5, 4
+	const count, placeCount = 6, 5
 	for _, outage := range []struct {
 		duration time.Duration
 		keeps    bool
@@ -263,7 +263,7 @@ func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
 		options.start = func(device *leaseTestDevice) { device.extenderWorks.Store(true) }
 		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 			allPlaces := func() bool { return device.extenderCarrierCount() == placeCount }
-			device.wait(t, "the extender carries four", time.Minute, allPlaces)
+			device.wait(t, "the extender carries five", time.Minute, allPlaces)
 			waiting := slices.IndexFunc(device.transports, func(transport *PlatformTransport) bool {
 				return !transport.h1BudgetReservation.IsAcquired()
 			})
@@ -283,7 +283,7 @@ func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
 			}
 			endTime := time.Now().Add(outage.duration)
 			watch(func() bool { return !time.Now().Before(endTime) })
-			// each of the four dials again only after its first redial failed
+			// each of the five dials again only after its first redial failed
 			if redialCount := device.extenderDialCount.Load() - dialCount; redialCount < 2*placeCount {
 				t.Fatalf("%d redials in %s, want at least %d", redialCount, outage.duration, 2*placeCount)
 			}

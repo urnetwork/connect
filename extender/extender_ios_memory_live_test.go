@@ -147,7 +147,7 @@ func testExtenderIosMemoryLive(t *testing.T, inner connect.TransportMode, outer 
 			target, softLimit := connect.MemoryBudget(), debug.SetMemoryLimit(-1)
 			if target != 32*1024*1024 || softLimit != 32*1024*1024 ||
 				stats.Budget.TotalByteCount != 8*1024*1024 || stats.Budget.MaxTransportCount != 16 || stats.Root != stats.Budget ||
-				settings.H1BudgetByteCount != 256*1024 || settings.H3BudgetByteCount != 923532 ||
+				settings.H1BudgetByteCount != 256*1024 || settings.H3BudgetByteCount != 907112 ||
 				settings.H3MaxConnectionReceiveWindowByteCount != 256*1024 || settings.H3MaxStreamReceiveWindowByteCount != 192*1024 ||
 				settings.H3InitialConnectionReceiveWindowByteCount != 256*1024 || settings.H3InitialStreamReceiveWindowByteCount != 128*1024 ||
 				settings.H3SocketReadBufferByteCount != 32*1024 || settings.H3SocketWriteBufferByteCount != 16*1024 ||

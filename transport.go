@@ -657,8 +657,7 @@ type PlatformTransportSettings struct {
 	H1Upgrade *H1UpgradeSettings
 	// The buffers of every TCP socket this transport's dials open: an h1
 	// connection's, and an extender's that carries one of either mode
-	// (tcp_socket_buffer.go). The zero value, the default, leaves them to the
-	// system.
+	// (tcp_socket_buffer.go). The zero value leaves them to the system.
 	TcpSocketBuffer TcpSocketBufferSettings
 	// H1ConnectionStats reports the currently negotiated H1 carriers. Unlike
 	// H1PlusStats, these are live gauges, scoped by the owner of this collector.
@@ -1349,6 +1348,12 @@ func DefaultPlatformTransportSettings() *PlatformTransportSettings {
 		H3DatagramSettings:                        DefaultH3DatagramSettings(),
 		H3QuicPacketStats:                         &H3QuicPacketStats{HandshakeOnly: true},
 
+		// The queue has room for the largest message, and the socket below it for
+		// little more: what waits stays where a more urgent message can go ahead
+		// of it, or another connection can take it.
+		TransportSendBufferByteCount: kib(16),
+		TcpSocketBuffer:              TcpSocketBufferSettings{UnsentByteCount: kib(16)},
+
 		// enough ready messages per stream write to amortize it, in a buffer
 		// that fits the mobile ledger's application row with the route queues
 		H3StreamWriteBatchMaxMessageCount: 16,
@@ -1449,7 +1454,7 @@ func DefaultPlatformTransportSettingsWithMemoryTarget(
 // assertion on the constrained mobile surface, where the claim is the
 // connection credit plus what the carrier's configured queues and buffers
 // bound, sized so a phone holds a carrier per peer: a 256-KiB connection and
-// 192-KiB stream credit in a claim of about 0.88 MiB
+// 192-KiB stream credit in a claim of about 0.87 MiB
 // (ApplyMobilePlatformTransportMemoryPolicy). Larger/server targets keep the
 // base formula.
 //

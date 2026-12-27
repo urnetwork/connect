@@ -35,8 +35,8 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		priority, graphs int
 		claim            ByteCount
 	}{
-		{target: mib(32), priority: 10, graphs: 10, claim: 697592},
-		{target: mib(64), priority: 21, graphs: 16, claim: 1004924},
+		{target: mib(32), priority: 10, graphs: 10, claim: 631828},
+		{target: mib(64), priority: 21, graphs: 16, claim: 939160},
 	} {
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
 		if c.target == mib(64) && (settings.h1RetainedByteAccounting || settings.H1MemoryReservationByteCount() != kib(512)) {
@@ -46,10 +46,11 @@ func TestPlatformH1RetainedProfileClaims(t *testing.T) {
 		settings.H1AckPriorityBufferSize = c.priority
 		owner := newPlatformH1RetainedBudget(settings)
 		send := settings.newH1SendLane()
-		// datagrams have a part of what ordinary messages had
-		sendByteCount := send.byteLimit + owner.datagrams.byteLimit
+		// the send queue has room for the largest message, and datagrams have
+		// their own beside it
 		if settings.TransportBufferSize != 32 || settings.H1MaxMessageByteCount != 16384 ||
-			sendByteCount != 131456 || owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
+			send.byteLimit != 16396 || owner.datagrams.byteLimit != 49296 ||
+			owner.receive.byteLimit != 131456 || owner.control.byteLimit != 131456 ||
 			owner.priority.byteLimit != ByteCount(c.priority)*4108 || settings.H1MemoryReservationByteCount() != c.claim {
 			t.Fatalf("target=%d changed count/max or retained profile: claim=%d owner=%+v", c.target, settings.H1MemoryReservationByteCount(), owner)
 		}

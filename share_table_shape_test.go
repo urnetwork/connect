@@ -265,7 +265,7 @@ func shareTableMemoryPairs() []shareTableMemoryPair {
 			name:          "iOS, a 20 MiB target in the extension's 32 MiB budget",
 			deviceTarget:  mib(20),
 			processBudget: mib(32),
-			// R20: 192 KiB stream credit in a claim of about 0.88 MiB, the
+			// R20: 192 KiB stream credit in a claim of about 0.87 MiB, the
 			// phone sizes', so five claims fit the 5-MiB budget. MEMSTEADY's
 			// 1104 KiB stream credit recorded 38.2 here, and one claim fit.
 			recordedMbps: 6.6,

@@ -233,7 +233,7 @@ func applyPlatformH3MemoryPolicy(settings *PlatformTransportSettings, target Byt
 // LBALTOPT2 R20). A phone has six to ten peers, each with an H3 carrier of
 // its own, beside its provider's control paths, so each carrier's queues and
 // buffers are sized for a share of the budget rather than for one carrier's
-// peak: with them every claim is about 0.88 MiB, nine fit the 8 MiB budget of
+// peak: with them every claim is about 0.87 MiB, nine fit the 8 MiB budget of
 // iOS's 32-MiB target and eighteen the 16 MiB of Android's 64. They are the
 // policy's values for the settings it is given, not settings of their own; an
 // embedder's smaller values stand.

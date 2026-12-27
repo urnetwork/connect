@@ -430,8 +430,8 @@ func TestAListenerWithoutTcpSocketBuffersIsTheSystems(t *testing.T) {
 }
 
 // Only a transport's dial carries its sizes: the sockets its strategy opens for
-// an api request keep the system's, and so do all sockets of a transport with
-// the default settings, on every memory target.
+// an api request keep the system's. A transport's own have a size for what they
+// hold unsent by default, on every memory target, and keep the system's else.
 func TestOtherSocketsKeepTheSystemTcpSocketBuffers(t *testing.T) {
 	platform := newTestingPlatformServer(t)
 	address := strings.TrimPrefix(platform.url, "ws://")
@@ -459,8 +459,8 @@ func TestOtherSocketsKeepTheSystemTcpSocketBuffers(t *testing.T) {
 		DefaultPlatformTransportSettingsWithMemoryTarget(mib(32)),
 		mobile,
 	} {
-		if settings.TcpSocketBuffer.enabled() {
-			t.Fatalf("the default settings set %+v", settings.TcpSocketBuffer)
+		if want := (TcpSocketBufferSettings{UnsentByteCount: kib(16)}); settings.TcpSocketBuffer != want {
+			t.Fatalf("the default settings set %+v, want %+v", settings.TcpSocketBuffer, want)
 		}
 	}
 	settings := testingPlatformTransportSettings()
@@ -473,6 +473,7 @@ func TestOtherSocketsKeepTheSystemTcpSocketBuffers(t *testing.T) {
 	}); !ok {
 		t.Fatalf("the transport never connected: %+v", counts)
 	}
+	system.unsent = int(settings.TcpSocketBuffer.UnsentByteCount)
 	sockets.requireSizes(t, "default transport", address, system)
 }
 

@@ -19,7 +19,7 @@ import (
 // connection/stream credit; 28 MiB's was 5184 KiB.
 func TestPlatformH3MobileComposedLedger(t *testing.T) {
 	const (
-		claim     = ByteCount(923532)
+		claim     = ByteCount(907112)
 		fixed     = claim - 256*1024
 		transient = ByteCount(665280)
 	)
@@ -80,7 +80,7 @@ func TestPlatformH3MobileComposedLedger(t *testing.T) {
 				{"DATAGRAM queues", ledger.datagrams, (8+32+1)*kib(2) + (8+32)*192},
 				{"reassembly", ledger.reassembly, kib(16) + kib(16) + 8*512},
 				{"unprocessed packets and connection state", ledger.control, 32*kib(2) + kib(128)},
-				{"application", ledger.application, 13*(8192+12) + (32*1024 + 4*12) + kib(16) + kib(4)},
+				{"application", ledger.application, (16*1024 + 12) + 9*(8192+12) + (32*1024 + 4*12) + kib(16) + kib(4)},
 			} {
 				if row.got != row.want {
 					t.Errorf("%s row %d, want %d", row.name, row.got, row.want)
@@ -186,7 +186,7 @@ func TestPlatformExplicitMobilePolicyKeepsPhoneSizesAtLargerTargets(t *testing.T
 			}
 			if config.MaxConnectionReceiveWindow != uint64(kib(256)) || desktopWindow < kib(256) ||
 				settings.H3BudgetByteCount != kib(256)+settings.h3FixedMemoryByteCount() ||
-				settings.H3BudgetByteCount != ByteCount(923532) {
+				settings.H3BudgetByteCount != ByteCount(907112) {
 				t.Fatalf("mobile window %d or claim %d left the phone sizes (desktop window %d)",
 					config.MaxConnectionReceiveWindow, settings.H3BudgetByteCount, desktopWindow)
 			}
@@ -234,7 +234,7 @@ func TestPlatformMobilePolicyChargesWhatUnsetSizesResolveTo(t *testing.T) {
 	if settings.H3SocketReadBufferByteCount != kib(32) || settings.H3SocketWriteBufferByteCount != kib(16) ||
 		settings.h3SendFlightLimits() != (quicSendFlightLimits{frames: 48, datagrams: 8}) ||
 		settings.H3DatagramSettings == nil || settings.H3DatagramSettings.MaxReassemblyByteCount != 16*1024 ||
-		settings.H3BudgetByteCount != ByteCount(923532) {
+		settings.H3BudgetByteCount != ByteCount(907112) {
 		t.Fatalf("unset sizes charged %d, not the phone's claim: %+v", settings.H3BudgetByteCount, settings)
 	}
 }
@@ -245,14 +245,14 @@ func TestPlatformMobilePolicyChargesWhatUnsetSizesResolveTo(t *testing.T) {
 // the budget admitted before R20 and admits now, and a phone that provides on
 // h3: its two pinned control paths acquired and its standby held, then its
 // consumer's window transports. Every claim charges what its configured
-// queues and buffers bound, about 0.88 MiB, so a phone holds an h3 carrier
+// queues and buffers bound, about 0.87 MiB, so a phone holds an h3 carrier
 // for each of six to ten peers, and its provider's three control paths and
 // two consumers fit at every target.
 func TestMobileH3ClaimsFitMoreCarriersThanBefore(t *testing.T) {
 	old := MemoryBudget()
 	defer SetMemoryBudget(old)
 	SetMemoryBudget(0)
-	const claim = ByteCount(923532)
+	const claim = ByteCount(907112)
 	for _, c := range []struct {
 		target ByteCount
 		// complete h3 graphs an empty budget admits, before R20 and now
@@ -263,10 +263,10 @@ func TestMobileH3ClaimsFitMoreCarriersThanBefore(t *testing.T) {
 		// those consumers
 		h1BesidePins bool
 	}{
-		{mib(20), 1, 5, 3, false},
+		{mib(20), 1, 5, 3, true},
 		{mib(24), 2, 6, 4, true},
 		{mib(32), 1, 9, 7, false},
-		{mib(48), 1, 13, 11, false},
+		{mib(48), 1, 13, 11, true},
 		{mib(64), 1, 18, 16, false},
 	} {
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(c.target)
@@ -380,15 +380,15 @@ func TestPlatformMobileNestedCarrierAdmissionMatrix(t *testing.T) {
 	defer SetMemoryBudget(old)
 	// The slack beside the inner claim, a sibling H1, the inner translation
 	// and the outer DNS extender's graph: R20's phone-sized inner claim of
-	// 923,532 bytes, and an outer graph of a 256-KiB window, 512 KiB of
+	// 907,112 bytes, and an outer graph of a 256-KiB window, 512 KiB of
 	// control, 256 KiB of send roots, 48 KiB of sockets and 144 KiB of
 	// translation. The sibling H1 is 256 KiB through 32 MiB and 512 at 64.
 	outer := kib(256 + 512 + 256 + 48 + 144)
 	for _, profile := range []struct{ target, process, nestedDnsSlack ByteCount }{
-		{mib(20), mib(32), mib(5) - (923532 + kib(256) + kib(144) + outer)},
-		{mib(28), mib(40), mib(7) - (923532 + kib(256) + kib(144) + outer)},
-		{mib(32), mib(32), mib(8) - (923532 + kib(256) + kib(144) + outer)},
-		{mib(64), mib(64), mib(16) - (923532 + kib(512) + kib(144) + outer)},
+		{mib(20), mib(32), mib(5) - (907112 + kib(256) + kib(144) + outer)},
+		{mib(28), mib(40), mib(7) - (907112 + kib(256) + kib(144) + outer)},
+		{mib(32), mib(32), mib(8) - (907112 + kib(256) + kib(144) + outer)},
+		{mib(64), mib(64), mib(16) - (907112 + kib(512) + kib(144) + outer)},
 	} {
 		for _, mode := range []TransportMode{TransportModeH1, TransportModeH3, TransportModeH3Dns, TransportModeH3DnsPump} {
 			for _, carrier := range []string{"direct", ExtenderCarrierTcp, ExtenderCarrierQuic, ExtenderCarrierDns} {

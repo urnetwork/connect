@@ -129,8 +129,8 @@ func memoryBoundScratchTransportIosSettings(t *testing.T) *PlatformTransportSett
 	// (sdk TestMemoryBoundScratchTransportIosCarrierProfileIsTheMeasuredOne)
 	stats := settings.PlatformTransportBudget.Stats()
 	if stats.TotalByteCount != mib(8) || settings.H1BudgetByteCount != kib(256) ||
-		settings.H1MemoryReservationByteCount() != ByteCount(697592) ||
-		settings.H3BudgetByteCount != ByteCount(923532) || settings.H1DialMemoryByteCount != kib(400) ||
+		settings.H1MemoryReservationByteCount() != ByteCount(631828) ||
+		settings.H3BudgetByteCount != ByteCount(907112) || settings.H1DialMemoryByteCount != kib(400) ||
 		settings.H1DialRetryMemoryByteCount != kib(224) || settings.H3DialMemoryByteCount != kib(448) ||
 		settings.DialMemoryBudget.TotalByteCount() != mib(1) ||
 		!settings.h1RetainedByteAccounting || !settings.h3RetainedByteAccounting {

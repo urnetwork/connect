@@ -248,8 +248,8 @@ func TestPlatformSmallMessagesPassAWaitingLargeOne(t *testing.T) {
 }
 
 // An upload whose messages need the whole queue keeps going beside a steady
-// stream of small messages, which may pass it: it loses little more than what
-// they carry.
+// stream of small messages, which may pass it: it keeps at least 95 % of what
+// they leave of the line.
 func TestPlatformUploadKeepsGoingBesideSmallMessages(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	const length, byteTime = 60 * time.Second, 8 * time.Microsecond
@@ -302,7 +302,7 @@ func TestPlatformUploadKeepsGoingBesideSmallMessages(t *testing.T) {
 	}
 	alone, _ := carry(t, 0)
 	beside, small := carry(t, 10)
-	if small == 0 || 20*(beside+small) < 19*alone {
+	if small == 0 || 20*beside < 19*(alone-small) {
 		t.Errorf("the upload got %d bytes through beside %d of small messages, and %d alone", beside, small, alone)
 	}
 }
