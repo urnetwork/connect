@@ -38,7 +38,8 @@ class SpecTest(unittest.TestCase):
         self.assertEqual({"plans", "price_list"}, set(tiers["required"]))
         fields = tiers["properties"]
         self.assertEqual(
-            {"plans", "price_list", "network_plan", "sales_open", "may_buy", "period", "paygo", "other_plan", "requests"},
+            {"plans", "price_list", "network_plan", "sales_open", "credit_open", "not_for_sale", "storage_stays", "may_buy",
+             "buys_signed_in", "period", "paygo", "other_plan", "requests"},
             set(fields),
         )
         other = fields["other_plan"]

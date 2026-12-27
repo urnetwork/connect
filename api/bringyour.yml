@@ -4117,8 +4117,9 @@ paths:
       tags: [Other]
       summary: Compare plans and read the current compute catalog
       description: |
-        Without Authorization, this returns just the six plans and the
-        public price list. Send no query or body. An empty, duplicated,
+        Without Authorization, this returns the six plans, the public
+        price list, and whether the compute plans and credits are on sale
+        for a network that is not made yet. Send no query or body. An empty, duplicated,
         malformed or inadmissible credential never falls back to the
         anonymous response.
 
@@ -4127,8 +4128,11 @@ paths:
         metered usage and verified enclave offers. Only the current
         Owner and Billing admins see outstanding plan requests. A tagged
         or delegated device, enclave or agent cannot use this read.
-        `sales_open` is false for a network that no plan can be sold to,
-        with the reason in `not_for_sale`.
+        `sales_open` is about the compute plans. It is false while no
+        enclave can run yet, which every plan includes, and for a network
+        that no plan can be sold to, with the reason in `not_for_sale`.
+        `credit_open` is about credits, which may be on sale before the
+        plans are. A plan already in force goes on and renews either way.
         Private responses must never be cached.
       operationId: computeTiers
       security:
@@ -9224,7 +9228,10 @@ paths:
         Zero or omission buys one step. For other SKUs omit `quantity`,
         or send zero or one. An invalid quantity returns 400. Closed
         sales, the network's daily limit or its balance cap can prevent
-        a quote and return 403. An unavailable compute ledger returns
+        a quote and return 403. Closed sales answer `error` and `reason`,
+        `sales_closed` or, while credit pays only for web search, whose
+        terms a person accepts, `agent_sales_closed`: a person can buy
+        then and an agent can't. An unavailable compute ledger returns
         503. Keep the quantity unchanged on the signed retry.
 
         The terms' `error` states the price. The x402 SDK clients refuse any
@@ -12983,7 +12990,9 @@ paths:
         `rate_limited` applies to too many invoices in a minute.
 
         For compute credits, `sales_closed` means sales are closed to this
-        network. `daily_limit` and `balance_cap` mean this purchase would
+        network, and `agent_sales_closed` that nobody but its agent is in it
+        while credit pays only for web search, whose terms a person accepts.
+        `daily_limit` and `balance_cap` mean this purchase would
         exceed the network's daily load or balance cap. `start_failed`
         includes a failure to read the ledger limits.
       operationId: cryptoPaymentIntent
@@ -31416,8 +31425,8 @@ components:
             $ref: "#/components/schemas/ComputeApiRefusal"
     ComputeApiConflict:
       description: |
-        The ledger's refusal, its code the route's own: `sales_closed`,
-        `own_storage` for a plan (`POST /compute/checkout`),
+        The ledger's refusal, its code the route's own: `sales_closed`
+        for credits, `plans_closed` or `own_storage` for a plan (`POST /compute/checkout`),
         `balance_cap`, `daily_limit`, `card_required`, `not_refundable`, or a
         promotion code's `code_unknown`, `code_ended`, `code_redeemed`,
         `redeemed_recently` or `paid_lot_required` (§9.5, §9.8, §9.11, §9.12).
@@ -37492,6 +37501,9 @@ components:
             product is configured for it).
             `item_unavailable`: the item cannot be sold now.
             `sales_closed`: compute credit sales are closed to this network.
+            `agent_sales_closed`: compute credit is sold to people and not to
+            agents for now, since it pays only for web search, whose terms a
+            person accepts.
             `daily_limit`: the invoice would exceed the network's daily compute purchases.
             `balance_cap`: the invoice would exceed the network's compute balance cap.
             `offer_unavailable`: the welcome offer is not, or no longer,
@@ -44844,6 +44856,10 @@ components:
           type: string
           enum: [community, network_pro, team]
         sales_open:
+          description: Whether a compute plan can be bought now.
+          type: boolean
+        credit_open:
+          description: Whether credits can be bought now.
           type: boolean
         not_for_sale:
           description: |
