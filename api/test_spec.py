@@ -232,6 +232,15 @@ class SpecTest(unittest.TestCase):
                 description = " ".join(self.spec["paths"][path]["post"]["description"].split())
                 self.assertIn("sold beside any plan that is not a card plan", description)
 
+    def test_gamma_codes_and_gifts_take_no_client_jwt(self):
+        # server controller/gamma_controller.go gammaCodesDeviceRefusal
+        code = self.spec["components"]["schemas"]["GammaPaymentError"]["properties"]["code"]
+        self.assertIn("sign_in_required", code["enum"])
+        self.assertIn("`sign_in_required`", code["description"])
+        for path in ["/pay/gamma/intent", "/pay/gift/gamma-intent"]:
+            with self.subTest(path=path):
+                self.assertIn("`sign_in_required`", self.spec["paths"][path]["post"]["description"])
+
     def test_gamma_documents_the_second_purchase_and_the_deletion_refusal(self):
         # server controller/gamma_controller.go: a Gamma plan is sold beside
         # another Pro plan and starts after its paid days (the owner,
