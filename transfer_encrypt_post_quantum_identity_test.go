@@ -526,6 +526,34 @@ func TestPostQuantumIdentityListingForAnotherKeyWaits(t *testing.T) {
 	AssertEqual(t, "post-quantum identity proof missing", reason)
 }
 
+// Another session with the peer read the listing that names its key, after this
+// one read one from before the peer had published it. The proof is decided by
+// that answer as it arrives: the session makes no read of its own then, so none
+// would come back to the proof.
+func TestPostQuantumIdentityListingReadByAnotherSessionDecides(t *testing.T) {
+	sess, peer := newPostQuantumIdentityTestSession(t, func(settings *EncryptionSettings) {
+		settings.NewPeerClientKeyListingFetcher = unexpectedPostQuantumIdentityTestFetcher(t)
+	})
+	setPostQuantumIdentityTestListing(sess, &PeerClientKeyListing{})
+	sess.manager.peerClientKeyListings.put(
+		peer.id,
+		peer.listing(true),
+		time.Now(),
+		sess.settings.PeerClientKeyListingCacheTtl,
+		sess.settings.PeerClientKeyListingCacheMaxCount,
+	)
+	e := sess.currentEpoch()
+	sess.SetPeerClientPublicKey(peer.publicKey())
+	sess.receivePeerIdentityProofControlForEpoch(
+		ed25519.Sign(peer.ed25519PrivateKey, e.tlsExporter),
+		peer.proof(t, sess, e.epochId, e.tlsExporter),
+		e.epochId,
+	)
+	if verified, failed, _, mode, reason := epochOutcome(sess, e); !verified || mode != PeerIdentityModeHybrid {
+		t.Fatalf("verified=%t failed=%t mode=%s reason=%q", verified, failed, mode, reason)
+	}
+}
+
 // Opportunistic sessions behave as before: they never ask for a post-quantum
 // proof, never read a listing, keep no post-quantum proof, and seal on
 // Ed25519.

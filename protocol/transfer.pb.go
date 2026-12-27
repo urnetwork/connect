@@ -934,8 +934,14 @@ type Pack struct {
 	// On the original singleton opening, permits a separate ownership
 	// notification and a typed pre-dial cancellation receipt.
 	QueuedOpeningFeedback bool `protobuf:"varint,16,opt,name=queued_opening_feedback,json=queuedOpeningFeedback,proto3" json:"queued_opening_feedback,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// Answers `Ack.plaintext_sequence_ranges`: the sender has read which
+	// numbers below `sequence_number + 1 - plaintext_heard` the receiver went
+	// past without a sealed Pack, and the receiver leaves them out of its later
+	// receipts. Only a sealed Pack says so. Zero is a sender with nothing to
+	// answer, and older peers.
+	PlaintextHeard uint32 `protobuf:"varint,17,opt,name=plaintext_heard,json=plaintextHeard,proto3" json:"plaintext_heard,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Pack) Reset() {
@@ -1078,6 +1084,13 @@ func (x *Pack) GetQueuedOpeningFeedback() bool {
 		return x.QueuedOpeningFeedback
 	}
 	return false
+}
+
+func (x *Pack) GetPlaintextHeard() uint32 {
+	if x != nil {
+		return x.PlaintextHeard
+	}
+	return 0
 }
 
 // Identifies a provider's accepted original opening in its authenticated
@@ -1351,8 +1364,17 @@ type Ack struct {
 	// Optional confirmation for an opted-in, queued generation canceled by
 	// its own reset before the dial-start transition.
 	QueuedOpeningCancellation *QueuedOpeningCancellation `protobuf:"bytes,18,opt,name=queued_opening_cancellation,json=queuedOpeningCancellation,proto3,oneof" json:"queued_opening_cancellation,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// On a sealed cumulative acknowledgement, between two peers that agreed in
+	// their handshake to seal receipts: the sequence numbers up to message_id
+	// that the receiver went past without a sealed Pack, as pairs of a first
+	// number and a count, in order. Handshake controls travel in plaintext on
+	// numbers of the sequence, so an ordinary list names those; of a Pack that
+	// its sender only ever sent sealed it says that the Pack was not
+	// delivered. Repeated until `Pack.plaintext_heard` answers. A
+	// sender reads it in sealed receipts only; older peers ignore it.
+	PlaintextSequenceRanges []uint64 `protobuf:"varint,20,rep,packed,name=plaintext_sequence_ranges,json=plaintextSequenceRanges,proto3" json:"plaintext_sequence_ranges,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *Ack) Reset() {
@@ -1514,6 +1536,13 @@ func (x *Ack) GetStreamForwardingAcceptance() []byte {
 func (x *Ack) GetQueuedOpeningCancellation() *QueuedOpeningCancellation {
 	if x != nil {
 		return x.QueuedOpeningCancellation
+	}
+	return nil
+}
+
+func (x *Ack) GetPlaintextSequenceRanges() []uint64 {
+	if x != nil {
+		return x.PlaintextSequenceRanges
 	}
 	return nil
 }
@@ -4312,7 +4341,7 @@ const file_transfer_proto_rawDesc = "" +
 	"\r_session_roleB\x14\n" +
 	"\x12_session_companion\"U\n" +
 	"\x15FilteredTransferFrame\x12<\n" +
-	"\rtransfer_path\x18\x01 \x01(\v2\x17.bringyour.TransferPathR\ftransferPath\"\x9f\x05\n" +
+	"\rtransfer_path\x18\x01 \x01(\v2\x17.bringyour.TransferPathR\ftransferPath\"\xc8\x05\n" +
 	"\x04Pack\x12\x1d\n" +
 	"\n" +
 	"message_id\x18\x01 \x01(\fR\tmessageId\x12\x1f\n" +
@@ -4333,7 +4362,8 @@ const file_transfer_proto_rawDesc = "" +
 	"\x0econtract_ahead\x18\r \x01(\bR\rcontractAhead\x12/\n" +
 	"\x13deliver_immediately\x18\x0e \x01(\bR\x12deliverImmediately\x12!\n" +
 	"\fconnect_race\x18\x0f \x01(\bR\vconnectRace\x126\n" +
-	"\x17queued_opening_feedback\x18\x10 \x01(\bR\x15queuedOpeningFeedbackB\x11\n" +
+	"\x17queued_opening_feedback\x18\x10 \x01(\bR\x15queuedOpeningFeedback\x12'\n" +
+	"\x0fplaintext_heard\x18\x11 \x01(\rR\x0eplaintextHeardB\x11\n" +
 	"\x0f_contract_frameB\x06\n" +
 	"\x04_tagB\x0e\n" +
 	"\f_contract_id\"\x83\x01\n" +
@@ -4344,7 +4374,8 @@ const file_transfer_proto_rawDesc = "" +
 	"\rgeneration_id\x18\x03 \x01(\fR\fgenerationId\"_\n" +
 	"\fFilteredPack\x12<\n" +
 	"\x0econtract_frame\x18\a \x01(\v2\x10.bringyour.FrameH\x00R\rcontractFrame\x88\x01\x01B\x11\n" +
-	"\x0f_contract_frame\"\xff\t\n" +
+	"\x0f_contract_frame\"\xbb\n" +
+	"\n" +
 	"\x03Ack\x12\x1d\n" +
 	"\n" +
 	"message_id\x18\x01 \x01(\fR\tmessageId\x12\x1f\n" +
@@ -4367,7 +4398,8 @@ const file_transfer_proto_rawDesc = "" +
 	"!connected_race_reset_predecessors\x18\x11 \x01(\fR\x1econnectedRaceResetPredecessors\x12?\n" +
 	"\x19immediate_sequence_number\x18\x0e \x01(\x04H\x05R\x17immediateSequenceNumber\x88\x01\x01\x12E\n" +
 	"\x1cstream_forwarding_acceptance\x18\x0f \x01(\fH\x06R\x1astreamForwardingAcceptance\x88\x01\x01\x12i\n" +
-	"\x1bqueued_opening_cancellation\x18\x12 \x01(\v2$.bringyour.QueuedOpeningCancellationH\aR\x19queuedOpeningCancellation\x88\x01\x01B\x06\n" +
+	"\x1bqueued_opening_cancellation\x18\x12 \x01(\v2$.bringyour.QueuedOpeningCancellationH\aR\x19queuedOpeningCancellation\x88\x01\x01\x12:\n" +
+	"\x19plaintext_sequence_ranges\x18\x14 \x03(\x04R\x17plaintextSequenceRangesB\x06\n" +
 	"\x04_tagB\x16\n" +
 	"\x14_missing_contract_idB\x1c\n" +
 	"\x1a_receive_window_byte_countB\x1e\n" +

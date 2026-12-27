@@ -40,6 +40,7 @@ type establishHoldWireMessage struct {
 	// frames readable on the wire, by kind
 	application int
 	control     int
+	telemetry   int
 }
 
 type establishHoldWire struct {
@@ -70,6 +71,8 @@ func (self *establishHoldWire) record(at time.Time, wireBytes []byte) {
 				message.application += 1
 			case protocol.MessageType_TransferEncryptedControl:
 				message.control += 1
+			case protocol.MessageType_IpIpProviderDiagnostics:
+				message.telemetry += 1
 			}
 		}
 	}

@@ -43,7 +43,14 @@ type sequenceAckWindow struct {
 	// Zero after the pending head is consumed, even when its unused byte
 	// allowance survives. Repeats cannot spend that allowance on their own.
 	headUpdatedAt time.Time
-	selectiveAcks map[Id]sequenceAck
+	// The receiver's receipts go sealed (transfer_sealed_receipts.go): headAck
+	// is of a sealed Pack.
+	sealed bool
+	// Then the cumulative receipt of the last Pack that came in plaintext, nil
+	// before the first, and whether it is yet to be written.
+	plaintextHeadAck     *sequenceAck
+	plaintextHeadPending bool
+	selectiveAcks        map[Id]sequenceAck
 	// Recovery requests never acknowledge delivery and therefore remain
 	// separate from both cumulative and selective acknowledgement windows.
 	contractMissingAcks map[Id]sequenceAck
@@ -149,7 +156,57 @@ func (self *sequenceAckWindow) Pending() bool {
 	defer self.ackLock.Unlock()
 	return 0 < self.ackUpdateCount ||
 		0 < len(self.selectiveAcks) ||
-		0 < len(self.contractMissingAcks)
+		0 < len(self.contractMissingAcks) ||
+		self.plaintextHeadPending
+}
+
+// Goes over to sealed receipts. From now on the head is the last sealed Pack, whose id its sender knows for its own, and a
+// Pack that came in plaintext has a cumulative receipt of its own beside it (takePlaintextHead). A selective one goes as its
+// Pack came, sealed where that came both ways.
+func (self *sequenceAckWindow) sealReceipts() {
+	self.ackLock.Lock()
+	defer self.ackLock.Unlock()
+	self.sealed = true
+	if !self.hasHeadAck || !self.headAck.unwrapped {
+		return
+	}
+	if 0 < self.ackUpdateCount {
+		self.notePlaintextHeadWithLock(self.headAck)
+	}
+	self.headAck, self.hasHeadAck = sequenceAck{}, false
+	self.ackUpdateCount = 0
+	self.cumulativeProgressPending = false
+}
+
+// Whether a receipt for two copies of one Pack goes in plaintext. The caller holds ackLock.
+func (self *sequenceAckWindow) unwrappedWithLock(a bool, b bool) bool {
+	if self.sealed {
+		return a && b
+	}
+	return a || b
+}
+
+func (self *sequenceAckWindow) notePlaintextHeadWithLock(ack sequenceAck) {
+	if self.plaintextHeadPending && ack.sequenceNumber < self.plaintextHeadAck.sequenceNumber {
+		return
+	}
+	if self.plaintextHeadAck == nil {
+		self.plaintextHeadAck = &sequenceAck{}
+	}
+	ack.selective, ack.deliveredImmediately = false, false
+	*self.plaintextHeadAck = ack
+	self.plaintextHeadPending = true
+}
+
+// The cumulative receipt that goes in plaintext beside the sealed ones, false when none is due.
+func (self *sequenceAckWindow) takePlaintextHead() (sequenceAck, bool) {
+	self.ackLock.Lock()
+	defer self.ackLock.Unlock()
+	if !self.plaintextHeadPending {
+		return sequenceAck{}, false
+	}
+	self.plaintextHeadPending = false
+	return *self.plaintextHeadAck, true
 }
 
 // Only an advancing cumulative head restarts the sender's silence clock.
@@ -191,9 +248,7 @@ func (self *sequenceAckWindow) UpdateContractMissing(ack sequenceAck) {
 
 func (self *sequenceAckWindow) updateContractMissingWithLock(ack sequenceAck) {
 	if prior, ok := self.contractMissingAcks[ack.messageId]; ok {
-		if prior.unwrapped {
-			ack.unwrapped = true
-		}
+		ack.unwrapped = self.unwrappedWithLock(ack.unwrapped, prior.unwrapped)
 		// the receiver had lost the sequence's state when it said so
 		// (QD-1232), whatever it has delivered since
 		if prior.nothingDelivered {
@@ -311,7 +366,7 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 				newer.immediateSequenceNumber, newer.immediateSequenceNumberSet = ack.immediateSequenceNumber, true
 			}
 			newer.deliveredImmediately = newer.deliveredImmediately || ack.deliveredImmediately
-			newer.unwrapped = newer.unwrapped || ack.unwrapped
+			newer.unwrapped = self.unwrappedWithLock(newer.unwrapped, ack.unwrapped)
 			newer.receiverTiming = newer.receiverTiming || ack.receiverTiming
 			newer.compactContractRecoverySupported = newer.compactContractRecoverySupported || ack.compactContractRecoverySupported
 			newer.nothingDelivered = newer.nothingDelivered || ack.nothingDelivered
@@ -331,6 +386,13 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 	}
 }
 
+// Whether the cumulative receipt is at number or past it, so that a late copy of that number repeats it and moves nothing.
+func (self *sequenceAckWindow) reaches(number uint64) bool {
+	self.ackLock.Lock()
+	defer self.ackLock.Unlock()
+	return self.hasHeadAck && number <= self.headAck.sequenceNumber
+}
+
 func (self *sequenceAckWindow) consumeHeadConnectedRaceResetWithLock() {
 	if self.headAck.hasRaceResetFeedback() {
 		self.emittedHeadConnectedRaceReset = self.headAck.connectedRaceReset
@@ -341,6 +403,14 @@ func (self *sequenceAckWindow) consumeHeadConnectedRaceResetWithLock() {
 }
 
 func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCount ByteCount) {
+	if self.sealed && ack.unwrapped && (!ack.selective || self.hasHeadAck && ack.sequenceNumber <= self.headAck.sequenceNumber) {
+		self.notePlaintextHeadWithLock(ack)
+		select {
+		case self.ackNotify <- struct{}{}:
+		default:
+		}
+		return
+	}
 
 	if !self.hasHeadAck || self.headAck.sequenceNumber < ack.sequenceNumber {
 		if ack.selective {
@@ -352,12 +422,11 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 				}
 				ack.deliveredImmediately = ack.deliveredImmediately || prior.deliveredImmediately
 				ack.receiverTiming = ack.receiverTiming || prior.receiverTiming
-				if prior.unwrapped {
-					// Coalesced selective Ack for the same message preserves any
-					// prior plaintext bit so one late wrapped resend cannot upgrade
-					// the Ack format past the sender's reach.
-					ack.unwrapped = true
-				}
+				// Coalesced selective Ack for the same message preserves any
+				// prior plaintext bit so one late wrapped resend cannot upgrade
+				// the Ack format past the sender's reach, unless receipts go
+				// sealed.
+				ack.unwrapped = self.unwrappedWithLock(ack.unwrapped, prior.unwrapped)
 				if prior.compactContractRecoverySupported {
 					ack.compactContractRecoverySupported = true
 				}
@@ -408,7 +477,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 			if self.hasHeadAck && ack.transportType == TransportTypeUnknown {
 				ack.transportType = self.headAck.transportType
 			}
-			if !ack.unwrapped {
+			if !ack.unwrapped && !self.sealed {
 				for _, sel := range self.selectiveAcks {
 					if sel.unwrapped && sel.sequenceNumber <= ack.sequenceNumber {
 						ack.unwrapped = true
@@ -485,7 +554,7 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 		// head so the resend covers it. Snapshots copy the value, so the
 		// internal value can be updated under ackLock without a published
 		// pointer or copy-on-write allocation.
-		if ack.unwrapped && self.hasHeadAck && !self.headAck.unwrapped {
+		if ack.unwrapped && !self.sealed && self.hasHeadAck && !self.headAck.unwrapped {
 			self.headAck.unwrapped = true
 		}
 		if ack.compactContractRecoverySupported && self.hasHeadAck &&

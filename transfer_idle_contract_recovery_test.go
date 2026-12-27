@@ -379,8 +379,16 @@ func exerciseIdleContractRecovery(t *testing.T, testSettings idleContractRecover
 			// (receiverLostContract), and the receiver asks for none.
 			wantRequests, wantRecoveries = 0, 0
 		}
-		if delivered.Load() != expectedDelivered || receiver.missingContractRequestCount.Load() != wantRequests || sender.missingContractWriteCount.Load() != wantRecoveries || droppedRequests.Load() != int32(lostRequests) {
-			t.Fatalf("recovery did not deliver exactly once: delivered=%d requests=%d recoveries=%d errors=%v", delivered.Load(), receiver.missingContractRequestCount.Load(), sender.missingContractWriteCount.Load(), log.messages())
+		recoveries := sender.missingContractWriteCount.Load()
+		if testSettings.crossAheadThreshold && recoveries == 0 {
+			// The receipt of the second Pack says as well that the receiver
+			// lost the sequence's state (Ack.nothing_delivered). Where it comes
+			// before the request it brings the head, that alone, with its whole
+			// contract (rewriteForLostReceiver), and the request finds it done.
+			recoveries = sender.receiverLostWriteCount.Load()
+		}
+		if delivered.Load() != expectedDelivered || receiver.missingContractRequestCount.Load() != wantRequests || recoveries != wantRecoveries || droppedRequests.Load() != int32(lostRequests) {
+			t.Fatalf("recovery did not deliver exactly once: delivered=%d requests=%d recoveries=%d errors=%v", delivered.Load(), receiver.missingContractRequestCount.Load(), recoveries, log.messages())
 		}
 	})
 }

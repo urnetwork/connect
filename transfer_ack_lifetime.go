@@ -41,7 +41,7 @@ func (self *sendAckLifetimes) update(item *sendItem) {
 		heap.Push(self, item)
 	} else {
 		self.items[item.ackLifetimeIndex-1].at = self.firstDeadline(item)
-		heap.Fix(self, item.ackLifetimeIndex-1)
+		heap.Fix(self, int(item.ackLifetimeIndex-1))
 	}
 }
 
@@ -68,7 +68,7 @@ func warmAckTimeout(item *sendItem, timeout time.Duration, warmTimeout time.Dura
 // Removal precedes returning the item to its pool; zero means unindexed.
 func (self *sendAckLifetimes) remove(item *sendItem) {
 	if item.ackLifetimeIndex != 0 {
-		heap.Remove(self, item.ackLifetimeIndex-1)
+		heap.Remove(self, int(item.ackLifetimeIndex-1))
 	}
 }
 
@@ -92,14 +92,14 @@ func (self *sendAckLifetimes) Less(i, j int) bool {
 // Keep intrusive indices aligned through every heap adjustment.
 func (self *sendAckLifetimes) Swap(i, j int) {
 	self.items[i], self.items[j] = self.items[j], self.items[i]
-	self.items[i].item.ackLifetimeIndex, self.items[j].item.ackLifetimeIndex = i+1, j+1
+	self.items[i].item.ackLifetimeIndex, self.items[j].item.ackLifetimeIndex = int32(i+1), int32(j+1)
 }
 
 // New items are indexed before any physical write can expose their identity.
 func (self *sendAckLifetimes) Push(value any) {
 	item := value.(*sendItem)
 	self.items = append(self.items, sendAckLifetime{item: item, at: self.firstDeadline(item)})
-	item.ackLifetimeIndex = len(self.items)
+	item.ackLifetimeIndex = int32(len(self.items))
 }
 
 // Clear both the index and backing slot so pooled items cannot remain aliased.

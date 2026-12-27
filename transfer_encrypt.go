@@ -152,8 +152,11 @@ type sessionKey struct {
 // received from the peer (via `Deliver`) accumulate in the inbox the state
 // machine reads from.
 type sequenceTlsTransport struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	// The lifetime of the epoch that owns the transport. It ends before the
+	// owner closes the transport, and stays live when the transport alone ends.
+	ownerCtx context.Context
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	inboxLock   sync.Mutex
 	inboxBuf    []byte
@@ -174,6 +177,7 @@ const sequenceHandshakeInboxLimit = 512 * 1024
 func newSequenceTlsTransport(ctx context.Context) *sequenceTlsTransport {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	return &sequenceTlsTransport{
+		ownerCtx:     ctx,
 		ctx:          cancelCtx,
 		cancel:       cancel,
 		inboxNotify:  NewMonitor(),
@@ -201,6 +205,18 @@ func (t *sequenceTlsTransport) Deliver(b []byte) {
 	t.inboxNotify.NotifyAll()
 }
 
+// endErr is the error the TLS state machine sees where the transport has ended.
+// `HandshakeContext` reports its context's end or the transport's, whichever it
+// sees first. Both must name the owner's cancellation, or a handshake its owner
+// ended sometimes reads as one the peer or the transport broke. `end` is for a
+// transport that ended under a live owner.
+func (t *sequenceTlsTransport) endErr(end error) error {
+	if err := t.ownerCtx.Err(); err != nil {
+		return err
+	}
+	return end
+}
+
 func (t *sequenceTlsTransport) Read(p []byte) (int, error) {
 	for {
 		notify := t.inboxNotify.NotifyChannel()
@@ -214,9 +230,9 @@ func (t *sequenceTlsTransport) Read(p []byte) (int, error) {
 		t.inboxLock.Unlock()
 		select {
 		case <-t.ctx.Done():
-			return 0, io.EOF
+			return 0, t.endErr(io.EOF)
 		case <-t.closed:
-			return 0, io.EOF
+			return 0, t.endErr(io.EOF)
 		case <-notify:
 		}
 	}
@@ -229,7 +245,7 @@ func (t *sequenceTlsTransport) Write(p []byte) (int, error) {
 	t.outboxLock.Lock()
 	if t.ctx.Err() != nil {
 		t.outboxLock.Unlock()
-		return 0, net.ErrClosed
+		return 0, t.endErr(net.ErrClosed)
 	}
 	t.outboxBuf = append(t.outboxBuf, p...)
 	t.outboxLock.Unlock()
@@ -359,7 +375,7 @@ func sequenceServerTlsConfig(settings *EncryptionSettings) (*tls.Config, error) 
 		Certificates:     []tls.Certificate{cert},
 		ClientAuth:       tls.RequireAnyClientCert,
 		MinVersion:       tls.VersionTLS13,
-		NextProtos:       []string{"urnetwork/sequence"},
+		NextProtos:       []string{sequenceTlsProtocol},
 		CurvePreferences: append([]tls.CurveID(nil), DefaultSequencePostQuantumCurves...),
 		// Per-peer sessions never resume, and the client drops
 		// post-handshake bytes anyway. Disabling tickets stops the TLS 1.3
@@ -380,7 +396,7 @@ func DefaultSequenceClientTlsConfig() *tls.Config {
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS13,
 		ServerName:         "urnetwork-sequence",
-		NextProtos:         []string{"urnetwork/sequence"},
+		NextProtos:         []string{sequenceTlsProtocol},
 		CurvePreferences:   append([]tls.CurveID(nil), DefaultSequencePostQuantumCurves...),
 	}
 }
@@ -606,6 +622,11 @@ type EncryptionSettings struct {
 	// (`ErrEncryptionRequiredNotEstablished`). Empty, the default, changes
 	// nothing.
 	KeyExchangeGroups []tls.CurveID
+	// SealReceipts offers each peer, and accepts from it, that the receipts of
+	// Packs sealed under the session come sealed too, and then only so
+	// (transfer_sealed_receipts.go). Off, or with a peer that does not offer
+	// it, receipts go in plaintext wherever a Pack they cover did.
+	SealReceipts bool
 	// OpportunisticEstablishHold, when positive under
 	// EncryptionModeOpportunistic, holds application sends to a peer for up to
 	// this long while the peer's session first establishes, so a peer that
@@ -683,9 +704,12 @@ type EncryptionSettings struct {
 	// establishment fails before this session has ever established a cipher.
 	// Stale provider candidates otherwise keep one handshake in flight
 	// continuously: each timeout is followed immediately by the next ping's
-	// send-sequence acquisition. Application traffic already falls back to
-	// plaintext, so the cooldown is lazy (no timer) and affects only the
-	// opportunistic encryption retry, not packet delivery.
+	// send-sequence acquisition. The cooldown is lazy (no timer). Opportunistic
+	// traffic goes in plaintext meanwhile, and Required traffic waits.
+	//
+	// A sign that the peer is there, or that this client was the one away, ends
+	// it early (transfer_encrypt_retry_wait.go), so it holds back only attempts
+	// at a peer that stays silent.
 	//
 	// Sessions with an established cipher deliberately bypass this cooldown:
 	// their prompt re-handshake is the idle/resume recovery path when the peer
@@ -979,11 +1003,13 @@ type EncryptionSettings struct {
 	// session lock with the session's peer and role: as a peer identity proof
 	// is buffered on an epoch, before the session tries to verify it; as a
 	// handshake that succeeded starts its completion, before the epoch's cipher
-	// is derived; once the completion has sent this side's identity proof,
-	// before it verifies a peer proof the epoch holds; and as a verification
-	// has checked a proof's signature, before it records the verdict.
+	// is derived; before the completion sends this side's identity proof, and
+	// once it has, before it verifies a peer proof the epoch holds; and as a
+	// verification has checked a proof's signature, before it records the
+	// verdict.
 	peerIdentityProofBufferedForTest func(peerId Id, role sequenceTlsRole)
 	beforeHandshakeCompletionForTest func(peerId Id, role sequenceTlsRole)
+	beforeIdentityProofSentForTest   func(peerId Id, role sequenceTlsRole)
 	afterIdentityProofSentForTest    func(peerId Id, role sequenceTlsRole)
 	peerIdentityProofCheckedForTest  func(peerId Id, role sequenceTlsRole)
 	// Nil test hooks, called outside the session lock with the session's peer
@@ -992,6 +1018,11 @@ type EncryptionSettings struct {
 	// established one.
 	beforeIdentityProofHandOffForTest func(peerId Id, role sequenceTlsRole)
 	afterEpochEstablishedForTest      func(peerId Id, role sequenceTlsRole)
+	// Nil test hook, called as the two above: once the send path has taken this
+	// side's identity proof, before the session records it
+	// (`markIdentityProofHandedOff`). The peer can hold the proof, and seal,
+	// from here on, and this side does not seal yet.
+	beforeIdentityProofHandedOffForTest func(peerId Id, role sequenceTlsRole)
 	// Nil test observer of each unknown-wrap nack a session acted on, called
 	// outside the session lock once it has: the session's peer and role, and
 	// the epoch the nack named.
@@ -1041,6 +1072,7 @@ func defaultEncryptionSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) 
 		TlsInitialRetryMaxInterval:    5 * time.Minute,
 		RequiredCipherPollInterval:    20 * time.Millisecond,
 		EncryptionControlUseCompanion: true,
+		SealReceipts:                  true,
 		// as long as the default TlsTimeout, the window a peer that bounds its
 		// establishment waits for the proof
 		IdentityProofResendWindow: 60 * time.Second,
@@ -1292,6 +1324,9 @@ type tlsHandshakeEpoch struct {
 	// returns nil until this is true: an unverified session is treated as
 	// unauthenticated and traffic flows in plaintext.
 	peerIdentityVerified bool
+	// when the epoch became the session's established one
+	// (markEstablishedWithLock)
+	establishedTime time.Time
 	// identityFailed flips true on a definitive identity-proof
 	// verification failure (wrong signature against a known peer
 	// key). Sticky for the epoch: the cipher is never exposed after this.
@@ -1330,6 +1365,26 @@ type tlsHandshakeEpoch struct {
 	clientHelloDigest        [sha256.Size]byte
 	retryClientHelloAnswered bool
 	retryClientHelloDigest   [sha256.Size]byte
+	// The SHA-256 of the server flights that a named initiator epoch was fed
+	// (takeServerFlightWithLock).
+	serverFlightDigests [][sha256.Size]byte
+	// The receive sequence that brought its ClientHello in order, zero while only the early copy came, and when this
+	// epoch started: what tells a restarted client's attempt from a straggler where its id reads older
+	// (`handshakeCarrier.followsEpochWithLock`).
+	helloCarrier handshakeCarrier
+	// where the peer wrote its part in the handshake, the ClientHello to a
+	// responder and the server flight to an initiator (nackPrecedesEpoch)
+	peerPlace controlPlace
+	startTime time.Time
+	// how often this client's carrier had come up by then (`initialRetryTimeWithLock`)
+	carrierUpCount uint64
+	// whether the peer acknowledged this initiator's ClientHello (`awaitWordWithLock`)
+	helloAcknowledged atomic.Bool
+	// This initiator's ClientHello, or this responder's answer to one, that goes on another send sequence, once, because the
+	// one that carried it ended with no receipt for it. That can come soon after the attempt began: the control waits behind
+	// what the sequence had to send before, and the time of that runs out first, as where a peer has to be sealed to since and
+	// nothing seals. The attempt would go on with nothing on its way to the peer
+	flightSentAgain atomic.Pointer[protocol.EncryptedControl]
 }
 
 // Stands for a contract with no signed deadline, or a seal under no contract.
@@ -1466,10 +1521,13 @@ type peerEncryptionSession struct {
 	// successful establishment.
 	establishedEpoch *tlsHandshakeEpoch
 	// priorEstablishedEpoch is the established epoch from just before the
-	// current one. Kept for decrypt only (not wrap): during the brief swap
-	// window a peer may still send frames under the prior key before it
-	// swaps to the new one. Dropped (cancelled) when superseded by the next
-	// rekey.
+	// current one. Kept for decrypt: during the brief swap window a peer may
+	// still send frames under the prior key before it swaps to the new one. A
+	// responder wraps under it until the peer has swapped
+	// (sealingEpochWithLock), and a client goes back to it when the peer never
+	// took the current one, which then stands here in its place
+	// (resumePriorEpochForNack). Dropped (cancelled) when superseded by the
+	// next rekey.
 	priorEstablishedEpoch *tlsHandshakeEpoch
 	refs                  int // protected by stateLock
 	// requiredSendBlockedNotified / requiredReceiveDiscardedNotified dedup
@@ -1504,6 +1562,18 @@ type peerEncryptionSession struct {
 	// Protected by stateLock.
 	initialHandshakeFailureCount  int
 	nextInitialHandshakeRetryTime time.Time
+	// How often this client's carrier had come up as the attempt began whose failure set nextInitialHandshakeRetryTime
+	// (`initialRetryTimeWithLock`). Protected by stateLock.
+	failedAttemptCarrierUpCount uint64
+	// Whether that attempt ran out with no answer, rather than fail on one, and whether a word of the peer has ended a wait
+	// since a session last established (`awaitWordWithLock`). Protected by stateLock.
+	failedOnSilence    bool
+	wordEndedRetryWait bool
+	// Whether the peer spoke in the current attempt when it had had the time to answer it, noted once a word of it had
+	// ended a wait, and whether another session with it verified it during the attempt (`awaitWordWithLock`). Protected by
+	// stateLock.
+	heardInAttempt    bool
+	verifiedInAttempt bool
 	// establishHoldStart is when this session's first handshake epoch began:
 	// the start of the Opportunistic establish hold
 	// (`EncryptionSettings.OpportunisticEstablishHold`). Zero until then.
@@ -1552,6 +1622,9 @@ type peerEncryptionSession struct {
 	// epoch. Cleared when the established epoch changes, and when a nack says
 	// the peer does not hold it.
 	peerSealsEstablished atomic.Bool
+	// What the epoch established last agreed on receipts (receiptsComeSealed).
+	// It stands while no epoch is established, until the next one says.
+	receiptsSealed atomic.Bool
 	// The early ClientHello pace (`EncryptionSettings.EarlyClientHelloMinInterval`):
 	// when the session's burst is whole again, zero for a session that took
 	// none. Each early ClientHello that opens an attempt moves it one interval
@@ -1561,6 +1634,9 @@ type peerEncryptionSession struct {
 	// (`EncryptionSessionManager.earlyClientHelloWholeTimes`). Guarded by
 	// stateLock.
 	earlyClientHelloWholeTime time.Time
+	// The greatest attempt a restarted client's replaced in flight though that reads older, zero for none
+	// (`handshakeCarrier.followsEpochWithLock`). Guarded by stateLock.
+	setBackEpochId Id
 	// The attempt the latest nack demotion started (see
 	// `handleUnknownWrapNack`). Every attempt this session minted before it was
 	// dropped there, and their handshake records still queued or retransmittable
@@ -1904,8 +1980,9 @@ func (self *peerEncryptionSession) restartHandshake() {
 		return
 	}
 	if self.establishedEpoch == nil &&
-		time.Now().Before(self.nextInitialHandshakeRetryTime) {
-		// The data sequence remains usable in plaintext. Retrying is lazy:
+		time.Now().Before(self.initialRetryTimeWithLock()) {
+		// Without Required the data sequence remains usable in plaintext.
+		// Retrying is lazy:
 		// the first send-sequence acquisition after this deadline starts it,
 		// so stale candidates consume no timer or resident retry goroutine.
 		return
@@ -1942,6 +2019,11 @@ func (self *peerEncryptionSession) recordInitialHandshakeFailureWithLock(
 		return
 	}
 	self.nextInitialHandshakeRetryTime = now.Add(retryDelay)
+	self.failedOnSilence = false
+	self.failedAttemptCarrierUpCount = 0
+	if self.epoch != nil {
+		self.failedAttemptCarrierUpCount = self.epoch.carrierUpCount
+	}
 }
 
 // clearInitialHandshakeFailureWithLock clears pre-establishment retry state
@@ -1949,6 +2031,7 @@ func (self *peerEncryptionSession) recordInitialHandshakeFailureWithLock(
 func (self *peerEncryptionSession) clearInitialHandshakeFailureWithLock() {
 	self.initialHandshakeFailureCount = 0
 	self.nextInitialHandshakeRetryTime = time.Time{}
+	self.wordEndedRetryWait = false
 	self.establishmentFailureLogKey = ""
 }
 
@@ -1999,6 +2082,8 @@ func (self *peerEncryptionSession) buildAndStartEpochWithLock() {
 		handshakeDone:        make(chan struct{}),
 		establishmentDone:    make(chan struct{}),
 		awaitingProofHandOff: true,
+		startTime:            time.Now(),
+		carrierUpCount:       self.carrierUpCount(),
 	}
 	// the initiator names the generation; the responder adopts the name from
 	// the inbound ClientHello (see deliverHandshake)
@@ -2038,6 +2123,8 @@ func (self *peerEncryptionSession) buildAndStartEpochWithLock() {
 		e.tlsConn = tls.Server(e.transport, tlsCfg)
 	}
 	self.epoch = e
+	self.heardInAttempt, self.verifiedInAttempt = false, false
+	self.listenInAttemptWithLock()
 	self.notifyRequiredCipherChangedWithLock()
 	// a session that checks post-quantum identity reads the peer's listing
 	// while TLS runs, so it is usually in hand when the peer's proof arrives
@@ -2081,7 +2168,7 @@ func (self *peerEncryptionSession) establishmentTimeoutWatcher(e *tlsHandshakeEp
 		// every worker tied to this failed epoch.
 		self.completeHandshake(
 			e,
-			fmt.Errorf("tls handshake timeout after %s", self.settings.TlsTimeout),
+			&tlsHandshakeTimeoutError{timeout: self.settings.TlsTimeout},
 		)
 		return
 	}
@@ -2098,6 +2185,7 @@ func (self *peerEncryptionSession) establishmentTimeoutWatcher(e *tlsHandshakeEp
 		e.identityFailed = true
 		close(e.establishmentDone)
 		self.recordInitialHandshakeFailureWithLock(time.Now())
+		self.awaitWordWithLock()
 		logFailure = self.shouldLogEstablishmentFailureWithLock(
 			"identity proof timeout",
 		)
@@ -2352,7 +2440,21 @@ func (self *peerEncryptionSession) sendEncryptedControlOnWorker(
 	// identity `companion` that keys the session and tags the EC.
 	// `carrierForceStream` keeps the carrier on the same send sequence as
 	// the acquiring data path (see the field doc).
-	sent := self.client.sendBuffer.SendEncryptedControl(
+	receipt := func(error) {}
+	clientHello := self.role == sequenceTlsRoleClient && isClientHelloRecord(ec.Payload)
+	if ec.ControlType == protocol.EncryptedControlType_EncryptedControlHandshake &&
+		(clientHello || self.role == sequenceTlsRoleServer && 0 < len(ec.EpochId) && isWholeAnswerRecord(ec.Payload)) {
+		receipt = func(err error) {
+			if err == nil {
+				if clientHello {
+					e.helloAcknowledged.Store(true)
+				}
+			} else if !isClosed(e.handshakeDone) && e.flightSentAgain.Swap(ec) != ec {
+				self.sendEncryptedControl(e, ec, nil)
+			}
+		}
+	}
+	sent := self.client.sendBuffer.sendEncryptedControlWithReceipt(
 		e.ctx,
 		self.peerId,
 		self.role,
@@ -2361,6 +2463,7 @@ func (self *peerEncryptionSession) sendEncryptedControlOnWorker(
 		self.carrierCompanion,
 		self.carrierForceStream.Load(),
 		self.carrierNetworkPeer.Load(),
+		receipt,
 	)
 	if sent {
 		if afterSent != nil {
@@ -2407,6 +2510,9 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 			record, proof, deriveErr := deriveSequenceSecrets(state)
 			err = deriveErr
 			if err == nil {
+				if self.manager != nil {
+					record.receivedLanes.keyOrder = self.manager.keyCount.Add(1)
+				}
 				// The cipher becomes eligible only after the peer proves its identity.
 				e.derivedTlsCipher, e.tlsExporter = record, proof
 				e.exportKeyingMaterial = state.ExportKeyingMaterial
@@ -2420,10 +2526,22 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		}
 		if err != nil && self.epoch == e {
 			self.recordInitialHandshakeFailureWithLock(time.Now())
-			logFailure = self.shouldLogEstablishmentFailureWithLock(err.Error())
-			if logFailure && err == context.Canceled {
+			if _, timedOut := err.(*tlsHandshakeTimeoutError); timedOut {
+				self.awaitWordWithLock()
+			}
+			var owner *tlsCancellationOwner
+			if err == context.Canceled {
 				// Read before failure cleanup cancels the epoch itself.
-				cancellationOwner = tlsHandshakeCancellationOwner(e.ctx)
+				owner = tlsHandshakeCancellationOwner(e.ctx)
+			}
+			failureKey := err.Error()
+			if owner != nil && owner.unwanted && self.establishmentFailureLogKey != failureKey {
+				// a cancellation that is a failure must still be logged after one that is none
+				failureKey = tlsHandshakeEndedLogKey
+			}
+			logFailure = self.shouldLogEstablishmentFailureWithLock(failureKey)
+			if logFailure {
+				cancellationOwner = owner
 			}
 			self.lastEstablishFailureReason = err.Error()
 		}
@@ -2479,6 +2597,9 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		// verify our proof and seal under the epoch before this side has
 		// verified the proof it already holds: the unwrap path closes it by
 		// verifying that proof itself (`verifyHeldPeerIdentityProofForUnwrap`).
+		if self.settings != nil && self.settings.beforeIdentityProofSentForTest != nil {
+			self.settings.beforeIdentityProofSentForTest(self.peerId, self.role)
+		}
 		self.sendIdentityProofOnce(e)
 		if self.settings != nil && self.settings.afterIdentityProofSentForTest != nil {
 			self.settings.afterIdentityProofSentForTest(self.peerId, self.role)
@@ -2488,7 +2609,11 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 			self.resendIdentityProofForEstablishment(e)
 		}, e.cancel)
 	} else if logFailure {
-		self.client.log.Errorf("[tls]%s completeHandshake failed: %s\n", self.logTag, err)
+		if cancellationOwner != nil && cancellationOwner.unwanted {
+			self.client.log.Infof("[tls]%s handshake ended before it was complete: %s\n", self.logTag, cancellationOwner.name)
+		} else {
+			self.client.log.Errorf("[tls]%s completeHandshake failed: %s\n", self.logTag, err)
+		}
 		// event cadence deliberately matches the log coalescing above, so a
 		// retry loop against a departed peer does not flood the callback
 		var source string
@@ -2557,6 +2682,9 @@ func (self *peerEncryptionSession) sendIdentityProofOnce(e *tlsHandshakeEpoch) {
 		)
 	}
 	self.sendEncryptedControl(e, ec, func() {
+		if self.settings != nil && self.settings.beforeIdentityProofHandedOffForTest != nil {
+			self.settings.beforeIdentityProofHandedOffForTest(self.peerId, self.role)
+		}
 		self.markIdentityProofHandedOff(e)
 	})
 }
@@ -2756,6 +2884,13 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 				// no answer for the committed key yet: wait for it, never
 				// seal classically for want of one
 				self.startPeerClientKeyListingFetchWithLock()
+				// Another session with the peer may have read it since this one
+				// read a listing, as before the peer had published its key. This
+				// one takes that answer and reads none of its own, so nothing
+				// would come back to the proof.
+				listed, ok = self.peerPostQuantumKeyListingWithLock(self.peerClientPublicKey)
+			}
+			if !ok {
 				return verifyInput{}, false, "post-quantum key listing not yet known"
 			}
 			input.checksPostQuantum = true
@@ -2874,6 +3009,7 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 		// established epoch swapped): the only promote path runs above
 		self.manager.peerIdentityChanged()
 		self.manager.notifySessionSealed(self)
+		self.manager.endInitialRetryWaits(self)
 		if sealed && self.settings != nil && self.settings.afterEpochEstablishedForTest != nil {
 			self.settings.afterEpochEstablishedForTest(self.peerId, self.role)
 		}
@@ -3061,12 +3197,12 @@ func (self *peerEncryptionSession) PeerClientPublicKey() ed25519.PublicKey {
 //     (sticky), permanently keeping the cipher hidden so the session stays
 //     plaintext.
 func (self *peerEncryptionSession) DeliverEncryptedControl(ec *protocol.EncryptedControl) {
-	self.deliverEncryptedControl(ec, false)
+	self.deliverEncryptedControl(ec, handshakeCarrier{})
 }
 
 // As `DeliverEncryptedControl`, from a carrier that says whether it replaced,
 // on its lane, a send sequence of the peer's that this side still held live
-// (`ReceiveSequence.replacedLivePredecessor`). A ClientHello that opens a new
+// (`handshakeCarrier.replacedLive`). A ClientHello that opens a new
 // attempt over this responder's established epoch on such a carrier is a peer
 // that lost its session with this side: it abandoned its live send sequence
 // and handshakes anew on the next, as a client restarted in place does, while
@@ -3080,7 +3216,7 @@ func (self *peerEncryptionSession) DeliverEncryptedControl(ec *protocol.Encrypte
 // when each of those Packs reached it only on its own timer, once the peer
 // sealed under the new epoch and could read it, and the first it delivered
 // took away its saying that it had lost the sequence (Ack.nothing_delivered).
-func (self *peerEncryptionSession) deliverEncryptedControl(ec *protocol.EncryptedControl, replacedLive bool) {
+func (self *peerEncryptionSession) deliverEncryptedControl(ec *protocol.EncryptedControl, carrier handshakeCarrier) {
 	// before the handshake bytes reach TLS, so this side's first identity
 	// proof already answers the request
 	self.observePostQuantumIdentityRequest(ec)
@@ -3097,7 +3233,7 @@ func (self *peerEncryptionSession) deliverEncryptedControl(ec *protocol.Encrypte
 	}
 	switch ec.ControlType {
 	case protocol.EncryptedControlType_EncryptedControlHandshake:
-		if self.deliverHandshake(ec.Payload, epochId) && replacedLive {
+		if self.deliverHandshakeFromCarrier(ec.Payload, epochId, carrier) && carrier.replacedLive {
 			self.oweResealForLostPeer()
 		}
 	case protocol.EncryptedControlType_EncryptedControlIdentityProof:
@@ -3111,7 +3247,9 @@ func (self *peerEncryptionSession) deliverEncryptedControl(ec *protocol.Encrypte
 	case protocol.EncryptedControlType_EncryptedControlUnknownWrapNack:
 		// epochId here is the epoch the PEER can read (unset = none), not
 		// this control's generation — see the proto doc
-		self.handleUnknownWrapNack(epochId)
+		if !self.nackPrecedesEpoch(epochId, carrier.place) {
+			self.handleUnknownWrapNack(epochId)
+		}
 	default:
 		if self.client.log.V(1).Enabled() {
 			self.client.log.Infof(
@@ -3142,8 +3280,13 @@ func (self *peerEncryptionSession) deliverEncryptedControl(ec *protocol.Encrypte
 // Answers whether the control was a ClientHello that opened a new attempt over
 // this responder's established epoch, which only the named path reports.
 func (self *peerEncryptionSession) deliverHandshake(payload []byte, epochId Id) bool {
+	return self.deliverHandshakeFromCarrier(payload, epochId, handshakeCarrier{})
+}
+
+// As `deliverHandshake`, on carrier, the receive sequence the control came on in order.
+func (self *peerEncryptionSession) deliverHandshakeFromCarrier(payload []byte, epochId Id, carrier handshakeCarrier) bool {
 	if self.role == sequenceTlsRoleServer && epochId != (Id{}) {
-		return self.deliverAttemptHandshake(payload, epochId, false)
+		return self.deliverAttemptHandshake(payload, epochId, carrier, false)
 	}
 	e := func() *tlsHandshakeEpoch {
 		self.stateLock.Lock()
@@ -3169,6 +3312,11 @@ func (self *peerEncryptionSession) deliverHandshake(payload []byte, epochId Id) 
 		}
 		if self.role == sequenceTlsRoleServer && isClientHelloRecord(payload) && e.epochId == (Id{}) {
 			e.epochId = epochId
+		}
+		if self.role == sequenceTlsRoleClient && epochId != (Id{}) && isServerHelloRecord(payload) &&
+			!e.takeServerFlightWithLock(payload, carrier.place) {
+			// the receive loop fed it (optimisticallyDeliverServerFlightForEpoch)
+			return nil
 		}
 		return e
 	}()
@@ -3214,10 +3362,25 @@ func (self *peerEncryptionSession) deliverHandshake(payload []byte, epochId Id) 
 //     answered: a prior process's, which a restarted responder meets as the
 //     initiator retransmits what the prior process never acknowledged, or a
 //     superseded one.
-//   - While the current epoch's attempt is in flight under a positive
-//     TlsTimeout, a record of an older attempt is a straggler. Once that
-//     attempt has ended an older one may open, as `deliverHandshake` allows:
-//     epoch_id sets no lasting lower bound.
+//   - While the current epoch's attempt is under way under a positive
+//     TlsTimeout, a record of an older attempt is a straggler, unless its
+//     ClientHello came in order on a receive sequence that followed that
+//     attempt's: then the client restarted with its clock put back
+//     (`handshakeCarrier.followsEpochWithLock`), and what comes early and
+//     reads between the two may be of the process before the restart, and
+//     waits for its ordered copy. An attempt whose TLS is complete is under way
+//     until the initiator's identity proof is verified and this side's is on
+//     its way: an attempt taken early gets that far while the ClientHellos
+//     before it are still to come in order, and the initiator goes on with
+//     this one alone. Once that attempt has ended an older one may open, as
+//     `deliverHandshake` allows: epoch_id sets no lasting lower bound.
+//   - A ClientHello that its receive sequence read out of its order
+//     (`handshakeCarrier.passed`) opens no attempt older than one that came
+//     about either, for the initiator gave it up before it began that one. The
+//     exception is the same. Where the current attempt failed, that is the one
+//     whose epoch serves, and its own ClientHello opens nothing either. So it
+//     is with one that comes in its order after one further on in its sequence
+//     was answered early (`answeredPastWithLock`).
 //
 // An early control, the receive loop's (`optimisticallyDeliverClientHelloForEpoch`),
 // reaches only a session with no established epoch, and opens an attempt only
@@ -3227,7 +3390,7 @@ func (self *peerEncryptionSession) deliverHandshake(payload []byte, epochId Id) 
 //
 // Safe to call from the receive loop: it starts epoch workers and appends to
 // a transport's inbox, and never blocks.
-func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epochId Id, early bool) bool {
+func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epochId Id, carrier handshakeCarrier, early bool) bool {
 	clientHello := isClientHelloRecord(payload)
 	var digest [sha256.Size]byte
 	if clientHello {
@@ -3256,21 +3419,34 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 			// established since the caller looked
 			return
 		}
+		// a later one of the same sequence was read ahead of its order, and this one in it
+		carrier.passed = carrier.passed || clientHello && self.answeredPastWithLock(carrier.place)
 		e := self.epoch
 		// An older attempt's records are stragglers only while the current
-		// attempt is in flight under a positive TlsTimeout. epoch_id is outside
-		// the signed TLS exporter, so an attempt that has ended sets no lower
-		// bound, and then any attempt may open (`selectSequenceHandshake`).
+		// attempt is under way, up to both identity proofs, under a positive
+		// TlsTimeout. epoch_id is outside the signed TLS exporter, so an
+		// attempt that has ended sets no lower bound, and then any attempt may
+		// open (`selectSequenceHandshake`).
 		ordered := self.settings != nil && 0 < self.settings.TlsTimeout
-		if ordered && e.acceptsHandshakeWithLock() && e.epochId != (Id{}) && e.epochId != epochId &&
-			!e.epochId.LessThan(epochId) {
+		otherAttempt := e != nil && e.epochId != (Id{}) && e.epochId != epochId
+		underWay := ordered && otherAttempt && e.underWayWithLock(self.settings.TlsTimeout)
+		older := (underWay || carrier.passed && otherAttempt && e.standsWithLock()) && !e.epochId.LessThan(epochId)
+		if older && !(clientHello && carrier.followsEpochWithLock(e)) {
 			dropReason = "a straggler of an older attempt"
+			return
+		}
+		if underWay && early && self.setBackEpochId != (Id{}) && !self.setBackEpochId.LessThan(epochId) {
+			dropReason = "an early copy that may be of the process before the restart"
 			return
 		}
 		if e == nil || e.epochId != epochId {
 			// no epoch, an unnamed one, or one of an older attempt
 			if !clientHello {
 				dropReason = "no epoch answered its attempt"
+				return
+			}
+			if carrier.passed && self.servesPastAttemptWithLock(epochId, carrier) {
+				dropReason = "a straggler of an attempt that is not after the one that serves"
 				return
 			}
 			if early {
@@ -3287,10 +3463,16 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 				dropReason = "the session is closed"
 				return
 			}
+			if older {
+				self.setBackEpochId = laterId(self.setBackEpochId, e.epochId)
+			}
 			e = self.epoch
 			e.epochId = epochId
 			opened = true
 			overEstablished = self.establishedEpoch != nil
+		}
+		if clientHello && 0 < carrier.openOrder {
+			e.helloCarrier = carrier
 		}
 		if !clientHello {
 			if !e.clientHelloAnswered {
@@ -3308,6 +3490,7 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 		case !e.clientHelloAnswered:
 			e.clientHelloAnswered = true
 			e.clientHelloDigest = digest
+			e.peerPlace = carrier.place
 		case digest == e.clientHelloDigest ||
 			e.retryClientHelloAnswered && digest == e.retryClientHelloDigest:
 			dropReason = "a retransmit of the ClientHello already answered"
@@ -3315,6 +3498,7 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 		case !e.retryClientHelloAnswered && e.acceptsHandshakeWithLock():
 			e.retryClientHelloAnswered = true
 			e.retryClientHelloDigest = digest
+			e.peerPlace = carrier.place
 		default:
 			dropReason = "its attempt was already answered"
 			return
@@ -3351,6 +3535,15 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 	return opened && overEstablished
 }
 
+// Whether the established epoch is of the attempt epochId or of one that came after it. Caller holds stateLock.
+func (self *peerEncryptionSession) servesPastAttemptWithLock(epochId Id, carrier handshakeCarrier) bool {
+	established := self.establishedEpoch
+	if established == nil || established.epochId == (Id{}) {
+		return false
+	}
+	return established.epochId == epochId || !established.epochId.LessThan(epochId) && !carrier.followsEpochWithLock(established)
+}
+
 // Delivers a named ClientHello from the receive loop, ahead of the ordered
 // receive sequence, to a responder that holds no established epoch, as a client
 // second flight is delivered early. Such a responder can read nothing from the
@@ -3365,11 +3558,15 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 // path's later copy of the ClientHello is a retransmit `deliverAttemptHandshake`
 // drops. A session with an established epoch keeps the ordered path alone.
 //
-// Only a session that requires encryption (`RequireEncryption`) takes it. The
-// wait exists only where the demoted epoch's records cannot be resent in
-// plaintext, which is Required's rule; under Opportunistic the initiator resends
-// them in plaintext, they fill the gap, and the ClientHello arrives in order
-// behind them, as it always has. Sessions run in one mode on both ends.
+// A session that requires encryption (`RequireEncryption`) takes it, and so does
+// one that could not open a wrap of the peer's and said so (`sendUnknownWrapNack`).
+// The wait exists only where the demoted epoch's records cannot be resent in
+// plaintext, which is the rule of an initiator that requires encryption. The
+// responder need not require it: a provider answers in Opportunistic, and its
+// new process holds no `EncryptionSettings.StickyRequired` latch. Where both
+// ends are Opportunistic the initiator resends the records in plaintext, they
+// fill the gap, and the ClientHello arrives in order behind them as well. A
+// responder with no such sign of a dead epoch keeps that path alone.
 //
 // This path runs before any contract check, so any source can name new attempts
 // here, and each would start a TLS server handshake. The session's early
@@ -3377,20 +3574,21 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 // a burst back to back, which a recovering initiator's few attempts fit, then
 // one an interval. A ClientHello over the pace is dropped, as a retransmit is,
 // and reaches the session in order, past the contract checks.
-func (self *peerEncryptionSession) optimisticallyDeliverClientHelloForEpoch(payload []byte, epochId Id) {
-	if self.role != sequenceTlsRoleServer || epochId == (Id{}) || !isClientHelloRecord(payload) ||
-		!self.RequireEncryption() {
+//
+// The ClientHello stood at place.
+func (self *peerEncryptionSession) optimisticallyDeliverClientHelloForEpoch(payload []byte, epochId Id, place controlPlace) {
+	if self.role != sequenceTlsRoleServer || epochId == (Id{}) || !isClientHelloRecord(payload) {
 		return
 	}
-	established := func() bool {
+	takes := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
-		return self.establishedEpoch != nil
+		return self.establishedEpoch == nil && (self.RequireEncryption() || !self.lastUnknownWrapNackTime.IsZero())
 	}()
-	if established {
+	if !takes {
 		return
 	}
-	self.deliverAttemptHandshake(payload, epochId, true)
+	self.deliverAttemptHandshake(payload, epochId, handshakeCarrier{place: place}, true)
 }
 
 // Whether the session's early ClientHello pace takes one more ClientHello that
@@ -4016,7 +4214,7 @@ func (self *peerEncryptionSession) requiredCipherState() (*sequenceCipher, <-cha
 	retry := self.establishedEpoch == nil && !self.handshakeInFlightLocked() &&
 		self.keyHistoryState != clientKeyHistoryRejected &&
 		self.keyHistoryState != clientKeyHistoryStoreUnavailable
-	return cipher, changed, retry, self.nextInitialHandshakeRetryTime
+	return cipher, changed, retry, self.initialRetryTimeWithLock()
 }
 
 // establishHoldPending reports, without stateLock, whether the Opportunistic
@@ -4165,7 +4363,10 @@ func (self *peerEncryptionSession) verifyHeldPeerIdentityProofForUnwrap() bool {
 // markEstablishedWithLock promotes epoch e to the established epoch — its
 // cipher now serves wrap (`Cipher()`) and decrypt. The previously
 // established epoch is demoted to priorEstablishedEpoch, kept for decrypt
-// during the brief swap window; an even older prior is cancelled. The cipher
+// during the brief swap window; an even older prior is cancelled. A client that
+// went back from a renewal which the peer was seen sealing under keeps that one
+// in place of the one it went back to: the peer seals under it until it has e,
+// and names it if it never gets e (`resumePriorEpochForNack`). The cipher
 // takes the session's next two seal generations, one for what it seals before
 // the peer is seen sealing under the epoch and one for after
 // (`sequenceCipher.writeGeneration`), and the peer has yet to show it holds the
@@ -4174,11 +4375,16 @@ func (self *peerEncryptionSession) markEstablishedWithLock(e *tlsHandshakeEpoch)
 	if self.establishedEpoch == e {
 		return
 	}
-	if self.priorEstablishedEpoch != nil && self.priorEstablishedEpoch != e {
-		self.priorEstablishedEpoch.cancel()
+	kept, dropped := self.establishedEpoch, self.priorEstablishedEpoch
+	if self.wentBackWithLock() && dropped.derivedTlsCipher != nil && dropped.derivedTlsCipher.peerSealed.Load() {
+		kept, dropped = dropped, kept
 	}
-	self.priorEstablishedEpoch = self.establishedEpoch
+	if dropped != nil && dropped != e {
+		dropped.cancel()
+	}
+	self.priorEstablishedEpoch = kept
 	self.establishedEpoch = e
+	e.establishedTime = time.Now()
 	// a responder seals under its prior epoch until the peer seals under this
 	// one (sealingEpochWithLock)
 	e.awaitingPeerSeal = self.role == sequenceTlsRoleServer && self.priorEstablishedEpoch != nil
@@ -4189,8 +4395,10 @@ func (self *peerEncryptionSession) markEstablishedWithLock(e *tlsHandshakeEpoch)
 			self.sealGeneration = c.peerSealedGeneration
 		}
 		self.establishedSealGeneration.Store(uint32(c.sealGeneration))
+		self.receiptsSealed.Store(c.receivedLanes.sealsReceipts())
 	} else {
 		self.establishedSealGeneration.Store(0)
+		self.receiptsSealed.Store(false)
 	}
 	self.peerSealsEstablished.Store(false)
 	if self.stickyRequired != nil {
@@ -4264,6 +4472,14 @@ type sealingEpochState struct {
 	// the trusted set is empty: verification skips without marking, so a later
 	// commitment still arms it
 	noCommitment bool
+	// Nothing seals now, and the session is establishing or has established an
+	// epoch before: what a Pack with `withholdReadableOption` waits out. It
+	// covers an established epoch that does not seal yet
+	// (`sealingEpochWithLock`), and a session that lost its epoch
+	// (`handleUnknownWrapNack`). A responder the peer sent no ClientHello, and a
+	// session whose attempts all failed, between two attempts, withhold nothing,
+	// so a peer that forms no session is served.
+	withholdReadable bool
 }
 
 // Both application writers use the captured epoch's commitment gate.
@@ -4283,6 +4499,9 @@ func (self *peerEncryptionSession) sealingState() sealingEpochState {
 	if state.cipher != nil {
 		state.epoch = self.establishedEpoch
 		state.certVerified = state.epoch.certVerified
+	} else {
+		// sealGeneration is zero until an epoch first establishes
+		state.withholdReadable = self.sealGeneration != 0 || self.handshakeInFlightLocked()
 	}
 	return state
 }
@@ -4650,6 +4869,14 @@ type EncryptionSessionManager struct {
 	identityModeClassicalCount     atomic.Uint64
 	postQuantumIdentityFailedCount atomic.Uint64
 
+	// The peers whose next word counts for an initial attempt or the wait for one, by the time from which it does, and how
+	// many (`notePeerWord`).
+	silentPeers     sync.Map
+	silentPeerCount atomic.Int64
+
+	// the keys that handshakes of this client made (sealedLanes.keyOrder)
+	keyCount atomic.Uint64
+
 	stateLock sync.Mutex
 	closed    bool
 	sessions  map[sessionKey]*peerEncryptionSession
@@ -4903,6 +5130,9 @@ func (self *EncryptionSessionManager) sessionTlsConfigWithLock(role sequenceTlsR
 		if self.serverTlsConfig != nil {
 			config = self.serverTlsConfig.Clone()
 		}
+	}
+	if config != nil && self.settings.SealReceipts {
+		config.NextProtos = sealedReceiptProtocols(config.NextProtos)
 	}
 	if config != nil && 0 < len(self.settings.KeyExchangeGroups) {
 		config.CurvePreferences = slices.Clone(self.settings.KeyExchangeGroups)
@@ -5231,6 +5461,7 @@ func (self *EncryptionSessionManager) getOrCreateWithLock(peerId Id, role sequen
 					self.unknownWrapNackSessionCount -= 1
 				}
 			}()
+			self.forgetSilentPeerWithoutSession(peerId)
 			// a removed session may shrink the established + verified peer set
 			self.peerIdentityChanged()
 		}()
@@ -5421,17 +5652,17 @@ func (self *EncryptionSessionManager) sessionsForPeerRole(peerId Id, role sequen
 // identity companion comes from the control itself, so a created server session
 // echoes it on replies and the initiator's reply state matches.
 func (self *EncryptionSessionManager) DeliverEncryptedControl(peerId Id, role sequenceTlsRole, ec *protocol.EncryptedControl) {
-	self.deliverEncryptedControlFromCarrier(peerId, role, ec, false)
+	self.deliverEncryptedControlFromCarrier(peerId, role, ec, handshakeCarrier{})
 }
 
 // As `DeliverEncryptedControl`, for a receive sequence that says whether its
 // carrier replaced, on its lane, a sequence of the peer's that this side still
-// held live (`ReceiveSequence.replacedLivePredecessor`).
+// held live (`handshakeCarrier.replacedLive`).
 func (self *EncryptionSessionManager) deliverEncryptedControlFromCarrier(
 	peerId Id,
 	role sequenceTlsRole,
 	ec *protocol.EncryptedControl,
-	replacedLive bool,
+	carrier handshakeCarrier,
 ) {
 	if self.settings.Mode == EncryptionModeOff {
 		return
@@ -5443,7 +5674,7 @@ func (self *EncryptionSessionManager) deliverEncryptedControlFromCarrier(
 	if session == nil {
 		return
 	}
-	session.deliverEncryptedControl(ec, replacedLive)
+	session.deliverEncryptedControl(ec, carrier)
 }
 
 // Close prevents later publishers and sessions, then requests teardown without
@@ -5914,7 +6145,7 @@ func resolveReceiveTlsConfig(settings *EncryptionSettings, cfg *tls.Config, cert
 			Certificates:     []tls.Certificate{cert},
 			ClientAuth:       tls.RequireAnyClientCert,
 			MinVersion:       tls.VersionTLS13,
-			NextProtos:       []string{"urnetwork/sequence"},
+			NextProtos:       []string{sequenceTlsProtocol},
 			CurvePreferences: append([]tls.CurveID(nil), DefaultSequencePostQuantumCurves...),
 			// No resumption on per-peer sessions; suppress post-handshake
 			// NewSessionTicket records (see DefaultSequenceServerTlsConfig).
@@ -6055,6 +6286,36 @@ func (self *EncryptionSessionManager) Testing_DropSessions(peerId Id) {
 	for _, session := range dropped {
 		session.close()
 	}
+}
+
+// Testing_WithdrawPeerProof takes back the identity proof of every session
+// established with `peerId`, whose ciphers stay. It leaves a frame such a
+// session opened already waiting for a delivery that no longer has a verified
+// peer. Returns how many sessions it changed.
+func (self *EncryptionSessionManager) Testing_WithdrawPeerProof(peerId Id) int {
+	changed := 0
+	for _, session := range self.sessionsForPeer(peerId) {
+		func() {
+			session.stateLock.Lock()
+			defer session.stateLock.Unlock()
+			if e := session.establishedEpoch; e != nil && e.peerIdentityVerified {
+				e.peerIdentityVerified = false
+				changed += 1
+			}
+		}()
+	}
+	return changed
+}
+
+// Testing_RejectPeerKeyHistory ends every session with `peerId` the way signed
+// evidence against the peer's key does (`rejectKeyHistory`), at a moment the
+// caller chooses. Returns how many sessions it rejected.
+func (self *EncryptionSessionManager) Testing_RejectPeerKeyHistory(peerId Id) int {
+	sessions := self.sessionsForPeer(peerId)
+	for _, session := range sessions {
+		session.rejectKeyHistory("a test rejects the signed identity evidence")
+	}
+	return len(sessions)
 }
 
 // ---- undecryptable-wrap nack (EncryptedControlUnknownWrapNack) ------------
@@ -6304,11 +6565,21 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 // client that restarted in place and holds none of its previous process's
 // epochs re-handshakes itself, and it is this side's backlog sealed under the
 // old epoch, which it drops, that the reseal brings to it.
+//
+// A nack that names another epoch than the established one is from a peer that
+// is still on its way to the established one, or from one that never gets there
+// (`strandedPeerWithLock`). That one reads the epoch it names, when this side
+// has it still (`resumePriorEpochForNack`). When it does not, as a client that
+// restarted, whose peer names an epoch of the process before, or one that gave
+// up the renewal its peer names, the peer is as one without a session.
 func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
-	self.oweResealForNack(nackEpochId)
 	if self.settings != nil && self.settings.unknownWrapNackHandledForTest != nil {
 		defer self.settings.unknownWrapNackHandledForTest(self.peerId, self.role, nackEpochId)
 	}
+	if !self.resumePriorEpochForNack(nackEpochId) {
+		nackEpochId = Id{}
+	}
+	self.oweResealForNack(nackEpochId)
 	demoted := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -6325,8 +6596,10 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 			// is an older client-minted generation (the peer is transiently
 			// lagging an in-flight rekey), the peer is alive and on a generation
 			// we minted, and the new epoch's ClientHello is already riding the
-			// reliable EncryptedControl sequence toward it — convergence is
-			// guaranteed without our intervention. Demoting here is not just
+			// reliable EncryptedControl sequence toward it, or, when the peer
+			// did not take the new epoch in its time, this side has just gone
+			// back to the one it names (resumePriorEpochForNack) — convergence
+			// is guaranteed without a demotion. Demoting here is not just
 			// redundant, it MOVES THE TARGET: it tears down the healthy new
 			// epoch and starts a newer one, so the peer's in-flight catch-up is
 			// now itself stale. Under a slow transport (QUIC-over-DNS) that
@@ -6388,6 +6661,103 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 			Reason: "the peer holds no session with this client",
 		})
 	}
+}
+
+// Whether a nack that names nackEpochId is from a peer that will not take the
+// established epoch: it names another one, was never seen sealing under the
+// established one, and has had its time to take that one. Client-role only.
+//
+// A client has a renewal as soon as it has verified the peer's proof, and seals
+// under it at once. The peer has it only with the client's own proof. That one
+// is lost for good when the line fails in this moment for longer than the
+// sequence carrying it lives. The peer then stays on the epoch before, and reads
+// nothing this side seals. A next renewal does not help: its ClientHello goes
+// behind the first Pack of its sequence, which is sealed under the epoch that
+// the peer does not have, and the peer takes the ClientHello in order.
+//
+// Within the peer's time (`identityProofResendWindow`) the proof can still
+// arrive, and this side waits. A nack that names the attempt in flight is from a
+// peer that is ahead. One that names an attempt which this side gave up, as when
+// the peer's proof for it was lost, is from a peer that went where this side
+// cannot follow, whatever it sealed under before. Caller holds stateLock.
+func (self *peerEncryptionSession) strandedPeerWithLock(nackEpochId Id) bool {
+	established := self.establishedEpoch
+	if self.role != sequenceTlsRoleClient || established == nil ||
+		nackEpochId == (Id{}) || nackEpochId == established.epochId {
+		return false
+	}
+	if self.epoch != nil && nackEpochId == self.epoch.epochId {
+		return !self.handshakeInFlightLocked()
+	}
+	return !self.peerSealsEstablished.Load() &&
+		self.identityProofResendWindow() <= time.Since(established.establishedTime)
+}
+
+// Whether this side went back to the epoch before a renewal, which stands as the
+// prior one since (`resumePriorEpochForNack`). Client-role only. Caller holds
+// stateLock.
+func (self *peerEncryptionSession) wentBackWithLock() bool {
+	established, prior := self.establishedEpoch, self.priorEstablishedEpoch
+	return self.role == sequenceTlsRoleClient && established != nil && prior != nil &&
+		established.establishedTime.Before(prior.establishedTime)
+}
+
+// Goes back to the epoch before the established one for a stranded peer
+// (`strandedPeerWithLock`) that names it, and answers whether the epoch the nack
+// names stands: false for a stranded peer that names one this side does not
+// have.
+//
+// The peer reads the epoch it names, so this side seals under that again, and
+// starts the renewal anew. The epoch is one that this same peer proved itself
+// for, and it is the one a responder seals under until its peer has swapped
+// (`sealingEpochWithLock`), so nothing goes out in plaintext.
+//
+// The nack may have been long on its way, and the peer may have taken the
+// proof since. It then seals under the epoch this side goes back from, so that
+// one takes the other's place and still opens what comes. The peer opens the
+// epoch before its established one too. One that does not, as a peer that
+// restarted in between, names the epoch it took, and this side goes on to that
+// one again. Each change writes again what the peer may not have read, so there
+// is one in a cooldown at most, however many nacks come.
+func (self *peerEncryptionSession) resumePriorEpochForNack(nackEpochId Id) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	established := self.establishedEpoch
+	prior := self.priorEstablishedEpoch
+	named := self.role == sequenceTlsRoleClient && established != nil &&
+		prior != nil && prior.derivedTlsCipher != nil &&
+		nackEpochId != (Id{}) && prior.epochId == nackEpochId
+	if !(named && self.wentBackWithLock()) && !self.strandedPeerWithLock(nackEpochId) {
+		return true
+	}
+	if !named {
+		return false
+	}
+	now := time.Now()
+	if now.Before(self.nextUnknownWrapNackRestartTime) {
+		return true
+	}
+	self.nextUnknownWrapNackRestartTime = now.Add(self.unknownWrapNackRestartCooldown())
+	if self.client != nil && self.client.log.V(1).Enabled() {
+		self.client.log.Infof(
+			"[tls]%s the peer does not read epoch %s and names %s: sealing under that one again\n",
+			self.logTag, established.epochId, nackEpochId,
+		)
+	}
+	if !self.handshakeInFlightLocked() {
+		// before the two change places: a new attempt cancels the one before it
+		// unless that is the established epoch
+		self.buildAndStartEpochWithLock()
+	}
+	self.establishedEpoch, self.priorEstablishedEpoch = prior, established
+	self.establishedSealGeneration.Store(uint32(prior.derivedTlsCipher.sealGeneration))
+	self.receiptsSealed.Store(prior.derivedTlsCipher.receivedLanes.sealsReceipts())
+	self.peerSealsEstablished.Store(prior.derivedTlsCipher.peerSealed.Load())
+	// what was sealed under the other epoch goes again under this one, also
+	// when a reseal under this one was taken before (takeResealWithLock)
+	self.resealedGeneration = 0
+	self.notifyRequiredCipherChangedWithLock()
+	return true
 }
 
 // A nack says the peer could not open a wrap this session sealed, and names the

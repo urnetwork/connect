@@ -212,4 +212,4 @@ Useful relative locations beneath it:
 | Qualified host observer backend delivery | `adb-observer-r2-backend-build-after-qualified-controls.PREP.swgokshv/HOST-OBSERVER-DELIVERY.json` |
 | Completed early-handshake components | `reviewer-bulk-independent.41ueajsf/DISCOVERY-NEXT-SYN-TYPEFIX-COMPONENTS-RESULT.json` |
 
-These private source packets contain overlays, manifests, exact selectors, and guarded invocation plans. Reproduction requires their matching source/tool/module closure and managed fixture; running a selector alone is not equivalent. Do not include credentials or raw private identities in review responses. Device tests use only Pixel 8 Pro and Galaxy S24 Ultra; unrelated ADB devices are ignored.
+These private source packets contain overlays, manifests, exact selectors, and guarded invocation plans. Reproduction requires their matching source/tool/module closure and managed fixture; running a selector alone is not equivalent. Do not include credentials or raw private identities in review responses. Device tests use only the Pixel 8 Pro and the Galaxy S24 Ultra of `android.performance_device_serials`; unrelated ADB devices are ignored.

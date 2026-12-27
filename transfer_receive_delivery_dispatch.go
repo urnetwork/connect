@@ -11,7 +11,7 @@ import (
 // What a TCP packet's way on costs beside the packet's own bytes: what it holds
 // in the connection's queue, what its receipt holds here, and the receipt.
 const (
-	receiveDeliveryTcpItemByteCount = 320 + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
+	receiveDeliveryTcpItemByteCount = providerReliablePacketByteCount + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
 	receiveDeliveryPacketByteCount  = ByteCount(unsafe.Sizeof(receiveDeliveryOperation{})+unsafe.Sizeof(receiveDeliveryClaim{})+
 		unsafe.Sizeof(providerReliablePacket{})) + 512
 	receiveDeliveryReceiptByteCount = ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})) + 64
@@ -268,6 +268,7 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 				itemPeer.delivery = receipt
 			}
 			if len(appFrames) != 0 {
+				self.offerPlaintext(item)
 				item.receiveCallback(self.source, appFrames, itemPeer)
 			}
 		}()
@@ -296,6 +297,11 @@ func (self *ReceiveSequence) sendDeliveredDuplicateAck(number uint64, id Id, tag
 			return
 		}
 		selective = known
+	}
+	if !selective && !unwrapped && !self.receiptsSealed.Load() && !self.numberStands(number) && !self.ackWindow.reaches(number) {
+		// A Pack in plaintext went past this number just now, and no sealed one at or after it was delivered. So this one
+		// was not, and its sender must not hear by its own id that it arrived.
+		return
 	}
 	self.sendAck(number, id, selective, tag, unwrapped, transport)
 }

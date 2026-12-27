@@ -36,18 +36,21 @@ func TestContractStatsEpochReusesOneTimer(t *testing.T) {
 	})
 	defer unsub()
 
+	const epochCount = 50
 	timers := timerAllocationsUnder(t, ").runContractStats", func() {
-		// keep the contract moving so every epoch has work
-		for i := 1; i <= 100; i += 1 {
+		// keep the contract moving, so that every epoch has work, until the
+		// worker went through its epochs, however long the machine takes
+		deadline := time.Now().Add(30 * time.Second)
+		for i := 1; events.Load() < epochCount && time.Now().Before(deadline); i += 1 {
 			entry.updateUsedByteCount(ByteCount(i * 100))
 			time.Sleep(time.Millisecond)
 		}
 	})
-	if events.Load() < 10 {
-		t.Fatalf("only %d events over 100 moving epochs", events.Load())
+	if events.Load() < epochCount {
+		t.Fatalf("only %d events of a contract that kept moving", events.Load())
 	}
 	if 4 < timers {
-		t.Fatalf("the epoch worker allocated %d timer objects over ~50 epochs, want one timer for its life", timers)
+		t.Fatalf("the epoch worker allocated %d timer objects over %d epochs, want one timer for its life", timers, epochCount)
 	}
 }
 

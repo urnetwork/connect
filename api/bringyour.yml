@@ -803,6 +803,14 @@ paths:
         both the raw text and the polkadot-js `<Bytes>…</Bytes>`-wrapped form
         of the signature verify, and the unwrapped text is what the client
         submits. Rate limited per client address. See server/BITTENSOR-LOGIN.md.
+
+        A chain wallet signs with a 256-bit curve alone. Where the answer says
+        `double_key: true`, a sign-up or an added wallet can register a double
+        key too (Ed25519 and ML-DSA-65; `wallet_auth.double_public_key` and
+        `wallet_auth.double_signature`, over the same challenge). From then on
+        every use of that wallet needs both signatures. A wallet that
+        registered none signs in by its own signature, and rests on its
+        chain's key. `ur signup --agent` always registers one.
       operationId: authWalletChallenge
       security: []
       requestBody:
@@ -1445,8 +1453,10 @@ paths:
         `POST /network/team-delete` action. A last Owner must first make
         another member Owner or explicitly delete the Team. This refusal
         returns `error.code` equal to `last_team_owner` with the affected
-        `team_network_id` and `team_network_name`. The check runs before
-        store actions and again when the account is removed.
+        `team_network_id` and `team_network_name`. Where the Team requires its
+        IdP and no other Owner has signed in through it, the code is
+        `last_team_idp_owner`: a new Owner alone does not help. The check runs
+        before store actions and again when the account is removed.
 
         On committed personal network deletion, `deleted_network_id` names
         that personal network, even if the person signed in to a Team.
@@ -19900,6 +19910,56 @@ paths:
         "503":
           description: Reports cannot be taken now.
 
+  /abuse/mail-report:
+    post:
+      x-internal: true
+      tags: [Other]
+      summary: Report mail URnetwork carried as spam
+      description: |
+        The headers of one message its reader reported as spam, from the
+        reader's own device, on a client token. Only of mail URnetwork
+        carried: a report joins the network that sent the message when that
+        network's DKIM signature verifies over the headers and the send is in
+        the edge's log, and opens a case against it. Never the message's body
+        or its attachments, and a request with bytes past the headers' blank
+        line is refused.
+
+        The headers are read only to find the sending network and are then
+        dropped. Which network or account reported is not kept; the caller's
+        network address counts its reports as a keyed hash, with those of
+        `POST /abuse/report`. The answer is the same whether or not the
+        headers named a send.
+
+        At most 64 KiB of headers. 429 with Retry-After past 30 reports an
+        hour from one network address. 503 with Retry-After while reports
+        cannot be taken.
+      operationId: abuseMailReport
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AbuseMailReportArgs"
+      responses:
+        "200":
+          description: Received, whether or not the headers named a send.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AbuseMailReportResult"
+        "400":
+          description: No whole header block, bytes past it, or too many bytes.
+        "403":
+          description: The caller is no active sidecar of the network.
+        "413":
+          description: The body is too large.
+        "429":
+          description: Too many reports from this network address. Retry-After says when to try again.
+        "503":
+          description: Reports cannot be taken now.
+
   /abuse/cases:
     get:
       x-internal: true
@@ -21986,7 +22046,7 @@ components:
           properties:
             code:
               type: string
-              description: A last Owner refusal carries last_team_owner.
+              description: A last Owner refusal carries last_team_owner, or last_team_idp_owner where no other Owner has signed in through the IdP that the Team requires.
             team_network_id:
               type: string
               description: udid. The Team that needs another Owner.
@@ -22192,10 +22252,16 @@ components:
           type: boolean
         client_public_key:
           description: |
-            With `forward_only` on a new client only: the forwarding client's
-            Ed25519 public key, 32 bytes, base64. With no binding, the key its
-            own `DPoP` proofs are checked against. A re-auth may repeat it but
-            never name another; any other request naming it is refused.
+            The Ed25519 public key, 32 bytes, base64, of a new forwarding
+            client (`forward_only`), or of the sidecar an app enrolls: a new
+            child of the caller's own client, `source_client_id`, with
+            `admin_refused` and `strict_exp`. With no binding, the key the
+            client's own `DPoP` proofs are checked against, and the key its
+            first binding must name. A repeat naming a key that an active child
+            of the same client and kind already holds reissues that client, so
+            a mint whose answer was lost leaves no second one. A forwarding
+            client's re-auth may repeat it but never name another; any other
+            request naming it is refused.
           type: string
           format: byte
         provide_intent:
@@ -29770,6 +29836,9 @@ components:
         message_template:
           description: "The exact text to sign: `Sign in to URnetwork\nChallenge: <challenge>\nTimestamp: <timestamp>`"
           type: string
+        double_key:
+          description: true where this server registers a wallet's double key and asks for its signature from then on. Absent where it keeps none; a double key sent there would not protect the wallet.
+          type: boolean
         error:
           type: object
           required:
@@ -29803,6 +29872,22 @@ components:
             `wallet_message` and echoed here. Optional during the client
             rollout; enforced whenever it is present. The newer
             /auth/wallet-challenge flow supersedes it.
+          type: string
+        double_public_key:
+          description: |
+            The wallet's double key, base64 of 1,984 bytes: its Ed25519 public key,
+            then its ML-DSA-65 public key. Sent with /auth/network-create or
+            /auth/add-auth it is registered with the wallet, once both
+            signatures verified. Comes with `double_signature` or not at all.
+          type: string
+        double_signature:
+          description: |
+            The double key's signature, base64 of 3,373 bytes: Ed25519, then
+            ML-DSA-65 with the context `urnetwork-sidecar-v1/double`, both over
+            `urnetwork-sidecar-v1/wallet-sign-in`, a zero byte, the wallet's
+            address, a zero byte and the exact `wallet_message`. Needed at
+            every use of a wallet that registered a double key (sidecar
+            DESIGN-MCP.md §51.5, DESIGN.md §6.9).
           type: string
 
     AccountPoint:
@@ -31721,6 +31806,12 @@ components:
           type: string
         message:
           description: The exact single-use challenge text issued by POST /auth/wallet-challenge for blockchain TAO and this address.
+          type: string
+        double_public_key:
+          description: The coldkey's double key, as `WalletAuthArgs.double_public_key`. Only for a coldkey that also signs in to a network and registered one.
+          type: string
+        double_signature:
+          description: The double key's signature over `message`, as `WalletAuthArgs.double_signature`.
           type: string
 
     SnSetWalletResult:
@@ -39903,6 +39994,21 @@ components:
       properties:
         received:
           description: Always true, whether or not the report named a URnetwork name.
+          type: boolean
+    AbuseMailReportArgs:
+      type: object
+      required: [headers]
+      properties:
+        headers:
+          description: The message's header block as received, through its blank line. Never its body.
+          type: string
+          format: byte
+    AbuseMailReportResult:
+      type: object
+      required: [received]
+      properties:
+        received:
+          description: Always true, whether or not the headers named a send.
           type: boolean
     AbuseNetworkCasesResult:
       type: object

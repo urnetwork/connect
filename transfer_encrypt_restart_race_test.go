@@ -468,7 +468,7 @@ func (self *heldProofSession) established() *tlsHandshakeEpoch {
 func TestUnwrapVerifiesTheProofTheEpochHoldsAndOpensWhatWasSealedUnderIt(t *testing.T) {
 	held := newHeldProofSession(t, DefaultClientSettings(), nil)
 	companion := false
-	plaintext, role, openedCompanion, _, err := held.client.unwrapFrame(
+	plaintext, role, openedCompanion, _, _, err := held.client.unwrapFrame(
 		held.peerId, sequenceTlsRoleClient.toProtobuf(), &companion, held.sealUnderTheEpoch(t, "first under the new epoch"))
 	if err != nil {
 		t.Fatalf("the wrap sealed under the epoch whose proof the session held was not opened: %v", err)
@@ -492,7 +492,7 @@ func TestUnwrapOpensNothingUnderAnEpochWhoseHeldProofFails(t *testing.T) {
 	}
 	held := newHeldProofSession(t, DefaultClientSettings(), otherKey)
 	companion := false
-	plaintext, _, _, _, err := held.client.unwrapFrame(
+	plaintext, _, _, _, _, err := held.client.unwrapFrame(
 		held.peerId, sequenceTlsRoleClient.toProtobuf(), &companion, held.sealUnderTheEpoch(t, "under an unproven epoch"))
 	if err == nil {
 		MessagePoolReturn(plaintext)
@@ -1118,7 +1118,7 @@ func TestRehandshakeOnACarrierThatReplacedALiveOneIsAPeerThatLostItsSession(t *t
 			Payload:     clientHello,
 			SessionRole: protocol.SequenceRole_SequenceRoleClient,
 			EpochId:     attemptId.Bytes(),
-		}, c.replacedLive)
+		}, handshakeCarrier{replacedLive: c.replacedLive})
 		want := 0
 		if c.lost {
 			want = 1

@@ -287,7 +287,7 @@ func TestProviderReliableTcpSecondUploadWaitsHoldingNothing(t *testing.T) {
 			secondPayload := testingEgressPayload(4, 1000)
 			// the packets as the fixture delivers them
 			packet := MessagePoolCopy(ipOosTcpPacketSequence(f.path, tcpFlagAck, 101, firstPayload))
-			creditByteCount := ByteCount(320) + natPacketMemoryByteCount(packet)
+			creditByteCount := providerReliablePacketByteCount + natPacketMemoryByteCount(packet)
 			MessagePoolReturn(packet)
 			other, ok := reserveNatMemory(budget, budget.Available()-(creditByteCount+returnChunkByteCount-1))
 			if !ok {

@@ -14,6 +14,9 @@ package connect
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,4 +230,33 @@ func TestRequiredContractFreeWithoutKeySourceFailsClosed(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("opportunistic contract-free delivery failed: the silent-fallback contrast no longer holds")
 	}
+}
+
+// The first read of the peer's identity key fails. The peer sends its proof
+// again, and the session reads the key again then, instead of holding the
+// handshake open until it times out.
+func TestIdentityKeyIsReadAgainForAResentProof(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		ids := [2]Id{NewId(), NewId()}
+		var reads atomic.Int32
+		p := newTlsWirePair(t, ids, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			settings.EncryptionSettings.IdentityProofResendInterval = time.Second
+			if side != 0 {
+				return
+			}
+			newFetcher := settings.EncryptionSettings.NewPeerClientPublicKeyFetcher
+			settings.EncryptionSettings.NewPeerClientPublicKeyFetcher = func(peer Id) func(context.Context) ([]byte, error) {
+				fetcher := newFetcher(peer)
+				return func(ctx context.Context) ([]byte, error) {
+					if reads.Add(1) == 1 {
+						return nil, errors.New("synthetic: the key could not be read")
+					}
+					return fetcher(ctx)
+				}
+			}
+		})
+		defer p.close()
+		p.send("from the client")
+		p.await("the client's message", func() bool { return slices.Equal(p.deliveries(1), []string{"from the client"}) })
+	})
 }

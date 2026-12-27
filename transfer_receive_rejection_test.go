@@ -4,8 +4,13 @@ package connect
 
 import (
 	"context"
+	"crypto/rand"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -422,5 +427,136 @@ func TestReceiveBufferInvalidContractTombstonesItsSequence(t *testing.T) {
 			success,
 			err,
 		)
+	}
+}
+
+// A contract for a mode the client does not provide now ends its sequence with
+// one line that says so and no error: the client may provide the mode a moment
+// later and hear the sequence then. One that does not verify under a mode the
+// client provides stays an error, whichever way its Pack comes: at the head,
+// held until the head has come, or with no acknowledgement.
+func TestReceiveSequenceEndsForAContractOfAModeNotProvidedWithoutAnError(t *testing.T) {
+	const verificationError = " exit contract verification failed (Service)"
+	for _, c := range []struct {
+		what string
+		// whether the client provides the contract's mode, under another key
+		provided bool
+		held     bool
+		nack     bool
+		// what each error line holds, in order
+		errors []string
+	}{
+		{what: "a head of a mode not provided"},
+		{what: "a held Pack of a mode not provided", held: true},
+		{what: "an unacknowledged Pack of a mode not provided", nack: true},
+		{what: "a head signed with another key", provided: true,
+			errors: []string{verificationError, " ack could not register contracts = ", " exit could not receive ack = "}},
+		{what: "a held Pack signed with another key", provided: true, held: true,
+			errors: []string{verificationError, " exit could not register contracts = "}},
+		{what: "an unacknowledged Pack signed with another key", provided: true, nack: true,
+			errors: []string{verificationError, " nack could not register contracts = "}},
+	} {
+		func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			log := &contractFailureLogger{}
+			exited := make(chan struct{}, 1)
+			settings := DefaultClientSettings()
+			settings.Log = log
+			settings.ReceiveBufferSettings.afterRunReceiveSequenceForTest = func(receiveSequenceId) {
+				select {
+				case exited <- struct{}{}:
+				default:
+				}
+			}
+			client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+			defer client.Cancel()
+
+			newKey := func() []byte {
+				key := make([]byte, 32)
+				if _, err := rand.Read(key); err != nil {
+					t.Fatal(err)
+				}
+				return key
+			}
+			// the head a held Pack waits for has a contract that verifies
+			headMode, mode := protocol.ProvideMode_FriendsAndFamily, protocol.ProvideMode_Service
+			headKey, key := newKey(), newKey()
+			client.ContractManager().LoadProvideSecretKeys(map[protocol.ProvideMode][]byte{headMode: headKey, mode: key})
+			client.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{headMode: true, mode: c.provided})
+			signKey := key
+			if c.provided {
+				signKey = newKey()
+			}
+
+			source := SourceId(NewId())
+			sequenceId := NewId()
+			offer := func(sequenceNumber uint64, provideMode protocol.ProvideMode, signKey []byte, nack bool) {
+				contractId := NewId()
+				stored, err := proto.Marshal(&protocol.StoredContract{
+					ContractId:        contractId.Bytes(),
+					SourceId:          source.SourceId.Bytes(),
+					DestinationId:     client.ClientId().Bytes(),
+					TransferByteCount: 1024 * 1024,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: c.what})
+				pack := &protocol.Pack{
+					MessageId:      NewId().Bytes(),
+					SequenceId:     sequenceId.Bytes(),
+					SequenceNumber: sequenceNumber,
+					Head:           sequenceNumber == 0 && !nack,
+					Nack:           nack,
+					ContractFrame: RequireToFrameWithDefaultProtocolVersion(&protocol.Contract{
+						StoredContractBytes: stored,
+						StoredContractHmac:  SignStoredContract(client.ContractManager().settings, signKey, stored),
+						ProvideMode:         provideMode,
+					}),
+					Frames: []*protocol.Frame{payload},
+				}
+				if nack {
+					pack.ContractId = contractId.Bytes()
+				}
+				receivePack := &ReceivePack{
+					Source:           source,
+					SequenceId:       sequenceId,
+					Pack:             pack,
+					ReceiveCallback:  client.receiveCallback,
+					MessageByteCount: ByteCount(len(payload.MessageBytes)),
+					Unwrapped:        true,
+					EncryptionRole:   sequenceTlsRoleServer,
+				}
+				if ok, err := client.receiveBuffer.Pack(receivePack, time.Second); !ok || err != nil {
+					t.Fatalf("%s: the Pack was not taken: %t %v", c.what, ok, err)
+				}
+			}
+			if c.held {
+				offer(1, mode, signKey, c.nack)
+				offer(0, headMode, headKey, false)
+			} else {
+				offer(0, mode, signKey, c.nack)
+			}
+			select {
+			case <-exited:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: the receive sequence did not exit", c.what)
+			}
+
+			lines := log.errorLinesContaining("")
+			if !slices.EqualFunc(lines, c.errors, strings.Contains) {
+				t.Errorf("%s: the errors are %q, not %q", c.what, lines, c.errors)
+			}
+			said := 0
+			for _, line := range log.verboseLinesContaining(" exit contract for a mode this client does not provide now (Service)") {
+				if strings.Contains(line, source.SourceId.String()) {
+					said++
+				}
+			}
+			if want := map[bool]int{false: 1, true: 0}[c.provided]; said != want {
+				t.Errorf("%s: %d lines say that the mode is not provided, not %d", c.what, said, want)
+			}
+		}()
 	}
 }

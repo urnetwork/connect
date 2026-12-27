@@ -383,7 +383,7 @@ func TestReceiveMemoryKnownCarrierDecryptAtFullPromisedRoot(t *testing.T) {
 				t.Fatal("actual outer wrapper decode failed")
 			}
 			companion := false
-			inner, role, _, _, err := client.unwrapFrame(path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
+			inner, role, _, _, _, err := client.unwrapFrame(path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
 			if err != nil || !bytes.Equal(inner, plain) || role != sequenceTlsRoleServer {
 				t.Fatal("trial decrypt changed the retained ciphertext or failed prior-key recovery")
 			}

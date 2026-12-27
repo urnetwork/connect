@@ -18,7 +18,8 @@ type Id [16]byte
 // big-endian millisecond timestamp followed by 80 bits of entropy. Ids generated
 // within the same millisecond are monotonically increasing — sequence ordering
 // relies on this (ReceiveSequence drops/upgrades sequences by SequenceId.LessThan
-// for same-source close/reopen). We generate ids directly instead of via the
+// for same-source close/reopen; a process that starts on a clock put back since the one
+// before it is transfer_receive_set_back.go's). We generate ids directly instead of via the
 // external ulid package because ulid.New passes a slice of its return array
 // through the MonotonicReader interface, forcing a heap allocation on every id,
 // and NewId is on the per-packet hot path. Randomness is non-crypto (math/rand),

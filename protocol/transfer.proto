@@ -164,6 +164,13 @@ message Pack {
     // On the original singleton opening, permits a separate ownership
     // notification and a typed pre-dial cancellation receipt.
     bool queued_opening_feedback = 16;
+
+    // Answers `Ack.plaintext_sequence_ranges`: the sender has read which
+    // numbers below `sequence_number + 1 - plaintext_heard` the receiver went
+    // past without a sealed Pack, and the receiver leaves them out of its later
+    // receipts. Only a sealed Pack says so. Zero is a sender with nothing to
+    // answer, and older peers.
+    uint32 plaintext_heard = 17;
 }
 
 // Identifies a provider's accepted original opening in its authenticated
@@ -360,6 +367,16 @@ message Ack {
     // Optional confirmation for an opted-in, queued generation canceled by
     // its own reset before the dial-start transition.
     optional QueuedOpeningCancellation queued_opening_cancellation = 18;
+
+    // On a sealed cumulative acknowledgement, between two peers that agreed in
+    // their handshake to seal receipts: the sequence numbers up to message_id
+    // that the receiver went past without a sealed Pack, as pairs of a first
+    // number and a count, in order. Handshake controls travel in plaintext on
+    // numbers of the sequence, so an ordinary list names those; of a Pack that
+    // its sender only ever sent sealed it says that the Pack was not
+    // delivered. Repeated until `Pack.plaintext_heard` answers. A
+    // sender reads it in sealed receipts only; older peers ignore it.
+    repeated uint64 plaintext_sequence_ranges = 20;
 }
 
 // Absolute ordinals in the acknowledged sequence and the same provider

@@ -637,7 +637,7 @@ func TestReceiveHeldProofAdjacentEncryptedLegacyOwner(t *testing.T) {
 				t.Fatal("opaque encrypted body acquired a proof owner")
 			}
 			companion := false
-			inner, role, _, _, err := client.unwrapFrame(path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
+			inner, role, _, _, _, err := client.unwrapFrame(path.SourceId, protocol.SequenceRole_SequenceRoleClient, &companion, outerDecoded.frame.EncryptedTransferFrame)
 			if err != nil || role != sequenceTlsRoleServer || !bytes.Equal(inner, promoted.bytes) {
 				t.Fatal("authenticated synthetic unwrap failed")
 			}

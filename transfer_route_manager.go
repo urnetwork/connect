@@ -579,6 +579,9 @@ type RouteManager struct {
 	// (CarrierUpSince). Written in the same critical section as
 	// activeTransport; an atomic so the exit timers read it lock-free.
 	carrierUpSinceTime atomicHostTime
+	// how often the set turned non-empty, for an order that no change of the
+	// clock disturbs. Written before activeTransport tells it
+	carrierUpCount atomic.Uint64
 	// when the newest transport registered, also while another one was up, zero for
 	// none yet, written in the same critical section
 	carrierRegisteredTime atomicHostTime
@@ -1374,13 +1377,15 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	pendingSnapshots := self.pendingWriterSnapshotsForTransportWithLock(transport)
 	// notifies only when the set turns empty or non-empty
 	active := self.hasActiveTransportWithLock()
-	self.activeTransport.Set(active)
+	// before the notice, so that whoever it wakes reads the new time
 	if !active {
 		self.carrierUpSinceTime.Clear()
 	} else if self.carrierUpSinceTime.Load().IsZero() {
 		self.carrierUpSinceTime.Store(time.Now())
+		self.carrierUpCount.Add(1)
 	}
 	self.carrierSendRooms.Store(self.carrierSendRoomsWithLock())
+	self.activeTransport.Set(active)
 	self.mutex.Unlock()
 	self.transportUpdateLock.Unlock()
 

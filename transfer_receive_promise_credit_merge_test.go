@@ -151,7 +151,7 @@ func TestReceiveDeliveryPacketCreditMoveKeepsCommonRootCounters(t *testing.T) {
 	}()
 	charge, prepaid := item.queueByteCount, item.deliveryPrepaid
 	rootBytes := MessagePoolRootByteCount(packet)
-	transferBytes := ByteCount(320) + natPacketMemoryByteCount(packet)
+	transferBytes := providerReliablePacketByteCount + natPacketMemoryByteCount(packet)
 	reserved, released := root.reservedByteCount.Load(), root.releasedByteCount.Load()
 	if memory, _, ok := receipt.takePacketCredit(target, transferBytes); ok {
 		memory.release()

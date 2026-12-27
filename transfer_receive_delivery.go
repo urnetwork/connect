@@ -424,7 +424,7 @@ func (q *receiveDeliveryQueue) advanceLocked(changed *receiveDeliveryReceipt) []
 		q.sequence.ackWindow.UpdateDeliveredPrefix(func() {
 			for _, r := range run[:secured] {
 				q.sequence.ackWindow.updateDeliveredWithLock(r.ack, r.messageBytes)
-				q.sequence.immediateDeliveryHistory.Load().noteCumulative(r.ack)
+				q.sequence.noteDelivered(q.sequence.immediateDeliveryHistory.Load(), r.firstSequenceNumber, r.ack)
 			}
 		})
 		clear(run[:secured])

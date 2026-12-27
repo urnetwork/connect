@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -343,6 +344,79 @@ func TestRequiredClientSealsHybridWithAnOpportunisticProvider(t *testing.T) {
 		defer p.wireLock.Unlock()
 		if providerAsked || providerProofs == 0 {
 			t.Fatalf("the provider asked=%t, sent %d post-quantum proofs", providerAsked, providerProofs)
+		}
+	})
+}
+
+// A client writes to a peer that has yet to publish its key, so the listing it
+// reads as it begins its handshake names none. The peer publishes, and its own
+// session with the client is verified first. The client's session goes on as
+// the peer's proof arrives, and does not wait for another attempt.
+func TestRequiredSessionBegunBeforeThePeerPublishedItsKey(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		ids := [2]Id{NewId(), NewId()}
+		var published atomic.Bool
+		listings := tlsWirePostQuantumListings(t, ids)
+		p := newTlsWirePair(t, ids, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			listings(side, settings)
+			if side != 0 {
+				return
+			}
+			newFetcher := settings.EncryptionSettings.NewPeerClientKeyListingFetcher
+			settings.EncryptionSettings.NewPeerClientKeyListingFetcher = func(peer Id) func(context.Context) (*PeerClientKeyListing, error) {
+				fetcher := newFetcher(peer)
+				return func(ctx context.Context) (*PeerClientKeyListing, error) {
+					if !published.Load() {
+						return &PeerClientKeyListing{}, nil
+					}
+					return fetcher(ctx)
+				}
+			}
+		})
+		defer p.close()
+		// The client's handshake waits, as it does for its first contract with the
+		// peer. The peer's proof in it waits until the client's own has gone, for
+		// the client looks for one that came before that once more by itself.
+		helloWaits, helloWaited, proofWaits, proofWaited := true, false, true, false
+		p.setWirePolicy(func(side int, wire []byte) bool {
+			for _, ec := range tlsWireControls(wire) {
+				if helloWaits && side == 0 && ec.SessionRole == protocol.SequenceRole_SequenceRoleClient {
+					helloWaited = true
+					return false
+				}
+				if proofWaits && side == 1 && ec.SessionRole == protocol.SequenceRole_SequenceRoleServer &&
+					ec.ControlType == protocol.EncryptedControlType_EncryptedControlIdentityProof {
+					proofWaited = true
+					return false
+				}
+			}
+			return true
+		})
+		release := func(waits *bool) {
+			p.wireLock.Lock()
+			defer p.wireLock.Unlock()
+			*waits = false
+		}
+		p.send("from the client")
+		p.await("the client's handshake", func() bool { return helloWaited })
+
+		published.Store(true)
+		p.sendFrom(1, "from the peer")
+		p.await("the peer's own session", func() bool {
+			peer, _ := tlsWireVerifiedIdentity(p, 0, sequenceTlsRoleServer)
+			return peer != nil && slices.Equal(p.deliveries(0), []string{"from the peer"})
+		})
+		if peer, _ := tlsWireVerifiedIdentity(p, 0, sequenceTlsRoleClient); peer != nil {
+			t.Fatal("the client's session was verified before its handshake went")
+		}
+
+		release(&helloWaits)
+		p.await("the peer's proof in the client's handshake", func() bool { return proofWaited })
+		release(&proofWaits)
+		p.await("the client's message", func() bool { return slices.Equal(p.deliveries(1), []string{"from the client"}) })
+		peer, _ := tlsWireVerifiedIdentity(p, 0, sequenceTlsRoleClient)
+		if peer == nil || peer.IdentityMode != PeerIdentityModeHybrid {
+			t.Fatalf("the client's session reads its peer as %+v", peer)
 		}
 	})
 }

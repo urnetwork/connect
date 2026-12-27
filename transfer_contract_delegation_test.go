@@ -259,8 +259,8 @@ func TestContractDelegationOffChangesNothing(t *testing.T) {
 		ForceStream:       &forceStream,
 		StreamVersion:     &streamVersion,
 		SenderRole:        &senderRole,
-		// every request names itself (request_id), delegation or none
-		RequestId: oob.requests[0].RequestId,
+		// every request has one of its own, whatever calls were made
+		RequestId: contractRequestIdOf(t, oob, 0),
 	})
 	if err != nil {
 		t.Fatal(err)

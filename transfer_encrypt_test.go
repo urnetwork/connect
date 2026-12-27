@@ -1749,7 +1749,7 @@ func TestResponderDropsARetransmittedClientHelloOfItsAnsweredAttempt(t *testing.
 		attemptId := NewId()
 		e := injectTestAttemptEpoch(sess, attemptId, clientHello, c.completed, c.handshakeErr)
 		sess.deliverHandshake(clientHello, attemptId)
-		sess.optimisticallyDeliverClientHelloForEpoch(clientHello, attemptId)
+		sess.optimisticallyDeliverClientHelloForEpoch(clientHello, attemptId, controlPlace{})
 		if current, _, _ := testCurrentAttempt(sess); current != e {
 			t.Errorf("%s: a retransmitted ClientHello replaced the answered attempt's epoch", c.name)
 		}
@@ -1916,10 +1916,10 @@ func TestResponderIdentityProofOfAnUnansweredAttemptOpensNoEpoch(t *testing.T) {
 }
 
 // The receive loop's early ClientHello reaches a responder that requires
-// encryption and holds no established epoch, which opens the attempt at once; a
-// responder with an established epoch, an Opportunistic one, whose initiator
-// resends the demoted epoch's records in plaintext, and an initiator keep the
-// ordered path alone.
+// encryption and holds no established epoch, which opens the attempt at once, and
+// an Opportunistic one that has nacked a wrap of the peer's; a responder with an
+// established epoch, an Opportunistic one with no sign that the peer sealed, and
+// an initiator keep the ordered path alone.
 func TestEarlyClientHelloReachesOnlyAResponderWithNoEstablishedEpoch(t *testing.T) {
 	clientHello := testAttemptClientHello(1)
 
@@ -1929,7 +1929,7 @@ func TestEarlyClientHelloReachesOnlyAResponderWithNoEstablishedEpoch(t *testing.
 	sess.stateLock.Lock()
 	sess.establishedEpoch = established
 	sess.stateLock.Unlock()
-	sess.optimisticallyDeliverClientHelloForEpoch(clientHello, NewId())
+	sess.optimisticallyDeliverClientHelloForEpoch(clientHello, NewId(), controlPlace{})
 	if current, _, _ := testCurrentAttempt(sess); current != established {
 		t.Fatal("an early ClientHello moved a responder with an established epoch")
 	}
@@ -1937,21 +1937,29 @@ func TestEarlyClientHelloReachesOnlyAResponderWithNoEstablishedEpoch(t *testing.
 	fresh, freshCleanup := newTestEncryptionSessionWithMode(t, sequenceTlsRoleServer, EncryptionModeRequired)
 	defer freshCleanup()
 	attemptId := NewId()
-	fresh.optimisticallyDeliverClientHelloForEpoch(clientHello, attemptId)
+	fresh.optimisticallyDeliverClientHelloForEpoch(clientHello, attemptId, controlPlace{})
 	if _, currentId, answered := testCurrentAttempt(fresh); currentId != attemptId || !answered {
 		t.Fatalf("an early ClientHello to a responder with no session state opened %s (answered=%t), want %s", currentId, answered, attemptId)
 	}
 
 	opportunistic, opportunisticCleanup := newTestEncryptionSessionWithMode(t, sequenceTlsRoleServer, EncryptionModeOpportunistic)
 	defer opportunisticCleanup()
-	opportunistic.optimisticallyDeliverClientHelloForEpoch(clientHello, NewId())
+	opportunistic.optimisticallyDeliverClientHelloForEpoch(clientHello, NewId(), controlPlace{})
 	if current, _, _ := testCurrentAttempt(opportunistic); current != nil {
 		t.Fatal("an early ClientHello reached an Opportunistic responder")
+	}
+	opportunistic.stateLock.Lock()
+	opportunistic.lastUnknownWrapNackTime = time.Now()
+	opportunistic.stateLock.Unlock()
+	nackedAttemptId := NewId()
+	opportunistic.optimisticallyDeliverClientHelloForEpoch(clientHello, nackedAttemptId, controlPlace{})
+	if _, currentId, answered := testCurrentAttempt(opportunistic); currentId != nackedAttemptId || !answered {
+		t.Fatalf("an early ClientHello to an Opportunistic responder that nacked a wrap opened %s (answered=%t), want %s", currentId, answered, nackedAttemptId)
 	}
 
 	initiator, initiatorCleanup := newTestEncryptionSessionWithMode(t, sequenceTlsRoleClient, EncryptionModeRequired)
 	defer initiatorCleanup()
-	initiator.optimisticallyDeliverClientHelloForEpoch(clientHello, NewId())
+	initiator.optimisticallyDeliverClientHelloForEpoch(clientHello, NewId(), controlPlace{})
 	if current, _, _ := testCurrentAttempt(initiator); current != nil {
 		t.Fatal("an early ClientHello reached an initiator")
 	}

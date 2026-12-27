@@ -55,8 +55,10 @@ const (
 	clientStrategyContextGoroutineFrame = "NewClientStrategy.func1.1"
 	// the same goroutine, in its wrapper or its body
 	clientStrategyContextGoroutineFramePrefix = "NewClientStrategy.func1"
-	// an H3 dial attempt's handshake watch
-	h3HandshakeWatchFrame = "(*PlatformTransport).dialH3.func4"
+	// every goroutine an H3 dial starts, which is its attempt's handshake
+	// watch alone. A prefix, since the number of the watch's own function
+	// moves with every function literal added before it.
+	h3HandshakeWatchFramePrefix = "(*PlatformTransport).dialH3.func"
 	// the runner of the H3 mode group, which startModeRunner runs
 	h3ModeGroupRunnerFrame = "(*PlatformTransport).startH3ModeGroup.func1"
 	// every goroutine of the H3 mode group: its runner, its passes' mode
@@ -874,7 +876,7 @@ func TestH3DialAttemptCloseJoinsItsHandshakeWatch(t *testing.T) {
 		t.Fatal(dialErr)
 	}
 	hold.waitExiting(t, "the handshake watch")
-	if n := goroutineJoinTestFrameCount(t, labelValue, h3HandshakeWatchFrame); n != 1 {
+	if n := goroutineJoinTestFramePrefixCount(t, labelValue, h3HandshakeWatchFramePrefix); n != 1 {
 		t.Fatalf("%d handshake watches before the attempt's close, want 1", n)
 	}
 	if n := stats.Snapshot().HandshakeSuccessCount; n != 1 {
@@ -882,7 +884,7 @@ func TestH3DialAttemptCloseJoinsItsHandshakeWatch(t *testing.T) {
 	}
 
 	attempt.close()
-	if n := goroutineJoinTestFrameCount(t, labelValue, h3HandshakeWatchFrame); n != 0 {
+	if n := goroutineJoinTestFramePrefixCount(t, labelValue, h3HandshakeWatchFramePrefix); n != 0 {
 		t.Fatalf("%d handshake watches left once the attempt's close returned, want 0", n)
 	}
 	hold.requireJoinedOnce(t, "the handshake watch")

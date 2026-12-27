@@ -9,6 +9,8 @@ type sendAckIdentity struct {
 	sequenceNumber        uint64
 	active                bool
 	pendingEvictionPhases uint8
+	readable              bool
+	undelivered           bool
 }
 
 func (self *SendSequence) detachResendItem(messageId Id) *sendItem {
@@ -24,7 +26,7 @@ func (self *SendSequence) detachResendItem(messageId Id) *sendItem {
 	}
 	self.detachedAck = sendAckIdentity{
 		messageId: item.messageId, sequenceNumber: item.sequenceNumber, active: true,
-		pendingEvictionPhases: item.pendingEvictionPhases,
+		pendingEvictionPhases: item.pendingEvictionPhases, readable: item.readable, undelivered: item.undelivered,
 	}
 	item.pendingEvictionPhases = 0
 	return queue.remove(item)

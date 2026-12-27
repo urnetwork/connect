@@ -239,6 +239,18 @@ func (self *missingRoomFixture) lower(byteCount ByteCount) {
 	self.root.SetTotalByteCount(self.root.UsedByteCount() + byteCount)
 }
 
+// The provider forgets what it keeps of its lanes, which would answer for a message that was delivered before it started
+// over.
+func (self *missingRoomFixture) forgetLanes() {
+	buffer := self.receiver.receiveBuffer
+	buffer.mutex.Lock()
+	defer buffer.mutex.Unlock()
+	for headKey := range buffer.laneSequences {
+		buffer.forgetLaneSequencesWithLock(headKey)
+	}
+	clear(buffer.immediateHistories)
+}
+
 // Carries the provider's acknowledgements back. What it sends of its own stays.
 func (self *missingRoomFixture) answer() {
 	self.t.Helper()
@@ -487,6 +499,7 @@ func TestProviderTakesARepeatedContractAfterALateAnswer(t *testing.T) {
 					}
 					f.receiveSequence().Cancel()
 					synctest.Wait()
+					f.forgetLanes()
 					late := []*windowRoundFrame{}
 					for len(f.receiverOut) != 0 {
 						late = append(late, f.take(f.receiverOut))

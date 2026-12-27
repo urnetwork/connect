@@ -1,7 +1,8 @@
 package connect
 
-// An operation can pin its exact mutation endpoint without changing the shared
-// client's redirect policy for any other request or dialer generation.
+// A request with a bearer or a body is pinned to its endpoint, and an operation
+// can pin any other, without changing the shared client's redirect policy for
+// the rest or for a dialer generation.
 
 import (
 	"context"
@@ -16,7 +17,13 @@ func WithHttpRedirectsDisabled(ctx context.Context) context.Context {
 	return context.WithValue(ctx, httpRedirectsDisabledKey{}, true)
 }
 
+// A request that carries a credential reaches its own endpoint alone, whoever sends it. `net/http` hands the bearer on to
+// a redirect's address on the same host name, whatever its port, and on a subdomain, and a 307 or 308 the body, which may
+// hold a password or a token, to any address. No route of the api answers with a redirect.
 func httpRedirectsDisabled(request *http.Request) bool {
+	if request.Header.Get("Authorization") != "" || request.Body != nil && request.Body != http.NoBody {
+		return true
+	}
 	disabled, _ := request.Context().Value(httpRedirectsDisabledKey{}).(bool)
 	return disabled
 }

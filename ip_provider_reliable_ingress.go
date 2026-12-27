@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -183,6 +184,10 @@ func (self *RemoteUserNatProvider) deferReliableFrame(source TransferPath, frame
 	return true
 }
 
+// What the local NAT's budget is charged for one reliable packet's owner, beside
+// the packet: no less than the owner takes, which grows with `Peer`.
+const providerReliablePacketByteCount = ByteCount(max(320, unsafe.Sizeof(providerReliablePacket{})))
+
 // One packet/claim survives NAT and final TCP queue pressure. No retry
 // duplicates the original owner and no downstream WAN ACK is required.
 type providerReliablePacket struct {
@@ -303,12 +308,12 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	}
 }
 
-// Takes the packet's charge on its nat's ledger: its owner's 320 bytes and
-// the packet's own (natPacketMemoryByteCount). False, with the attempt's
+// Takes the packet's charge on its nat's ledger: its owner's bytes
+// (providerReliablePacketByteCount) and the packet's own (natPacketMemoryByteCount). False, with the attempt's
 // result, when the ledger can never take it or has no room for it now.
 func (owner *providerReliablePacket) takeNatMemory() (receiveDeliveryAttempt, bool) {
 	budget := owner.provider.localUserNat.settings.MemoryBudget
-	bytes := ByteCount(320) + natPacketMemoryByteCount(owner.packet)
+	bytes := providerReliablePacketByteCount + natPacketMemoryByteCount(owner.packet)
 	if budget == nil || budget.TotalByteCount() < bytes {
 		return receiveDeliveryRejected, false
 	}
@@ -456,7 +461,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			// it as they go back. Taking a charge only to give it back would
 			// wake it again at once.
 			nat := owner.provider.localUserNat
-			bytes := ByteCount(320) + natPacketMemoryByteCount(owner.packet)
+			bytes := providerReliablePacketByteCount + natPacketMemoryByteCount(owner.packet)
 			if holdsUploads() && nat.settings.MemoryBudget.Available() < bytes+natReturnChunkByteCount(natTcpMtu(nat.settings)) {
 				return receiveDeliveryWaiting
 			}
