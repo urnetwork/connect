@@ -26501,8 +26501,8 @@ components:
       description: |
         The provider's latest network check trial. A device that comes to
         provide has one: while it runs, and once it passed, the device takes
-        no place of the account's client limit. After a failed trial it takes
-        one, until a later trial passes. Decided with the admission and
+        no place of the account's client limit. After a failed trial it can
+        take one, until a later trial passes. Decided with the admission and
         cached with it. Absent while the provider has no trial.
       type: object
       required:
