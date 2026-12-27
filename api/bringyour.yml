@@ -3069,13 +3069,21 @@ paths:
         admin event alone, never the statement, and a retry of the same
         bytes removes nothing twice.
 
+        Removing another device as lost or as compromised also ends the
+        sign-in that its client came from, the app's own client included,
+        unless the device is ephemeral or tagged. The sign-in stays where
+        one of the `admitted` devices lives on it, but never after a
+        compromise. A device that removes itself, or that is removed for
+        the reason `removed`, leaves the sign-in as it is.
+
         A signed removal's refusal answers 200 with `error.code`:
         `bad_request` (`client_id` beside `signed`), `not_local` (the
         network's log is not held by its local store), `caller_refused`,
-        `signed_invalid`, `unpaired`, `no_subject` or `forbidden`; the
-        caller does not send it again. 503 while the network's log cannot
-        be read, which the caller retries, as it does any 5xx, 408, 429 or
-        lost answer.
+        `caller_auth_key` (the caller's client came by an auth key, which
+        removes itself alone), `signed_invalid`, `unpaired`, `no_subject`
+        or `forbidden`; the caller does not send it again. 503 while the
+        network's log cannot be read, which the caller retries, as it does
+        any 5xx, 408, 429 or lost answer.
       operationId: removeNetworkClient
       security:
         - BearerAuth: []
@@ -24261,6 +24269,16 @@ components:
             `MemberRevoke` or `AuthorityProposal` carrying one, base64, as
             its bytes were signed, in place of `client_id`.
           type: string
+        admitted:
+          description: |
+            Beside `signed`, the ids of the other devices that the signer's
+            own verified log admits with the removal in it. A sign-in that
+            one of them lives on isn't ended with the removed device. None
+            is as an empty list.
+          type: array
+          items:
+            description: udid
+            type: string
 
     RemoveNetworkClientResult:
       type: object
@@ -24276,8 +24294,8 @@ components:
             code:
               description: |
                 A signed removal's refusal: bad_request, not_local,
-                caller_refused, signed_invalid, unpaired, no_subject or
-                forbidden. None for `client_id`'s.
+                caller_refused, caller_auth_key, signed_invalid, unpaired,
+                no_subject or forbidden. None for `client_id`'s.
               type: string
 
     NetworkClientsResult:
