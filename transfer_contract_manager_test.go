@@ -1007,7 +1007,7 @@ func TestQueuedContractAgesWhileTheHostSleeps(t *testing.T) {
 func TestQueuedContractNewestIsKeptThroughAHostSleep(t *testing.T) {
 	timeout := DefaultContractManagerSettings().ContractQueueExpireTimeout
 	hostClock := newTestHostClock(t)
-	queue := newContractQueue(NewNoopLogger(), false)
+	queue := newContractQueue(NewNoopLogger())
 	add := func() Id {
 		contractId := NewId()
 		AssertEqual(t, queue.Add(&protocol.Contract{}, &protocol.StoredContract{
