@@ -368,7 +368,8 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 
 	var dialContext DialContextFunction
 
-	if self.DialContextSettings != nil && self.DialContextSettings.DialContext != nil {
+	hostDial := self.DialContextSettings != nil && self.DialContextSettings.DialContext != nil
+	if hostDial {
 		dialContext = self.DialContextSettings.DialContext
 	} else {
 		// a DialContextSettings with only a packet endpoint leaves the stream
@@ -389,6 +390,10 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 		conn, err = moveOverride.dialTargets(ctx, network, addr, dialContext)
 	} else if conn = self.dialPreferred(ctx, network, addr, dialContext); conn == nil {
 		conn, err = dialContext(ctx, network, addr)
+	}
+	if hostDial && err == nil {
+		// NetDialer sets the sockets of every other dial as it opens them
+		tcpSocketBufferFromContext(ctx).Apply(conn)
 	}
 	if log := loggerOrDefault(self.Log).V(2); log.Enabled() {
 		if err == nil {
@@ -453,14 +458,14 @@ func (self *ConnectSettings) NetDialer() *net.Dialer {
 	// FallbackDelay is explicit so any hostname dial that still reaches
 	// the stdlib race (a caller-injected use of this dialer) paces its
 	// families the same way raceDialContext does
-	return providerEgressDialer(egressDialer(&net.Dialer{
+	return tcpSocketBufferDialer(providerEgressDialer(egressDialer(&net.Dialer{
 		Timeout:         self.ConnectTimeout,
 		KeepAlive:       self.KeepAliveTimeout,
 		KeepAliveConfig: self.KeepAliveConfig,
 		FallbackDelay:   DefaultDialFallbackDelay,
 		Resolver:        egressAwareResolver(self.Resolver),
 		Control:         self.DialControl,
-	}))
+	})))
 }
 
 // The stream dial through ProxySettings over `forward`, bounded end to end by

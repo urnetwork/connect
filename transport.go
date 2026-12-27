@@ -643,6 +643,11 @@ type PlatformTransportSettings struct {
 	// dial waits for the platform's answer before it falls back to WebSocket
 	// (H1UpgradeSettings). Nil uses DefaultH1UpgradeSettings.
 	H1Upgrade *H1UpgradeSettings
+	// The buffers of every TCP socket this transport's dials open: an h1
+	// connection's, and an extender's that carries one of either mode
+	// (tcp_socket_buffer.go). The zero value, the default, leaves them to the
+	// system.
+	TcpSocketBuffer TcpSocketBufferSettings
 	// H1ConnectionStats reports the currently negotiated H1 carriers. Unlike
 	// H1PlusStats, these are live gauges, scoped by the owner of this collector.
 	H1ConnectionStats *H1ConnectionStats
