@@ -253,6 +253,80 @@ func TestDnsNameThatTwoServersLeaveUnansweredIsAnsweredByAnother(t *testing.T) {
 	})
 }
 
+// Root cause: a server's error said nothing of the tunnel it came over, so on a
+// tunnel that had not answered, or not for a while, a name whose one server failed
+// and whose other stayed silent waited for the silent one until its time was up,
+// though others had the answer. Pinned for an address and an HTTPS question and for
+// each kind of error: others are asked once the try ends at 4s from the error, as
+// when the tunnel has just answered.
+func TestDnsNameOnAColdTunnelGoesOnBesideASilentServer(t *testing.T) {
+	ask := func(t *testing.T, name string, qType dnsmessage.Type, response dnsFailedResponse) {
+		dohUrls := dnsFailedServersDefaults()
+		harness := newDnsFailedServersMux(t, dohUrls)
+		defer harness.close()
+		addr := netip.MustParseAddr("203.0.113.20")
+		harness.servers.answer(dnsFailedName, dnsFailoverAnswer{addrs: []netip.Addr{addr}, httpsHint: addr, ttl: 300})
+		harness.fail(dnsFailedName, response, dohUrls[0])
+		harness.fail(dnsFailedName, dnsFailedResponse{silent: true}, dohUrls[1])
+		// the warm lease passes
+		time.Sleep(31 * time.Second)
+		if !harness.mux.tunnelDohCold() {
+			t.Fatalf("%s: the tunnel is not cold", name)
+		}
+		startTime := time.Now()
+		harness.send(dnsFailedName, qType, 0x2010)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if elapsed, ok := harness.answeredAfter(0x2010, startTime); !ok || elapsed != 4*time.Second {
+			t.Errorf("%s, %v: answered %v after %v, want after 4s; asked %s", name, qType, ok, elapsed, dnsFailoverAsked(harness.servers.requestsFor(dnsFailedName), startTime))
+		}
+	}
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		for _, qType := range []dnsmessage.Type{dnsmessage.TypeA, dnsTypeHttps} {
+			ask(t, "a server failure", qType, dnsFailedRcode(dnsmessage.RCodeServerFailure))
+			ask(t, "refused", qType, dnsFailedRcode(dnsmessage.RCodeRefused))
+			ask(t, "an http error", qType, dnsFailedResponse{httpStatus: http.StatusInternalServerError})
+		}
+	})
+}
+
+// An error shortens the try of its own question alone: servers that are only slow
+// keep their time for the others. A name whose two servers are silent goes on 4s
+// after the tunnel's first answer, not 4s after another name's error.
+func TestDnsServerErrorLeavesTheTimeOfOtherNames(t *testing.T) {
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		const otherName = "page-001.example"
+		dohUrls := dnsFailedServersDefaults()
+		harness := newDnsFailedServersMux(t, dohUrls)
+		defer harness.close()
+		for _, name := range []string{dnsFailedName, otherName} {
+			harness.servers.answer(name, dnsFailoverAnswer{addrs: []netip.Addr{netip.MustParseAddr("203.0.113.20")}, ttl: 300})
+		}
+		harness.fail(dnsFailedName, dnsFailedRcode(dnsmessage.RCodeServerFailure), dohUrls[0])
+		harness.fail(dnsFailedName, dnsFailedResponse{silent: true}, dohUrls[1])
+		harness.fail(otherName, dnsFailedResponse{silent: true}, dohUrls[:2]...)
+		// the warm lease passes
+		time.Sleep(31 * time.Second)
+		startTime := time.Now()
+		harness.send(otherName, dnsmessage.TypeA, 0x2011)
+		harness.send(dnsFailedName, dnsmessage.TypeA, 0x2010)
+		time.Sleep(12 * time.Second)
+		synctest.Wait()
+		for _, c := range []struct {
+			name string
+			id   uint16
+			want time.Duration
+		}{
+			{name: dnsFailedName, id: 0x2010, want: 4 * time.Second},
+			{name: otherName, id: 0x2011, want: 8 * time.Second},
+		} {
+			if elapsed, ok := harness.answeredAfter(c.id, startTime); !ok || elapsed != c.want {
+				t.Errorf("%s: answered %v after %v, want after %v; asked %s", c.name, ok, elapsed, c.want, dnsFailoverAsked(harness.servers.requestsFor(c.name), startTime))
+			}
+		}
+	})
+}
+
 // An HTTPS question is asked again when a server stays silent. The server that
 // failed it at the first try is not asked again while others are left, though
 // it is the only one of its ip family.
