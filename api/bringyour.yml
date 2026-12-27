@@ -24479,6 +24479,36 @@ components:
           items:
             description: udid
             type: string
+        cascade:
+          description: |
+            Beside a `signed` removal as compromised: what it does to the
+            network's other devices, by the signer's own verified log. The
+            parked ones no longer count as let in (`POST /sidecar/let-in`).
+            Taken only from a device that counts itself.
+          type: object
+          properties:
+            parks:
+              description: The devices that the log parks with it.
+              type: array
+              items:
+                type: object
+                required:
+                  - sidecar_id
+                properties:
+                  sidecar_id:
+                    description: udid
+                    type: string
+                  browser:
+                    description: Whether the device is a browser.
+                    type: boolean
+            stands:
+              description: |
+                The devices that stand on, of those that the removed device or
+                a parked one let in or confirmed.
+              type: array
+              items:
+                description: udid
+                type: string
 
     RemoveNetworkClientResult:
       type: object
