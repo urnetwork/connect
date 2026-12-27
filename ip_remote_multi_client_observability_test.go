@@ -780,9 +780,10 @@ func TestBlackholeVerdictAndTeardownFormatsUnchanged(t *testing.T) {
 		t.Error("the removal twin no longer emits event=removal")
 	}
 
-	teardown, ok := functionBody(source, "func (self *RemoteUserNatMultiClient) removeClient(")
+	// the body of removeClient
+	teardown, ok := functionBody(source, "func (self *RemoteUserNatMultiClient) takeFlowsOffClient(")
 	if !ok {
-		t.Fatal("could not find removeClient")
+		t.Fatal("could not find takeFlowsOffClient")
 	}
 	if !strings.Contains(teardown, `"[multi]teardown sending %d packet(s) for %d flow(s) of client %s | %s\n"`) {
 		t.Error("the teardown line lost its [rel] twin")

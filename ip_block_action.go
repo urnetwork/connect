@@ -18,7 +18,9 @@ import (
 // activity-associate with it (cdns, apis, etc). a route to the local network is
 // the exception: it applies only to the destination it matches, because cluster
 // membership is only timing, and a bypass of a busy host would otherwise take
-// unrelated traffic out of the tunnel.
+// unrelated traffic out of the tunnel. so does an allow of a flow the port and
+// address rules refuse, whose only route is the local one
+// (blockActionMatch.withDestinationAllow).
 //
 // every egress decision is surfaced as a `BlockAction`, deduplicated per
 // destination per event epoch, so listeners see all routing decisions without
@@ -103,8 +105,11 @@ type BlockAction struct {
 }
 
 // BlockAction reasons. The security reasons mean the URnetwork safety rules
-// (ip_security.go) kept the traffic off the providers: blocked with the kill
-// switch on, routed from the device's own address with it off.
+// (ip_security.go) kept the traffic off the providers. With the kill switch on
+// it is blocked. With it off, a program's own protocol on its tcp port, smtp's
+// port 25 and unrecognized encrypted traffic take the device's own route, and
+// what else the port and address rules refuse is blocked
+// (ip_security_local_route.go).
 const (
 	// the destination's traffic looked fully encrypted and matched no
 	// recognized protocol
@@ -571,10 +576,37 @@ type blockActionMatch struct {
 	// until something matches; keys are the original-case server name / the addr.
 	matchedHosts map[string]bool
 	matchedIps   map[netip.Addr]bool
+	// an allow (BlockOverride{Block: false}) matched the destination itself, not
+	// only another member of its cluster
+	destinationAllow bool
 }
 
 func (self *blockActionMatch) any() bool {
 	return self.blockOverride != nil || self.routeOverride != nil
+}
+
+// routesLocally reports whether a local route override matched. Nil matched
+// nothing.
+func (self *blockActionMatch) routesLocally() bool {
+	return self != nil && self.routeOverride != nil && self.routeOverride.Local
+}
+
+// withDestinationAllow returns the match without an allow that matched only
+// other members of the destination's cluster, or nil when nothing else matched.
+// An allow of a safety drop is a route to the local network (blockActionApply
+// rule 4), which stays with the destination it matches. The match is not
+// changed: decisions share it.
+func (self *blockActionMatch) withDestinationAllow() *blockActionMatch {
+	if self == nil || self.blockOverride == nil || self.blockOverride.Block || self.destinationAllow {
+		return self
+	}
+	if self.routeOverride == nil {
+		return nil
+	}
+	match := *self
+	match.blockOverride = nil
+	match.blockOverrideId = Id{}
+	return &match
 }
 
 func (self *blockActionMatch) recordMatchedHost(serverName string) {
@@ -680,6 +712,9 @@ func blockActionApply(r SecurityPolicyResult, localSecurityBypass bool, neverLoc
 func (self *blockActionMatcher) matchAddr(match *blockActionMatch, addr netip.Addr, serverNames []string) {
 	self.matchAddrWith(match, addr, serverNames, func(override *BlockActionOverride) bool {
 		match.merge(override)
+		if override.BlockOverride != nil && !override.BlockOverride.Block {
+			match.destinationAllow = true
+		}
 		return true
 	})
 }

@@ -61,7 +61,7 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ExtenderInitialSampleTimeout: 2 * time.Second,
 
 		DohSettings: DefaultDohSettings(),
-		DnsTlds:     [][]byte{[]byte(DefaultDnsTld)},
+		DnsTlds:     DefaultDnsTlds(),
 
 		AltH3DialerPriority:       60,
 		AltWhodisDialerPriority:   130,
@@ -74,6 +74,9 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		QuicUnansweredHandshakeCount:  4,
 		QuicUnansweredProbeTimeout:    2 * time.Minute,
 		QuicUnansweredProbeMaxTimeout: 30 * time.Minute,
+
+		DnsTldSilenceTimeout:    1500 * time.Millisecond,
+		DnsTldUnansweredTimeout: 10 * time.Minute,
 
 		HelloRetryTimeout:     5 * time.Second,
 		SerialRetryMinTimeout: 500 * time.Millisecond,
@@ -102,8 +105,6 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		SilentRouteTimeout:        2 * time.Second,
 		SilentRouteCopyHoldoff:    15 * time.Second,
 		SilentRouteCopyMaxHoldoff: 4 * time.Minute,
-		// on once every api server deduplicates by the key
-		HedgeKeyedPosts: false,
 
 		HttpRateLimitSettings: DefaultHttpRateLimitSettings(),
 
@@ -314,9 +315,10 @@ type ClientStrategySettings struct {
 	// is every space that has no alt deployment. A port here pins both
 	// carriers to it, which is what an in-process fixture wants.
 	AltUrl string
-	// The encoding tlds of the alt whodis dialer, one picked at random per
-	// dial. Empty takes `DefaultDnsTld`. Alt's whodis decodes both
-	// well-known tlds (DefaultDnsListenerTlds).
+	// The encoding tlds of the alt whodis dialer, in order: a dial takes the
+	// first that did not go unanswered on this network
+	// (transport_dns_tld.go). Empty takes DefaultDnsTlds. Alt's whodis decodes
+	// both well-known tlds (DefaultDnsListenerTlds).
 	DnsTlds [][]byte
 	// The priorities of the two alt dialers among the strategy's (L4): alt h3
 	// runs after the tcp dialers (0 to 50) and before the extender carriers
@@ -379,6 +381,22 @@ type ClientStrategySettings struct {
 	// handshakes an hour per path. At or below QuicUnansweredProbeTimeout the
 	// wait does not grow.
 	QuicUnansweredProbeMaxTimeout time.Duration
+
+	// How long a connection of a dns carrier hears nothing before its close
+	// counts its tld as unanswered (transport_dns_tld.go). A second and a half:
+	// a peer's first packets take about a round trip, and the carriers' races
+	// end an attempt that hears nothing two seconds after its launch
+	// (H3DnsRaceStallTimeout, AltWhodisRaceStallTimeout,
+	// ExtenderDnsRaceStallTimeout), which is before its connection, opened a
+	// little later, is that old. A tld set back by a slower answer costs
+	// nothing where the next one is decoded too.
+	DnsTldSilenceTimeout time.Duration
+	// How long a tld that went unanswered waits behind the others before a
+	// dial takes it first again. Ten minutes: on a network that drops a tld's
+	// queries, one dial in that time finds it still dropped, and the others
+	// lose nothing; a network that starts to pass it without a network change
+	// gets it back soon. Non-positive takes the first tld every time.
+	DnsTldUnansweredTimeout time.Duration
 
 	DohSettings *DohSettings
 	// Refuses DoH servers other than the built-in ones, whatever path they
@@ -582,8 +600,8 @@ type ClientStrategySettings struct {
 	// the api's GET endpoints are idempotent (the parallel dialer racing
 	// already re-issues them). A POST's status is its answer and is not
 	// retried here; the strategy sends a POST again only on another route
-	// after an attempt failed, or, with HedgeKeyedPosts, as a silent-route
-	// copy of a keyed POST, which a deduplicating server runs once.
+	// after an attempt failed, or as a silent-route copy of a keyed POST to a
+	// server that says it runs each key once (idempotentApiServers).
 	GetRetryCount       int
 	GetRetryStatusCodes []int
 	// the jittered pause before a retry, uniform in
@@ -603,11 +621,11 @@ type ClientStrategySettings struct {
 	GetPreferredRouteHedgeDelay time.Duration
 
 	// The head start of the silent-route hedge (net_http_silent_route.go). A
-	// request that is safe to repeat -- a GET, or with HedgeKeyedPosts a POST
-	// that carries an idempotency key -- goes out at once on its preferred
-	// route. When that route has been silent (SilentRouteTimeout) and the
-	// request has no answer after this head start, one copy goes out on the
-	// next route, unless the socket the request went to has received anything
+	// request that is safe to repeat -- a GET, or a POST that carries an
+	// idempotency key to a server that says it runs each key once
+	// (idempotentApiServers) -- goes out at once on its preferred route. When
+	// that route has been silent (SilentRouteTimeout) and the request has no
+	// answer after this head start, one copy goes out on the next route, unless the socket the request went to has received anything
 	// since; the first answer wins and the other attempt is canceled. A route
 	// that answers within the head start is sent no copy. A deduplicating
 	// server's in-progress 409 (idempotency_in_progress) to either attempt is
@@ -683,16 +701,6 @@ type ClientStrategySettings struct {
 	// hedge. Non-positive, or less than SilentRouteCopyHoldoff, keeps every
 	// holdoff at SilentRouteCopyHoldoff.
 	SilentRouteCopyMaxHoldoff time.Duration
-	// Whether the silent-route hedge copies a POST that carries an
-	// idempotency key (X-UR-Idempotency-Key or Idempotency-Key). A copy is
-	// safe only where the api servers deduplicate by the key: both copies of
-	// one key run once and are answered with what it did. The servers deploy
-	// their deduplication first, so this stays off until every api server
-	// has it; then turn it on in DefaultClientStrategySettings, or in the
-	// settings an embedder passes for a deployment it knows deduplicates. Off,
-	// a keyed POST goes out as before, with no copy. A POST without a key is
-	// never copied, and a GET is hedged whatever this is.
-	HedgeKeyedPosts bool
 
 	MinNextConnectDelay time.Duration
 	MaxNextConnectDelay time.Duration
@@ -796,6 +804,9 @@ type ClientStrategy struct {
 	// (net_http_body_ledger.go)
 	responseBodyBudget            apiLedger
 	responseBodyOverflowByteCount atomic.Int64
+	// which api servers say they run a request once for each idempotency key
+	// (net_http_idempotency.go)
+	idempotentApiServers idempotentApiServers
 	// the owner's measured memory backstop, nil for none
 	// (SetMemoryBackstop, memory_backstop.go)
 	memoryBackstop atomic.Pointer[MemoryBackstop]
@@ -1036,6 +1047,14 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 	if settings.ConnectSettings.Log == nil {
 		copied := *settings
 		copied.ConnectSettings.Log = settings.Log
+		settings = &copied
+	}
+
+	// the dns carriers of the strategy, its extenders' too, share what they
+	// learn of their tlds. Copied, as the log above.
+	{
+		copied := *settings
+		copied.ConnectSettings.dnsTldOrder = newDnsTldOrder(settings)
 		settings = &copied
 	}
 
@@ -1366,6 +1385,7 @@ func (self *ClientStrategy) networkChanged() {
 	// the new network holds no mode yet: a transport waiting out a hold dials
 	// at once, as the kicks of the others do
 	self.h3PathHold.networkChanged()
+	self.dnsTlds().networkChanged()
 	self.CloseIdleConnections()
 }
 
@@ -3958,6 +3978,7 @@ func (self *ClientStrategy) HttpParallel(request *http.Request) (*httpResult, er
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
+		self.observeIdempotentApiServer(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -4080,9 +4101,9 @@ func (self *ClientStrategy) httpSerial(
 	//    This is a basic ping to the server, which is run in parallel.
 	// 3. continue from 1 until timeout: the first time at once, and after
 	//    that paced (SerialRetryMinTimeout)
-	// A request that is safe to send again (a GET, or a keyed POST with
-	// HedgeKeyedPosts) that 1 writes to a route gone silent gets a copy on
-	// the next route once its head start passes unanswered
+	// A request that is safe to send again (a GET, or a keyed POST to a
+	// server that runs each key once) that 1 writes to a route gone silent
+	// gets a copy on the next route once its head start passes unanswered
 	// (net_http_silent_route.go).
 	serialTimeout := self.settings.RequestTimeout
 	responseHeaderTimeout := self.settings.ConnectTimeout
@@ -4180,6 +4201,7 @@ func (self *ClientStrategy) httpSerial(
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
+		self.observeIdempotentApiServer(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		authProgress.responseHeaders(response, err)
 		if self.log.V(2).Enabled() {
@@ -4228,6 +4250,7 @@ func (self *ClientStrategy) httpSerial(
 		platformAuthAttempt.observe(response, err)
 		self.observeExtenderCamouflagePlatformTime(response, err, sendTime)
 		self.observeEchConfigList(response, err)
+		self.observeIdempotentApiServer(response, err)
 		self.observeHttpResponse(handleCtx, info, response, err)
 		if self.log.V(2).Enabled() {
 			if err != nil {
@@ -4275,7 +4298,7 @@ func (self *ClientStrategy) httpSerial(
 	// runs under the silent-route hedge (net_http_silent_route.go). A client
 	// of its own dials a socket for each attempt, so none can have gone
 	// silent.
-	hedge := !oneRequestClient && httpRequestHedgeable(request, self.settings.HedgeKeyedPosts)
+	hedge := !oneRequestClient && httpRequestHedgeable(request, self.idempotentApiServers.stated(request))
 	result := self.serialEvalWithAttemptContext(request.Context(), eval, helloEval, preferredHttpAttemptContext, serialTimeout, tryVerifiedOrigin, hedge)
 	if result == nil {
 		observeAuthStrategyEnd(request.Context(), self.ctx)

@@ -81,6 +81,11 @@ type ExtenderCamouflageRoleSettings struct {
 	// for a shorter interval gets it. Never shorter than
 	// ExtenderCamouflageMinRevalidationInterval.
 	RevalidationInterval time.Duration
+	// Names of the bundled lists this role leaves alone, such as those of a site
+	// that asked not to be borrowed: never dialed and never spliced to. A
+	// client whose list still selects one is served what it is served when the
+	// name does not verify, and the coverage counts it as missing.
+	ExcludeNames []string
 	// How long after a pass a failed name is first tried again. Each retry waits
 	// twice as long, up to the revalidation interval.
 	VerifyRetryInterval time.Duration
@@ -385,12 +390,14 @@ func (self *ExtenderCamouflageRole) revalidationInterval() time.Duration {
 	return max(revalidationInterval, ExtenderCamouflageMinRevalidationInterval)
 }
 
-// Every name a bundled list has this extender accept, in list order and distinct.
+// Every name a bundled list has this extender accept, in list order and
+// distinct, without those it excludes.
 func (self *ExtenderCamouflageRole) acceptNames() []string {
+	excludeNames := normalizedBorrowNames(self.settings.ExcludeNames)
 	borrowNames := []string{}
 	for _, borrowList := range connect.ExtenderCamouflageBorrowLists() {
 		for _, borrowName := range borrowList.AcceptNames() {
-			if !slices.Contains(borrowNames, borrowName) {
+			if !slices.Contains(borrowNames, borrowName) && !slices.Contains(excludeNames, borrowName) {
 				borrowNames = append(borrowNames, borrowName)
 			}
 		}

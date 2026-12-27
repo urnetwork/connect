@@ -590,7 +590,7 @@ func (self *multiClientWindow) requestDiscoveryDemand(update *multiClientChannel
 		offered, compatible := func() (bool, bool) {
 			client.stateLock.Lock()
 			defer client.stateLock.Unlock()
-			return client.ctx.Err() == nil && client.endErr == nil && !client.warning && !client.quarantined,
+			return client.ctx.Err() == nil && client.endErr == nil && !client.warnedWithLock() && !client.quarantined,
 				client.supportsFlow(need.ipVersion, need.ipProtocol)
 		}()
 		if offered {

@@ -448,20 +448,6 @@ type silentDatagramConn struct {
 
 func (self *silentDatagramConn) Write(b []byte) (int, error) { return len(b), nil }
 
-// An echo backend that takes every request and never reads a reply.
-type silentEcho struct {
-	ctx context.Context
-}
-
-func (self *silentEcho) WriteEcho(time.Time, int, uint16, []byte) error { return nil }
-
-func (self *silentEcho) ReadEcho(time.Time) (uint16, []byte, error) {
-	<-self.ctx.Done()
-	return 0, nil, net.ErrClosed
-}
-
-func (self *silentEcho) Close() {}
-
 // TestUdpBufferFlowLimits exercises the per source (`UserLimit`) and
 // aggregate (`GlobalLimit`) udp flow caps: over-limit creates evict the
 // approximately idle-most sampled flow, the newest flows survive, and eager

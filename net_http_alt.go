@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
@@ -156,11 +155,11 @@ func (self *ClientStrategy) dialAltQuic(
 		return packetConn, nil
 	}
 	if whodis {
-		tld := altDnsTld(self.settings)
+		tldDial := self.dnsTlds().next(dnsTldPathListener, self.settings.DnsTlds)
 		ptSettings := policy.packetTranslationSettings()
 		ptSettings.Log = self.settings.ConnectSettings.Log
-		ptSettings.DnsTlds = [][]byte{tld}
-		wrap = altWhodisPacketConnWrapper(ptSettings)
+		ptSettings.DnsTlds = [][]byte{tldDial.tld}
+		wrap = tldDial.wrap(altWhodisPacketConnWrapper(ptSettings))
 	}
 	dial := func(attemptCtx context.Context, udpAddr *net.UDPAddr) (*h3DialAttempt, error) {
 		return self.dialAltQuicUnderHold(whodis, udpAddr, quicConfig, func(attemptQuicConfig *quic.Config) (*h3DialAttempt, error) {
@@ -369,16 +368,6 @@ func altWhodisPacketConnWrapper(ptSettings *PacketTranslationSettings) h3PacketC
 		}
 		return quicDialReceiveClockPacketConn(attemptCtx, translation), nil
 	}
-}
-
-// The encoding tld of the whodis dialer, one at random per dial as the
-// platform dns carrier picks one. The connect default when the settings name
-// none.
-func altDnsTld(settings *ClientStrategySettings) []byte {
-	if 0 < len(settings.DnsTlds) {
-		return settings.DnsTlds[mathrand.IntN(len(settings.DnsTlds))]
-	}
-	return []byte(DefaultDnsTld)
 }
 
 // dialAltQuicAttempt opens the endpoint for one candidate address, wraps it for

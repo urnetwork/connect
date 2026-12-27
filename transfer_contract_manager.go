@@ -1614,8 +1614,10 @@ func (self *ContractManager) AddContractStatusCallback(contractStatusCallback Co
 // permitted work is a bounded, nonblocking Dispatch into a parent-owned
 // worker. RemoteUserNatMultiClient uses it to avoid allocating a goroutine and
 // SequenceBufferSize-sized ring for every exit when one coalescer per window is
-// sufficient. Public callbacks continue through AddContractStatusCallback and
-// retain independent failure containment.
+// sufficient. RemoteUserNatProvider's callback also takes its own state lock and
+// its NAT's retirement lock, one after the other, and waits for nothing else, so
+// a caller must hold neither. Public callbacks continue through
+// AddContractStatusCallback and retain independent failure containment.
 func (self *ContractManager) addContractStatusDispatchCallback(
 	contractStatusCallback ContractStatusFunction,
 ) func() {

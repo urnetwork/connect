@@ -72,6 +72,8 @@ type tcpProviderRetirementOptions struct {
 	// Builds each generation's in-memory socket pair, the sequence's end first.
 	// Nil is a net.Pipe pair.
 	socketPair func() (net.Conn, net.Conn)
+	// How many generations the fixture has sockets for. Zero is two.
+	socketCount int
 	// Adjusts the NAT's settings after the fixture has set its own.
 	configureNat func(*LocalUserNatSettings)
 	// Adjusts the settings of the provider and of its client, also after the
@@ -87,6 +89,10 @@ func newTcpProviderRetirementFixtureWithOptions(t *testing.T, options tcpProvide
 	socketPair := options.socketPair
 	if socketPair == nil {
 		socketPair = net.Pipe
+	}
+	socketCount := options.socketCount
+	if socketCount == 0 {
+		socketCount = 2
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	fixture := &tcpProviderRetirementFixture{
@@ -108,8 +114,8 @@ func newTcpProviderRetirementFixtureWithOptions(t *testing.T, options tcpProvide
 	}
 	fixture.client = NewClient(ctx, NewId(), NewNoContractClientOob(), clientSettings)
 
-	sockets := make(chan net.Conn, 2)
-	for range 2 {
+	sockets := make(chan net.Conn, socketCount)
+	for range socketCount {
 		sequenceSocket, upstream := socketPair()
 		fixture.sequenceSockets = append(fixture.sequenceSockets, sequenceSocket)
 		fixture.upstreams = append(fixture.upstreams, upstream)

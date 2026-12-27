@@ -56,7 +56,7 @@ func TestSilentRouteSlowAnswerOnALiveSocketIsNotCopiedForAnotherSilentSocket(t *
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		var live *clientHttpPoolConn
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
@@ -87,7 +87,7 @@ func TestSilentRouteGetOnASilentSocketBesideALiveOneIsCopied(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		var quiet *clientHttpPoolConn
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			silentRouteTestGotConn(request, quiet)
@@ -116,7 +116,7 @@ func TestSilentRouteReceiveAfterAWallClockSetBackEndsTheSilence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		var socket *clientHttpPoolConn
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
@@ -147,7 +147,7 @@ func TestSilentRouteLiveSocketAfterAWallClockSetBackIsNotCopied(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		var socket *clientHttpPoolConn
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
@@ -179,7 +179,7 @@ func TestSilentRouteKeyedPostCopyAvoidsADeliveredLastResort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		lastResortCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -208,7 +208,7 @@ func TestSilentRouteKeyedPostCopyAvoidsAnUndeliveredLastResort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		lastResortCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -238,7 +238,7 @@ func TestSilentRouteKeyedPostSerialLoopSkipsARouteACopyWentTo(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		postCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path == "/hello" {
@@ -274,7 +274,7 @@ func TestSilentRouteKeyedPostNoCopyAfterThePreferredAttemptFailed(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		thirdCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path == "/hello" {
@@ -320,7 +320,7 @@ func TestSilentRouteKeyedPostNoCopyStartsAfterTheCallerCancels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		laterCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -372,7 +372,7 @@ func TestSilentRouteGetNoCopyStartsAfterTheCallerCancels(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		caller, cancelCaller := context.WithCancel(ctx)
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		laterCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -404,8 +404,8 @@ func TestSilentRouteGetWhoseWriteStallsStaysWithinTheParallelBlock(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		settings := silentRouteTestSettings(false)
-		strategy := newGetHedgeTestStrategy(ctx, settings)
+		settings := silentRouteTestSettings()
+		strategy := newSilentRouteTestStrategy(ctx, settings, false)
 		var all, most atomic.Int32
 		preferredCalls := newSilentRouteTestCalls(&all, &most)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, preferredCalls.roundTrip(silentRouteTestLost))
@@ -432,7 +432,7 @@ func TestSilentRouteGetHedgeKeepsTheCallersShare(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(false))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), false)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
 			return silentRouteTestLost(request)
@@ -457,7 +457,7 @@ func TestSilentRouteKeyedPostHedgeKeepsTheCallersShare(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
 			return silentRouteTestLost(request)
@@ -525,11 +525,11 @@ func silentRouteTestEveryPathDark(t *testing.T, post bool, hedge bool) (body str
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		settings := silentRouteTestSettings(post)
+		settings := silentRouteTestSettings()
 		if !hedge {
 			settings.SilentRouteHedgeDelay = 0
 		}
-		strategy := newGetHedgeTestStrategy(ctx, settings)
+		strategy := newSilentRouteTestStrategy(ctx, settings, post)
 		var began time.Time
 		route := func(closedAt time.Duration, answer string) func(*http.Request) (*http.Response, error) {
 			return func(request *http.Request) (*http.Response, error) {
@@ -594,7 +594,7 @@ func TestSilentRouteKeyedPostSlowAnswerOnALiveSocketIsNotCopiedForAnotherSilentS
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		nextCalls := newSilentRouteTestCalls(nil, nil)
 		var live *clientHttpPoolConn
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
@@ -630,7 +630,7 @@ func TestSilentRouteKeyedPostCopyOnARetiredRouteRefreshesTheRound(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		var next, replacement *clientDialer
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path == "/hello" {

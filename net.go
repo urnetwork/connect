@@ -165,6 +165,10 @@ type ConnectSettings struct {
 	// `DefaultLogger()`. `NewClientStrategy` propagates the strategy log
 	// here when nil.
 	Log Logger
+	// The order a strategy's dns carriers take their tlds in
+	// (transport_dns_tld.go), which NewClientStrategy sets on its own copy. Nil
+	// outside a strategy: each dial then takes its first tld.
+	dnsTldOrder *dnsTldOrder
 	// DialControl, when set, runs on every socket the default dialer creates,
 	// before it connects; the egress binding control runs after it. Not
 	// applied to a host-supplied DialContextSettings dial.

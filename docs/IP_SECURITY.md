@@ -399,6 +399,20 @@ heuristic drops it. `RemoteUserNatMultiClient.securityRoute` therefore:
   `security` (a custom policy), `blocker` or `override`, so the apps can label
   blocks by the safety rules and offer the existing route-local override.
 
+- **Keeps refused ports and addresses inside the tunnel's rules.** With the
+  local security bypass on, a flow the CFAA layer (§3) refuses takes the
+  device's own route only when it is a program's own protocol on its TCP port
+  below 1024 (`localRouteTcpPorts` in `ip_security_local_route.go`: SSH, FTP,
+  plain IMAP and POP3, and the other system services, on refused and allowed
+  addresses alike). Everything else the layer refuses is blocked and rejected to
+  the app at once: every UDP and ICMP flow, TCP on any other port, DNS over TCP.
+  A user's own rule decides after this, so an allow or a local route for the
+  destination still routes it from the device. An allow that only extends from
+  an associated destination (`ip_assoc.go`) does not: like a local route, it
+  stays with the destination it matches. With the bypass off every refused flow
+  is blocked, as before. TCP/25 has its own rule and never reaches this one
+  (§3.1), and the encrypted heuristic's drops keep the hint's route above.
+
 None of this changes what a provider accepts or sends anything off the device.
 
 #### 2.4.2 Providers with older rules
@@ -521,6 +535,7 @@ drop would refuse as a Drop in place of an Incident.
 | `ip_security_dial.go`        | yes | `ProviderDialControl`: the provider's destination rules on the sockets of a dial a remote client names (§2.2.4). |
 | `ip_security_reason.go`      | yes | Verdict reasons recorded with the egress statistics. |
 | `ip_security_cfaa.go`        | yes | CFAA detector: settings, verdicts, port policy, `cfaaBlockedIp4`/`cfaaBlockedIp6` range lookups. |
+| `ip_security_local_route.go` | yes | Client only: which refused ports and addresses keep the local security bypass's local route (§2.4.1). |
 | `ip_security_telegram.go`    | yes | Exact Telegram call-reflector endpoint/port exception. |
 | `ip_security_gaming.go`      | yes | Provider-prefix + transport + documented-remote-port gaming exceptions. |
 | `ip_security_messaging.go`   | yes | Meta-prefix + TCP + port 5222 WhatsApp exception, the backstop behind the WhatsApp Noise detector. |

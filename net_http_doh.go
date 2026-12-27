@@ -339,8 +339,13 @@ type DohSettings struct {
 	LocalExpiration    time.Duration
 	// MinCacheTtl floors the cache lifetime of a resolved record so very-low / zero-TTL records
 	// don't re-resolve (a full fan-out) on nearly every query. 0 disables the floor.
-	MinCacheTtl     time.Duration
-	CacheMaxEntries int
+	MinCacheTtl time.Duration
+	// The last part of a cached address answer's lifetime, as a fraction of
+	// it, in which a lookup the answer serves also has the name resolved again
+	// in the background (see net_http_doh_refresh.go). 0 never does, and the
+	// first lookup after the lifetime waits for the resolution.
+	RefreshAheadFraction float64
+	CacheMaxEntries      int
 	// CacheMaxByteCount bounds the bytes the cached answers hold, as
 	// dohCacheEntryByteCount estimates them: an answer's addresses, or a raw
 	// response's wire, can make one entry many times another, so the entry
@@ -466,6 +471,13 @@ type DohSettings struct {
 	// up to RequestTimeout, on servers that do not answer over a path that
 	// works. nil leaves such a fan-out and dial without a cap to their end.
 	DohPathProven func() context.Context
+	// DohErrorCap reports the cap of a fan-out from the moment one of its
+	// servers sends a response that is no answer (dohServerResponded) while no
+	// other cap applies: an error, too, comes over a path that carries, so the
+	// servers still silent beside it are not waited for as for a path that is
+	// forming. Other fan-outs keep their time: their servers may only be slow.
+	// Zero or negative, or nil, changes nothing at an error.
+	DohErrorCap func() time.Duration
 	// How long a server whose request ended unanswered at a deadline (its
 	// fan-out's, a tcp dial's or a tls handshake's) is launched after every
 	// server that did not, within its tier (see launchOrder). Such a request
@@ -1024,6 +1036,9 @@ type DohCache struct {
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
 	inflight map[DohKey]*dohFlight
+	// a resolution ahead of a cached answer's end is running (refresh), one at
+	// a time. guarded by stateLock.
+	refreshing bool
 
 	// bounds concurrent resolutions so a flood of distinct names can't fan out unbounded
 	resolveSem chan struct{}
@@ -1560,6 +1575,7 @@ func dohPathConnOf(conn net.Conn) *dohPathConn {
 type dohFlight struct {
 	done          chan struct{}
 	addrs         []netip.Addr
+	kept          []netip.Addr
 	authoritative bool
 	fresh         bool
 	stale         bool
@@ -1576,6 +1592,7 @@ type dohFlight struct {
 func (self *dohFlight) result() dohLookupResult {
 	return dohLookupResult{
 		addrs:         self.addrs,
+		kept:          self.kept,
 		authoritative: self.authoritative,
 		fresh:         self.fresh,
 		stale:         self.stale,
@@ -1590,6 +1607,7 @@ func (self *dohFlight) result() dohLookupResult {
 // Publishes a leader's outcome on the flight, and returns it.
 func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.addrs = result.addrs
+	self.kept = result.kept
 	self.authoritative = result.authoritative
 	self.fresh = result.fresh
 	self.stale = result.stale
@@ -1605,6 +1623,9 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 // evidence the mux needs for its resolver health and block count.
 type dohLookupResult struct {
 	addrs []netip.Addr
+	// the ones of addrs a dial tries first (DohResult.firstAddrs), none for no
+	// such order
+	kept []netip.Addr
 	// records, or an authoritative no-record answer (NXDOMAIN, NODATA)
 	authoritative bool
 	// a network resolution produced the answer, records or an authoritative
@@ -2205,7 +2226,9 @@ func (self *DohCache) NetworkChanged() {
 // a canceled one does. For a resolver over the host network whose owner
 // decides when it may ask the host at all (the mux's fallback,
 // DnsUpgradeSettings.FallbackUntilTunnelReady): an ask after the change could
-// come after that owner's window closed.
+// come after that owner's window closed. Such a cache sets no
+// DohSettings.RefreshAheadFraction: a lookup that joined a resolution ahead of
+// an answer's end would ask again.
 func (self *DohCache) networkChangedWithoutRetry() {
 	self.lifecycle.networkChanged(context.Canceled)
 	self.CloseIdleConnections()
@@ -2483,15 +2506,18 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 	return dohCacheEntryBaseByteCount +
 		ByteCount(len(key.RecordType)+len(key.Domain)) +
 		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
+		dohCacheKeptAddressByteCount*ByteCount(len(result.kept)+len(result.failed)) +
 		ByteCount(cap(result.Response))
 }
 
 // Estimates of Go object sizes, for dohCacheEntryByteCount: a DohResult with
-// its address map header and the cache map's slot for it, and one address
-// map entry (a netip.Addr, a time.Time and the map's per-entry slack).
+// its address map header and the cache map's slot for it, one address map
+// entry (a netip.Addr, a time.Time and the map's per-entry slack), and one
+// address of DohResult.kept or DohResult.failed.
 const (
-	dohCacheEntryBaseByteCount ByteCount = 256
-	dohCacheAddressByteCount   ByteCount = 64
+	dohCacheEntryBaseByteCount   ByteCount = 256
+	dohCacheAddressByteCount     ByteCount = 64
+	dohCacheKeptAddressByteCount ByteCount = 24
 )
 
 func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
@@ -2927,6 +2953,8 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	var leader bool
 	var hit bool
 	var hitResult dohLookupResult
+	var refresh *dohFlight
+	var refreshEnd time.Time
 	var staleAddrs []netip.Addr
 	func() {
 		self.stateLock.Lock()
@@ -2937,7 +2965,11 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				hit = true
 				// a cached entry (records or an authoritative miss) is itself
 				// authoritative, and no network resolution produced it now
-				hitResult = dohLookupResult{addrs: r.Addrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.firstAddrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				refresh = self.takeRefreshLocked(q, r, now)
+				if refresh != nil {
+					refreshEnd = r.addrEnd()
+				}
 				return
 			}
 			if r.staleUsable(now, self.settings.StaleServeBound) {
@@ -2958,6 +2990,9 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 		}
 	}()
 	if hit {
+		if refresh != nil {
+			self.refresh(q, refresh, refreshEnd)
+		}
 		return hitResult, false
 	}
 
@@ -3384,6 +3419,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	authoritative := 0 < len(addrExpirations) || cacheMiss
 	blocked := blockedMiss && cacheMiss && len(addrExpirations) == 0
+	var kept []netip.Addr
 	if ctx.Err() == nil && authoritative {
 		r := &DohResult{
 			Time:            now,
@@ -3398,6 +3434,15 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 
+			if previous := self.queryResultExpiration[q]; previous != nil && previous.refreshTaken {
+				if r.Miss && previous.Valid(time.Now(), self.settings.MissExpiration) {
+					// a resolution ahead of the end (net_http_doh_refresh.go)
+					// takes no address that is still good
+					return
+				}
+				r.follow(previous)
+				kept = r.firstAddrs()
+			}
 			// the answer is the newest, so the caps evict older ones first
 			self.storeLocked(q, r, now)
 		}()
@@ -3412,6 +3457,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 	return dohLookupResult{
 		addrs:         answer.Addrs(),
+		kept:          kept,
 		authoritative: authoritative,
 		fresh:         authoritative,
 		blocked:       blocked,
@@ -3845,6 +3891,11 @@ type dohQueryResult struct {
 	// The fan-out reached its cap (DohSettings.DohRequestCap) with neither
 	// records nor a miss: the servers it waited on are stalled.
 	Capped bool
+	// One server's response that is no answer (dohServerResponded).
+	Failed bool
+	// One server's NOERROR response that it truncated. Without records it is
+	// no Miss but a failure (see parseDohWire).
+	Truncated bool
 	// The DoH url that answered: for one server's result that server, and
 	// for a fan-out's the server whose records won the race, or the first
 	// that reported its Miss.
@@ -4137,6 +4188,8 @@ type dohFailedServers struct {
 	stateLock sync.Mutex
 	// each once, the one that failed last at the end
 	dohUrls []string
+	// one of them truncated its answer (dohQueryResult.Truncated)
+	truncated bool
 }
 
 type dohFailedServersKey struct{}
@@ -4162,6 +4215,25 @@ func (self *dohFailedServers) add(dohUrl string) {
 		return failedUrl == dohUrl
 	})
 	self.dohUrls = append(self.dohUrls, dohUrl)
+}
+
+// A server has truncated its answer to the question.
+func (self *dohFailedServers) setTruncated() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.truncated = true
+}
+
+func (self *dohFailedServers) anyTruncated() bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.truncated
 }
 
 // The order of an attempt's servers with those that failed the question at the
@@ -4219,10 +4291,11 @@ func (self *dohFailedServers) candidates(ordered []string, maxServers int) []str
 }
 
 // Whether a DoH server responded, given the error of its request: with a DNS
-// message, or with an HTTP status in its place.
+// message, or with an HTTP status or another body in its place.
 func dohServerResponded(err error) bool {
 	var statusErr *dohStatusError
-	return err == nil || errors.As(err, &statusErr)
+	var noAnswerErr *dohNoAnswerError
+	return err == nil || errors.As(err, &statusErr) || errors.As(err, &noAnswerErr)
 }
 
 // The servers one fan-out launches: the first maxServers of ordered (see
@@ -4296,12 +4369,13 @@ func dohFanOutTimeout(settings *DohSettings) (time.Duration, bool) {
 type dohFanOutLimit struct {
 	settings *DohSettings
 	timeout  time.Duration
-	// whether timeout, or since the path's answer capTimer, is the owner's cap
+	// whether timeout, or since the path's answer or a server's error
+	// capTimer, is the owner's cap
 	capped bool
 	// ends at the path's next answer; nil once it did, or with none to wait for
 	proven   <-chan struct{}
 	capTimer *time.Timer
-	// receives when the cap that applied at the path's answer ends the fan-out
+	// receives when the cap of capTimer ends the fan-out
 	expired <-chan time.Time
 }
 
@@ -4326,10 +4400,26 @@ func newDohFanOutLimit(settings *DohSettings) dohFanOutLimit {
 func (self *dohFanOutLimit) pathProven() {
 	self.proven = nil
 	if requestCap, capped := dohFanOutTimeout(self.settings); capped {
-		self.capped = true
-		self.capTimer = time.NewTimer(requestCap)
-		self.expired = self.capTimer.C
+		self.startCap(requestCap)
 	}
+}
+
+// A server of the fan-out sent a response that is no answer: its cap
+// (DohSettings.DohErrorCap) starts, unless one applies already.
+func (self *dohFanOutLimit) serverFailed() {
+	if self.capped || self.settings.DohErrorCap == nil {
+		return
+	}
+	if errorCap := self.settings.DohErrorCap(); 0 < errorCap && errorCap < self.settings.RequestTimeout {
+		self.proven = nil
+		self.startCap(errorCap)
+	}
+}
+
+func (self *dohFanOutLimit) startCap(requestCap time.Duration) {
+	self.capped = true
+	self.capTimer = time.NewTimer(requestCap)
+	self.expired = self.capTimer.C
 }
 
 func (self *dohFanOutLimit) stop() {
@@ -4777,6 +4867,10 @@ func (self *dohClient) queryResultPass(
 							// before the collector has the result, so the
 							// question's next attempt sees it
 							failedServers.add(dohUrl)
+							if result.Truncated {
+								failedServers.setTruncated()
+							}
+							result.Failed = true
 						}
 						select {
 						case receiveResults <- result:
@@ -4841,6 +4935,9 @@ func (self *dohClient) queryResultPass(
 		case result := <-receiveResults:
 			received += 1
 			stalls.completed(result.Server)
+			if result.Failed {
+				limit.serverFailed()
+			}
 			if len(mergedResult.AddrTtls) == 0 {
 				// the first records are the result's own map, which its
 				// request no longer touches, not a copy of it
@@ -5132,6 +5229,9 @@ func (self *dohClient) queryWireRawEdns(ctx context.Context, dohUrl string, qTyp
 	data, err := readDohResponseBody(response.Body, response.ContentLength, self.responseMaxByteCount)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
+	}
+	if !dohResponseAnswers(data, wire) {
+		return nil, nil, &dohNoAnswerError{logUrl: logUrl}
 	}
 	return data, route.Load(), nil
 }
@@ -5497,7 +5597,11 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 				queryCancel()
 				return dohForwardResult{response: result.data, usable: true, server: result.server}
 			}
-			responded = responded || result.responded
+			if result.responded {
+				// and is no answer: a usable one has returned
+				responded = true
+				limit.serverFailed()
+			}
 		}
 	}
 	return dohForwardResult{unreached: !responded}
@@ -5563,8 +5667,9 @@ func dnsResponseWithTtls(response []byte, ttl func(uint32) uint32) ([]byte, bool
 
 // How a raw DNS response is cached: positive for a NOERROR with answer
 // records, with the least ttl among them; otherwise (NXDOMAIN, or NODATA) a
-// miss. ok is false for one that does not parse, and for one that is neither
-// a NOERROR nor an NXDOMAIN.
+// miss. ok is false for one that does not parse, for one that is neither a
+// NOERROR nor an NXDOMAIN, and for a truncated NOERROR: the client asks again
+// over TCP for what was cut off, and the cache would give it the same again.
 func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool) {
 	var p dnsmessage.Parser
 	header, err := p.Start(response)
@@ -5573,6 +5678,9 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 	switch header.RCode {
 	case dnsmessage.RCodeSuccess:
+		if header.Truncated {
+			return 0, false, false
+		}
 	case dnsmessage.RCodeNameError:
 		// a miss, whatever chain it carries
 		return 0, false, true
@@ -5600,10 +5708,10 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 }
 
-// Whether a raw DNS response is a well-formed answer worth forwarding: a NOERROR (records or
-// NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the caller tries the next server). A
-// response from a built-in endpoint must also not be policy-filtered (dnsResponseFiltered);
-// forwardRaw checks that per endpoint.
+// Whether a raw DNS response that answers its question (dohResponseAnswers) is worth
+// forwarding: a NOERROR (records or NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the
+// caller tries the next server). A response from a built-in endpoint must also not be
+// policy-filtered (dnsResponseFiltered); forwardRaw checks that per endpoint.
 func dnsResponseUsable(response []byte) bool {
 	if len(response) < 12 {
 		return false
@@ -5987,7 +6095,8 @@ func dohGuardedResult(result *dohQueryResult) *dohQueryResult {
 
 // Parses an RFC 8484 wire-format DNS response, extracting the A or AAAA answers matching qType,
 // or the TXT values. NXDOMAIN, and a NOERROR with no matching answer, is a Miss; any other RCODE
-// is a failure (empty, not a Miss).
+// is a failure (empty, not a Miss), and so is a truncated NOERROR with no matching answer: what
+// was cut off says what the name has.
 //
 // It also classifies the response: Filtered is set when the response carries a policy extended
 // dns error under any RCODE (dnsPolicyEdeCode: a Quad9 malware block, a country withdrawal), or is
@@ -6010,6 +6119,8 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 		return result
 	}
 	nxdomain := header.RCode == dnsmessage.RCodeNameError
+	// for every way out below: the message may end inside a record
+	result.Truncated = header.Truncated
 	// an nxdomain is a Miss whatever its sections hold; a section that does
 	// not parse ends the read before any extended error
 	nxdomainResult := func(filtered bool, blocked bool) *dohQueryResult {
@@ -6096,7 +6207,7 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 	}
 	result.Filtered = policyEde || (unspecified && !specified && len(result.Txts) == 0)
 	if len(result.AddrTtls) == 0 && len(result.Txts) == 0 {
-		result.Miss = true
+		result.Miss = !header.Truncated
 	}
 	return result
 }
@@ -6455,6 +6566,18 @@ type DohResult struct {
 	// The miss was a filtering block (dohQueryResult.Blocked), so a cache hit
 	// still counts as a block answer delivered.
 	Blocked bool
+	// This answer had its one resolution ahead of its end
+	// (DohCache.takeRefreshLocked), or gets none (follow). Guarded by the
+	// cache's stateLock.
+	refreshTaken bool
+	// The addresses that were in use before this answer (follow), which a dial
+	// tries before the others (firstAddrs). Set before the answer is cached and
+	// not changed after.
+	kept []netip.Addr
+	// The addresses whose last connect failed, or was overtaken by one that
+	// began later (DohCache.dialed). Noted only with a RefreshAheadFraction.
+	// Guarded by the cache's stateLock.
+	failed []netip.Addr
 	// A raw response entry (DohCache.storeForward): the response wire as it
 	// arrived at Time. nil for an address entry. A raw miss (NXDOMAIN, or
 	// NODATA with no answer record) keeps its response and is Valid as an

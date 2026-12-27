@@ -75,8 +75,8 @@ type DnsUpgradeSettings struct {
 	// tunnel that is still forming needs, except after a mid-session network
 	// change (NetworkChangeAttemptTimeout). The first answer to another
 	// attempt ends that: from then on it has the warm cap, since its servers
-	// are then what does not answer, not the tunnel. Non-positive disables the
-	// cap.
+	// are then what does not answer, not the tunnel. So does an error of one of
+	// the attempt's own servers. Non-positive disables the cap.
 	WarmAttemptTimeout time.Duration
 	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
 	// after a mid-session network change (UpgradeMux.NetworkChanged once the
@@ -112,7 +112,9 @@ type DnsUpgradeSettings struct {
 	// fan-out, and once the pipeline retires the clients' own retransmits
 	// start a fresh one anyway, so a long schedule only holds pipeline
 	// memory. An attempt the warm cap ended is retried at once and uses
-	// none. Empty: no retry after a fast failure.
+	// none. An address question that a server truncated its answer to uses one
+	// for each further attempt without the wait. Empty: no retry after a fast
+	// failure.
 	RetryBackoffs []time.Duration
 	// The RFC 8767 client response timer: when a flight's live lookup has
 	// not answered within it and the resolver keeps an expired answer still
@@ -1194,6 +1196,14 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// an attempt or dial that started without a cap is held to the warm caps
 	// from the path's next answer
 	dohSettings.DohPathProven = self.tunnelDohNextAnswer
+	// and an attempt whose own server sent an error, which comes over a tunnel
+	// that carries, to the attempt's from then
+	dohSettings.DohErrorCap = func() time.Duration {
+		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
+			return settings.Dns.WarmAttemptTimeout
+		}
+		return 0
+	}
 	// no exit carries ipv6: the ipv6 servers are left out rather than dialed
 	// into a timeout (see SetIpv6Unroutable)
 	dohSettings.RemoteIpv6Unroutable = self.isIpv6Unroutable
@@ -3227,14 +3237,17 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	// once, at its TTL (answerTtl). A failure — no records and no authoritative no-record
 	// answer, from both the tunnel and the fallback — sends nothing: the clients time out
 	// and retry, which the OS tolerates far better than a SERVFAIL or empty NOERROR reply
-	// it would surface as "can't resolve address". A sink answer (0.0.0.0, ::) and an
+	// it would surface as "can't resolve address". Only when a tunnel server truncated its
+	// answer is that what they get (result.truncated): the client then asks over TCP, or
+	// goes on with the name's other addresses. A sink answer (0.0.0.0, ::) and an
 	// authoritative miss that was a filtering block (blocked) are block answers: each
 	// delivery is counted (DnsResolverHealth.BlockedAnswerCount), and a sink is never
 	// named in the reverse index (ADBLOCK3RD B4). A stale answer leaves the tunnel worker
 	// resolving; any other cancels every losing worker. source names the worker's
 	// resolver in the lookups the delivery records.
-	reply := func(result dohLookupResult, source string) {
-		if len(result.addrs) == 0 && !result.authoritative {
+	reply := func(result tunnelDohResult, source string) {
+		answered := 0 < len(result.addrs) || result.authoritative
+		if !answered && !result.truncated {
 			return
 		}
 		var responders []dnsResponder
@@ -3270,7 +3283,11 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			cached: !result.fresh && !result.stale,
 			stale:  result.stale,
 		}
-		self.deliverDnsAnswer(responders, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, result.stale), origin)
+		if answered {
+			self.deliverDnsAnswer(responders, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, result.stale), origin)
+		} else {
+			self.deliverDnsStatus(responders, domain, dnsmessage.RCodeSuccess, true, dnsAnswerOrigin{source: source})
+		}
 		self.firstLoad.dnsDone(key, true)
 	}
 
@@ -3353,14 +3370,15 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			if tunnelOk != nil {
 				close(tunnelOk) // the tunnel won — signal the fallback to skip its local query (no leak)
 			}
-		} else {
+		} else if !result.truncated {
 			// a failure here includes losing the fallback race (reply cancels the shared
 			// ctx) and an answer only stale: one loss can be a hiccup, a run of losses means
 			// the tunnel is stalled — flip cold and start the unraced probe that will
-			// re-prove recovery
+			// re-prove recovery. A server that truncated its answer did answer over the
+			// tunnel, which is no failure of it
 			self.recordTunnelDohFailure(tunnelDohGeneration)
 		}
-		reply(result.dohLookupResult, dnsTunnelLookupSource(result.primary))
+		reply(result, dnsTunnelLookupSource(result.primary))
 	})
 
 	// handicapped local fallback: if the tunnel-DoH hasn't produced an answer within
@@ -3384,7 +3402,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 				// the connect window closed while this query waited its handicap
 				return
 			}
-			reply(fallback.lookup(answeredCtx, recordType, domain), DnsLookupSourceFallback)
+			reply(tunnelDohResult{dohLookupResult: fallback.lookup(answeredCtx, recordType, domain)}, DnsLookupSourceFallback)
 		})
 	}
 
@@ -3403,7 +3421,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			}
 			// read again: a refresh that landed meanwhile answers fresh
 			if addrs, ok := tunnelCache.staleLookup(recordType, domain, time.Now()); ok {
-				reply(dohLookupResult{addrs: addrs, authoritative: true, stale: true}, dnsTunnelLookupSource(tunnelCachePrimary))
+				reply(tunnelDohResult{dohLookupResult: dohLookupResult{addrs: addrs, authoritative: true, stale: true}}, dnsTunnelLookupSource(tunnelCachePrimary))
 			}
 		})
 	}
@@ -4004,11 +4022,14 @@ func appendSvcbHints(hints []netip.Addr, r *dnsmessage.SVCBResource) []netip.Add
 	return hints
 }
 
-// One tunnel resolution's outcome (resolveTunnelDoh): the lookup's, and whether
-// its final attempt went to the resolver (Resolver) rather than the failover.
+// One tunnel resolution's outcome (resolveTunnelDoh): the lookup's, whether
+// its final attempt went to the resolver (Resolver) rather than the failover,
+// and whether a server of any attempt truncated its answer
+// (dohFailedServers.setTruncated).
 type tunnelDohResult struct {
 	dohLookupResult
-	primary bool
+	primary   bool
+	truncated bool
 }
 
 // resolveTunnelDoh resolves over the tunnel DoH cache in use (the resolver's, or the failover's
@@ -4019,14 +4040,17 @@ type tunnelDohResult struct {
 // at once, and its stalled servers are demoted, so the retry goes through the others. An
 // attempt that failed before any deadline is retried after DnsUpgradeSettings.RetryBackoffs,
 // one retry per entry, and asks the servers that have not failed the question first
-// (dohFailedServers). An answer only stale is no fresh answer: it is returned when nothing
-// fresher comes, and the attempts go on to refresh the cache meanwhile.
+// (dohFailedServers). Once a server has truncated its answer, the attempts left, one per entry
+// of RetryBackoffs, follow at once: the servers do respond, and their client gets the truncated
+// answer when none has a whole one. An answer only stale is no fresh answer: it is returned when
+// nothing fresher comes, and the attempts go on to refresh the cache meanwhile.
 //
 // An attempt that went to the resolver is health evidence as soon as it ends
 // (recordResolverEvidence): a fresh answer a success, and the query's first
 // failed attempt its one failure, so a resolver that black-holes the exit
 // counts at its first failed attempt rather than when the retries run out. The
-// query's later failed attempts add nothing. ctx is canceled only by another
+// query's later failed attempts add nothing, nor does one after a server has
+// truncated its answer. ctx is canceled only by another
 // path answering first or the mux closing, since the caller replies after this
 // returns, so a canceled attempt is no failure.
 func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string, domain string) tunnelDohResult {
@@ -4042,6 +4066,8 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 	var result tunnelDohResult
 	var staleResult tunnelDohResult
 	attemptCtx := withDohFailedServers(ctx)
+	failedServers := dohFailedServersOf(attemptCtx)
+	truncated := false
 	for {
 		// paces the capped retries: an attempt shorter than this cannot spin
 		reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
@@ -4050,9 +4076,15 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 			dohLookupResult: doh.lookup(attemptCtx, recordType, domain),
 			primary:         primary,
 		}
+		if !truncated && failedServers.anyTruncated() {
+			// it came over the tunnel, which works then
+			truncated = true
+			self.markTunnelDohProvenForGeneration(generation)
+		}
+		result.truncated = truncated
 		if result.primary {
 			failure := result.stale || (len(result.addrs) == 0 && !result.authoritative)
-			if !failure || !failureSeen {
+			if !failure || !failureSeen && !truncated {
 				failureSeen = failureSeen || failure
 				self.recordResolverEvidence(generation, start, readyAtStart, errors.Is(ctx.Err(), context.Canceled), result.dohLookupResult)
 			}
@@ -4066,6 +4098,11 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 		var retryWait <-chan time.Time
 		switch {
 		case ctx.Err() != nil:
+		case truncated:
+			if retryCount < len(retryBackoffs) {
+				retryWait = afterDelay(0)
+				retryCount += 1
+			}
 		case result.capped:
 			// at once, through the servers the stall did not demote
 			retryWait = reconnect.After()
@@ -4084,6 +4121,7 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 		break
 	}
 	if staleResult.stale {
+		staleResult.truncated = truncated
 		return staleResult
 	}
 	return result

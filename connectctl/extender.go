@@ -148,6 +148,8 @@ type extenderOptions struct {
 	// how often the borrowed names are verified again
 	// (--camouflage_revalidate_interval); zero takes the role's default
 	camouflageRevalidationInterval time.Duration
+	// the borrowed names left alone (--camouflage_exclude)
+	camouflageExcludeNames []string
 	// configureCamouflage, when set, adjusts the camouflage role's settings
 	// before it is built. The test installs a clock and a fake borrowed site
 	// through it.
@@ -306,6 +308,18 @@ func (self *extenderOptions) readCamouflageOpts(opts docopt.Opts) error {
 	}
 	if self.camouflageSplice && !self.camouflageEnabled {
 		return fmt.Errorf("--camouflage_splice needs --camouflage")
+	}
+	if excludeNames, ok := opts["--camouflage_exclude"].([]string); ok {
+		for _, excludeName := range excludeNames {
+			excludeName = strings.TrimSpace(excludeName)
+			if excludeName == "" || strings.ContainsAny(excludeName, ",/: \t") {
+				return fmt.Errorf("--camouflage_exclude must be one host name, such as www.site.example")
+			}
+			self.camouflageExcludeNames = append(self.camouflageExcludeNames, excludeName)
+		}
+	}
+	if 0 < len(self.camouflageExcludeNames) && !self.camouflageEnabled {
+		return fmt.Errorf("--camouflage_exclude needs --camouflage")
 	}
 	revalidationInterval, ok := opts["--camouflage_revalidate_interval"].(string)
 	if !ok {
@@ -1250,6 +1264,7 @@ func (self *extenderRun) newCamouflageRole(keySeed []byte) (*extender.ExtenderCa
 	}
 	settings := extender.DefaultExtenderCamouflageRoleSettings()
 	settings.Splice = self.options.camouflageSplice
+	settings.ExcludeNames = self.options.camouflageExcludeNames
 	if 0 < self.options.camouflageRevalidationInterval {
 		settings.RevalidationInterval = self.options.camouflageRevalidationInterval
 	}
