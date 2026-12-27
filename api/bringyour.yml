@@ -1957,9 +1957,11 @@ paths:
       description: |
         The single sign-on providers the api can complete, in the order the
         apps and ur.io stack their buttons: `google`, `apple`, `microsoft`,
-        `x`. Google and Apple are always listed; Microsoft and X only once
-        their server configuration is complete. The apps show a provider's
-        button only when it is listed. An api without this route (404)
+        `x`. Google and Apple are listed; Microsoft and X only once their
+        server configuration is complete. A provider that is switched off for
+        now is in `off` instead: a sign-in, a new network and an added sign-in
+        method with it are refused, and the apps grey its button. A provider
+        that is in neither list has no button. An api without this route (404)
         completes Google and Apple only.
       operationId: authSignInMethods
       security: []
@@ -14963,7 +14965,8 @@ paths:
         forgets the report and does not send it again. A report says what
         happened with at least one of an exception type, code, name or class, a
         signal, a termination reason, a hang duration, or a frame with its
-        `binary_name` or `binary_uuid`; the app, os and device alone do not.
+        `binary_name`, `binary_uuid` or `function`; the app, os and device
+        alone do not.
         Budgeted per caller address (30 calls an hour): over budget
         the response is 429 with a Retry-After header. On a 429, a 503 or no
         answer the client tries the report three times, 15 s apart, and then
@@ -17665,6 +17668,18 @@ components:
       properties:
         methods:
           description: The providers the api completes, in the sign-in stack's order.
+          type: array
+          items:
+            type: string
+            enum:
+              - google
+              - apple
+              - microsoft
+              - x
+        "off":
+          description: |
+            The providers that are switched off for now, in the same order.
+            None of them is in `methods`. Missing when none is off.
           type: array
           items:
             type: string
@@ -23620,7 +23635,11 @@ components:
           enum: [ios, macos, android, windows, linux]
         source:
           type: string
-          enum: [metrickit]
+          enum: [metrickit, go, java, native]
+          description: |
+            What the report was made from: `metrickit`, Apple's own report;
+            `go`, the crash output of the Go runtime; `java`, an uncaught Java
+            or Kotlin exception; `native`, a crash of the app's native code.
         kind:
           type: string
           enum: [crash, hang]
@@ -23703,7 +23722,21 @@ components:
         offset:
           type: integer
           minimum: 0
-          description: the frame's offset into its binary's text segment
+          description: the frame's offset into its binary's text segment, 0 for a frame that names its function
+        function:
+          type: string
+          description: |
+            The function's name, in place of a binary and an offset, such as
+            `example.com/app.(*Client).run`. Never a path: one that starts with
+            a slash is left out.
+        file:
+          type: string
+          description: the name of the function's source file, never a path; kept only with `function`
+        line:
+          type: integer
+          minimum: 1
+          maximum: 10000000
+          description: the line in `file`; kept only with it
         sample_count:
           type: integer
         sub_frames:
