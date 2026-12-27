@@ -674,7 +674,7 @@ func TestAppsUploadThatFoundTheLineFullGetsAPlaceLater(t *testing.T) {
 
 // Uploads whose window the device can't lower never wait in line. What they send leaves
 // half of the places that uploads don't have of their own to a call beside them, also
-// when they are many.
+// when they are many. Senders that wait go on as places come free.
 func TestAppsCallHasAPlaceBesideUploadsWithoutAWindowScale(t *testing.T) {
 	for sender, timeout := range map[string]time.Duration{"": 0, "their senders wait": -1} {
 		t.Run(sender, func(t *testing.T) {
@@ -695,6 +695,17 @@ func TestAppsCallHasAPlaceBesideUploadsWithoutAWindowScale(t *testing.T) {
 					t.Error("the lane had no place for a call")
 				}
 				lane.requireLine(0)
+				// the senders that wait get either kind of place, and each comes free as
+				// the kind it was
+				want := 4
+				if timeout != 0 {
+					want = 7
+				}
+				lane.unpark()
+				if written := lane.takeWritten(); len(written) != want {
+					t.Errorf("%d packets left, want %d", len(written), want)
+				}
+				lane.requireNoPlaceTaken()
 			})
 		})
 	}
@@ -943,6 +954,16 @@ func TestAppsUploadInLineEndsWithTheLaneThatWasReplaced(t *testing.T) {
 			t.Errorf("the closed lanes' ledger still counts %d bytes", used)
 		}
 	})
+}
+
+func (self *tunnelFullLane) requireNoPlaceTaken() {
+	self.t.Helper()
+	admission := self.laneZero().packAdmission
+	admission.mutex.Lock()
+	defer admission.mutex.Unlock()
+	if admission.count != 0 || admission.uploadCount != 0 || len(admission.byKey) != 0 || len(admission.waiters) != 0 {
+		self.t.Errorf("%d places are still taken, %d of them by uploads, and %d senders wait", admission.count, admission.uploadCount, len(admission.waiters))
+	}
 }
 
 func (self *tunnelFullLane) laneZero() *SendSequence {
