@@ -85,15 +85,13 @@ const (
 	// keeps decoding it, and names the replies no request pairs with under
 	// it (DefaultDnsListenerTlds), while such builds exist.
 	LegacyDnsTld = "ur.xyz."
-	// The tld this build's clients encode with on the platform dns carriers
-	// (h3dns, h3dnspump) and the api's alt whodis dialer, and the one its
-	// extenders advertise in their records. It is the one switch of the
-	// change: a build with LegacyDnsTld here already decodes both, so it can
-	// reach the operator's listeners before they decode WhodisDnsTld, and
-	// a build with WhodisDnsTld here must reach users only after they do.
-	// Staged on LegacyDnsTld until every listener decodes WhodisDnsTld
-	// (whodis deploy order, step 1); the client flip is a later step.
-	DefaultDnsTld = LegacyDnsTld
+	// The tld this build's clients encode with first on the platform dns
+	// carriers (h3dns, h3dnspump) and the api's alt whodis dialer, before the
+	// legacy tld (DefaultDnsTlds, transport_dns_tld.go), and the one its
+	// extenders advertise in their records. A listener that does not decode
+	// it, such as one of an operator that was not updated, is reached under
+	// the legacy tld, a dial later.
+	DefaultDnsTld = WhodisDnsTld
 )
 
 // The tlds an operator listener decodes: connect's h3dns listener and the

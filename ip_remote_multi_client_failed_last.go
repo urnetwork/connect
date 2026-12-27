@@ -276,6 +276,13 @@ func (self *failedProviderOrder) order(destinations []enumeratedDestination) []e
 	return ordered
 }
 
+// Whether the provider failed since it last answered.
+func (self *failedProviderOrder) failed(clientId Id) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.clientIdFailures[clientId] != 0
+}
+
 // The most failed providers the window orders, none with the cool-off off.
 func (self *multiClientWindow) failedProviderMaxCount() int {
 	if self.cooloffTimeout() <= 0 {

@@ -340,9 +340,9 @@ func directoryBorrowCountryCode(directory *ExtenderDirectory) string {
 
 // The source of the bundled borrow lists, replaced in tests. The default reads
 // the bundled resources (net_extender_borrow.go): the global list and each
-// country's, as unversioned, unmeasured lists until the measured resource
-// carries its manifest. The lists a source returns are shared: their readers
-// never change them.
+// country's with its manifest (net_extender_borrow_manifest.go), and an
+// unversioned, unmeasured list where a resource carries none. The lists a source
+// returns are shared: their readers never change them.
 var (
 	extenderCamouflageBorrowListsStateLock sync.Mutex
 	extenderCamouflageBorrowListsSource    = bundledExtenderCamouflageBorrowLists
@@ -369,9 +369,9 @@ func bundledExtenderCamouflageBorrowLists() []*ExtenderBorrowList {
 	if borrowLists != nil {
 		return borrowLists
 	}
-	borrowLists = []*ExtenderBorrowList{unversionedExtenderBorrowList("", BorrowDomains())}
+	borrowLists = []*ExtenderBorrowList{bundledBorrowList()}
 	for _, countryCode := range borrowCountryCodes() {
-		borrowLists = append(borrowLists, unversionedExtenderBorrowList(countryCode, countryBorrowDomains(countryCode)))
+		borrowLists = append(borrowLists, bundledCountryBorrowList(countryCode))
 	}
 	func() {
 		extenderCamouflageBorrowListsStateLock.Lock()

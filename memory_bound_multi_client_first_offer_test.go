@@ -26,6 +26,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime"
 	"strings"
 	"testing"
@@ -42,8 +43,12 @@ const memoryBoundMultiClientFirstOfferFlowCount = 256
 // refuses its dials: no flow here routes locally.
 func newMemoryBoundMultiClientFirstOfferClient(t *testing.T) *RemoteUserNatMultiClient {
 	t.Helper()
+	return newMemoryBoundMultiClientFirstOfferClientWithSettings(t, DefaultMultiClientSettings())
+}
+
+func newMemoryBoundMultiClientFirstOfferClientWithSettings(t *testing.T, settings *MultiClientSettings) *RemoteUserNatMultiClient {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	settings := DefaultMultiClientSettings()
 	settings.LocalDialContextSettings, _ = testRefusingLocalDialContextSettings()
 	multiClient := NewRemoteUserNatMultiClient(
 		ctx,
@@ -197,6 +202,62 @@ func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *test
 	if allocationsInFreshProcess(t) {
 		return
 	}
+	for _, version := range []int{4, 6} {
+		checkMemoryBoundMultiClientFirstOfferAffinityKeys(t, version, newMemoryBoundMultiClientFirstOfferClient(t), func([][]byte) {})
+	}
+}
+
+// A new flow to an address that is used together with others joins their
+// group, whose key has the address of one of them (clusterAffinityRepresentative).
+// Each such flow made a slice of that address, 4 or 16 bytes, for each of the
+// two builders. Those addresses are values like the rest of the keys.
+func TestMemoryBoundMultiClientFirstOfferBuildsAClustersAffinityKeysOnTheStack(t *testing.T) {
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	for _, version := range []int{4, 6} {
+		settings := DefaultMultiClientSettings()
+		// the association publishes nothing itself during the test
+		settings.IpAssocSettings.ClusterEpoch = time.Hour
+		multiClient := newMemoryBoundMultiClientFirstOfferClientWithSettings(t, settings)
+		checkMemoryBoundMultiClientFirstOfferAffinityKeys(t, version, multiClient, func(packets [][]byte) {
+			paths := []*IpPath{}
+			members := []netip.Addr{}
+			for _, packet := range packets {
+				path, err := ParseIpPath(packet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				addr, ok := ipAssocAddr(path.DestinationIp)
+				if !ok {
+					t.Fatalf("no address in %s", path.DestinationIp)
+				}
+				paths = append(paths, path)
+				members = append(members, addr)
+			}
+			clusters := &ipAssocClusters{version: 1, members: map[netip.Addr][]netip.Addr{}}
+			for _, member := range members {
+				clusters.members[member] = members
+			}
+			multiClient.ipAssoc.clusters.Store(clusters)
+			representative, _ := clusterAffinityRepresentative(members)
+			group := multiClient.affinityIpPathsWithLock(paths[len(paths)-1])
+			if len(group) != 1 || !group[0].DestinationIp.Equal(representative.AsSlice()) {
+				t.Fatalf("v%d: a flow to one of %d addresses used together joins %v, want the group of %s", version, len(members), group, representative)
+			}
+		})
+	}
+}
+
+// Offers new flows of ip version, once prepare has seen their packets, and
+// checks that the builders of their affinity keys allocate nothing.
+func checkMemoryBoundMultiClientFirstOfferAffinityKeys(
+	t *testing.T,
+	version int,
+	multiClient *RemoteUserNatMultiClient,
+	prepare func(packets [][]byte),
+) {
+	t.Helper()
 	builders := []string{
 		"(*RemoteUserNatMultiClient).affinityIpPathsWithLock",
 		"(*RemoteUserNatMultiClient).appendAffinityIpPathsWithLock",
@@ -215,30 +276,28 @@ func TestMemoryBoundMultiClientFirstOfferBuildsItsAffinityKeysOnTheStack(t *test
 		}
 		return "other"
 	}
-	for _, version := range []int{4, 6} {
-		multiClient := newMemoryBoundMultiClientFirstOfferClient(t)
-		if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
-			memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
-			t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
-		}
-		packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
-		sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, classify)
+	if accepted := multiClient.SendNativePacketBatch(SourceId(NewId()), protocol.ProvideMode_Network,
+		memoryBoundMultiClientFirstOfferSyns(version, 8, 60000, 600), 0); accepted != 0 {
+		t.Fatalf("v%d: the multi client took %d warm-up SYNs with no exit on offer", version, accepted)
+	}
+	packets := memoryBoundMultiClientFirstOfferSyns(version, memoryBoundMultiClientFirstOfferFlowCount, 20000, 0)
+	prepare(packets)
+	sites := memoryBoundMultiClientFirstOfferProfile(t, multiClient, packets, classify)
 
-		flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
-		byteCount := int64(0)
-		perBuilder := []string{}
-		for _, builder := range builders {
-			if site, ok := sites[builder]; ok && site.allocByteCount != 0 {
-				byteCount += site.allocByteCount
-				perBuilder = append(perBuilder, fmt.Sprintf("%s %d", builder, site.allocByteCount/flowCount))
-			}
+	flowCount := int64(memoryBoundMultiClientFirstOfferFlowCount)
+	byteCount := int64(0)
+	perBuilder := []string{}
+	for _, builder := range builders {
+		if site, ok := sites[builder]; ok && site.allocByteCount != 0 {
+			byteCount += site.allocByteCount
+			perBuilder = append(perBuilder, fmt.Sprintf("%s %d", builder, site.allocByteCount/flowCount))
 		}
-		t.Logf("[memory-bound-multi-client] v%d first offer of %d new flows: the affinity key builders allocated %d bytes (%d a flow) %v",
-			version, flowCount, byteCount, byteCount/flowCount, perBuilder)
-		if byteCount != 0 {
-			t.Errorf("v%d: the first offers of %d new flows allocated %d bytes building their affinity keys (%d a flow: %s)",
-				version, flowCount, byteCount, byteCount/flowCount, strings.Join(perBuilder, ", "))
-		}
+	}
+	t.Logf("[memory-bound-multi-client] v%d first offer of %d new flows: the affinity key builders allocated %d bytes (%d a flow) %v",
+		version, flowCount, byteCount, byteCount/flowCount, perBuilder)
+	if byteCount != 0 {
+		t.Errorf("v%d: the first offers of %d new flows allocated %d bytes building their affinity keys (%d a flow: %s)",
+			version, flowCount, byteCount, byteCount/flowCount, strings.Join(perBuilder, ", "))
 	}
 }
 

@@ -11,12 +11,12 @@ package connect
 // socket's last frame (Http2SendPingTimeout, Http2PingTimeout); on an alt
 // route, which has no health check, it waits out its deadline.
 //
-// A request that is safe to send again (httpRequestHedgeable) -- a GET, or
-// with HedgeKeyedPosts a POST that carries an idempotency key the servers
-// deduplicate on -- still goes out at once on its preferred route. When that
-// route has been silent (watchSilentRoute) and the request has no answer at
-// the head start (SilentRouteHedgeDelay), one copy goes out on the next
-// route, if the socket the request went to stayed silent through the head
+// A request that is safe to send again (httpRequestHedgeable) -- a GET, or a
+// POST that carries an idempotency key to a server that says it runs each key
+// once (idempotentApiServers) -- still goes out at once on its preferred
+// route. When that route has been silent (watchSilentRoute) and the request
+// has no answer at the head start (SilentRouteHedgeDelay), one copy goes out
+// on the next route, if the socket the request went to stayed silent through the head
 // start (silentRouteWatch.silent). The first answer wins and the other
 // attempt is canceled and joined. A copy that fails while the preferred
 // attempt is out gives way to the next route, so the request is out on two
@@ -30,7 +30,8 @@ package connect
 // never goes to a last-resort route (alt whodis), which only a race starts.
 //
 // A POST without a key is never copied, since a copy could run it twice: it
-// goes out as before, as does a keyed POST while HedgeKeyedPosts is off. A
+// goes out as before, as does a keyed POST to a server that does not say it
+// runs each key once, such as an operator's that ignores the key. A
 // deduplicating server answers a copy of a keyed POST that arrives while
 // another copy of its key runs with 409 idempotency_in_progress
 // (httpIdempotencyInProgress) once it stops waiting for that copy. While the
@@ -131,15 +132,16 @@ const idempotencyInProgressCode = "idempotency_in_progress"
 
 // Whether another route may send a request that an attempt may already have
 // written, so the silent-route hedge may copy it: a GET or HEAD, which the api
-// serves without side effects, or, with `keyedPosts`, a POST that carries an
-// idempotency key the api servers deduplicate on. Any other request, such as
-// a POST without a key, is applied as often as it arrives.
-func httpRequestHedgeable(request *http.Request, keyedPosts bool) bool {
+// serves without side effects, or, where the server runs each key once
+// (`runsKeysOnce`, idempotentApiServers), a POST that carries an idempotency
+// key. Any other request, such as a POST without a key, is applied as often as
+// it arrives.
+func httpRequestHedgeable(request *http.Request, runsKeysOnce bool) bool {
 	switch request.Method {
 	case "", http.MethodGet, http.MethodHead:
 		return true
 	case http.MethodPost:
-		return keyedPosts && (request.Header.Get(urIdempotencyKeyHeader) != "" ||
+		return runsKeysOnce && (request.Header.Get(urIdempotencyKeyHeader) != "" ||
 			request.Header.Get(standardIdempotencyKeyHeader) != "")
 	default:
 		return false

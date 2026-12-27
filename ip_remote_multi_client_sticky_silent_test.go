@@ -144,6 +144,69 @@ func TestFixedIpExitWhoseWindowClientIsNotSetUpIsKept(t *testing.T) {
 	}
 }
 
+// The root cause of a phone that was without its exit for longer where such a window
+// client failed at once: the search noted the candidate as taken only after the next
+// pass had begun, which then asked for none and waited out its time. The search is
+// held for that long here, as on a busy phone.
+func TestPassAfterAWindowClientThatFailedAtOnceAsksForTheNext(t *testing.T) {
+	for _, failureCount := range []int{1, userExitRequestCount} {
+		failedLastTestRun(t, failedLastTestCases, func(t *testing.T, test failedLastTestCase, network *failedLastTestNetwork) {
+			fixedExit, others, window := stickySilentTestLoseExit(t, test, network, nil, "")
+			network.revive(fixedExit)
+			network.failSetups(failureCount)
+			func() {
+				window.stateLock.Lock()
+				defer window.stateLock.Unlock()
+				window.beforeStrictPassChargeForTest = func() {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+			start := time.Now()
+			_, exit := window.awaitExit(t, window.settings.WindowResizeTimeout/2, nil)
+			if kept := failureCount < userExitRequestCount; kept && exit != fixedExit || !kept && !slices.Contains(others, exit) {
+				t.Fatalf("after %d window clients that were not set up the exit is the fixed one: %t", failureCount, exit == fixedExit)
+			}
+			t.Logf("%d window clients not set up: an exit after %s", failureCount, time.Since(start))
+		})
+	}
+}
+
+// The root cause of a phone without an exit for longer where the user changed
+// something while its window's one candidate was made: the pass refused the candidate,
+// which was listed before, and got no other in its place. The search for the lost exit
+// is answered by then, and its window client is still being made.
+func TestPassThatRefusesItsCandidateGetsAnother(t *testing.T) {
+	changes := map[string]func(network *failedLastTestNetwork, window *failedLastTestWindow, fixedExit Id){
+		"the provider is removed": func(network *failedLastTestNetwork, window *failedLastTestWindow, fixedExit Id) {
+			network.listByNameOnly(fixedExit)
+			window.multi.RemoveProvider(fixedExit)
+		},
+		// in the window alone: the connection's own network keeps it on
+		"direct mode is turned off": func(network *failedLastTestNetwork, window *failedLastTestWindow, fixedExit Id) {
+			window.SetPerformanceProfile(fixedIpTestProfile(window.windowType))
+		},
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			failedLastTestRun(t, failedLastTestCases, func(t *testing.T, test failedLastTestCase, network *failedLastTestNetwork) {
+				fixedExit := network.add(false, false)
+				_, _, window := test.connect(t, network, time.Minute, nil)
+				for range 5 {
+					network.add(false, false)
+				}
+				window.settle()
+				stickySilentTestLoseAgain(t, network, window, fixedExit, "")
+				network.revive(fixedExit)
+				time.Sleep(stickyNamedTestDiscoverDelay + stickyNamedTestMintDelay/2)
+				change(network, window, fixedExit)
+				start := time.Now()
+				_, exit := window.awaitExit(t, window.settings.WindowResizeTimeout/2, nil)
+				t.Logf("an exit after %s, the same: %t", time.Since(start), exit == fixedExit)
+			})
+		})
+	}
+}
+
 // The exit that stays silent, and a device whose link stays bad, or changes in
 // each evaluation: the exit has two attempts, evaluations that failed for the
 // device's own reason are made up for, up to three in all, and then the backup or,

@@ -142,7 +142,7 @@ func TestRestoredIdentityShowsOnlyTheKnownPlaces(t *testing.T) {
 	destinations, err := fixture.generator.NextDestinationsContext(ctx, 1, nil, "quality")
 	AssertEqual(t, err, nil)
 	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{
-		restored.Destination: {Location: testingCountryLocation(countryLocationId)},
+		restored.Destination: {Location: testingCountryLocation(countryLocationId), undiscovered: true},
 	})
 }
 
@@ -174,8 +174,8 @@ func TestConfirmedLocationShowsOnlyTheKnownPlaces(t *testing.T) {
 	destinations, err := fixture.generator.NextDestinationsContext(ctx, 2, nil, "quality")
 	AssertEqual(t, err, nil)
 	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{
-		RequireMultiHopId(fixedClientId): {Location: testingCountryLocation(countryLocationId)},
-		restored.Destination:             {Location: testingCountryLocation(countryLocationId)},
+		RequireMultiHopId(fixedClientId): {Location: testingCountryLocation(countryLocationId), undiscovered: true},
+		restored.Destination:             {Location: testingCountryLocation(countryLocationId), undiscovered: true},
 	})
 }
 

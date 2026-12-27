@@ -245,7 +245,7 @@ func (self *receiveRootCutProviderFixture) close() {
 
 // A provider's TCP head is lost behind three 1-byte TCP Packs that the hold
 // commits: each is selectively acknowledged, and the promise reserved for the
-// missing head is sized by the largest of them. The root is then cut to half
+// missing head has the room of one whole packet. The root is then cut to half
 // of what it holds, and the head's retransmission costs more than its promise
 // once it prepays its downstream owner. Before the fix the worker refused it on
 // every retransmission, the hold could not drain without it, and the root
@@ -352,10 +352,10 @@ func testReceiveRootCutProviderTcpHead(t *testing.T, label string, payloads []in
 	})
 }
 
-// One 1240-byte packet decodes in RX from the promise, and its prepayment moves
-// it into the recovery sibling (recoverProviderReceiveDeliveryCredit).
+// Two 1240-byte packets decode in RX from the promise, and their prepayment moves
+// them into the recovery sibling (recoverProviderReceiveDeliveryCredit).
 func TestReceiveRootCutAdmitsHeldProviderTcpHeadDecodedInRx(t *testing.T) {
-	testReceiveRootCutProviderTcpHead(t, "rx-decode", []int{1240}, false)
+	testReceiveRootCutProviderTcpHead(t, "rx-decode", []int{1240, 1240}, false)
 }
 
 // Four 1240-byte packets decode in the recovery sibling past the cut, and their

@@ -42,6 +42,8 @@ func TestExtenderUsageParsesTheCamouflageFlags(t *testing.T) {
 		"--camouflage",
 		"--camouflage_splice",
 		"--camouflage_revalidate_interval=12h",
+		"--camouflage_exclude=first.example",
+		"--camouflage_exclude=second.example",
 	}, ConnectCtlVersion)
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +57,9 @@ func TestExtenderUsageParsesTheCamouflageFlags(t *testing.T) {
 	}
 	if options.camouflageRevalidationInterval != 12*time.Hour {
 		t.Errorf("revalidation interval = %s", options.camouflageRevalidationInterval)
+	}
+	if !slices.Equal(options.camouflageExcludeNames, []string{"first.example", "second.example"}) {
+		t.Errorf("excluded names = %v", options.camouflageExcludeNames)
 	}
 
 	// --camouflage alone is Phase A: it does not read as a prefix of the others
@@ -121,6 +126,16 @@ func TestExtenderCamouflageFlagsRefuseWhatTheyCannotMean(t *testing.T) {
 			name:     "a negative interval",
 			argv:     []string{"--camouflage", "--camouflage_revalidate_interval=-6h"},
 			expected: "--camouflage_revalidate_interval must be at least",
+		},
+		{
+			name:     "an excluded name alone",
+			argv:     []string{"--camouflage_exclude=first.example"},
+			expected: "--camouflage_exclude needs --camouflage",
+		},
+		{
+			name:     "two excluded names in one flag",
+			argv:     []string{"--camouflage", "--camouflage_exclude=first.example,second.example"},
+			expected: "--camouflage_exclude must be one host name",
 		},
 	}
 	for _, c := range cases {
@@ -379,6 +394,38 @@ func writeTestExtenderKeyFile(t *testing.T) (keyFile string, identityPublicKey [
 // A v4 host, whatever this machine is, so the verification dials one family.
 func testCamouflageV4Host(settings *extender.ExtenderCamouflageRoleSettings) {
 	settings.IpVersionSupported = func(ipVersion int) bool { return ipVersion == 4 }
+}
+
+// The options of the flags reach the settings of the role the command builds.
+func TestExtenderCommandPassesItsCamouflageOptionsToTheRole(t *testing.T) {
+	seed, err := connect.NewExtenderKeySeed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	excludeNames := []string{"first.example", "second.example"}
+	var roleSettings extender.ExtenderCamouflageRoleSettings
+	run := &extenderRun{options: &extenderOptions{
+		camouflageEnabled:              true,
+		camouflageSplice:               true,
+		camouflageRevalidationInterval: 12 * time.Hour,
+		camouflageExcludeNames:         excludeNames,
+		configureCamouflage: func(settings *extender.ExtenderCamouflageRoleSettings) {
+			roleSettings = *settings
+		},
+	}}
+	role, err := run.newCamouflageRole(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role == nil {
+		t.Fatal("the command built no camouflage role")
+	}
+	if !slices.Equal(roleSettings.ExcludeNames, excludeNames) {
+		t.Errorf("the role leaves alone %v, expected %v", roleSettings.ExcludeNames, excludeNames)
+	}
+	if !roleSettings.Splice || roleSettings.RevalidationInterval != 12*time.Hour {
+		t.Errorf("the role was passed splice %t, interval %s", roleSettings.Splice, roleSettings.RevalidationInterval)
+	}
 }
 
 // A host that gives no flag runs what it ran: the server is passed none of the

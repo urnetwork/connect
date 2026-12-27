@@ -189,7 +189,10 @@ func (self *ReceiveSequence) gapFreeByteCountWithLock(root *TransferMemoryBudget
 	return freeByteCount
 }
 
-// Whether byteCount more for a message leaves the other sequences their room.
+// Whether byteCount more for a message leaves the other sequences their room. Not
+// asked for one that its sender has none open before (head): it doesn't wait behind
+// the gap. Where the sequence started over it is what closes it, past the last one held
+// too, and lets go of all that is held.
 // Caller holds the lock of root, the admission root.
 func (self *ReceiveSequence) leavesGapFreeRoomWithLock(root *TransferMemoryBudget, sequenceNumber uint64, byteCount ByteCount) bool {
 	freeByteCount := self.gapFreeByteCountWithLock(root, sequenceNumber)

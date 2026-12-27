@@ -652,6 +652,20 @@ func (self *RemoteUserNatMultiClient) probeExit(
 	// for in this pass's resolution stage; 0 from callers that did none
 	resolved int,
 ) probeResult {
+	return self.probeExitSince(client, targets, timeout, resolved, time.Now())
+}
+
+// probeExit as the last stage of a pass that has asked the exit since
+// askedSince, its resolution stage included. A pass without an answer counts
+// against the exit only if the device's link delivered in that time
+// (probeSilenceIsEvidence).
+func (self *RemoteUserNatMultiClient) probeExitSince(
+	client *multiClientChannel,
+	targets []probeTarget,
+	timeout time.Duration,
+	resolved int,
+	askedSince time.Time,
+) probeResult {
 	result := probeResult{Resolved: resolved}
 	if self == nil || client == nil || len(targets) == 0 {
 		return result
@@ -790,18 +804,19 @@ waiting:
 	} else {
 		self.recordProbeFail(destination)
 	}
-	client.releaseTrafficProof()
 
 	// the silence streak (ProbeSilenceWarnStreak): total silence -- no stage-B
 	// answer AND no dns resolution across the whole pass -- counts one strike;
 	// any answer at all is proof of life and clears it, PASSED or not. This is
 	// the only writer besides the receive-side acquittal in probeSilentStreak,
 	// and it is deliberately downstream of the pass/fail recording above: the
-	// streak is a placement input, never a qualification one.
-	if result.Answered == 0 && result.Resolved == 0 {
-		client.recordProbeSilence()
-	} else {
+	// streak is a placement input, never a qualification one. A silence the
+	// device's own link explains is neither: it records nothing.
+	linkHeard := client.probeSilenceIsEvidence(askedSince, time.Now())
+	if result.Answered != 0 || result.Resolved != 0 {
 		client.recordProbeLife()
+	} else if linkHeard {
+		client.recordProbeSilence()
 	}
 
 	// one line per pass per provider at the default level, per the house rules;
@@ -847,6 +862,9 @@ waiting:
 		"flows", client.flowCount(),
 		// 1 on a failing pass means the tunnel as a whole was silent
 		"uplinkstale", uplinkStale,
+		// whether the exit's carrier delivered for the whole pass; a silent
+		// pass counts toward the streak only then
+		"linkheard", linkHeard,
 		// consecutive all-silent passes; at ProbeSilenceWarnStreak the resize
 		// pass warns the exit out of new-flow placement (event=warn to=silent)
 		"streak", client.probeSilentStreak(),

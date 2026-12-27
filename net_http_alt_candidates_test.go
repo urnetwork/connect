@@ -174,23 +174,20 @@ func TestAltDialCandidatesRefuseAnAltUrlWithNoHost(t *testing.T) {
 }
 
 // The whodis encoding tld falls back to the connect default when the strategy
-// names none, so an alt dial never sends an unencoded query.
+// names none, so an alt dial never sends an unencoded query. Of several the
+// first is taken, every time, while none went unanswered.
 func TestAltDnsTldFallsBackToTheDefault(t *testing.T) {
 	settings := DefaultClientStrategySettings()
-	settings.DnsTlds = nil
-	if tld := string(altDnsTld(settings)); tld != DefaultDnsTld {
+	order := newDnsTldOrder(settings)
+	if tld := string(order.next(dnsTldPathListener, nil).tld); tld != DefaultDnsTld {
 		t.Errorf("tld = %q, expected %q", tld, DefaultDnsTld)
 	}
-	settings.DnsTlds = [][]byte{[]byte("x.example.")}
-	if tld := string(altDnsTld(settings)); tld != "x.example." {
+	if tld := string(order.next(dnsTldPathListener, [][]byte{[]byte("x.example.")}).tld); tld != "x.example." {
 		t.Errorf("tld = %q", tld)
 	}
-	// with several the pick is one of them, whichever
-	settings.DnsTlds = [][]byte{[]byte("x.example."), []byte("y.example.")}
-	for i := 0; i < 16; i += 1 {
-		tld := string(altDnsTld(settings))
-		if tld != "x.example." && tld != "y.example." {
-			t.Fatalf("tld = %q", tld)
+	for range 16 {
+		if tld := string(order.next(dnsTldPathListener, [][]byte{[]byte("x.example."), []byte("y.example.")}).tld); tld != "x.example." {
+			t.Fatalf("tld = %q, expected the first", tld)
 		}
 	}
 }

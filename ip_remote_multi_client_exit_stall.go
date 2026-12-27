@@ -180,8 +180,8 @@ func (self *multiClientChannel) placementStalled(now time.Time) bool {
 
 // Whether a restart must not restore this exit: it has stopped making progress
 // in a window the caller judged warm (exitStall, which covers a held
-// send-stall verdict), it is quarantined, or the resize pass warned it on
-// health evidence. Rotation warnings (draining, capacity, a family swap, a
+// send-stall verdict), it is quarantined or retired, or the resize pass warned
+// it on health evidence. Rotation warnings (draining, capacity, a family swap, a
 // service refresh) are not evidence against the exit and keep its restore.
 // Same locking as exitStall.
 func (self *multiClientChannel) restoreUnsafe(now time.Time, warm bool) bool {
@@ -190,7 +190,7 @@ func (self *multiClientChannel) restoreUnsafe(now time.Time, warm bool) bool {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.quarantined {
+	if self.quarantined || !self.retireTime.IsZero() {
 		return true
 	}
 	if self.warning {
@@ -298,8 +298,8 @@ func (self *multiClientWindow) forgetIdentityRestore(client *multiClientChannel,
 }
 
 // Leaves a client's identity out of the restore snapshot at once: the window
-// removes it with a verdict, or the user removed its provider
-// (RemoteUserNatMultiClient.RemoveProvider). Called with no lock held.
+// removes it with a verdict, or its provider was removed or retired
+// (RemoteUserNatMultiClient.RemoveProvider, RetireProvider). Called with no lock held.
 func (self *multiClientWindow) forgetRemovedIdentityRestore(client *multiClientChannel) {
 	if client == nil || client.args == nil {
 		return

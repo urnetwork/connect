@@ -57,7 +57,8 @@ func (self *tunnelPackBound) release() {
 }
 
 // The Packs that wait for their sequence beside its channel, which has room for
-// the places only. Once one waits here the next ones of its connection follow it,
+// one Pack in each place only: those beyond the places, and the datagrams of a flow
+// that share one. Once one waits here the next ones of its connection follow it,
 // whether or not they have a place, so none passes an earlier one: also a new
 // connect from the same port, which the last connection's reset would end. The zero
 // value is ready. Safe for concurrent use.
@@ -67,15 +68,16 @@ type tunnelPackQueue struct {
 	count     atomic.Int32
 }
 
-// Takes sendPack when it entered beyond the places or when an earlier one of its
-// connection waits here.
+// Takes sendPack when it entered beyond the places, when it shares its place, or
+// when an earlier one of its connection waits here.
 func (self *tunnelPackQueue) push(sendPack *SendPack) bool {
-	if sendPack.tunnelPackBound == nil && self.Len() == 0 {
+	belongs := sendPack.tunnelPackBound != nil || sendPack.sharesPlace
+	if !belongs && self.Len() == 0 {
 		return false
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if sendPack.tunnelPackBound == nil && !slices.ContainsFunc(self.packs, func(pack *SendPack) bool {
+	if !belongs && !slices.ContainsFunc(self.packs, func(pack *SendPack) bool {
 		return pack.schedulingKey == sendPack.schedulingKey
 	}) {
 		return false
@@ -93,6 +95,33 @@ func (self *tunnelPackQueue) take() []*SendPack {
 	self.packs = nil
 	self.count.Store(0)
 	return packs
+}
+
+// Gives up what waits in the channel, and then every Pack that waits beside it: those
+// came after what the channel holds of their connections. Nothing joins them
+// meanwhile, so none leaves before an earlier one that came into the channel as it
+// was read. Also returns whether the channel is closed. between is for a test, nil
+// otherwise, and runs between the two reads.
+func (self *tunnelPackQueue) takeAfter(channel <-chan *SendPack, between func()) (packs []*SendPack, closed bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for waiting := true; waiting && !closed; {
+		select {
+		case sendPack, ok := <-channel:
+			if closed = !ok; ok {
+				packs = append(packs, sendPack)
+			}
+		default:
+			waiting = false
+		}
+	}
+	if between != nil {
+		between()
+	}
+	packs = append(packs, self.packs...)
+	self.packs = nil
+	self.count.Store(0)
+	return packs, closed
 }
 
 func (self *tunnelPackQueue) Len() int {

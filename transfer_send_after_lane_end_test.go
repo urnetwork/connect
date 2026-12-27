@@ -181,6 +181,28 @@ func TestMessageSentAsItsLaneEndsKeepsItsRequestSchedule(t *testing.T) {
 	})
 }
 
+// The running lane zero of a destination, and a data lane opened under the version
+// that it advertised.
+func openDataLane(t *testing.T, client *Client, destinationId Id) (laneZero *SendSequence, dataLane *SendSequence) {
+	t.Helper()
+	base := sendSequenceId{Destination: destinationId}
+	laneZero = client.sendBuffer.lookupSendSequence(base, nil)
+	client.sendBuffer.mutex.Lock()
+	client.sendBuffer.logicalLaneVersions[base] = transferLogicalLaneVersion
+	client.sendBuffer.mutex.Unlock()
+	id := base
+	id.LogicalLane = 1
+	dataLane = client.sendBuffer.createSendSequence(id, &SendPack{
+		TransferOptions: client.settings.DefaultTransferOpts,
+		Destination:     destinationId,
+		Ctx:             client.Ctx(),
+	})
+	if dataLane == nil || dataLane.logicalLaneBaseSequence != laneZero {
+		t.Fatal("the lane beside lane zero did not open")
+	}
+	return laneZero, dataLane
+}
+
 // The lanes opened beside a lane zero end with it when it gives up, also when its
 // sender sends again as it is told: the next lane zero did not open them, and they
 // would stay open beside it, and cost their memory, until they are idle.
@@ -203,22 +225,7 @@ func TestLanesBesideTheLaneThatGivesUpEndWithIt(t *testing.T) {
 			})
 		})
 		synctest.Wait()
-		// a data lane under the version that lane zero advertised
-		base := sendSequenceId{Destination: destinationId}
-		laneZero := client.sendBuffer.lookupSendSequence(base, nil)
-		client.sendBuffer.mutex.Lock()
-		client.sendBuffer.logicalLaneVersions[base] = transferLogicalLaneVersion
-		client.sendBuffer.mutex.Unlock()
-		id := base
-		id.LogicalLane = 1
-		dataLane := client.sendBuffer.createSendSequence(id, &SendPack{
-			TransferOptions: client.settings.DefaultTransferOpts,
-			Destination:     destinationId,
-			Ctx:             client.Ctx(),
-		})
-		if dataLane == nil || dataLane.logicalLaneBaseSequence != laneZero {
-			t.Fatal("the lane beside lane zero did not open")
-		}
+		laneZero, dataLane := openDataLane(t, client, destinationId)
 
 		time.Sleep(30 * time.Second)
 		synctest.Wait()

@@ -964,3 +964,92 @@ func TestContractQueueShutdownFlush(t *testing.T) {
 	}
 	AssertEqual(t, true, flushed)
 }
+
+// The platform closes a contract that no one used within its window, which runs
+// on while the device sleeps. A contract queued before a sleep is old after it:
+// it is not handed out, and the janitor closes it. One whose age is awake time
+// alone ages as before, and a wall clock set back keeps none young.
+func TestQueuedContractAgesWhileTheHostSleeps(t *testing.T) {
+	timeout := DefaultContractManagerSettings().ContractQueueExpireTimeout
+	cases := []struct {
+		name    string
+		move    func(hostClock *testHostClock)
+		expired bool
+	}{
+		{name: "awake within the timeout", move: func(hostClock *testHostClock) {
+			hostClock.awake(timeout / 2)
+		}},
+		{name: "a nap within the timeout", move: func(hostClock *testHostClock) {
+			hostClock.awake(timeout / 4)
+			hostClock.sleep(timeout / 2)
+		}},
+		{name: "awake past the timeout", expired: true, move: func(hostClock *testHostClock) {
+			hostClock.awake(timeout + time.Second)
+		}},
+		{name: "asleep past the timeout", expired: true, move: func(hostClock *testHostClock) {
+			hostClock.sleep(timeout + time.Second)
+		}},
+		{name: "awake past the timeout, the wall clock set back", expired: true, move: func(hostClock *testHostClock) {
+			hostClock.awake(timeout + time.Second)
+			hostClock.setBack(time.Hour)
+		}},
+	}
+	for _, c := range cases {
+		manager, contractKey, prefetch := newActiveContractPrefetchTestManager(t, false)
+		queue := manager.destinationContracts[contractKey]
+		hostClock := newTestHostClock(t)
+		for _, queued := range queue.contracts {
+			queued.enqueueTime = hostClock.Now()
+		}
+		c.move(hostClock)
+		minEnqueueTime := hostClock.Now().Add(-timeout)
+
+		AssertEqual(t, !c.expired, queue.hasContract(minEnqueueTime))
+		expired := queue.Expire(minEnqueueTime)
+		if c.expired != (len(expired) == 1 && expired[0] == prefetch) {
+			t.Errorf("%s: %d contracts expired, want expired=%t", c.name, len(expired), c.expired)
+		}
+	}
+}
+
+// The newest prefetch of a live sequence outlives its age, and a sleep that ages
+// both prefetches still leaves that one alone.
+func TestQueuedContractNewestIsKeptThroughAHostSleep(t *testing.T) {
+	timeout := DefaultContractManagerSettings().ContractQueueExpireTimeout
+	hostClock := newTestHostClock(t)
+	queue := newContractQueue(NewNoopLogger(), false)
+	add := func() Id {
+		contractId := NewId()
+		AssertEqual(t, queue.Add(&protocol.Contract{}, &protocol.StoredContract{
+			ContractId: contractId.Bytes(),
+		}), nil)
+		queue.contracts[contractId].enqueueTime = hostClock.Now()
+		return contractId
+	}
+	add()
+	hostClock.awake(time.Second)
+	newestId := add()
+	hostClock.sleep(timeout + time.Minute)
+
+	expired := queue.ExpireBeforeKeepingNewest(hostClock.Now().Add(-timeout))
+	AssertEqual(t, 1, len(expired))
+	if _, ok := queue.contracts[newestId]; !ok || len(queue.contracts) != 1 {
+		t.Fatalf("%d contracts left, want the newest alone", len(queue.contracts))
+	}
+}
+
+// The platform keeps its record of a create request's id for a minute, asleep or
+// awake. After a sleep past the timeout the need's next request takes a new id.
+func TestCreateContractRequestIdEndsWhileTheHostSleeps(t *testing.T) {
+	timeout := DefaultContractManagerSettings().CreateContractRequestIdTimeout
+	hostClock := newTestHostClock(t)
+	entry := &createContractRequestId{requestId: NewId(), createTime: hostClock.Now()}
+	hostClock.awake(timeout / 4)
+	hostClock.sleep(timeout / 4)
+	AssertEqual(t, true, entry.reusable(hostClock.Now(), timeout))
+	hostClock.sleep(timeout)
+	AssertEqual(t, false, entry.reusable(hostClock.Now(), timeout))
+
+	inFlight := &createContractRequestId{requestId: NewId(), createTime: hostClock.Now(), inFlight: true}
+	AssertEqual(t, false, inFlight.reusable(hostClock.Now(), timeout))
+}
