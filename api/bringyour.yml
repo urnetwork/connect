@@ -20229,8 +20229,9 @@ paths:
       description: |
         Staff only, never a URnetwork token: a per-person bearer, which api
         holds only as a SHA-256 in its vault with the member's reviewer id,
-        roles (reviewer, legal, engineering) and an expiry at most 90 days
-        out. The load balancer keeps the route to the operators' addresses.
+        roles (reviewer, legal, engineering, names_agent) and an expiry at
+        most 90 days out. The load balancer keeps the route to the operators'
+        addresses.
         The body's `kind` picks the verb, and the rest of the body is the
         verb's:
 
@@ -20298,6 +20299,29 @@ paths:
           suspension, whether it is held, for which reason and since when;
           changes nothing. The reason is for staff, and a takedown's is never
           said to the person.
+        - `names_queue` {}, `names_case` {case_id}: reviewer or names_agent.
+          The network names' open cases and claims, the claims that moved a
+          name and nobody has looked at, and what holds or hides a name for a
+          day; or one case whole. That a case was read is written in it.
+        - `names_check` {case_id, check, text, links}: reviewer or
+          names_agent. What a check at its source said: `right_ok`,
+          `right_no`, `authority_ok`, `authority_no`, or a `draft` or `note`.
+        - `names_ask` {case_id, text}, `names_message` {case_id, to, text}:
+          reviewer or names_agent. Asks the claimant for what is missing, or
+          writes to one side, `holder` or `claimant`.
+        - `names_notice` {case_id}: reviewer or names_agent. Tells the network
+          that has the name of a claim by right, once its checks say yes.
+        - `names_freeze` {case_id}, `names_hide` {case_id}: reviewer or
+          names_agent. Holds the name still, or keeps it out of public lists.
+          The agent's word ends after 24 hours.
+        - `names_review` {case_id, keep, category} and
+          `names_review_claim` {claim_id, pause}: reviewer. Marks a case or a
+          claim as looked at, keeps or ends what the agent set, or pauses a
+          claim.
+        - `names_decide` {case_id, decision, reason, reserve}: reviewer.
+          `upheld` or `refused` for a claim, `dismissed` or `rename` for a
+          report, `kept` or `reversed` for an appeal, which only another
+          reviewer decides.
 
         Every refusal of the credential answers one 403 "Forbidden.". 503
         with Retry-After when a store, a mailer or an effect did not answer.
@@ -34982,6 +35006,14 @@ components:
         network_name:
           type: string
           description: the name as stored, when it exists
+        name_changed_ms:
+          description: |
+            When this name last went from one network to another, in
+            milliseconds since the epoch. Left out unless that was within 90
+            days. The page says so, so that nobody pays or signs in by an old
+            memory of the name.
+          type: integer
+          format: int64
     PayDataSolanaIntentArgs:
       type: object
       required:
@@ -36155,6 +36187,14 @@ components:
             credited and final on its chain, and from then on its refund code
             is the only way to a refund. A reused invoice keeps the
             original choice and returns no refund code.
+        name_changed_ms:
+          description: |
+            When this name last went from one network to another, in
+            milliseconds since the epoch. Left out unless that was within 90
+            days. The page says so, so that nobody pays or signs in by an old
+            memory of the name.
+          type: integer
+          format: int64
         asset:
           type: string
           description: the coin (CryptoAsset)
@@ -39330,6 +39370,14 @@ components:
             type: string
         network_name:
           type: string
+        name_changed_ms:
+          description: |
+            When this name last went from one network to another, in
+            milliseconds since the epoch. Left out unless that was within 90
+            days. The page says so, so that nobody pays or signs in by an old
+            memory of the name.
+          type: integer
+          format: int64
         issuer:
           description: Echoed as `iss` when the user declines, per rfc 9207.
           type: string
