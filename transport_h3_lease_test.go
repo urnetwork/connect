@@ -328,6 +328,11 @@ var (
 	leaseTestSilentExtenderIp = net.ParseIP("198.51.100.31").To4()
 )
 
+// What the sdk sets for a phone of 32 MiB: its mobileH1AckPriorityBufferSize, scaled to the
+// target. An H1 connection's claim depends on it. TestDeviceLocalH1RetainedGraphProfileComposition
+// in the sdk fails when it changes there.
+const phoneTestAckPriorityBufferSize = 10
+
 // A phone of 32 MiB with Auto transports to one platform, on a simulated network
 // and the synctest clock. h3 reaches the platform directly. A direct tcp dial
 // hangs until tcpWorks. Each transport has one extender over QUIC, which relays
@@ -547,6 +552,7 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		target := mib(32)
 		settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
 		ApplyMobilePlatformTransportMemoryPolicy(settings, target)
+		settings.H1AckPriorityBufferSize = phoneTestAckPriorityBufferSize
 		settings.PlatformTransportBudget = device.budget
 		if 0 < options.dialLedgerByteCount {
 			device.dialLedger = NewTransferMemoryBudget(options.dialLedgerByteCount)

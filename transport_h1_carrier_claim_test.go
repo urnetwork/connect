@@ -75,6 +75,7 @@ func newH1CarrierClaimFixture(t *testing.T, direct bool) *h1CarrierClaimFixture 
 	target := mib(32)
 	self.settings = testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
 	ApplyMobilePlatformTransportMemoryPolicy(self.settings, target)
+	self.settings.H1AckPriorityBufferSize = phoneTestAckPriorityBufferSize
 	self.settings.PlatformTransportBudget = NewMobilePlatformTransportBudgetForMemoryTarget(target)
 	self.settings.EnableH1Plus = false
 	self.settings.Log = NewNoopLogger()
@@ -189,7 +190,7 @@ func connectedTransportCount(transports []*PlatformTransport) (count int) {
 }
 
 // A phone behind a QUIC extender opens 12 transports, whose h1 claims alone fill
-// its 8 MiB: as many connect as h1 and a carrier fit, which is 5. Before, no
+// its 8 MiB: as many connect as h1 and a carrier fit, which is 4. Before, no
 // carrier fit beside the 12 claims, every dial was refused, and nothing
 // connected.
 func TestTransportsBehindAnExtenderGetTheMemoryOfTheirCarriers(t *testing.T) {
@@ -199,60 +200,59 @@ func TestTransportsBehindAnExtenderGetTheMemoryOfTheirCarriers(t *testing.T) {
 		transports = append(transports, fixture.newTransport(t, strconv.Itoa(i)))
 	}
 	if !waitForCondition(10*time.Second, func() bool {
-		return 5 <= connectedTransportCount(transports)
+		return 4 <= connectedTransportCount(transports)
 	}) {
-		t.Fatalf("%d of 12 transports connected, want 5: %+v", connectedTransportCount(transports), fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("%d of 12 transports connected, want 4: %+v", connectedTransportCount(transports), fixture.settings.PlatformTransportBudget.Stats())
 	}
 	if stats := fixture.settings.PlatformTransportBudget.Stats(); stats.TotalByteCount < stats.UsedByteCount {
 		t.Fatalf("the budget is overdrawn: %+v", stats)
 	}
 }
 
-// The connections of 5 transports that hold every place break at once, while a
-// sixth waits: each of the 5 connects again, and the sixth takes no place in
+// The connections of 4 transports that hold every place break at once, while a
+// fifth waits: each of the 4 connects again, and the fifth takes no place in
 // between.
 func TestTransportsBehindAnExtenderKeepTheirPlacesAcrossABreak(t *testing.T) {
-	const placeCount = 5
 	fixture := newH1CarrierClaimFixture(t, false)
 	connections := observeTestingTransportConnections(fixture.settings)
 	transports := []*PlatformTransport{}
-	for i := range placeCount {
+	for i := range 4 {
 		transports = append(transports, fixture.newTransport(t, strconv.Itoa(i)))
 	}
 	if !waitForCondition(10*time.Second, func() bool {
-		return connectedTransportCount(transports) == placeCount
+		return connectedTransportCount(transports) == 4
 	}) {
-		t.Fatalf("%d of %d transports connected: %+v", connectedTransportCount(transports), placeCount, fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("%d of 4 transports connected: %+v", connectedTransportCount(transports), fixture.settings.PlatformTransportBudget.Stats())
 	}
 	waiter := fixture.newTransport(t, "waiter")
 	if !waitForCondition(10*time.Second, waiter.IsWaitingForBudget) {
-		t.Fatalf("the sixth transport does not wait: %+v", fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("the fifth transport does not wait: %+v", fixture.settings.PlatformTransportBudget.Stats())
 	}
 
 	fixture.closeRelayConns()
 	if !waitForCondition(20*time.Second, func() bool {
-		return 2*placeCount <= connections.Value().connected && connectedTransportCount(transports) == placeCount
+		return 8 <= connections.Value().connected && connectedTransportCount(transports) == 4
 	}) {
-		t.Fatalf("%d of %d transports connected again: %+v %+v", connectedTransportCount(transports), placeCount, connections.Value(), fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("%d of 4 transports connected again: %+v %+v", connectedTransportCount(transports), connections.Value(), fixture.settings.PlatformTransportBudget.Stats())
 	}
-	if waiter.IsConnected() || connections.Value().connected != 2*placeCount {
-		t.Fatalf("the sixth transport took a place: %+v", connections.Value())
+	if waiter.IsConnected() || connections.Value().connected != 8 {
+		t.Fatalf("the fifth transport took a place: %+v", connections.Value())
 	}
 
-	// and the place of a transport that closes is the sixth's
+	// and the place of a transport that closes is the fifth's
 	transports[0].Close()
 	if !waitForCondition(10*time.Second, waiter.IsConnected) {
-		t.Fatalf("the sixth transport did not get the closed one's place: %+v", fixture.settings.PlatformTransportBudget.Stats())
+		t.Fatalf("the fifth transport did not get the closed one's place: %+v", fixture.settings.PlatformTransportBudget.Stats())
 	}
 }
 
-// Extenders are all that six transports may use, and there is memory for five. The
-// five connections break at once, and the extender does not answer for a while, so
-// each redial fails. For H1CarrierPlaceTimeout the five keep their memory all the
+// Extenders are all that five transports may use, and there is memory for four. The
+// four connections break at once, and the extender does not answer for a while, so
+// each redial fails. For H1CarrierPlaceTimeout the four keep their memory all the
 // same, and are connected again when the extender is back. When it stays away for
-// longer, the sixth has a turn.
+// longer, the fifth has a turn.
 func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
-	const count, placeCount = 6, 5
+	const count, placeCount = 5, 4
 	for _, outage := range []struct {
 		duration time.Duration
 		keeps    bool
@@ -264,7 +264,7 @@ func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
 		options.start = func(device *leaseTestDevice) { device.extenderWorks.Store(true) }
 		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 			allPlaces := func() bool { return device.extenderCarrierCount() == placeCount }
-			device.wait(t, "the extender carries five", time.Minute, allPlaces)
+			device.wait(t, "the extender carries four", time.Minute, allPlaces)
 			waiting := slices.IndexFunc(device.transports, func(transport *PlatformTransport) bool {
 				return !transport.h1BudgetReservation.IsAcquired()
 			})
@@ -284,7 +284,7 @@ func TestATransportKeepsItsPlaceWhileItsRedialsFail(t *testing.T) {
 			}
 			endTime := time.Now().Add(outage.duration)
 			watch(func() bool { return !time.Now().Before(endTime) })
-			// each of the five dials again only after its first redial failed
+			// each of the four dials again only after its first redial failed
 			if redialCount := device.extenderDialCount.Load() - dialCount; redialCount < 2*placeCount {
 				t.Fatalf("%d redials in %s, want at least %d", redialCount, outage.duration, 2*placeCount)
 			}
