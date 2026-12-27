@@ -664,13 +664,19 @@ type EncryptionSettings struct {
 	// does not pin it for good.
 	//
 	// The cost is Required's, for the life of the latch: a peer that stops
-	// sealing carries no application traffic until the deadline, and plaintext
-	// the peer sent before it sealed, still in flight when this side seals, is
-	// acknowledged and discarded. The signed-identity gate stays Required's alone
-	// (`keyHistoryRequiredWithLock`).
+	// sealing carries no application traffic until the deadline. What the peer
+	// sent before it sealed, still in flight when this side seals, is taken
+	// (StickyRequiredReceiveTimeout). The signed-identity gate stays Required's
+	// alone (`keyHistoryRequiredWithLock`).
 	//
 	// False, the default, changes nothing. It has no effect in the other modes.
 	StickyRequired bool
+	// StickyRequiredReceiveTimeout is how long after this side's seal the receive
+	// gate of StickyRequired still takes plaintext from a peer that has not shown
+	// that it seals (transfer_encrypt_sticky_receive.go). The peer's first sealed
+	// frame ends it. Zero, the default, takes TlsTimeout, as long as the peer may
+	// take to seal; a negative one closes the gate at this side's seal.
+	StickyRequiredReceiveTimeout time.Duration
 	// TLS config used when local is in the TLS-client role for a peer.
 	// When nil, a permissive default with InsecureSkipVerify is used.
 	ClientTlsConfig *tls.Config
@@ -975,6 +981,13 @@ type EncryptionSettings struct {
 	// the batch boundary only when it can differ. It has no effect when `Mode`
 	// is `EncryptionModeOff`.
 	ExposeVerifiedPeerClientKey bool
+
+	// StickyRequiredWhile is what StickyRequired and ExposeVerifiedPeerClientKey wait for, for a
+	// client that begins to need them, or stops, in its lifetime: they act only
+	// while it is true, and a client on which it is false behaves as one without
+	// them. Nil, the default, lets them act always. A
+	// peer that sealed before it turned true is held from then on.
+	StickyRequiredWhile *atomic.Bool
 
 	// Withholds wrapped traffic while its session's signed identity is pending,
 	// rejected or locally unavailable. Such a frame receives no ack or
@@ -1402,10 +1415,22 @@ type stickyRequiredPeer struct {
 	contractDeadline atomic.Uint64
 	// When the latch ends, in Unix milliseconds. Zero until a session seals.
 	latchedUntil atomic.Uint64
+	// When the seal came that began the latch, and whether the peer has shown
+	// since that it seals: what the receive gate reads beside the latch
+	// (transfer_encrypt_sticky_receive.go).
+	sealTime   atomic.Pointer[time.Time]
+	peerSealed atomic.Bool
+	// `EncryptionSettings.StickyRequiredWhile`, nil for always.
+	while *atomic.Bool
 }
 
 // Whether the peer acts as under `EncryptionModeRequired` now.
 func (self *stickyRequiredPeer) latched() bool {
+	return (self.while == nil || self.while.Load()) && self.held()
+}
+
+// Whether a seal holds the peer now, whatever `while` says.
+func (self *stickyRequiredPeer) held() bool {
 	until := self.latchedUntil.Load()
 	return until != 0 && uint64(time.Now().UnixMilli()) < until
 }
@@ -1415,6 +1440,9 @@ func (self *stickyRequiredPeer) seal() {
 	deadline := self.contractDeadline.Load()
 	if deadline == 0 {
 		deadline = stickyRequiredNoDeadline
+	}
+	if !self.held() {
+		self.beginReceive()
 	}
 	updateAtomicMaximum(&self.latchedUntil, deadline)
 }
@@ -1430,6 +1458,8 @@ func (self *stickyRequiredPeer) ended() bool {
 func (self *stickyRequiredPeer) clear() {
 	self.contractDeadline.Store(0)
 	self.latchedUntil.Store(0)
+	self.sealTime.Store(nil)
+	self.peerSealed.Store(false)
 }
 
 // peerEncryptionSession owns the TLS state machine and derived AEAD for a
@@ -3905,11 +3935,11 @@ func (self *peerEncryptionSession) optimisticallyDeliverHandshakeForEpoch(payloa
 }
 
 // Whether this session runs in `EncryptionModeRequired`, or its peer is latched by
-// `EncryptionSettings.StickyRequired`. Every gate reads the policy here. When
-// true, the send path must not fall back to plaintext for application data (see
-// `SendSequence.Pack` and `writeMaybeWrappedBytes`), a nil cipher meaning "wait or
-// refuse", not "send in the clear", and the receive gate refuses plaintext
-// application frames.
+// `EncryptionSettings.StickyRequired`. Every gate of the send path reads the
+// policy here. When true, it must not fall back to plaintext for application data
+// (see `SendSequence.Pack` and `writeMaybeWrappedBytes`), a nil cipher meaning
+// "wait or refuse", not "send in the clear". The receive gate asks
+// `refusesPlaintext`, which gives a latched peer the time to seal.
 func (self *peerEncryptionSession) RequireEncryption() bool {
 	if self.settings != nil && self.settings.Mode == EncryptionModeRequired {
 		return true
@@ -5228,7 +5258,7 @@ func (self *EncryptionSessionManager) requireEncryptionForPeer(peerId Id) bool {
 	if self.RequireEncryption() {
 		return true
 	}
-	if !self.settings.StickyRequired {
+	if !self.settings.StickyRequired || !self.settings.verifiedHost() {
 		return false
 	}
 	sticky := func() *stickyRequiredPeer {
@@ -5484,7 +5514,7 @@ func (self *EncryptionSessionManager) stickyRequiredPeerWithLock(peerId Id) *sti
 	sticky, ok := self.stickyRequiredPeers[peerId]
 	if !ok {
 		self.sweepStickyRequiredPeersWithLock()
-		sticky = &stickyRequiredPeer{}
+		sticky = &stickyRequiredPeer{while: self.settings.StickyRequiredWhile}
 		self.stickyRequiredPeers[peerId] = sticky
 	} else if sticky.ended() && !self.hasSessionWithLock(peerId) {
 		sticky.clear()
