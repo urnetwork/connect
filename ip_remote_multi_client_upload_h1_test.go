@@ -322,6 +322,7 @@ func testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
 	upload := lane.upload(3000, 4000)
 	sequence := lane.laneZero()
 	lane.client.boundWindowsByLine()
+	sequence.resendQueue.budget.Count(windowLineByteCount())
 	sequence.windowLine.Store(&windowLine{bounded: true, limit: bound, answeredAt: time.Now()})
 	lane.unpark()
 	call("before the bound is used up")
