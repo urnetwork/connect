@@ -3086,6 +3086,16 @@ paths:
         caller does not send it again. 503 while the network's log cannot
         be read, which the caller retries, as it does any 5xx, 408, 429 or
         lost answer.
+
+        In a team, a sign-in alone ends only its own person's clients: their
+        own devices, those that its session opened and those that its API key
+        opened. A client of anybody else's, and a tagged one, takes
+        `statement`: the removal signed by a device of the caller's that the
+        team let in, as `/network/member-remove` describes, about every id of
+        the call. It asks the devices permission, and a limited sign-in is
+        refused 403 with the code `sign_in_again`. What isn't taken answers
+        200 with `error.code`, one of `/network/member-remove`'s for a
+        statement, and removes nothing.
       operationId: removeNetworkClient
       security:
         - BearerAuth: []
@@ -3136,6 +3146,16 @@ paths:
         send it is answered as that send was, and reserves nothing. A keyed
         call takes a body as large as a call without a key does, 16 MiB, not
         only the 1 MiB the `Idempotency-Key` parameter names.
+
+        In a team, a sign-in alone ends only its own person's clients: their
+        own devices, those that its session opened and those that its API key
+        opened. A client of anybody else's, and a tagged one, takes
+        `statement`: the removal signed by a device of the caller's that the
+        team let in, as `/network/member-remove` describes, about every id of
+        the call. It asks the devices permission, and a limited sign-in is
+        refused 403 with the code `sign_in_again`. What isn't taken answers
+        200 with `error.code`, one of `/network/member-remove`'s for a
+        statement, and removes nothing.
       operationId: removeNetworkClients
       security:
         - BearerAuth: []
@@ -18617,6 +18637,22 @@ paths:
         `signature_owed`, and `admin_set` says whether that statement needs k
         of n. `ur admin members remove` signs it beside this call.
 
+        A sign-in alone, an Owner's too, removes nobody. `statement` is the
+        removal signed by a device of the caller's: a `Signed` `MemberAct`
+        (type `SIGNED_MEMBER_ACT`, purpose `member-act`), which names the
+        team, the device, the act and the person, and ends within 10 minutes.
+        The device stands in the team's log as the caller's, its presence key
+        or passkey confirmed the act where it has one, a browser's always, and
+        the log lets the caller do it. While a store of the team's own holds
+        the log, the device has to be one of the caller's that enrolled at
+        least 7 days ago. The same bytes again answer what the first call did
+        and do nothing. `error.code` says why a statement isn't taken:
+        `statement_needed` for none, `statement_invalid`, `statement_other`
+        for one about something else, `statement_late`, `statement_device` for
+        a device that the team didn't let in, `statement_presence`,
+        `statement_right`, `statement_used` and `log_unread`. Nothing changed
+        then. A limited sign-in is refused 403 with the code `sign_in_again`.
+
         Every auth key the member's user made in the team is revoked in the
         same write, so none enrolls again if the same person later joins the
         team anew: `revoked_auth_key_count` counts them, the account's security
@@ -18720,7 +18756,8 @@ paths:
         rests on the member's signature.
 
         The callers are those of `/network/member-remove`, for the members
-        they may remove. A refusal in `error` changes nothing: `self` for the
+        they may remove, and `statement` is this act signed by a device of the
+        caller's, taken and refused as there. A refusal in `error` changes nothing: `self` for the
         caller's own membership, `last_owner` for the team's last Owner, and
         `not_admitted` for a person who has no access yet. For a member
         suspended already the answer is the same again. A one-command admin
@@ -18758,7 +18795,8 @@ paths:
         the team's admins is taken back too. A provider that still has the
         person as inactive asks for it again at its next change.
 
-        The callers are those of `/network/member-suspend`. While the team
+        The callers are those of `/network/member-suspend`, with a `statement`
+        of this act's own. While the team
         has no live Owner, an Admin brings an Owner back too. For a member
         who is not suspended the answer is the same and nothing changes. A
         one-command admin token with the `all` scope reaches it once
@@ -24329,6 +24367,11 @@ components:
             `MemberRevoke` or `AuthorityProposal` carrying one, base64, as
             its bytes were signed, in place of `client_id`.
           type: string
+        statement:
+          description: |
+            In a team, the caller's device's `Signed` `MemberAct`, base64, as its bytes were
+            signed. See `/network/member-remove`.
+          type: string
 
     RemoveNetworkClientResult:
       type: object
@@ -24345,7 +24388,8 @@ components:
               description: |
                 A signed removal's refusal: bad_request, not_local,
                 caller_refused, signed_invalid, unpaired, no_subject or
-                forbidden. None for `client_id`'s.
+                forbidden. For `client_id`'s in a team, why the statement
+                isn't taken: one of `/network/member-remove`'s.
               type: string
 
     NetworkClientsResult:
@@ -36399,6 +36443,11 @@ components:
           type: array
           items:
             type: string
+        statement:
+          description: |
+            In a team, the caller's device's `Signed` `MemberAct`, base64, as its bytes were
+            signed. See `/network/member-remove`.
+          type: string
 
     RemoveNetworkClientsResult:
       type: object
@@ -36423,6 +36472,17 @@ components:
         too_many_concurrent_runs:
           description: The deployment-wide cap on concurrent runs was reached; the ids were NOT scheduled.
           type: boolean
+        error:
+          description: In a team, why the statement isn't taken. Nothing was removed.
+          type: object
+          required:
+            - message
+          properties:
+            message:
+              type: string
+            code:
+              description: One of `/network/member-remove`'s for a statement.
+              type: string
 
     # ----- extenders -----
 
@@ -40717,6 +40777,11 @@ components:
         member_id:
           description: udid
           type: string
+        statement:
+          description: |
+            The caller's device's `Signed` `MemberAct`, base64, as its bytes were
+            signed. See `/network/member-remove`.
+          type: string
     NetworkMemberSuspendResult:
       type: object
       properties:
@@ -40732,7 +40797,10 @@ components:
             message:
               type: string
             code:
-              description: One of `self`, `last_owner`, `not_admitted` and `target_holds_rights`. Absent for any other refusal.
+              description: |
+                One of `self`, `last_owner`, `not_admitted` and
+                `target_holds_rights`, or `/network/member-remove`'s for a
+                statement. Absent for any other refusal.
               type: string
     NetworkMemberRemoveArgs:
       type: object
@@ -40741,6 +40809,11 @@ components:
       properties:
         member_id:
           description: udid. The member to remove.
+          type: string
+        statement:
+          description: |
+            The caller's device's `Signed` `MemberAct`, base64, as its bytes were
+            signed. See `/network/member-remove`.
           type: string
     NetworkMemberRemoveResult:
       type: object
@@ -40785,7 +40858,8 @@ components:
                 `target_holds_rights` where the caller holds `people` alone and
                 the member has another role than `member`, or a right.
                 `admins_unsigned`, `too_few_admins` or `log_unread` where the
-                removal waits. Absent for any other refusal.
+                removal waits. A `statement_` code where the statement isn't
+                taken. Absent for any other refusal.
               type: string
             can_suspend:
               description: The removal waits, and the caller may end the person's access at once.
