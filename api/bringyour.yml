@@ -3930,8 +3930,17 @@ paths:
         network has no such device (a child client, an inactive or removed
         client, or another network's client).
 
-        A request with none of `client_id`, `limit` and `cursor` (an empty
-        value is absent) answers the whole list in one answer, with no
+        With `order=recent` the pages come in the order that people read them
+        in: the devices that are connected now, then the others, each the last
+        signed in first. `search` and `show` leave out the others, and the
+        first page has `counts`. In a very large network such a page may hold
+        fewer devices than `limit`, none even, and still have a `next_cursor`:
+        the list ends only where that is absent. A device that connects or
+        signs in during a walk moves to the front, where the next walk reads
+        it.
+
+        A request with none of these (an empty value is absent) answers the
+        whole list in one answer, with no
         `next_cursor`, for the app versions that page nothing. An app's answer
         can be read under a body cap, such as the 2 MiB the iOS network
         extension reads while the VPN tunnel is up, so new clients read a page
@@ -3947,7 +3956,7 @@ paths:
             format: uuid
           required: false
           description: |
-            One device of the network to read. Not with `limit` or `cursor`.
+            One device of the network to read. Not with any other of these.
         - in: query
           name: cursor
           schema:
@@ -3963,6 +3972,35 @@ paths:
             default: 100
           required: false
           description: The page size.
+        - in: query
+          name: order
+          schema:
+            type: string
+            enum: [recent]
+          required: false
+          description: |
+            `recent` for the order that people read the list in; omit for
+            `client_id` order. A cursor goes on in its own order alone.
+        - in: query
+          name: search
+          schema:
+            type: string
+            maxLength: 100
+          required: false
+          description: |
+            With `order` alone: the devices with this text in their name,
+            description or `device_spec`, whatever its case, or the one whose
+            whole `client_id` it is. Every page takes the same one.
+        - in: query
+          name: show
+          schema:
+            type: string
+            enum: [all, connected]
+            default: all
+          required: false
+          description: |
+            With `order` alone: `connected` for the devices that are connected
+            now. Every page takes the same one.
       responses:
         "200":
           description: OK.
@@ -3973,8 +4011,10 @@ paths:
         "400":
           description: |
             `limit` is out of range or not a number, `cursor` is not one this
-            list returned, `client_id` is not a uuid, or `client_id` comes with
-            `limit` or `cursor`. Plain text body.
+            list returned, `client_id` is not a uuid or comes with another
+            parameter, `order` or `show` is not one of its values, `search` is
+            too long, or `search` or `show` comes without `order`. Plain text
+            body.
           content:
             text/plain:
               schema:
@@ -24556,6 +24596,38 @@ components:
                 an Embed plan's allowance. This removes none. Absent for a
                 network that has hosted proxies. More values may follow.
               type: string
+        counts:
+          description: |
+            With `order` alone, on the first page: how many devices there are.
+          type: object
+          required:
+            - total
+            - connected
+            - matching
+          properties:
+            total:
+              description: The network's devices.
+              type: integer
+              format: int64
+            connected:
+              description: Those that are connected now.
+              type: integer
+              format: int64
+            matching:
+              description: Those that `search` and `show` list.
+              type: integer
+              format: int64
+            more:
+              description: |
+                The network has more devices than are counted, and each count is
+                at least the number here.
+              type: boolean
+        peers_off:
+          description: |
+            Beside `counts`: the network has more devices that signed in lately
+            than its devices are shown to each other live, so an app's live
+            list of them is empty.
+          type: boolean
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
