@@ -45449,6 +45449,16 @@ components:
           format: int64
         first_paid:
           type: boolean
+        setup_refused:
+          type: string
+          enum: [changed, card]
+          description: |
+            Why the setup finished last on Stripe's page isn't used and never
+            will be, left out where there is none to tell. `changed`: another
+            setup was finished first, or the settings or the network's plan
+            changed after its page was opened. `card`: its card can't be billed.
+            It is told for 7 days, until a new setup is opened or pay as you go
+            is turned off.
 
     ComputeApiRefusal:
       description: |
