@@ -85,10 +85,15 @@ func (self *connectionTurnsFixture) path(port int) *IpPath {
 // as an exit offers what it read from a server.
 func (self *connectionTurnsFixture) offerGroup(port int, packetCount int) {
 	self.t.Helper()
+	self.offerGroupOf(port, packetCount, 1000)
+}
+
+func (self *connectionTurnsFixture) offerGroupOf(port int, packetCount int, payloadByteCount int) {
+	self.t.Helper()
 	path := self.path(port)
 	frames := make([]*protocol.Frame, 0, packetCount)
 	for range packetCount {
-		payload := make([]byte, 1000)
+		payload := make([]byte, payloadByteCount)
 		packet := MessagePoolCopy(ipOosTcpPacketSequence(path, tcpFlagAck, self.next[port], payload))
 		self.next[port] += uint32(len(payload))
 		frame, err := ipPacketFromProviderFrame(packet, 2)
