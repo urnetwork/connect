@@ -726,9 +726,9 @@ func TestStrictHandoverReservationEndsWithItsPass(t *testing.T) {
 		if strictPass == nil || strictPass.handover != handover || strictPass.owner == nil {
 			t.Fatal("the pass does not hold its reservation")
 		}
-		// it stands for the one candidate the pass requests; only the
-		// enumerator spends it, and this fixture offered its candidate itself
-		AssertEqual(t, strictPass.remainingCandidates, 1)
+		// it stands for the one candidate the pass requests, which the pass
+		// spent as it took this one
+		AssertEqual(t, strictPass.remainingCandidates, 0)
 	}()
 	fixture.send(t, "initial-ping timeout", expirePing)
 	if got := fixture.result(t, expandDone); got != 0 {
@@ -891,7 +891,7 @@ func TestStrictDiscoveryAdmissibleNeedsRoomAndThePassBudget(t *testing.T) {
 	AssertEqual(t, window.strictDiscoveryAdmissible(), true)
 	pass := window.beginStrictPass(owner, 1, nil)
 	AssertEqual(t, window.strictDiscoveryAdmissible(), true)
-	window.noteStrictPassCandidateOffered()
+	window.chargeStrictPass(&multiClientChannelArgs{})
 	AssertEqual(t, window.strictDiscoveryAdmissible(), false)
 	window.endStrictPass(pass)
 	AssertEqual(t, window.strictDiscoveryAdmissible(), true)

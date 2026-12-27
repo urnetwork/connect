@@ -512,6 +512,11 @@ type transferRouteAckProgressObserver interface {
 	observeRouteAckProgress(route Route)
 }
 
+// How long ago a route last answered. False where it never did.
+type transferRouteAckProgressReader interface {
+	RouteAckProgressAge(route Route) (time.Duration, bool)
+}
+
 type transferCarrierH1TimeoutFailoverProvider interface {
 	transferPreferH3AfterH1Timeout(route Route) bool
 }
@@ -536,6 +541,9 @@ type RouteManager struct {
 	// (CarrierUpSince). Written in the same critical section as
 	// activeTransport; an atomic so the exit timers read it lock-free.
 	carrierUpSinceTime atomicHostTime
+	// when the newest transport registered, also while another one was up, zero for
+	// none yet, written in the same critical section
+	carrierRegisteredTime atomicHostTime
 	// When a carrier last read anything from the platform, its heartbeats
 	// included, and when its current run of reads began
 	// (transfer_route_carrier_receive.go). Zero until a carrier reads.
@@ -549,6 +557,8 @@ type RouteManager struct {
 	// none
 	appSentTime atomicHostTime
 	appSendWait atomic.Pointer[appSendWait]
+	// called before each try to store appSentTime, with the time to store
+	appSendStoreForTest func(now time.Time)
 	// A gap between reads longer than this ends a carrier's run of reads
 	// (ClientSettings.carrierReceiveRunBreak). Set at construction.
 	carrierReceiveRunBreak time.Duration
@@ -1304,6 +1314,11 @@ func (self *RouteManager) UpdateTransportWithProperties(
 	}
 	self.transportUpdateLock.Lock()
 	self.mutex.Lock()
+	// both match states hold every transport
+	_, registered := self.writerMatchState.transportRoutes[transport]
+	if len(routes) != 0 && !registered {
+		self.carrierRegisteredTime.Store(time.Now())
+	}
 	retiredSnapshots := self.writerMatchState.updateTransportWithProperties(
 		transport,
 		routes,

@@ -75,8 +75,8 @@ type DnsUpgradeSettings struct {
 	// tunnel that is still forming needs, except after a mid-session network
 	// change (NetworkChangeAttemptTimeout). The first answer to another
 	// attempt ends that: from then on it has the warm cap, since its servers
-	// are then what does not answer, not the tunnel. Non-positive disables the
-	// cap.
+	// are then what does not answer, not the tunnel. So does an error of one of
+	// the attempt's own servers. Non-positive disables the cap.
 	WarmAttemptTimeout time.Duration
 	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
 	// after a mid-session network change (UpgradeMux.NetworkChanged once the
@@ -1166,6 +1166,14 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 	// an attempt or dial that started without a cap is held to the warm caps
 	// from the path's next answer
 	dohSettings.DohPathProven = self.tunnelDohNextAnswer
+	// and an attempt whose own server sent an error, which comes over a tunnel
+	// that carries, to the attempt's from then
+	dohSettings.DohErrorCap = func() time.Duration {
+		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
+			return settings.Dns.WarmAttemptTimeout
+		}
+		return 0
+	}
 	// no exit carries ipv6: the ipv6 servers are left out rather than dialed
 	// into a timeout (see SetIpv6Unroutable)
 	dohSettings.RemoteIpv6Unroutable = self.isIpv6Unroutable

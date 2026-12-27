@@ -41,6 +41,9 @@ type windowSearch struct {
 func (self *multiClientWindow) beginSearchWithLock() {
 	self.search.passCount += 1
 	self.search.answeredEmpty = false
+	// ip_remote_multi_client_fill.go
+	self.pool.passGeneration = self.formation.Load().currentGeneration()
+	self.pool.empty = false
 }
 
 func (self *multiClientWindow) beginSearch() {
@@ -86,6 +89,7 @@ func (self *multiClientWindow) settleSearch(triedCount int, providerFailedCount 
 	if addedNone && triedCount == providerFailedCount+admittedCount {
 		self.search.addedNone = true
 	}
+	self.settlePoolWithLock(triedCount, admittedCount)
 	return self.search.addedNone
 }
 

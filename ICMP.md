@@ -188,6 +188,13 @@ Beyond the parse gate, three behavioral changes:
   icmp case — it is the site that gates icmp replies reaching the client
   and today gives no signal at all.
 
+An unanswered ping is no evidence against its exit, since many hosts answer
+none and a provider without icmp drops them all. It asks nothing
+(`receiveAckAsks`), so it cannot complete the no-receive-ack verdict, and its
+bytes have a subtotal of their own (`echoSendAckByteCount`), so an exit that
+sent only pings and received nothing stays healthy. A reply still counts as a
+delivery.
+
 Verified safe with no change: `canSendPacket` defaults to allow (the
 tcp collapse-prevention gate is bypassed), `updateSequence` writes are
 harmless and never read, the `removeClient` reset heap is tcp-gated (icmp
@@ -403,9 +410,27 @@ traffic.
 ## Abuse posture
 
 Per-source and global LRU caps bound sockets and goroutines; contracts bill
-the bytes; `isPublicUnicast` plus the cfaa IP blocklist constrain targets. A
-ping sweep across a /24 is 254 short-lived flows — the same posture as the
-existing tcp/udp scan surface, with the caps as backstop. No new detector.
+the bytes; `isPublicUnicast` plus the cfaa IP blocklist constrain targets.
+
+An echo limit holds each source to what a person's pings need
+(`ip_icmp_limit.go`, `IcmpEchoLimitSettings`): 64 new public targets at once
+and 20 more each minute, and 100 echoes at once and 50 more each second. A
+target pinged before is free while it is remembered, so a monitor that repeats
+its hosts never runs out, while a sweep over a range slows to the refill.
+Private targets do not count. Over the limit an echo drops, which ping shows as
+loss.
+
+Each source's last 128 targets are remembered. A monitor that pings more public
+hosts than that in turn finds each one forgotten when it comes round again, so
+every ping of it counts as a new target and it slows to the refill too.
+
+The limit stands at both ends:
+- the nat holds each source client to it, over both address families and all
+  dispatch shards (`IcmpBufferSettings.EchoLimit`);
+- the multi client holds itself to it before a provider is chosen
+  (`MultiClientSettings.IcmpEchoLimit`).
+
+`LocalUserNatFlowStats.IcmpEchoLimitDropCount` counts the nat's drops.
 
 ## Observability
 

@@ -31,6 +31,10 @@ import (
 //     (nativeAckRetryByteCount), counted when it is kept and given back with
 //     its credit when it has left, was replaced, or its flow ended
 //     (reserveFlowControlMemory);
+//   - a moved connection's latest packet, for the exit after the one that has it
+//     (movedPacket), counted with its pool buffer when it is kept and given back
+//     when the exit answers, a newer one replaces it, or the generation ends. All
+//     of them together have a limit (movedPacketsMaxByteCount);
 //   - a losing exit's reset that the exit refused (loserResetByteCount), counted
 //     when it is held and given back when it is given up, or when the group of
 //     the exit that took it ends (loserReset.release);
@@ -182,6 +186,7 @@ func (self *multiClientChannelUpdate) addFlowMemory(byteCount ByteCount) {
 // Gives back the generation's count, once, whichever path ends it first.
 // Safe with or without the parent lock.
 func (self *multiClientChannelUpdate) releaseFlowMemory() {
+	self.movedPacket.end()
 	if byteCount := self.flowMemoryByteCount.Swap(0); 0 < byteCount && self.flowMemoryBudget != nil {
 		self.flowMemoryBudget.Uncount(byteCount)
 	}

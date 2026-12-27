@@ -134,9 +134,9 @@ func requireProviderSourceLifecycleBlocked(
 	}
 }
 
-// A terminal status received before first use creates a generation-lifetime
-// tombstone. Duplicate, unrelated, and structurally mismatched statuses do not
-// create additional state or reject healthy sources.
+// A terminal status received before first use creates a tombstone. Duplicate,
+// unrelated, and structurally mismatched statuses do not create additional
+// state or reject healthy sources.
 func TestRemoteUserNatProviderReliabilityRejectsExactSourceBeforeAdmission(t *testing.T) {
 	provider, _, client := newProviderSourceLifecycleTestFixture(t, func(settings *RemoteUserNatProviderSettings) {
 		settings.MaxSourceCount = 8
@@ -325,8 +325,8 @@ func TestRemoteUserNatProviderReliabilityCleanupAndSaturationDoNotBlockStatus(t 
 	provider.beforeSourceRetirementWaitForTest = func(sourceId Id) {
 		if sourceId == firstSourceId {
 			close(cleanupEntered)
-			<-cleanupRelease
 		}
+		<-cleanupRelease
 	}
 	provider.contractStatus(providerSourceReliabilityStatus(firstSourceId))
 	waitProviderSourceLifecycleBarrier(t, cleanupEntered, "blocked first cleanup")
@@ -337,7 +337,6 @@ func TestRemoteUserNatProviderReliabilityCleanupAndSaturationDoNotBlockStatus(t 
 		close(secondReturned)
 	}()
 	waitProviderSourceLifecycleBarrier(t, secondReturned, "second status return")
-	waitProviderSourceLifecycleBarrier(t, callbackEntered, "saturation callback")
 	if lifecycle := provider.acquireSourceLifecycle(secondSourceId); lifecycle != nil {
 		provider.releaseSourceLifecycle(secondSourceId, lifecycle)
 		t.Fatal("second source gate remained open behind blocked cleanup")
@@ -348,7 +347,14 @@ func TestRemoteUserNatProviderReliabilityCleanupAndSaturationDoNotBlockStatus(t 
 		provider.contractStatus(providerSourceReliabilityStatus(NewId()))
 		close(thirdReturned)
 	}()
-	waitProviderSourceLifecycleBarrier(t, thirdReturned, "status behind blocked owner callback")
+	waitProviderSourceLifecycleBarrier(t, thirdReturned, "third status return")
+	waitProviderSourceLifecycleBarrier(t, callbackEntered, "saturation callback")
+	fourthReturned := make(chan struct{})
+	go func() {
+		provider.contractStatus(providerSourceReliabilityStatus(NewId()))
+		close(fourthReturned)
+	}()
+	waitProviderSourceLifecycleBarrier(t, fourthReturned, "status behind blocked owner callback")
 	close(callbackRelease)
 	close(cleanupRelease)
 	provider.Close()
@@ -374,7 +380,10 @@ func TestRemoteUserNatProviderCloseDoesNotJoinSaturationOwnerHandoff(t *testing.
 		}
 	})
 	t.Cleanup(func() { releaseOnce.Do(func() { close(callbackRelease) }) })
-	provider.contractStatus(providerSourceReliabilityStatus(NewId()))
+	holdSourceCleanUp(t, provider)
+	for range 2 {
+		provider.contractStatus(providerSourceReliabilityStatus(NewId()))
+	}
 	waitProviderSourceLifecycleBarrier(t, callbackEntered, "saturation owner handoff")
 	closeDone := make(chan struct{})
 	go func() {

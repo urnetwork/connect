@@ -20,6 +20,9 @@ type WindowExpandEvent struct {
 	// clients and provider events still exist, but cannot satisfy admission.
 	// The zero value keeps legacy/custom publishers active.
 	inactive bool
+	// whether the profile left the window unused when its fill was published
+	// (ip_remote_multi_client_fill.go)
+	fillUnused bool
 	// EventTime   time.Time
 	// CurrentSize int
 	TargetSize int
@@ -58,6 +61,14 @@ type WindowExpandEvent struct {
 	// not mask it. Merged across windows from the union of their provider
 	// events. Exact from an older sender.
 	LocationMatch WindowLocationMatch
+	// Whether every window the profile uses holds the exits it looks for, or
+	// all there are (ip_remote_multi_client_fill.go). Stronger than
+	// MinSatisfied, which the first exit can meet. False from a sender that
+	// predates it.
+	Filled bool
+	// Changes when the windows of one connection start over
+	// (ip_remote_multi_client_fill.go).
+	FormGeneration uint64
 }
 
 // provider state machine is:
@@ -347,6 +358,7 @@ func cloneWindowExpandEvent(event *WindowExpandEvent) *WindowExpandEvent {
 	if cloned.inactive {
 		cloned.TargetSize = 0
 		cloned.MinSatisfied = false
+		cloned.Filled = false
 		cloned.Failed = false
 		cloned.Reason = WindowStallEvaluating
 		// Family availability describes retained exits, not new-flow admission.
@@ -557,6 +569,10 @@ func (self *RemoteUserNatMultiClientMonitor) addWindowExpandEvent(minSatisfied b
 			Failed: self.windowExpandEvent.Failed,
 			// owned by the provider events
 			LocationMatch: self.windowExpandEvent.LocationMatch,
+			// owned by setFill
+			Filled:         self.windowExpandEvent.Filled,
+			fillUnused:     self.windowExpandEvent.fillUnused,
+			FormGeneration: self.windowExpandEvent.FormGeneration,
 		}
 
 		if self.windowExpandEvent != windowExpandEvent {
@@ -884,6 +900,7 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 	// a window that names the device's clock is an unreachable one; the
 	// merged reason names the clock when any does
 	anyClockWrong := false
+	fillMerge := windowFillMerge{}
 	for _, monitor := range self.availabilityMonitors {
 		windowExpandEvent := monitor.WindowExpandEvent()
 		netWindowExpandEvent.Ipv6Available = netWindowExpandEvent.Ipv6Available || windowExpandEvent.Ipv6Available
@@ -891,6 +908,7 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 	}
 	for _, monitor := range self.monitors {
 		windowExpandEvent := monitor.WindowExpandEvent()
+		fillMerge.add(windowExpandEvent)
 		netWindowExpandEvent.TargetSize += windowExpandEvent.TargetSize
 		netWindowExpandEvent.MinSatisfied = netWindowExpandEvent.MinSatisfied || windowExpandEvent.MinSatisfied
 		netWindowExpandEvent.Ipv6Available = netWindowExpandEvent.Ipv6Available || windowExpandEvent.Ipv6Available
@@ -924,6 +942,8 @@ func (self *MergedMultiClientMonitor) WindowExpandEvent() *WindowExpandEvent {
 		netWindowExpandEvent.Reason = WindowStallEvaluating
 	}
 	netWindowExpandEvent.Failed = 0 < failed && failed == trying && !netWindowExpandEvent.MinSatisfied
+	netWindowExpandEvent.Filled = fillMerge.filled()
+	netWindowExpandEvent.FormGeneration = fillMerge.generation
 	locationMatchFold := locationMatchFold{}
 	for _, monitor := range self.monitors {
 		if folder, ok := monitor.(monitorLocationMatchFolder); ok {

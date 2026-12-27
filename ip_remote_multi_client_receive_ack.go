@@ -170,10 +170,18 @@ func (self receiveAckSilence) offset() time.Duration {
 // Whether the packet asks its destination for an answer. An empty TCP segment
 // does not: the app sends one for each answer it gets, and the provider itself
 // answers a keepalive, an older one not at all
-// (ip_remote_multi_client_keepalive_answer.go). So a silent exit that is sent
-// only those is not convicted no-receive-ack.
+// (ip_remote_multi_client_keepalive_answer.go). Neither does a ping, though it
+// may get one: many hosts drop pings, and so does a provider without icmp. So a
+// silent exit that is sent only those is not convicted no-receive-ack.
 func receiveAckAsks(path *IpPath) bool {
-	return path.Protocol != IpProtocolTcp || path.Syn || 0 < path.TcpPayloadByteCount
+	switch path.Protocol {
+	case IpProtocolTcp:
+		return path.Syn || 0 < path.TcpPayloadByteCount
+	case IpProtocolIcmp:
+		return false
+	default:
+		return true
+	}
 }
 
 func publishGreatest(greatest *atomic.Uint64, value uint64) {

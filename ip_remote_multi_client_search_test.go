@@ -36,6 +36,9 @@ type windowSearchTestNetwork struct {
 	cutOffClient map[Id]bool
 	// what each window's requests were answered with, by rank mode
 	rankModeCounts map[string]*windowSearchTestCounts
+	// called each time a window asks whether its destinations are fixed, as its
+	// pass does between clearing its ended exits away and looking for others
+	fixedAsked func()
 }
 
 type windowSearchTestCounts struct {
@@ -61,6 +64,22 @@ func (self *windowSearchTestNetwork) setWindows(multi *RemoteUserNatMultiClient)
 			self.rankModeWindows[windowType.RankMode()] = window
 		}
 	}
+}
+
+func (self *windowSearchTestNetwork) setFixedAsked(fixedAsked func()) {
+	self.searchLock.Lock()
+	defer self.searchLock.Unlock()
+	self.fixedAsked = fixedAsked
+}
+
+func (self *windowSearchTestNetwork) FixedDestinationSize() (int, bool) {
+	self.searchLock.Lock()
+	fixedAsked := self.fixedAsked
+	self.searchLock.Unlock()
+	if fixedAsked != nil {
+		fixedAsked()
+	}
+	return self.stickyNamedTestNetwork.FixedDestinationSize()
 }
 
 func (self *windowSearchTestNetwork) NextDestinations(count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
