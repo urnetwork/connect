@@ -41251,7 +41251,7 @@ components:
       type: object
       properties:
         network_id:
-          description: udid. The team.
+          description: udid. The team. With `invite_already_member` too, so that an app can open it, but never for a suspended person.
           type: string
         member_id:
           description: udid. The new membership.
