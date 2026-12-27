@@ -24359,8 +24359,10 @@ paths:
 
         `action` is `read`, which answers the team's IdPs; `secret`, with `idp_id`
         and `client_secret`; `remove`, with `idp_id`; or `not_require`, which ends
-        the requirement. `remove` and `not_require` are refused `other_owner`
-        while another Owner of the team can sign in to it, who does them there;
+        the requirement. Both let the Owner who does it in again in their own
+        way, where their access had ended, and nobody else. `remove` and
+        `not_require` are refused `other_owner` while another Owner of the team
+        can sign in to it, who does them there;
         `open` names what is not refused now. Each change happens once for one
         repair, and the answer
         names nobody of the team. The Owner is checked again each time: one who is
