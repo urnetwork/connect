@@ -102,15 +102,28 @@ func noAckFastPathTestFrame(t *testing.T) *protocol.Frame {
 func (self *noAckFastPathHarness) raiseBarrier(t *testing.T) {
 	t.Helper()
 	self.sequence.resendCapacityUnavailable.Store(true)
-	for len(self.sequence.packs) < cap(self.sequence.packs) {
-		self.sequence.packs <- &SendPack{Ctx: context.Background()}
-	}
+	self.fillQueue()
 	frame := noAckFastPathTestFrame(t)
 	admitted, _ := self.client.SendWithTimeoutDetailed(frame, self.destinationId, nil, 0)
 	if admitted {
 		t.Fatal("a reliable pack was admitted through the barrier, so the retransmit buffer is not full and this row reads nothing")
 	}
 	MessagePoolReturn(frame.MessageBytes)
+}
+
+// Fills the pre-write queue as senders do: every slot is taken, and its Pack waits
+// in the channel, whose remaining room the protocol's Packs take.
+func (self *noAckFastPathHarness) fillQueue() {
+	for {
+		acquired, _, _ := self.sequence.packAdmission.tryAcquire(sendSchedulingKey{}, false)
+		if !acquired {
+			break
+		}
+		self.sequence.packs <- &SendPack{Ctx: context.Background(), admission: self.sequence.packAdmission}
+	}
+	for len(self.sequence.packs) < cap(self.sequence.packs) {
+		self.sequence.packs <- &SendPack{Ctx: context.Background()}
+	}
 }
 
 func (self *noAckFastPathHarness) drainQueue() {
@@ -262,9 +275,7 @@ func TestANoAckPackWithNoTimeLeftStillTriesTheQueueAtZero(t *testing.T) {
 
 	// and with the queue full too, the try at zero returns at once rather
 	// than waiting: refused, not blocked, which is the third stage
-	for len(harness.sequence.packs) < cap(harness.sequence.packs) {
-		harness.sequence.packs <- &SendPack{Ctx: context.Background()}
-	}
+	harness.fillQueue()
 	full := &SendPack{
 		TransferOptions:  TransferOptions{Ack: false},
 		Frame:            noAckFastPathTestFrame(t),

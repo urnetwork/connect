@@ -1835,6 +1835,12 @@ type MultiClientSettings struct {
 	// received so far, up to the app's own window (limitDownloadStart). Zero
 	// leaves the app's window as it is.
 	DownloadStartWindowByteCount ByteCount
+	// EgressMaxOutstandingByteCount is how much of the apps' packets the device
+	// lets out at once, all lanes together, as
+	// MessagePoolDeviceTunEgressOutstandingByteCount counts it. The uploads are
+	// told windows that fit (limitUpload). Zero is no such limit; the lanes' own
+	// windows and their memory limit the uploads in any case.
+	EgressMaxOutstandingByteCount ByteCount
 
 	TcpCollapsePrevention bool
 	UdpCollapsePrevention bool
@@ -2544,6 +2550,7 @@ type tcpControlObservation struct {
 	valid              bool
 	syn                bool
 	windowScaleEnabled bool
+	windowScale        uint8
 	// TCP ownership may complete ahead of a return gap without exit-health credit.
 	aheadOfGap bool
 	// The returned frame came from this channel's selected peer.
@@ -2571,6 +2578,7 @@ func tcpControlFromIpPath(ipPath *IpPath) tcpControlObservation {
 		valid:                true,
 		syn:                  ipPath.Syn,
 		windowScaleEnabled:   ipPath.TcpWindowScaleEnabled,
+		windowScale:          ipPath.TcpWindowScale,
 		aheadOfGap:           ipPath.receiveAheadOfGap,
 		reliableReceiveToken: ipPath.receiveReliableToken,
 	}
@@ -2579,6 +2587,10 @@ func tcpControlFromIpPath(ipPath *IpPath) tcpControlObservation {
 type RemoteUserNatMultiClient struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// the uploads of all lanes, which share the memory for unconfirmed messages
+	// and MultiClientSettings.EgressMaxOutstandingByteCount
+	uploads uploadCount
 
 	generator MultiClientGenerator
 
@@ -2628,9 +2640,10 @@ type RemoteUserNatMultiClient struct {
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
 	// the tunnel's own packets that wait beyond the places of the exits' lanes,
-	// and the apps' closes that do
+	// the apps' closes that do, and what of the uploads waits for a place
 	tunnelPackBound tunnelPackBound
 	closePackBound  tunnelPackBound
+	uploadLineBound uploadLineBound
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64
@@ -11732,6 +11745,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 				self.clearDestinationServiceFailure(sourceClient, update.ipPath)
 				self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
 			}
+			update.limitUpload(sourceClient, tcpControl, packet)
 			if self.tunnelNatIngressFragment(ipPath, packet) {
 				batchPackets = append(batchPackets, packet)
 			}
@@ -12086,6 +12100,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 		self.resetRaceLosers(resolvedUpdate, abandonedClients)
 		completed := false
 		for _, p := range receivePackets {
+			if p.generation != nil {
+				p.generation.limitUpload(sourceClient, p.tcpControl, p.Packet)
+			}
 			if self.deliverAffinityReceivePacket(p) && resolvedUpdate != nil &&
 				resolvedUpdate.observeTcpControl(p.tcpControl, true) {
 				completed = true
@@ -13550,7 +13567,9 @@ type multiClientChannelUpdate struct {
 	sequenceParent         *RemoteUserNatMultiClient
 	// Only a scalar close barrier spans a SYN offer; no packet or descriptor
 	// is linked before admission. The existing public-send defer releases it.
-	sequenceSynOffers int
+	sequenceSynOffers int32
+	// Beside synRetryMaterializedOrder, here where it takes no room.
+	synRetryMaterializedIndex int32
 	// Latest accepted control state is independent of materialized coverage.
 	// A pending older zero-window/ack state cannot suppress a later transition.
 	sequenceAdmissionAck       uint32
@@ -13562,7 +13581,6 @@ type multiClientChannelUpdate struct {
 	// Successful source controls, independent of attempted/refused offers.
 	// The ordered pair survives cache refusal and same-ISN generation reuse.
 	synRetryMaterializedOrder  uint64
-	synRetryMaterializedIndex  int
 	sequenceCommittedRaceOrder uint64
 	sequenceControlOrder       uint64
 	sequenceResetOrder         uint64
@@ -13571,6 +13589,9 @@ type multiClientChannelUpdate struct {
 	// The largest window field that left through limitDownloadStart, 0xffff once
 	// it limits no more. Two bytes that alignment leaves behind the flag above.
 	downloadStartWindow uint16
+	// What an upload was told; nil until the connection has sent some of it
+	// (ip_remote_multi_client_upload_window.go).
+	upload *uploadWindow
 
 	// TCP close observations let the shared reaper retire a completed flow
 	// immediately instead of retaining its route, affinity entries, context,
@@ -13876,6 +13897,9 @@ func (self *multiClientChannelUpdate) resetSynGenerationWithLock(sequence uint32
 	}
 	self.sequenceRecovery.clear()
 	self.downloadStartWindow = 0
+	if self.upload != nil {
+		*self.upload = uploadWindow{}
+	}
 	self.egressFinSequence, self.ingressFinSequence = 0, 0
 	self.egressAckSequence, self.ingressAckSequence = 0, 0
 	self.egressFinSeen, self.ingressFinSeen = false, false

@@ -174,7 +174,8 @@ func TestATransportInItsPacingLeavesTheExtendersRoomAfterANetworkChange(t *testi
 func TestANetworkChangeAsAClaimIsAdmittedIsNotMissed(t *testing.T) {
 	var device *leaseTestDevice
 	changed := atomic.Bool{}
-	options := leaseTestDeviceOptions{transportCount: 1, noExtender: true, withheldCount: 12, h1Claimed: func() {
+	// the memory and the place of every claim are withheld
+	options := leaseTestDeviceOptions{transportCount: 1, noExtender: true, withheldCount: 16, h1Claimed: func() {
 		if changed.CompareAndSwap(false, true) {
 			device.changeNetwork()
 		}

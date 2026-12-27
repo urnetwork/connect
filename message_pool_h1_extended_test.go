@@ -86,7 +86,7 @@ func TestMessagePoolExtendedH1ScratchUsesFinalClass(t *testing.T) {
 		if got := settings.h1RetainedScratchMinimum(); got != want {
 			t.Fatalf("extended H1 scratch target=%d got=%d want=%d", target, got, want)
 		}
-		if got := settings.H1MemoryReservationByteCount(); got != want+3*retainedMessageCapacity(16*1024) {
+		if got := settings.H1MemoryReservationByteCount(); got != want+settings.sendPlacesByteCount()+2*retainedMessageCapacity(16*1024) {
 			t.Fatalf("extended H1 graph target=%d claim=%d", target, got)
 		}
 		settings.H1MaxMessageByteCount = math.MaxInt64

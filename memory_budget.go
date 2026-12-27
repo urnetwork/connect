@@ -72,7 +72,7 @@ const mobilePlatformTransportBudgetSlotByteCount ByteCount = 512 * 1024
 // target, and a carrier slot for each 512 KiB of them, never fewer than its
 // 16. The mobile policy's carriers claim under a MiB each
 // (ApplyMobilePlatformTransportMemoryPolicy), so 16 slots would bind before
-// the bytes on a large target: the 16 MiB of a 64-MiB phone holds 18 H3
+// the bytes on a large target: the 16 MiB of a 64-MiB phone holds 17 H3
 // carriers and 32 slots. A nonpositive target uses the unscaled default.
 func NewMobilePlatformTransportBudgetForMemoryTarget(
 	memoryTargetByteCount ByteCount,
