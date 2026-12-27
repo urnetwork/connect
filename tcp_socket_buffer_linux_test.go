@@ -341,6 +341,9 @@ func TestAPreparedReplacementSetsItsTcpSocketBuffers(t *testing.T) {
 	}
 	defer reservation.Release()
 	defer conn.Close()
+	if tcpConnBelow(conn) == nil {
+		t.Error("no socket was found below the prepared connection")
+	}
 	sockets.requireSizes(t, "prepared replacement", address, testingTcpSocketSizesOf(settings.TcpSocketBuffer))
 }
 
@@ -471,6 +474,21 @@ func TestOtherSocketsKeepTheSystemTcpSocketBuffers(t *testing.T) {
 		t.Fatalf("the transport never connected: %+v", counts)
 	}
 	sockets.requireSizes(t, "default transport", address, system)
+}
+
+// Asking a socket for room gives it the unsent size, whoever opened it, and
+// leaves its other sizes alone.
+func TestTcpSocketRoomSetsTheUnsentByteCount(t *testing.T) {
+	conn, _ := newTestingTcpPair(t)
+	system := readTestingTcpConnSizes(t, conn)
+	settings := testingTcpSocketBufferSettings()
+	if settings.Room(conn) == nil {
+		t.Fatal("no room to ask for")
+	}
+	want := testingTcpSocketSizes{unsent: testingTcpSocketSizesOf(settings).unsent, send: system.send, receive: system.receive}
+	if sizes := readTestingTcpConnSizes(t, conn); sizes != want {
+		t.Fatalf("the socket has %+v, want %+v", sizes, want)
+	}
 }
 
 // A write waits once the socket holds as much unsent as the settings allow,

@@ -474,7 +474,7 @@ func (self *ConnectSettings) NetDialer() *net.Dialer {
 // the exit nat dials with a context that has no deadline, so a proxy that
 // accepts and never answers would hold the dial for the life of the flow. The
 // bound ends with the dial: the connection it returns has no deadline.
-func (self *ConnectSettings) proxyDialContext(forward proxy.Dialer) DialContextFunction {
+func (self *ConnectSettings) proxyDialContext(forward *net.Dialer) DialContextFunction {
 	connectTimeout := self.ConnectTimeout
 	proxySettings := self.ProxySettings
 	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
@@ -483,8 +483,36 @@ func (self *ConnectSettings) proxyDialContext(forward proxy.Dialer) DialContextF
 			ctx, cancel = context.WithTimeout(ctx, connectTimeout)
 			defer cancel()
 		}
-		return proxySettings.NewDialContext(ctx, forward)(ctx, network, addr)
+		var forwardConn net.Conn
+		conn, err := proxySettings.NewDialContext(ctx, proxyForwardDialer(func(ctx context.Context, network string, addr string) (net.Conn, error) {
+			conn, err := forward.DialContext(ctx, network, addr)
+			forwardConn = conn
+			return conn, err
+		}))(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &proxiedConn{Conn: conn, forwardConn: forwardConn}, nil
 	}
+}
+
+// The dial of the connection to a proxy, as the proxy package takes it.
+type proxyForwardDialer DialContextFunction
+
+func (self proxyForwardDialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
+	return self(ctx, network, addr)
+}
+
+func (self proxyForwardDialer) Dial(network string, addr string) (net.Conn, error) {
+	return self(context.Background(), network, addr)
+}
+
+// A connection through a proxy. The proxy package's own hides the connection to
+// the proxy.
+type proxiedConn struct {
+	net.Conn
+	// the connection to the proxy
+	forwardConn net.Conn
 }
 
 type ProxySettings struct {

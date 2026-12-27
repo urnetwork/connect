@@ -204,3 +204,36 @@ func TestAnExtendersOwnListenerAndHopDialSetTheTcpSocketBuffers(t *testing.T) {
 		t.Errorf("the accepted socket has %+v, want %+v", sizes, want)
 	}
 }
+
+// A transport asks its own socket for room below a connection through an
+// extender, a camouflaged one alike.
+func TestAnExtendedConnectionIsAskedForTcpSocketRoom(t *testing.T) {
+	seed, identityPublicKey, realityPublicKey := newCamouflageKeys(t)
+	defer connect.Testing_SetBorrowDomains([]string{testBorrowName})()
+	defer connect.Testing_HoldExtenderTcpCamouflageStagger()()
+	for _, camouflaged := range []bool{false, true} {
+		fixture := newExtenderFixture(t, "127.0.0.1", func(settings *ExtenderSettings) {
+			if camouflaged {
+				settings.CamouflageEnabled = true
+				settings.IdentityKeySeed = seed
+			}
+		})
+		extenderConfig := fixture.extenderConfig(connect.ExtenderCarrierTcp)
+		if camouflaged {
+			extenderConfig = camouflageClientConfig(fixture, identityPublicKey, realityPublicKey)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		conn, err := connect.NewExtenderDialTlsContext(fixture.connectSettings(), extenderConfig)(ctx, "tcp", "dest.example:443")
+		cancel()
+		if err != nil {
+			t.Fatalf("camouflaged %t: %v", camouflaged, err)
+		}
+		if (connect.TcpSocketBufferSettings{UnsentByteCount: 16 * 1024}).Room(conn) == nil {
+			t.Errorf("camouflaged %t: no socket was found below the connection", camouflaged)
+		}
+		conn.Close()
+		if count := fixture.server.CamouflageStats().AuthenticatedCount; (0 < count) != camouflaged {
+			t.Errorf("camouflaged %t: %d camouflaged connections", camouflaged, count)
+		}
+	}
+}
