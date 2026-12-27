@@ -57,7 +57,8 @@ type uploadTestSender struct {
 	again  int
 	// how often no answer came in time
 	timeouts int
-	// when the latest answer for new data came, and the longest that one took
+	// when the latest answer for new data came, or when the app had more to send after a
+	// pause, and the longest that the next answer took
 	answeredAt time.Time
 	standstill time.Duration
 }
@@ -83,6 +84,9 @@ func (self *uploadTestSender) segment(sequence uint32) {
 func (self *uploadTestSender) add(byteCount int) {
 	if self.una == self.next && max(self.wait, time.Second) < time.Since(self.sentAt) {
 		self.window = min(self.window, 10*uploadTestSegmentByteCount)
+	}
+	if self.una == self.end {
+		self.answeredAt = time.Now()
 	}
 	self.end += uint32(byteCount)
 	self.rearm()
@@ -226,8 +230,7 @@ type uploadTestResult struct {
 	// it waited for an answer in vain
 	again    int
 	timeouts int
-	// the longest that an upload got no answer for new data, also while it had nothing
-	// to send
+	// the longest that an upload got no answer for new data
 	standstill time.Duration
 	// the packets, and of these the datagrams, that the device's packet gate stopped,
 	// before any lane saw them
@@ -730,6 +733,23 @@ func (self uploadTestResult) check(t *testing.T, limit time.Duration) {
 	}
 	if self.again != 0 {
 		t.Errorf("the device had no room for %d packets", self.again)
+	}
+}
+
+// Uploads that share a slow line: none of them stands still, and the device refuses at
+// most so many of their packets. How long they take and how much they send again is only
+// logged: after a few refused packets an upload may end late, or send again what has
+// arrived.
+func (self uploadTestResult) checkOnASlowLine(t *testing.T, limit int) {
+	t.Helper()
+	refused := self.uploadRefused + self.stopped
+	t.Logf("the uploads took %v, the longest standstill %v, no room for %d packets, %d sent again", self.took, self.standstill, refused, self.again)
+	// well above the pauses that uploads take while they send packets again
+	if limit := 3 * time.Second; limit < self.standstill {
+		t.Errorf("an upload stood still for %v, want at most %v", self.standstill, limit)
+	}
+	if limit < refused {
+		t.Errorf("the device had no room for %d packets, want at most %d", refused, limit)
 	}
 }
 
@@ -1273,28 +1293,17 @@ func TestUploadsBesideEachOtherKeepGoing(t *testing.T) {
 }
 
 // Uploads that start together on a slow line, where each acknowledgement lets an app
-// send a packet or two: none of them stands still, and the lane has a place for nearly
-// every message they send, over h1 and over h3. How long they take and how much they send
-// again is only logged: after a few refused packets an upload may end late, or send again
-// what has arrived.
+// send a packet or two: the lane has a place for nearly every message they send, over h1
+// and over h3.
 func TestUploadsThatStartTogetherOnASlowLineKeepGoing(t *testing.T) {
 	const byteCount = 2 << 20
 	for _, isolation := range []bool{false, true} {
 		for _, uploads := range []int{4, 8} {
-			result := runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: byteCount / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
-				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute})
-			packets := byteCount / uploadTestSegmentByteCount
-			refused := result.uploadRefused + result.stopped
-			t.Logf("%d uploads, connections kept apart %t: took %v, the longest standstill %v, no room for %d of %d packets, %d sent again", uploads, isolation, result.took, result.standstill, refused, packets, result.again)
-			// well above the pauses that these uploads take while they send packets again
-			if limit := 3 * time.Second; limit < result.standstill {
-				t.Errorf("one of %d uploads stood still for %v, want at most %v", uploads, result.standstill, limit)
-			}
-			// halfway between the most that are refused when each upload is told only what
-			// the lane has a place for, and the least, 153 in a run, when it is told more
-			if limit := packets / 20; limit < refused {
-				t.Errorf("the device had no room for %d of %d packets of %d uploads, want at most %d", refused, packets, uploads, limit)
-			}
+			// one packet in twenty, halfway between the most that are refused when each
+			// upload is told only what the lane has a place for, and the least, 153 in a
+			// run, when it is told more
+			runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: byteCount / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
+				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute}).checkOnASlowLine(t, byteCount/uploadTestSegmentByteCount/20)
 		}
 	}
 }
@@ -1486,23 +1495,38 @@ func TestUploadKeepsItsRoomBesideSmallRequests(t *testing.T) {
 // Uploads that each had the room alone pause and then go on together, all at once: some
 // that filled their part before, and some that ended while they still grew. What each was
 // promised alone holds still, also when it was alone for longer.
+func uploadsGoOnTogether(t *testing.T, uploads int, byteCount int, every time.Duration, isolation bool, bitRate float64) (result uploadTestResult, together time.Duration) {
+	t.Helper()
+	together = time.Duration(uploads)*every + 4*time.Second
+	return runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, bitRate: bitRate, oneWay: 50 * time.Millisecond,
+		windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute,
+		pieces: func(index int) []uploadTestPiece {
+			return []uploadTestPiece{{byteCount: 1000}, {after: time.Second + time.Duration(index)*every, byteCount: byteCount}, {after: together, byteCount: 1 << 20}}
+		}}), together
+}
+
 func TestUploadsThatGoOnTogetherKeepGoing(t *testing.T) {
 	for _, c := range []struct {
 		uploads   int
 		byteCount int
 		every     time.Duration
 		isolation bool
-		bitRate   float64
 		limit     time.Duration
-	}{{4, 600 << 10, 3 * time.Second, false, 100e6, 2 * time.Second}, {4, 3 << 20, 3 * time.Second, false, 100e6, 2 * time.Second},
-		{4, 300 << 10, 12 * time.Second, true, 100e6, 3 * time.Second}, {3, 3 << 20, 15 * time.Second, false, 5e6, 6500 * time.Millisecond}} {
-		together := time.Duration(c.uploads)*c.every + 4*time.Second
-		runUploadTest(t, uploadTestOptions{version: 4, uploads: c.uploads, batches: true, bitRate: c.bitRate, oneWay: 50 * time.Millisecond,
-			windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: c.isolation, limit: 5 * time.Minute,
-			pieces: func(index int) []uploadTestPiece {
-				return []uploadTestPiece{{byteCount: 1000}, {after: time.Second + time.Duration(index)*c.every, byteCount: c.byteCount}, {after: together, byteCount: 1 << 20}}
-			}}).check(t, together+c.limit)
+	}{{4, 600 << 10, 3 * time.Second, false, 2 * time.Second}, {4, 3 << 20, 3 * time.Second, false, 2 * time.Second}, {4, 300 << 10, 12 * time.Second, true, 3 * time.Second}} {
+		result, together := uploadsGoOnTogether(t, c.uploads, c.byteCount, c.every, c.isolation, 100e6)
+		result.check(t, together+c.limit)
 	}
+}
+
+// The same on a slow line, where the lane may have no place for a few of their messages.
+// This does not notice when one part of the rule for uploads that pause is missing;
+// TestUploadThatPausesIsPromisedLittleWhenOthersHaveStopped does.
+func TestUploadsThatGoOnTogetherOnASlowLineKeepGoing(t *testing.T) {
+	result, _ := uploadsGoOnTogether(t, 3, 3<<20, 15*time.Second, false, 5e6)
+	// one in ten of the packets that they send together, halfway between the most that are
+	// refused and the least, 637 in a run, when the apps are not told what the device has
+	// room for
+	result.checkOnASlowLine(t, 3*(1<<20)/uploadTestSegmentByteCount/10)
 }
 
 // An app sends one piece after the other, on its one connection or on four at once. When
