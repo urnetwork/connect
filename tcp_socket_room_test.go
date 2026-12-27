@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,6 +132,61 @@ func TestTcpSocketRoomWaitEnds(t *testing.T) {
 		if <-result {
 			t.Fatalf("%s: the wait ended with room", end)
 		}
+	}
+}
+
+// Holds the deadline that interrupts a wait.
+type testingHeldInterruptConn struct {
+	net.Conn
+	begun   chan struct{}
+	release chan struct{}
+	set     atomic.Bool
+}
+
+func (self *testingHeldInterruptConn) SetWriteDeadline(deadline time.Time) error {
+	if time.Now().Before(deadline) {
+		return self.Conn.SetWriteDeadline(deadline)
+	}
+	close(self.begun)
+	<-self.release
+	defer self.set.Store(true)
+	return self.Conn.SetWriteDeadline(deadline)
+}
+
+// When the context ends just as room comes, the wait's interruption does not
+// outlast it: the next write, which may tell the peer why the connection ends,
+// keeps the deadline its caller sets.
+func TestTcpSocketRoomWaitLeavesNoLateInterruption(t *testing.T) {
+	conn, _ := newTestingTcpPair(t)
+	room := newTestingTcpSocketRoom(t, conn)
+	held := &testingHeldInterruptConn{Conn: conn, begun: make(chan struct{}), release: make(chan struct{})}
+	room.conn = held
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	questions := 0
+	room.ask = func(uintptr) bool {
+		// no room at first, and then together with the end of the context
+		if questions += 1; questions == 2 {
+			cancel()
+			<-held.begun
+			// long enough for a wait that does not look back to return first
+			time.AfterFunc(50*time.Millisecond, func() { close(held.release) })
+			room.found = true
+		}
+		return room.found
+	}
+	if !room.Wait(ctx, time.Hour) {
+		t.Fatal("the wait ended without room")
+	}
+	if !held.set.Load() {
+		t.Error("the wait returned before its interruption had")
+	}
+	if err := conn.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	<-held.release
+	if _, err := conn.Write(make([]byte, 1)); err != nil {
+		t.Fatalf("the write after the wait: %v", err)
 	}
 }
 

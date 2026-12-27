@@ -15,7 +15,7 @@ import (
 // it has not sent yet. It is for the one writer of the connection: the room it
 // found is there until that writer writes. A nil TcpSocketRoom always has room.
 type TcpSocketRoom struct {
-	conn *net.TCPConn
+	conn net.Conn
 	raw  syscall.RawConn
 	// what the last question found, and the question as raw takes it, kept so
 	// that asking allocates nothing
@@ -70,7 +70,16 @@ func (self *TcpSocketRoom) waitForRoom(ctx context.Context, maxWait time.Duratio
 	if err := self.conn.SetWriteDeadline(time.Now().Add(maxWait)); err != nil {
 		return false
 	}
-	stop := context.AfterFunc(ctx, func() { self.conn.SetWriteDeadline(time.Unix(1, 0)) })
-	defer stop()
-	return self.raw.Write(self.ask) == nil
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		self.conn.SetWriteDeadline(time.Unix(1, 0))
+	})
+	err := self.raw.Write(self.ask)
+	if !stop() {
+		// it would otherwise end the caller's next write, such as the reason of
+		// a close
+		<-interrupted
+	}
+	return err == nil
 }
