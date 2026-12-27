@@ -153,6 +153,11 @@ type ExtenderSettings struct {
 	// may only fill a socket buffer and do not replace this liveness backstop.
 	// Enable=false disables it. A custom Listen callback owns its socket policy.
 	TcpKeepAliveConfig net.KeepAliveConfig
+	// The buffers of the TCP sockets a connection crosses this extender on: the
+	// accepted one, and the one dialed to the destination or the next hop, which
+	// takes no receive size. The zero value, the default, leaves them to the
+	// system.
+	TcpSocketBuffer connect.TcpSocketBufferSettings
 
 	// Budget for the outer handshake and the extender request of one
 	// connection (A9). A client that opens a connection and says nothing is
@@ -1161,13 +1166,17 @@ func (self *ExtenderServer) Done() <-chan struct{} {
 // writes can buffer successfully after the peer disappears.
 func (self *ExtenderServer) listenTcp(address string) (net.Listener, error) {
 	if self.settings.Listen != nil {
-		return self.settings.Listen("tcp", address)
+		listener, err := self.settings.Listen("tcp", address)
+		if err != nil {
+			return listener, err
+		}
+		return self.settings.TcpSocketBuffer.Listener(listener), nil
 	}
 	listenConfig := net.ListenConfig{
 		KeepAlive:       -1,
 		KeepAliveConfig: self.settings.TcpKeepAliveConfig,
 	}
-	return listenConfig.Listen(self.ctx, "tcp", address)
+	return self.settings.TcpSocketBuffer.Listen(self.ctx, listenConfig, "tcp", address)
 }
 
 // Listening closes once every carrier bind has been attempted, and at the
@@ -2142,6 +2151,7 @@ func (self *ExtenderServer) dialForward(
 		self.reportError(ExtenderErrorStageForwardDial, err)
 		return nil, err
 	}
+	self.settings.TcpSocketBuffer.Apply(forwardConn)
 	return forwardConn, nil
 }
 

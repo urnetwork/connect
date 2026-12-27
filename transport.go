@@ -655,6 +655,11 @@ type PlatformTransportSettings struct {
 	// dial waits for the platform's answer before it falls back to WebSocket
 	// (H1UpgradeSettings). Nil uses DefaultH1UpgradeSettings.
 	H1Upgrade *H1UpgradeSettings
+	// The buffers of every TCP socket this transport's dials open: an h1
+	// connection's, and an extender's that carries one of either mode
+	// (tcp_socket_buffer.go). The zero value, the default, leaves them to the
+	// system.
+	TcpSocketBuffer TcpSocketBufferSettings
 	// H1ConnectionStats reports the currently negotiated H1 carriers. Unlike
 	// H1PlusStats, these are live gauges, scoped by the owner of this collector.
 	H1ConnectionStats *H1ConnectionStats
@@ -1174,6 +1179,9 @@ type PlatformTransportSettings struct {
 	// Nil outside package tests. A barrier here can hold a receive worker before
 	// it releases channel and pooled-message ownership.
 	beforeReceiveWorkerCleanupForTest func()
+	// Nil outside package tests. Stands in for the h1 writer's wait for room in
+	// its socket, and is given the room the writer found below its connection.
+	h1SocketRoomForTest func(room *TcpSocketRoom) func(ctx context.Context, maxWait time.Duration) bool
 	// Nil outside package tests. A barrier here holds a routed hybrid stream
 	// write after lane dispatch so DATAGRAM progress can be verified
 	// independently of the reliable writer.
@@ -4360,7 +4368,21 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					return
 				}
 
+				socketRoom := self.settings.TcpSocketBuffer.Room(ws.UnderlyingConn())
+				waitForSocketRoom := socketRoom.Wait
+				if self.settings.h1SocketRoomForTest != nil {
+					waitForSocketRoom = self.settings.h1SocketRoomForTest(socketRoom)
+				}
+
 				for {
+					// Nothing is taken from a route before the socket has room
+					// for it (tcp_socket_room.go). Only this goroutine writes
+					// messages, so the room is still there when one comes. A
+					// line that has none for a read timeout has ended, also
+					// when the reader still hears the peer.
+					if !waitForSocketRoom(handleCtx, self.settings.ReadTimeout) {
+						return
+					}
 					// A nonblocking pass makes priority deterministic when the
 					// ordinary route is continuously readable. The blocking
 					// selects below also include the lane so a newly arriving ACK
