@@ -7,6 +7,7 @@ package connect
 import (
 	"bytes"
 	"net"
+	"runtime"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -1037,6 +1038,43 @@ func TestAppsUploadsInLineEndWithTheLane(t *testing.T) {
 		}
 		if started, ended := lane.started.Load(), lane.terminal.Load(); started == 0 || started != ended {
 			t.Errorf("%d of %d packets had their end reported", ended, started)
+		}
+	})
+}
+
+// The same when the lane's loop ends before it takes anything, so that all of it still
+// waits in line when the lane closes.
+func TestAppsUploadsInLineEndWithALaneThatTookNothing(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		budget := NewTransferMemoryBudget(mib(4))
+		lane := newTunnelFullLaneWithSettings(t, budget, 0, func(settings *SendBufferSettings) {
+			settings.afterTakePendingEvictionsForTest = func(sendSequenceId) { runtime.Goexit() }
+		})
+		lane.fill()
+		lane.allowUpload(9000)
+		lane.fillUploads()
+		if count := len(lane.upload(5000, 9000)); count != 4 || lane.offer(groupRecoveryPacket(9000, 500, 64, tcpFlagAck|tcpFlagFin, nil)) != 1 {
+			t.Fatalf("premise: %d messages wait in line, want 4, with the end behind them", count)
+		}
+		admission := lane.laneZero().packAdmission
+		lane.unpark()
+		synctest.Wait()
+		lane.requireLine(0)
+		if len(lane.route) != 0 {
+			t.Fatal("premise: the lane's loop took something")
+		}
+		if admission.count != 0 || admission.uploadCount != 0 || admission.beyondCount != 0 {
+			t.Errorf("the closed lane has %d places taken, %d of them by uploads, and %d packets beside them", admission.count, admission.uploadCount, admission.beyondCount)
+		}
+		if started, ended := lane.started.Load(), lane.terminal.Load(); started == 0 || started != ended {
+			t.Errorf("%d of %d packets had their end reported", ended, started)
+		}
+		if err := lane.closeClient(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if used := budget.UsedByteCount() + budget.CountedByteCount(); used != 0 {
+			t.Errorf("the closed lane's ledger still counts %d bytes", used)
 		}
 	})
 }

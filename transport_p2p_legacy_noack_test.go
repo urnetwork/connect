@@ -226,6 +226,7 @@ func TestP2pLegacySmallNoAckImmediateSenderClassification(t *testing.T) {
 				t.Run(fmt.Sprintf("version=%d/encrypted=%t/payload=%d", version, encrypted, size), func(t *testing.T) {
 					sequence := newEstimatorFixture(t, func(settings *SendBufferSettings) { settings.ProtocolVersion = version })
 					sequence.ctx, sequence.client, sequence.log = context.Background(), &Client{}, NewNoopLogger()
+					sequence.packScheduler = newSendPackScheduler()
 					writer := &legacyNoAckCaptureWriter{}
 					if encrypted {
 						sequence.session = &peerEncryptionSession{

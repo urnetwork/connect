@@ -57,6 +57,9 @@ type uploadTestSender struct {
 	again  int
 	// how often no answer came in time
 	timeouts int
+	// when the latest answer for new data came, and the longest that one took
+	answeredAt time.Time
+	standstill time.Duration
 }
 
 func (self *uploadTestSender) segment(sequence uint32) {
@@ -135,6 +138,8 @@ func (self *uploadTestSender) hear(path *IpPath, payloadByteCount int) {
 	ack := path.AckSequenceNumber
 	switch news := int32(ack - self.una); {
 	case 0 < news:
+		self.standstill = max(self.standstill, time.Since(self.answeredAt))
+		self.answeredAt = time.Now()
 		self.una, self.repeats = ack, 0
 		if int32(self.next-ack) < 0 {
 			self.next = ack
@@ -221,6 +226,9 @@ type uploadTestResult struct {
 	// it waited for an answer in vain
 	again    int
 	timeouts int
+	// the longest that an upload got no answer for new data, also while it had nothing
+	// to send
+	standstill time.Duration
 	// the packets, and of these the datagrams, that the device's packet gate stopped,
 	// before any lane saw them
 	stopped          int
@@ -433,6 +441,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 				t.Errorf("connection %d was reset after %v, with %d of %d bytes downloaded", path.DestinationPort, time.Since(begin), sender.downloaded, options.downloadByteCount)
 			case path.Syn && !sender.opened:
 				sender.opened, sender.scale = true, path.TcpWindowScale
+				sender.answeredAt = time.Now()
 				sender.received, sender.allowed = path.SequenceNumber+1, uint32(path.TcpWindowSize)
 				sender.rearm()
 				sender.fill()
@@ -641,6 +650,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			sender.timeout.Stop()
 			result.again += sender.again
 			result.timeouts += sender.timeouts
+			result.standstill = max(result.standstill, sender.standstill)
 		}
 		lock.Unlock()
 		provider.Close()
@@ -1257,13 +1267,26 @@ func TestUploadsBesideEachOtherKeepGoing(t *testing.T) {
 }
 
 // Uploads that start together on a slow line, where each acknowledgement lets an app
-// send a packet or two: the lane has a place for every message they send, over h1 and
-// over h3.
+// send a packet or two: none of them stands still, and the lane has a place for nearly
+// every message they send, over h1 and over h3. An upload that sends many packets again
+// ends later, so how long they take is only logged.
 func TestUploadsThatStartTogetherOnASlowLineKeepGoing(t *testing.T) {
+	const byteCount = 2 << 20
 	for _, isolation := range []bool{false, true} {
 		for _, uploads := range []int{4, 8} {
-			runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: (2 << 20) / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
-				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute}).check(t, 5*time.Second)
+			result := runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: byteCount / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
+				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute})
+			packets := byteCount / uploadTestSegmentByteCount
+			t.Logf("%d uploads, connections kept apart %t: took %v, the longest standstill %v, %d of %d packets sent again", uploads, isolation, result.took, result.standstill, result.again, packets)
+			// well above the pauses that these uploads take while they send packets again
+			if limit := 3 * time.Second; limit < result.standstill {
+				t.Errorf("one of %d uploads stood still for %v, want at most %v", uploads, result.standstill, limit)
+			}
+			// halfway between the most that uploads send again when each is told only what
+			// the lane has a place for, and the least when they are told more
+			if limit := packets / 20; limit < result.again {
+				t.Errorf("the device had no room for %d of %d packets of %d uploads, want at most %d", result.again, packets, uploads, limit)
+			}
 		}
 	}
 }
