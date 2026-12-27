@@ -366,7 +366,7 @@ func TestCanonicalH1EightLargeFramedFlushPreservesByteBoundAndAckFairness(t *tes
 		}
 		before := time.Now()
 		sent := 0
-		open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ })
+		open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ }, nil, nil)
 		if err != nil || !open || sent != 18 || len(priority) != 25 || len(ordinary) != 2 || webSocketWriteBatchMaxByteCount < cap(conn.storage) || raw.writeCalls != 2 {
 			t.Fatalf("large framed batch changed its bound/queue ownership: open=%t sent=%d priority=%d ordinary=%d scratch=%d writes=%d err=%v", open, sent, len(priority), len(ordinary), cap(conn.storage), raw.writeCalls, err)
 		}

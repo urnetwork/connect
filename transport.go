@@ -618,8 +618,19 @@ type PlatformTransportSettings struct {
 	// AuthFrameObserver borrows the exact pooled authentication frame before
 	// transport I/O. Tests may retain it to prove lifecycle ownership. It must
 	// not block; nil retains normal production behavior.
-	AuthFrameObserver   func(authFrameBytes []byte)
+	AuthFrameObserver func(authFrameBytes []byte)
+	// TransportBufferSize is how many messages each queue of a connection
+	// holds: received ones on their way to the client, control answers, and
+	// ones to send unless TransportSendBufferByteCount bounds that queue. Zero
+	// hands each message over directly.
 	TransportBufferSize int
+	// TransportSendBufferByteCount bounds what one H1 or H3 connection has
+	// taken to send and not written yet, in bytes. As long as it is less, the
+	// connection takes one more message, whatever its size. A message it has
+	// taken stays with it; one that finds no room waits before a connection is
+	// chosen, so that another connection can take it. Zero bounds the queue by
+	// TransportBufferSize.
+	TransportSendBufferByteCount ByteCount
 	// H1AckPriorityBufferSize enables a separate bounded writer lane used only
 	// by Transfer acknowledgements. Zero (the server/default policy) leaves the
 	// lane absent. Mobile embedders can spend a handful of channel slots so ACK
@@ -3967,12 +3978,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 			var readCounter atomic.Uint64
 			var writeCounter atomic.Uint64
-			send := make(chan []byte, self.settings.TransportBufferSize)
+			sendLane := self.settings.newH1SendLane()
+			send := newSendRoute(sendLane, self.settings.TransportBufferSize)
 			receive := make(chan []byte, self.settings.TransportBufferSize)
 			controlSend := make(chan []byte, self.settings.TransportBufferSize)
-			var sendLane, receiveLane, controlLane, priorityLane *platformH1RetainedLane
+			var receiveLane, controlLane, priorityLane *platformH1RetainedLane
 			if retained := self.h1RetainedBudget; retained != nil {
-				sendLane, receiveLane, controlLane, priorityLane = &retained.send, &retained.receive, &retained.control, &retained.priority
+				receiveLane, controlLane, priorityLane = &retained.receive, &retained.control, &retained.priority
 			}
 			var receiveDone <-chan struct{}
 			if receiveLane != nil {
@@ -3987,14 +3999,14 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				ackPrioritySend = make(chan []byte, ackPriorityBufferSize)
 			}
 
-			drain := func(c chan []byte, lane *platformH1RetainedLane) {
+			drain := func(c chan []byte, lane messageLane) {
 				for {
 					select {
 					case message, ok := <-c:
 						if !ok {
 							return
 						}
-						returnH1RetainedMessage(message, lane)
+						returnLaneMessage(message, lane)
 					default:
 						return
 					}
@@ -4007,6 +4019,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			//       have an extra inefficiency on the packet path
 			if DebugCloseSend {
 				// use zero buffer here so that the transport can stop accepting and not drop messages
+				sendLane = nil
 				exportedSend = make(chan []byte)
 				startConnectionWorker(func() {
 					defer func() {
@@ -4024,7 +4037,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							}
 							select {
 							case <-handleCtx.Done():
-								returnH1RetainedMessage(message, sendLane)
+								returnLaneMessage(message, sendLane)
 								return
 							case send <- message:
 							}
@@ -4055,8 +4068,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 
 			self.routeManager.UpdateTransportWithProperties(sendTransport, []Route{exportedSend}, TransferCarrierProperties{
 				MaxMessageByteCount: int(self.h1MaxMessageByteCount()),
-				h1SendRetained:      sendLane, h1PriorityRetained: priorityLane,
-				sendRoom: sendRoom,
+				sendLane:            sendLane,
+				h1PriorityRetained:  priorityLane,
+				sendRoom:            sendRoom,
 			})
 			if self.settings.SendRouteObserver != nil {
 				self.settings.SendRouteObserver(sendTransport, exportedSend, true)
@@ -4171,13 +4185,15 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					return nil
 				}
 
-				writeMessage := func(message []byte, lane *platformH1RetainedLane) error {
+				// Returns the message to the pool. What it counts to its queue
+				// ends with the write that carries it, which its caller knows.
+				writeMessage := func(message []byte) error {
 					standaloneProgress := h1Progress.prepareWebSocketWrite(message)
 					err := ws.WriteMessage(websocket.BinaryMessage, message)
 					if standaloneProgress {
 						h1Progress.endWrite(err)
 					}
-					returnH1RetainedMessage(message, lane)
+					MessagePoolReturn(message)
 					if err != nil {
 						// note that for websocket a dealine timeout cannot be recovered
 						if ok, suppressed := shouldLogWriteErr(); ok {
@@ -4196,14 +4212,15 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					}
 					return nil
 				}
-				write := func(message []byte, lane *platformH1RetainedLane) error {
+				write := func(message []byte, lane messageLane) error {
+					defer lane.releaseMessage(message)
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
-						returnH1RetainedMessage(message, lane)
+						MessagePoolReturn(message)
 						return err
 					}
-					return writeMessage(message, lane)
+					return writeMessage(message)
 				}
-				writePayload := func(message []byte, lane *platformH1RetainedLane) error {
+				writePayload := func(message []byte, lane messageLane) error {
 					if err := write(message, lane); err != nil {
 						return err
 					}
@@ -4227,17 +4244,13 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					pinger.wrote()
 					return nil
 				}
-				writeSendMessage := func(message []byte, priority bool) error {
-					lane := sendLane
-					if priority {
-						lane = priorityLane
-					}
+				writeSendMessage := func(message []byte) error {
 					if len(message) <= 16 {
 						self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
-						returnH1RetainedMessage(message, lane)
+						MessagePoolReturn(message)
 						return nil
 					}
-					if err := writeMessage(message, lane); err != nil {
+					if err := writeMessage(message); err != nil {
 						return err
 					}
 					writeCounter.Add(1)
@@ -4251,25 +4264,38 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					firstPriority bool,
 				) (sendOpen bool, err error) {
 					if framed, ok := unobservedH1MessageConn(ws).(*FramedMessageConn); ok {
-						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, firstMessage, firstPriority, self.settings.WriteTimeout, func() { writeCounter.Add(1) }, self.h1RetainedBudget)
+						return writeH1FramedReadyBatch(handleCtx, framed, send, ackPrioritySend, firstMessage, firstPriority, self.settings.WriteTimeout, func() { writeCounter.Add(1) }, sendLane, priorityLane)
+					}
+					// The batch's messages count to the send queue until the
+					// flush that writes them. An acknowledgement's lane frees
+					// its slot once the batch has the bytes.
+					batchSendByteCount := ByteCount(0)
+					defer func() { sendLane.release(batchSendByteCount) }()
+					writeBatchMessage := func(message []byte, priority bool) error {
+						if priority {
+							defer priorityLane.releaseMessage(message)
+						} else {
+							batchSendByteCount += sendLane.charge(message)
+						}
+						return writeSendMessage(message)
 					}
 					// One native deadline bounds the entire ready batch.
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
-						lane := sendLane
 						if firstPriority {
-							lane = priorityLane
+							returnLaneMessage(firstMessage, priorityLane)
+						} else {
+							returnLaneMessage(firstMessage, sendLane)
 						}
-						returnH1RetainedMessage(firstMessage, lane)
 						return true, err
 					}
 					if writeBatchConn == nil {
-						return true, writeSendMessage(firstMessage, firstPriority)
+						return true, writeBatchMessage(firstMessage, firstPriority)
 					}
 
 					writeBatchConn.BeginWriteBatch()
 					h1Progress.beginWebSocketBatch()
 					defer h1Progress.finishWebSocketBatch()
-					if err = writeSendMessage(firstMessage, firstPriority); err != nil {
+					if err = writeBatchMessage(firstMessage, firstPriority); err != nil {
 						writeBatchConn.AbortWriteBatch()
 						return true, err
 					}
@@ -4305,7 +4331,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							sendOpen = false
 							break drainReady
 						}
-						if err = writeSendMessage(message, priority); err != nil {
+						if err = writeBatchMessage(message, priority); err != nil {
 							writeBatchConn.AbortWriteBatch()
 							return true, err
 						}
@@ -4355,7 +4381,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							if speedTest {
 								if len(message) <= 16 {
 									self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
-									returnH1RetainedMessage(message, priorityLane)
+									returnLaneMessage(message, priorityLane)
 								} else if writePayload(message, priorityLane) != nil {
 									return
 								}
@@ -4392,7 +4418,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 							}
 							if len(message) <= 16 {
 								self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
-								returnH1RetainedMessage(message, sendLane)
+								returnLaneMessage(message, sendLane)
 							} else if writePayload(message, sendLane) != nil {
 								return
 							}
@@ -4400,7 +4426,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 						case message := <-ackPrioritySend:
 							if len(message) <= 16 {
 								self.log.Infof("[ts]send message must be >16 bytes (%d)\n", len(message))
-								returnH1RetainedMessage(message, priorityLane)
+								returnLaneMessage(message, priorityLane)
 							} else if writePayload(message, priorityLane) != nil {
 								return
 							}
@@ -5375,7 +5401,8 @@ func (self *PlatformTransport) runH3(
 				)),
 			)
 
-			send := make(chan []byte, self.h3TransportBufferSize())
+			sendLane := self.settings.newSendLane()
+			send := newSendRoute(sendLane, self.h3TransportBufferSize())
 			// Stream-only H3 retains its bounded burst queue. Hybrid H3
 			// gives the existing bounded queue to DATAGRAM while the reliable stream
 			// route is unbuffered: its reader may retain exactly one already-read
@@ -5391,14 +5418,14 @@ func (self *PlatformTransport) runH3(
 				unreliableReceive = make(chan []byte, unreliableReceiveBufferSize)
 			}
 
-			drain := func(c chan []byte) {
+			drain := func(c chan []byte, lane *transportSendLane) {
 				for {
 					select {
 					case message, ok := <-c:
 						if !ok {
 							return
 						}
-						MessagePoolReturn(message)
+						returnLaneMessage(message, lane)
 					default:
 						return
 					}
@@ -5417,7 +5444,7 @@ func (self *PlatformTransport) runH3(
 				receiveTransport = NewReceiveGatewayTransportWithType(transportType)
 			}
 
-			sendCarrierProperties := TransferCarrierProperties{sendRoom: sendRoom}
+			sendCarrierProperties := TransferCarrierProperties{sendLane: sendLane, sendRoom: sendRoom}
 			if connStream.useH3Datagrams {
 				sendCarrierProperties.Unreliable = true
 				sendCarrierProperties.UnreliableFlowIsolation = true
@@ -5506,10 +5533,10 @@ func (self *PlatformTransport) runH3(
 				connectionWaitGroup.Wait()
 				// Route removal and the worker join leave no producer that can
 				// enqueue after these deterministic pooled-message drains.
-				drain(send)
-				drain(reliableReceive)
+				drain(send, sendLane)
+				drain(reliableReceive, nil)
 				if unreliableReceive != nil {
-					drain(unreliableReceive)
+					drain(unreliableReceive, nil)
 				}
 			}()
 			// Hybrid H3 dispatches the two physical lanes before either writer can
@@ -5536,7 +5563,7 @@ func (self *PlatformTransport) runH3(
 				if streamSendBudget != nil {
 					streamSendBudget.Release(H3HybridStreamRetainedByteCount(message))
 				}
-				MessagePoolReturn(message)
+				returnLaneMessage(message, sendLane)
 			}
 
 			// Allocated only if this generation actually selects the reliable data
@@ -5745,12 +5772,13 @@ func (self *PlatformTransport) runH3(
 						if streamSendBudget.MaxByteCount() < retainedByteCount &&
 							len(message) <= streamSendBudget.MaxByteCount()-MessagePoolMetaByteCount {
 							compactMessage := MessagePoolCopy(message)
+							sendLane.replaceMessage(message, compactMessage)
 							MessagePoolReturn(message)
 							message = compactMessage
 							retainedByteCount = H3HybridStreamRetainedByteCount(message)
 						}
 						if !streamSendBudget.Acquire(handleCtx, retainedByteCount) {
-							MessagePoolReturn(message)
+							returnLaneMessage(message, sendLane)
 							if handleCtx.Err() == nil {
 								logH3WriteError(fmt.Errorf(
 									"H3 hybrid stream message retained bytes %d exceed queue limit %d",
@@ -5763,7 +5791,7 @@ func (self *PlatformTransport) runH3(
 						select {
 						case <-handleCtx.Done():
 							streamSendBudget.Release(retainedByteCount)
-							MessagePoolReturn(message)
+							returnLaneMessage(message, sendLane)
 							return false
 						case streamSend <- message:
 							return true
@@ -5785,7 +5813,7 @@ func (self *PlatformTransport) runH3(
 							if useDatagram {
 								useStream, err := sendDatagramMessage(message)
 								if err != nil {
-									MessagePoolReturn(message)
+									returnLaneMessage(message, sendLane)
 									logH3WriteError(err)
 									return
 								}
@@ -5793,7 +5821,7 @@ func (self *PlatformTransport) runH3(
 									if self.settings.H3SendLaneObserver != nil {
 										self.settings.H3SendLaneObserver(message, true)
 									}
-									MessagePoolReturn(message)
+									returnLaneMessage(message, sendLane)
 									writeCounter.Add(1)
 									if self.log.V(2).Enabled() {
 										self.log.Infof("[ts]%s->datagram\n", clientId)

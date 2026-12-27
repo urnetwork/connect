@@ -49,7 +49,7 @@ func TestWriteH1FramedReadyBatchAckFairnessAndOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := 0
-	open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ })
+	open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ }, nil, nil)
 	if err != nil || !open || sent != platformWebSocketWriteBatchMaxMessages || raw.writeCalls != 1 {
 		t.Fatalf("ready flush: open=%v err=%v sent=%d writes=%d", open, err, sent, raw.writeCalls)
 	}
@@ -102,7 +102,7 @@ func TestWriteH1FramedReadyBatchByteBoundAndReadyOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := 0
-	_, err = writeH1FramedReadyBatch(context.Background(), conn, ordinary, nil, h1PlusOwnedTestMessage(0, 1200), false, time.Second, func() { sent++ })
+	_, err = writeH1FramedReadyBatch(context.Background(), conn, ordinary, nil, h1PlusOwnedTestMessage(0, 1200), false, time.Second, func() { sent++ }, nil, nil)
 	if err != nil || sent != 11 || raw.writeCalls != 1 || len(ordinary) != 10 {
 		t.Fatalf("1200-byte ready batch changed12KiB threshold: sent=%d writes=%d queued=%d err=%v", sent, raw.writeCalls, len(ordinary), err)
 	}
@@ -114,7 +114,7 @@ func TestWriteH1FramedReadyBatchByteBoundAndReadyOnly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
-		_, err := writeH1FramedReadyBatch(ctx, conn, empty, nil, h1PlusOwnedTestMessage(0x81, 1200), false, time.Second, nil)
+		_, err := writeH1FramedReadyBatch(ctx, conn, empty, nil, h1PlusOwnedTestMessage(0x81, 1200), false, time.Second, nil, nil, nil)
 		done <- err
 	}()
 	select {
@@ -167,7 +167,7 @@ func TestWriteH1FramedReadyBatchCancellationFailureAndClosedLane(t *testing.T) {
 				h1PlusDrainTestOwnedMessages(ordinary)
 			}
 			sent := 0
-			open, err := writeH1FramedReadyBatch(ctx, conn, ordinary, nil, first, false, time.Second, func() { sent++ })
+			open, err := writeH1FramedReadyBatch(ctx, conn, ordinary, nil, first, false, time.Second, func() { sent++ }, nil, nil)
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("err=%v want=%v", err, wantErr)
 			}

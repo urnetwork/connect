@@ -4,11 +4,8 @@
 package connect
 
 import (
-	"context"
 	"math"
-	"reflect"
 	"sync"
-	"time"
 )
 
 // Keep the count queues intact. A normal pooled 4-KiB root spends one slot's
@@ -34,45 +31,11 @@ func (self *platformH1RetainedLane) tryReserve(byteCount ByteCount) bool {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return self.tryReserveWithLock(byteCount)
-}
-
-// Both immediate and waiting admission use the same exact capacity check.
-func (self *platformH1RetainedLane) tryReserveWithLock(byteCount ByteCount) bool {
 	if byteCount < 0 || self.byteLimit < byteCount || self.byteLimit-byteCount < self.usedByteCount {
 		return false
 	}
 	self.usedByteCount += byteCount
 	return true
-}
-
-// Only a byte refusal subscribes. Reserve and subscribe share one lock, so a
-// return cannot slip between failure and registration. Successful admission
-// neither allocates a channel nor changes another waiter's notification.
-func (self *platformH1RetainedLane) tryReserveOrSubscribe(byteCount ByteCount) (bool, <-chan struct{}) {
-	if self == nil {
-		return true, nil
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	if self.tryReserveWithLock(byteCount) {
-		return true, nil
-	}
-	if self.notify == nil {
-		self.notify = make(chan struct{})
-	}
-	return false, self.notify
-}
-
-// Capacity is only an advisory route choice; actual admission reserves the
-// complete root under the same lock before publishing it.
-func (self *platformH1RetainedLane) available() bool {
-	if self == nil {
-		return true
-	}
-	self.stateLock.Lock()
-	defer self.stateLock.Unlock()
-	return self.usedByteCount < self.byteLimit
 }
 
 // Register before rechecking admission, so a return cannot be lost between
@@ -87,6 +50,10 @@ func (self *platformH1RetainedLane) notifyChannel() <-chan struct{} {
 		self.notify = make(chan struct{})
 	}
 	return self.notify
+}
+
+func (self *platformH1RetainedLane) releaseMessage(message []byte) {
+	self.release(ByteCount(cap(message)))
 }
 
 // Return permission only after the corresponding root has left this owner.
@@ -136,7 +103,6 @@ func (self *platformH1RetainedLane) waitReleased() {
 // One owner spans reconnect generations. In particular, an old client-held
 // root is not granted a second free receive allowance by a replacement socket.
 type platformH1RetainedBudget struct {
-	send     platformH1RetainedLane
 	receive  platformH1RetainedLane
 	control  platformH1RetainedLane
 	priority platformH1RetainedLane
@@ -201,7 +167,11 @@ func (self *PlatformTransportSettings) H1MemoryReservationByteCount() ByteCount 
 	if count := min(max(0, self.H1AckPriorityBufferSize), max(0, self.TransportBufferSize)); 0 < count {
 		priority = self.h1RetainedQueueByteCount(count)
 	}
-	for _, row := range []ByteCount{queue, queue, queue, priority} {
+	send := queue
+	if 0 < self.TransportSendBufferByteCount {
+		send = self.sendLaneClaimByteCount()
+	}
+	for _, row := range []ByteCount{send, queue, queue, priority} {
 		if ByteCount(math.MaxInt64)-base < row {
 			return ByteCount(math.MaxInt64)
 		}
@@ -221,7 +191,6 @@ func newPlatformH1RetainedBudget(settings *PlatformTransportSettings) *platformH
 		priority = settings.h1RetainedQueueByteCount(count)
 	}
 	return &platformH1RetainedBudget{
-		send:     platformH1RetainedLane{byteLimit: queue},
 		receive:  platformH1RetainedLane{byteLimit: queue},
 		control:  platformH1RetainedLane{byteLimit: queue},
 		priority: platformH1RetainedLane{byteLimit: priority},
@@ -243,14 +212,6 @@ func (self *platformH1ReceiveCredit) release() {
 	lane.release(byteCount)
 }
 
-// A successful physical send takes one admitted share and returns its lane's
-// permission only after returning that share. No other lane is consulted.
-func returnH1RetainedMessage(message []byte, lane *platformH1RetainedLane) {
-	byteCount := ByteCount(cap(message))
-	MessagePoolReturn(message)
-	lane.release(byteCount)
-}
-
 // Takes the message on success; a failed immediate offer rolls back only its
 // permission and leaves the exact original share with the caller.
 func tryWriteH1RetainedRoute(route Route, lane *platformH1RetainedLane, message []byte) bool {
@@ -265,131 +226,6 @@ func tryWriteH1RetainedRoute(route Route, lane *platformH1RetainedLane, message 
 		lane.release(byteCount)
 		return false
 	}
-}
-
-// Every blocked selector route is either prepaid before the channel send or
-// replaced by its credit notification. Unselected permissions are rolled back
-// before returning, including timeout, cancellation and route replacement.
-type platformH1PendingWrite struct {
-	route     Route
-	lane      *platformH1RetainedLane
-	byteCount ByteCount
-	notify    <-chan struct{}
-	reserved  bool
-}
-
-func prepareH1RetainedWrite(route Route, lane *platformH1RetainedLane, message []byte) platformH1PendingWrite {
-	write := platformH1PendingWrite{route: route, lane: lane, byteCount: ByteCount(cap(message))}
-	if lane == nil {
-		return write
-	}
-	if lane.byteLimit < write.byteCount {
-		write.route = nil
-		return write
-	}
-	write.reserved, write.notify = lane.tryReserveOrSubscribe(write.byteCount)
-	if !write.reserved {
-		write.route = nil
-	}
-	return write
-}
-
-func (self *platformH1PendingWrite) releaseUnless(selected bool) {
-	if self.reserved && !selected {
-		self.lane.release(self.byteCount)
-	}
-	self.reserved = false
-}
-
-const (
-	h1WriteRetry = iota
-	h1WriteCallerClosed
-	h1WriteSelectorClosed
-	h1WriteTimeout
-	h1WriteAccepted
-	h1WriteOversized
-)
-
-// The common one/two-route case stays on the stack. Larger legacy route sets
-// use the existing reflect-select shape with bounded parallel credit entries;
-// no worker, callback, or timer is created for a packet.
-func waitH1RetainedRouteWrite(ctx context.Context, selectorDone, changed <-chan struct{}, timeout <-chan time.Time,
-	routes []Route, properties map[Route]TransferCarrierProperties, message []byte) (selected Route, outcome int) {
-	possible := len(routes) == 0
-	for _, route := range routes {
-		lane := properties[route].h1SendRetained
-		if lane == nil || ByteCount(cap(message)) <= lane.byteLimit {
-			possible = true
-			break
-		}
-	}
-	if !possible {
-		return nil, h1WriteOversized
-	}
-	if len(routes) <= 2 {
-		var writes [2]platformH1PendingWrite
-		selectedIndex := -1
-		for i, route := range routes {
-			writes[i] = prepareH1RetainedWrite(route, properties[route].h1SendRetained, message)
-		}
-		select {
-		case <-ctx.Done():
-			outcome = h1WriteCallerClosed
-		case <-selectorDone:
-			outcome = h1WriteSelectorClosed
-		case <-changed:
-			outcome = h1WriteRetry
-		case <-timeout:
-			outcome = h1WriteTimeout
-		case <-writes[0].notify:
-			outcome = h1WriteRetry
-		case <-writes[1].notify:
-			outcome = h1WriteRetry
-		case writes[0].route <- message:
-			selected, outcome, selectedIndex = writes[0].route, h1WriteAccepted, 0
-		case writes[1].route <- message:
-			selected, outcome, selectedIndex = writes[1].route, h1WriteAccepted, 1
-		}
-		for i := range writes {
-			writes[i].releaseUnless(i == selectedIndex)
-		}
-		return
-	}
-	writes := make([]platformH1PendingWrite, len(routes))
-	cases := make([]reflect.SelectCase, 4, 4+2*len(routes))
-	for i, channel := range []<-chan struct{}{ctx.Done(), selectorDone, changed} {
-		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(channel)}
-	}
-	cases[3] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timeout)}
-	for i, route := range routes {
-		writes[i] = prepareH1RetainedWrite(route, properties[route].h1SendRetained, message)
-		cases = append(cases,
-			reflect.SelectCase{Dir: reflect.SelectSend, Chan: reflect.ValueOf(writes[i].route), Send: reflect.ValueOf(message)},
-			reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(writes[i].notify)})
-	}
-	chosen, _, _ := reflect.Select(cases)
-	selectedIndex := -1
-	switch chosen {
-	case 0:
-		outcome = h1WriteCallerClosed
-	case 1:
-		outcome = h1WriteSelectorClosed
-	case 2:
-		outcome = h1WriteRetry
-	case 3:
-		outcome = h1WriteTimeout
-	default:
-		if (chosen-4)%2 == 0 {
-			selectedIndex = (chosen - 4) / 2
-			selected, outcome = routes[selectedIndex], h1WriteAccepted
-		} else {
-			outcome = h1WriteRetry
-		}
-	}
-	for i := range writes {
-		writes[i].releaseUnless(i == selectedIndex)
-	}
-	return
 }
 
 // The exact reliable reader can retain its single already-read root while
@@ -422,13 +258,13 @@ func (self *PlatformTransport) offerH1Retained(done <-chan struct{}, route chan<
 				}
 				select {
 				case <-done:
-					returnH1RetainedMessage(message, lane)
+					returnLaneMessage(message, lane)
 					return false
 				case route <- message:
 					return true
 				}
 			default:
-				returnH1RetainedMessage(message, lane)
+				returnLaneMessage(message, lane)
 				return false
 			}
 		}

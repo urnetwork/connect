@@ -135,8 +135,9 @@ type platformH3Ledger struct {
 	reassembly ByteCount
 	// quic-go's received packets not yet processed, and the connection state
 	control ByteCount
-	// the routes, which hold the route depth of messages in each direction,
-	// five dispatcher, read and pending holds, the hybrid stream queue and the
+	// the routes, which hold the route depth of messages in each direction, or
+	// of those to send what TransportSendBufferByteCount lets in, five
+	// dispatcher, read and pending holds, the hybrid stream queue and the
 	// stream write batch, with their channel slots and pool headers
 	application ByteCount
 }
@@ -172,6 +173,11 @@ func (self *PlatformTransportSettings) h3Ledger() platformH3Ledger {
 	if datagrams == nil {
 		datagrams = DefaultH3DatagramSettings()
 	}
+	messageByteCount := retainedMessageCapacity(ByteCount(datagrams.MaxMessageByteCount))
+	send := ByteCount(transport.h3TransportBufferSize()) * messageByteCount
+	if 0 < self.TransportSendBufferByteCount {
+		send = self.sendLaneClaimByteCount()
+	}
 	flightTables := ByteCount(limits.frames+limits.datagrams)*ByteCount(unsafe.Sizeof(quicSendFlightFrame{})) +
 		quicSendFlightPackets*ByteCount(unsafe.Sizeof(quicSendFlightPacket{})) +
 		quicSendFlightStreams*ByteCount(unsafe.Sizeof((*quicSendFlightWriter)(nil)))
@@ -185,7 +191,7 @@ func (self *PlatformTransportSettings) h3Ledger() platformH3Ledger {
 		reassembly: ByteCount(datagrams.MaxReassemblyByteCount) + platformH3ReplayWindowByteCount +
 			ByteCount(datagrams.MaxReassemblyMessageCount)*platformH3ReassemblyDescriptorByteCount,
 		control: ByteCount(unprocessed)*platformH3RootByteCount + platformH3ConnectionStateByteCount,
-		application: ByteCount(2*transport.h3TransportBufferSize()+5)*retainedMessageCapacity(ByteCount(datagrams.MaxMessageByteCount)) +
+		application: send + ByteCount(transport.h3TransportBufferSize()+5)*messageByteCount +
 			ByteCount(datagrams.HybridStreamQueueByteCount()) +
 			ByteCount(max(0, self.H3StreamWriteBatchMaxByteCount)) +
 			platformH3ApplicationDescriptorByteCount,
