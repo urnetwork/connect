@@ -478,6 +478,74 @@ func TestGroupedAckTakesAnyConnectionWithRoom(t *testing.T) {
 	}
 }
 
+// Two connections of one kind. One is dead and goes on accepting. The answers take both in
+// turn, so the sender hears of each message after two of them at most. That is so as well on
+// the fast lane that an H1 connection can have for them. A connection of another kind gets
+// none while these have room.
+func TestGroupedAckTakesConnectionsOfOneKindInTurn(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		for dead := range 2 {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAckOrderFixture(t, nil, nil)
+				manager := f.receiver.RouteManager()
+				in, other := make(Route, 8), make(Route, 32)
+				var outs, waiting []Route
+				for range 2 {
+					out := make(Route, 32)
+					outs, waiting = append(outs, out), append(waiting, out)
+					manager.UpdateTransport(NewSendGatewayTransportWithType(TransportTypeH1), []Route{out})
+				}
+				manager.UpdateTransport(NewSendGatewayTransportWithType(TransportTypeH3), []Route{other})
+				manager.UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{in})
+				if fast {
+					for index, out := range outs {
+						waiting[index] = make(Route, 32)
+						registerH1AckPriorityRoute(out, waiting[index])
+						defer unregisterH1AckPriorityRoute(out)
+					}
+				}
+				for count := range 12 {
+					f.forward(f.write(1), in)
+					time.Sleep(ackOrderTurn)
+					synctest.Wait()
+					for len(waiting[1-dead]) != 0 {
+						f.forward(f.take(waiting[1-dead]), f.senderIn)
+					}
+					synctest.Wait()
+					if f.ackedCount < 1+count {
+						t.Fatalf("connection %d is dead, fast lane %v: the sender heard of %d messages, not of the %d before the last",
+							dead, fast, f.ackedCount-1, count)
+					}
+				}
+				if len(waiting[dead]) == 0 || len(other) != 0 {
+					t.Errorf("%d answers on the dead connection, %d on one of another kind", len(waiting[dead]), len(other))
+				}
+				for _, route := range append(waiting, other) {
+					for len(route) != 0 {
+						MessagePoolReturn(<-route)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The routes of one kind change places, also if one of another kind is between them.
+func TestRoutesOfOneKindTakeTurns(t *testing.T) {
+	first, between, second := make(Route), make(Route), make(Route)
+	routes := []Route{first, between, second}
+	snapshot := &routeSnapshot{routeTransportTypes: map[Route]TransportType{
+		first: TransportTypeH1, between: TransportTypeH3, second: TransportTypeH1}}
+	for turn, want := range [][]Route{{first, between, second}, {second, between, first}, {first, between, second}} {
+		if got := snapshot.inTurn(routes, uint64(turn)); !slices.Equal(got, want) {
+			t.Errorf("turn %d: the order is %v, not %v", turn, got, want)
+		}
+	}
+	if !slices.Equal(routes, []Route{first, between, second}) {
+		t.Error("the order that others read changed")
+	}
+}
+
 // A sender that is told by hand what its receiver has.
 type groupedAckSender struct {
 	*windowRoundFixture

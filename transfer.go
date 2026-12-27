@@ -20306,11 +20306,13 @@ func (self *ReceiveSequence) Run() {
 			var held *heldMessages
 			// it has room of its own beside the other fields
 			heldByteCount := 0
+			turn := uint64(0)
 			maxByteCount := ackResponseEntryMaxByteCount + 10*len(evictedSequenceNumbers)
 			if sendAck.grouped {
 				all := self.ackWindow.heldMessages(sendAck)
 				held = &all
 				heldByteCount = held.fieldByteCount()
+				turn = held.order
 				maxByteCount += ackResponseHeldMaxByteCount
 			}
 			forwardingAcceptance := self.streamForwardingDeliveryAcceptance(sendAck)
@@ -20481,16 +20483,19 @@ func (self *ReceiveSequence) Run() {
 					if success, _ := selector.tryWriteH1AckPriorityWithCarrierPreference(
 						shared,
 						sendAck.transportType,
+						turn,
 					); success {
 						priority = true
 						writtenTransportType = TransportTypeH1
 					} else {
 						var success bool
 						if sendAck.grouped {
-							// It says all of it, so it need not wait for one connection.
+							// It says all of it, so it need not wait for one connection, and the
+							// next one takes another of the same kind. One that is dead can go on
+							// accepting for long.
 							success, disposition, writeErr = selector.writeDetailedWithRoutePolicyGeneration(
 								ackWriteCtx, shared, self.receiveBufferSettings.WriteTimeout, sendAck.transportType,
-								false, 0, false, nil, streamForwardingWrite{inner: transferFrameBytes, anyRoute: true},
+								false, 0, false, nil, streamForwardingWrite{inner: transferFrameBytes, turn: turn},
 							)
 						} else if sendAck.transportType == TransportTypeUnknown {
 							// The same generic policy as Write, retaining its disposition.

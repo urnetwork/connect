@@ -3252,16 +3252,18 @@ func (self *MultiRouteSelector) writeDetailedWithCarrier(
 // writer, preserving its timeout, route withdrawal, and fallback behavior.
 // Accounting stays attached to the public route because the companion is one
 // writer lane of that exact carrier, not a separately selectable transport.
+// turn is that of the acknowledgement, see inTurn.
 func (self *MultiRouteSelector) tryWriteH1AckPriorityWithCarrierPreference(
 	transferFrameBytes []byte,
 	preferredTransportType TransportType,
+	turn uint64,
 ) (bool, transferWriteDisposition) {
 	if h1AckPriorityRouteCount.Load() == 0 {
 		return false, transferWriteDisposition{}
 	}
 
 	snapshot := self.acquireWriterSnapshot()
-	for _, route := range snapshot.writeRoutesForTransport(preferredTransportType) {
+	for _, route := range snapshot.inTurn(snapshot.writeRoutesForTransport(preferredTransportType), turn) {
 		priorityRoute, ok := h1AckPriorityRoute(route)
 		if !ok {
 			continue

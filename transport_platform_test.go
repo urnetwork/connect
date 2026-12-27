@@ -558,7 +558,7 @@ func TestPlatformTransportOptionalH1AckPriorityLaneWritesAndUnregisters(t *testi
 		message := MessagePoolGet(64)
 		writer := transport.routeManager.OpenMultiRouteWriter(DestinationId(NewId()))
 		defer transport.routeManager.CloseMultiRouteWriter(writer)
-		if accepted, _ := writer.(*MultiRouteSelector).tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1); !accepted {
+		if accepted, _ := writer.(*MultiRouteSelector).tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1, 0); !accepted {
 			MessagePoolReturn(message)
 			t.Fatal("ready priority lane refused actual selector admission")
 		}
