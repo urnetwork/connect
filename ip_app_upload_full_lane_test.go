@@ -732,6 +732,9 @@ func TestAppsUploadsInLineAreGivenBackOnce(t *testing.T) {
 		{"its sender closes", true, func(t *testing.T, lane *tunnelFullLane) {
 			lane.parent.cancel()
 		}},
+		{"its connection ends", true, func(t *testing.T, lane *tunnelFullLane) {
+			lane.update.Close()
+		}},
 		{"the wait would be over", true, func(t *testing.T, lane *tunnelFullLane) {
 			time.Sleep(3 * time.Second)
 		}},
@@ -784,6 +787,102 @@ func TestAppsUploadsInLineAreGivenBackOnce(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// The lanes beside a lane that was replaced end with it, and with them what waits in
+// line there. Nothing of it leaves the old lane, and what the app's tcp sends again
+// takes the new one.
+func TestAppsUploadInLineEndsWithTheLaneThatWasReplaced(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		budget := NewTransferMemoryBudget(mib(4))
+		lane := newTunnelFullLaneWithCount(t, budget, maxLogicalDataLaneCount)
+		lane.allowUpload(1000 + 1000*100)
+		lane.countUpload()
+		upload := lane.upload(3000, 3000+1000*8)
+		lane.requireParked()
+		if len(upload) != 8 {
+			t.Fatalf("premise: the lane took %d packets of the upload, want 8", len(upload))
+		}
+		lane.requireLine(6)
+
+		zero := lane.laneZero()
+		zero.Cancel()
+		lane.client.sendBuffer.lookupSendSequence(zero.id(), zero)
+		lane.unpark()
+		synctest.Wait()
+		lane.requireLine(0)
+		if written := lane.takeWritten(); len(written) != 0 {
+			t.Errorf("%d packets left a lane that had ended", len(written))
+		}
+		if started, ended := lane.started.Load(), lane.terminal.Load(); started != ended {
+			t.Errorf("%d of %d packets had their end reported", ended, started)
+		}
+
+		again := lane.upload(3000, 3000+1000*8)
+		if written := lane.takeWritten(); len(again) != 8 || !slices.EqualFunc(written, again, bytes.Equal) {
+			t.Errorf("%d packets left of the %d that the app sent again, want all 8 in their order", len(written), len(again))
+		}
+		if next := lane.laneZero(); next == zero {
+			t.Error("premise: the lane was not replaced")
+		}
+		if err := lane.closeClient(t.Context()); err != nil {
+			t.Error(err)
+		}
+		synctest.Wait()
+		if used := budget.UsedByteCount() + budget.CountedByteCount(); used != 0 {
+			t.Errorf("the closed lanes' ledger still counts %d bytes", used)
+		}
+	})
+}
+
+func (self *tunnelFullLane) laneZero() *SendSequence {
+	self.t.Helper()
+	self.client.sendBuffer.mutex.Lock()
+	defer self.client.sendBuffer.mutex.Unlock()
+	for id, sequence := range self.client.sendBuffer.sendSequences {
+		if id.Destination == self.peer && id.LogicalLane == 0 {
+			return sequence
+		}
+	}
+	self.t.Fatal("premise: no lane zero to the peer")
+	return nil
+}
+
+// A call's connection that lost its exit goes to one that has an upload in line, also
+// when the line is full. Its kept packet finds a place there and leaves before what
+// waits, once.
+func TestMovedConnectionsPacketPassesTheUploadInLine(t *testing.T) {
+	for name, waiting := range map[string]int{"": 38, "with a full line": uploadLineMaxCount} {
+		t.Run(name, func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				lane := newTunnelFullLane(t, nil)
+				lane.allowUpload(1000 + 1000*100)
+				lane.countUpload()
+				upload := lane.upload(3000, uint32(3000+1000*(2+waiting)))
+				if len(upload) != 2+waiting {
+					t.Fatalf("premise: the lane took %d packets of the upload, want %d", len(upload), 2+waiting)
+				}
+
+				path := &IpPath{Version: 4, Protocol: IpProtocolUdp, SourcePort: 45000, DestinationPort: 443,
+					SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 93)}
+				update := newMultiClientChannelUpdate(lane.parent.ctx, nil)
+				t.Cleanup(update.Close)
+				update.ipPath = path
+				update.client.Store(lane.selected)
+				update.receivedInbound.Store(true)
+				update.receivedInbound.move()
+				packet := ipOosUdpPacket(path, bytes.Repeat([]byte{0x11}, 200))
+				lane.parent.sendMovedPacket(update, lane.selected, lane.parent.newMovedPacket(packet, flowPin{}))
+				lane.requireLeave(upload, [][]byte{packet})
+				update.movedPacket.put(nil)
+				if held := lane.parent.movedPacketsByteCount.Load(); held != 0 {
+					t.Errorf("%d bytes are still kept", held)
+				}
+			})
+		})
 	}
 }
 
