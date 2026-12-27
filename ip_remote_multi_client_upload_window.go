@@ -32,11 +32,16 @@ import (
 // What was said once holds: the edge an app was told never moves back. So the first
 // window, in the answer to the SYN, is a small one already. And the edge stays close
 // to what the app has sent: a quarter of its part ahead, which is enough for it to
-// answer each acknowledgement, and for an upload alone as much ahead as it has on the
-// way, which is how fast a tcp's own start grows. A connection that pauses keeps no
-// more than that, so uploads that go on together don't promise the same room as often
-// as there are of them. A smaller part comes into force as the acknowledgements reach
-// the old edge.
+// answer each acknowledgement. A connection that pauses keeps no more than that, so
+// uploads that go on together aren't promised the same room as often as there are of
+// them. A smaller part comes into force as the acknowledgements reach the old edge.
+//
+// While all uploads of the last while but one still send and none is new, each may use
+// all of its part at any time. The parts of those that send are together no more than the
+// room, and only what the one that has stopped may still use comes on top. An app that
+// sends one piece after the other, each after the answer to the last, on one connection
+// or on a few, would otherwise wait for another round trip in the middle of each, also
+// long after another app has sent something.
 //
 // What waits for a lane takes a place for each message, however small it is. An app
 // that sends a packet or two at each acknowledgement fills the places, and the line
@@ -71,8 +76,11 @@ const (
 	// less than uploadStateByteCount, and what the uploads leave of the room.
 	uploadMinPacketCount     = 16
 	uploadReservePacketCount = 32
-	// How long an upload counts at least.
-	uploadActiveTime = time.Second
+	// How long an upload counts at least, and for how many times as long the others mind
+	// that one which has stopped may still use what it was promised, in so many steps.
+	uploadActiveTime       = time.Second
+	uploadLeavePeriodCount = 64
+	uploadLeaveStepCount   = 8
 	// The packets per message are an average over this many messages.
 	uploadMessageCount = 8
 	// What a lane counts for a packet beside its own bytes, and what the memory
@@ -92,6 +100,14 @@ type uploadCount struct {
 	// in this period, and in the one before
 	current  int
 	previous int
+	// how many sent last in each of the latest steps (uploadStep)
+	latest [uploadLeaveStepCount]int32
+	// the last period in which one sent that had not in the latest steps
+	joined int64
+}
+
+func uploadStep(period int64) int64 {
+	return period / (uploadLeavePeriodCount / uploadLeaveStepCount)
 }
 
 func (self *uploadCount) advanceWithLock(now time.Time) {
@@ -99,6 +115,9 @@ func (self *uploadCount) advanceWithLock(now time.Time) {
 		self.start = monotonicTimeOf(now)
 	}
 	period := int64(now.Sub(self.start.time())/uploadActiveTime) + 1
+	for step := max(uploadStep(self.period), uploadStep(period)-uploadLeaveStepCount) + 1; step <= uploadStep(period); step++ {
+		self.latest[step%uploadLeaveStepCount] = 0
+	}
 	switch {
 	case period <= self.period:
 	case period == self.period+1:
@@ -115,8 +134,15 @@ func (self *uploadCount) add(counted *int64, now time.Time) {
 	defer self.mutex.Unlock()
 	self.advanceWithLock(now)
 	if *counted != self.period {
-		*counted = self.period
 		self.current++
+		last, step := uploadStep(*counted), uploadStep(self.period)
+		if *counted != 0 && step-uploadLeaveStepCount < last {
+			self.latest[last%uploadLeaveStepCount]--
+		} else {
+			self.joined = self.period
+		}
+		self.latest[step%uploadLeaveStepCount]++
+		*counted = self.period
 	}
 }
 
@@ -132,8 +158,27 @@ func (self *uploadCount) active(now time.Time) int {
 func (self *uploadCount) counts(counted int64, now time.Time) bool {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
+	return self.countsWithLock(counted, now)
+}
+
+func (self *uploadCount) countsWithLock(counted int64, now time.Time) bool {
 	self.advanceWithLock(now)
 	return counted != 0 && self.period <= counted+1
+}
+
+// The same, and all that sent in the last while but one still do, and did before this
+// period and the one before. One alone needs no such wait.
+func (self *uploadCount) complete(counted int64, now time.Time) bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if !self.countsWithLock(counted, now) {
+		return false
+	}
+	count := 0
+	for _, latest := range self.latest {
+		count += int(latest)
+	}
+	return count <= max(self.current, self.previous)+1 && (count == 1 || self.joined+1 < self.period)
 }
 
 // The room of one lane that its uploads share. A flow keeps a pointer to it, not
@@ -271,19 +316,22 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 	most := int64(math.MaxInt64)
 	// what it has on the way
 	sent := int64(max(0, int32(self.sent-ack))) / int64(self.payloadByteCount)
+	lane := self.room
+	complete := lane.uploads.complete(self.laneCounted, now)
+	if parent != nil {
+		complete = parent.uploads.complete(self.allCounted, now)
+	}
 	// One room of total bytes with free of them unused, which the packets of
 	// uploads connections take.
 	fit := func(total int64, free int64, packetByteCount int64, uploads int) {
 		part := uploadPartPacketCount(total, packetByteCount, uploads)
 		free = max(0, (free/packetByteCount-uploadReservePacketCount)/int64(uploads))
 		ahead := max(uploadMinPacketCount, part/4)
-		if uploads == 1 {
-			// as fast as a tcp's own start
-			ahead = max(ahead, sent)
+		if complete {
+			ahead = part
 		}
 		most = min(most, part, sent+ahead, max(part/2, sent+free))
 	}
-	lane := self.room
 	packetByteCount := int64(self.packetByteCount) + uploadPacketLaneByteCount
 	total := self.laneByteCount(lane, packetByteCount)
 	fit(total, total-lane.usedByteCount.Load()-lane.waitingByteCount.Load(), packetByteCount, lane.uploads.active(now))

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -50,9 +51,10 @@ type uploadTestSender struct {
 	send       func(packet []byte)
 	// how much of a download on the same connection has arrived
 	downloaded int
-	// the end of what was sent, and how many segments were sent again
-	sent  uint32
-	again int
+	// the end of what was sent, when the last segment left, and how many were sent again
+	sent   uint32
+	sentAt time.Time
+	again  int
 	// how often no answer came in time
 	timeouts int
 }
@@ -69,7 +71,19 @@ func (self *uploadTestSender) segment(sequence uint32) {
 			self.measured, self.measuredAt = self.sent, time.Now()
 		}
 	}
+	self.sentAt = time.Now()
 	self.send(downloadStartTestPacket(self.path, sequence, self.received, 0xffff, tcpFlagAck, -1, make([]byte, size)))
+}
+
+// The app has more to send. After a silence of more than the wait for an answer its tcp
+// starts small again (RFC 5681, 4.1).
+func (self *uploadTestSender) add(byteCount int) {
+	if self.una == self.next && max(self.wait, time.Second) < time.Since(self.sentAt) {
+		self.window = min(self.window, 10*uploadTestSegmentByteCount)
+	}
+	self.end += uint32(byteCount)
+	self.rearm()
+	self.fill()
 }
 
 func (self *uploadTestSender) fill() {
@@ -207,6 +221,10 @@ type uploadTestResult struct {
 	// it waited for an answer in vain
 	again    int
 	timeouts int
+	// the packets, and of these the datagrams, that the device's packet gate stopped,
+	// before any lane saw them
+	stopped          int
+	stoppedDatagrams int
 	// the other app's datagrams, those the device had no room for, and of these the
 	// ones after the first second
 	datagrams   int
@@ -479,14 +497,25 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 					}
 				}
 				// the port of a datagram, zero of anything else
-				datagrams := make([]int, len(batch))
-				for index, packet := range batch {
+				datagrams, within := []int{}, batch[:0]
+				for _, packet := range batch {
+					port := 0
 					if path, err := ParseIpPath(packet); err == nil && path.Protocol == IpProtocolUdp {
-						datagrams[index] = path.SourcePort
+						port = path.SourcePort
 					}
+					// the device lets so much out at once and no more (sdk
+					// mobile_packet_pressure.go)
+					if MessagePoolMarkDeviceTunEgress(packet); 0 < options.gate && options.gate < MessagePoolDeviceTunEgressOutstandingByteCount() {
+						if result.stopped++; port != 0 {
+							result.stoppedDatagrams++
+						}
+						MessagePoolReturn(packet)
+						continue
+					}
+					datagrams, within = append(datagrams, port), append(within, packet)
 				}
-				accepted := make([]bool, len(batch))
-				parent.SendNativePacketBatchWithResults(source, protocol.ProvideMode_Network, batch, 5*time.Second, accepted)
+				accepted := make([]bool, len(within))
+				parent.SendNativePacketBatchWithResults(source, protocol.ProvideMode_Network, within, 5*time.Second, accepted)
 				for index, port := range datagrams {
 					if port == uploadTestStreamPort {
 						if result.streamed++; !accepted[index] {
@@ -575,9 +604,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 						return
 					}
 					lock.Lock()
-					sender.end += uint32(piece.byteCount)
-					sender.rearm()
-					sender.fill()
+					sender.add(piece.byteCount)
 					lock.Unlock()
 				}
 			})
@@ -679,7 +706,7 @@ func uploadTestSetGate(settings *MultiClientSettings, byteCount ByteCount) {
 
 func (self uploadTestResult) check(t *testing.T, limit time.Duration) {
 	t.Helper()
-	t.Logf("the uploads took %v, %d packets sent again", self.took, self.again)
+	t.Logf("the uploads took %v, %d packets sent again, %d stopped by the packet gate", self.took, self.again, self.stopped)
 	for index, took := range self.took {
 		if limit < took {
 			t.Errorf("upload %d took %v, want at most %v", index, took, limit)
@@ -855,6 +882,69 @@ func TestUploadsShareTheRoomOfTheirLane(t *testing.T) {
 	})
 }
 
+// An upload that pauses may send a quarter of its part more, whether it had filled its
+// part or was still growing, when two others have stopped not long before. Otherwise it
+// may use all of its part, but not right after another one has begun. Lanes don't matter
+// here: the uploads of all count.
+func TestUploadThatPausesIsPromisedLittleWhenOthersHaveStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{EgressMaxOutstandingByteCount: 500 * packetPoolSize}}
+		flows, sent := []*uploadUnitFlow{}, make([]uint32, 4)
+		for range sent {
+			flows = append(flows, newUploadUnitFlow(t, parent, 4, 1))
+		}
+		// An upload sends count packets at once and hears of 64 at a time, whose bytes a
+		// window tells exactly, until all have arrived. Then it may send want more.
+		uploads := func(index int, count int, want int64) {
+			t.Helper()
+			room := newUploadUnitRoom(500)
+			room.placeCount = 32
+			for range count / 16 {
+				flows[index].send(room, sent[index], 16)
+				sent[index] += 16 * uploadTestSegmentByteCount
+			}
+			read := uint16(0)
+			for left := count - 64; 0 <= left; left -= 64 {
+				read = flows[index].hear(sent[index]-uint32(left*uploadTestSegmentByteCount), 0xffff)
+			}
+			if read != uploadUnitWindow(want) {
+				t.Errorf("%v: upload %d sent %d packets and may send a window of %d now, want %d for %d packets", time.Since(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)), index, count, read, uploadUnitWindow(want), want)
+			}
+		}
+		uploads(0, 448, 468)
+		time.Sleep(12 * uploadActiveTime)
+		uploads(1, 448, 117)
+		time.Sleep(12 * uploadActiveTime)
+		uploads(2, 192, 117)
+		time.Sleep(12 * uploadActiveTime)
+		uploads(1, 64, 117)
+		// the others have sent nothing for long enough
+		time.Sleep((uploadLeavePeriodCount - 12) * uploadActiveTime)
+		uploads(1, 448, 468)
+		time.Sleep(uploadLeavePeriodCount * uploadActiveTime)
+		// two that both go on may use all of a part each, once the first has used what it
+		// was promised while the other paused
+		uploads(1, 448, 468)
+		uploads(2, 192, 58)
+		time.Sleep(2 * uploadActiveTime)
+		uploads(1, 192, 468)
+		uploads(2, 192, 234)
+		uploads(1, 192, 468-192)
+		for range 3 {
+			time.Sleep(uploadActiveTime)
+			uploads(1, 192, 234)
+			uploads(2, 192, 234)
+		}
+		// one that has stopped changes nothing, two do
+		time.Sleep(12 * uploadActiveTime)
+		uploads(1, 192, 468)
+		time.Sleep(12 * uploadActiveTime)
+		uploads(3, 192, 117)
+		time.Sleep(2 * uploadActiveTime)
+		uploads(3, 64, 117)
+	})
+}
+
 // A phone sets its clock back or ahead while apps upload. Uploads that send one after the
 // other still count one by one, and one that sent long ago no more. One that sent nothing
 // doesn't count, also at the very start.
@@ -876,12 +966,17 @@ func TestUploadsCountTheSameWhenTheClockIsSet(t *testing.T) {
 				t.Errorf("set back by %v: upload %d still counts", back, index-1)
 			}
 		}
+		clock.awake(uploadLeavePeriodCount * uploadActiveTime)
+		uploads.add(&counted[8], clock.Now())
+		if now := clock.Now(); !uploads.complete(counted[8], now) || uploads.complete(counted[7], now) {
+			t.Errorf("set back by %v: an upload that stopped still counts, or the one that goes on doesn't", back)
+		}
 	}
 	uploads, counted, now := uploadCount{}, int64(0), time.Now()
-	if uploads.counts(counted, now) {
+	if uploads.counts(counted, now) || uploads.complete(counted, now) {
 		t.Error("a connection that sent nothing counts")
 	}
-	if uploads.add(&counted, now); !uploads.counts(counted, now) {
+	if uploads.add(&counted, now); !uploads.counts(counted, now) || !uploads.complete(counted, now) {
 		t.Error("the first upload doesn't count")
 	}
 }
@@ -893,8 +988,8 @@ func TestUploadWindowCountsWhatTheLaneStillHolds(t *testing.T) {
 	flow := newUploadUnitFlow(t, nil, 4, 1)
 	acked := uint32(0)
 	for _, c := range []struct{ used, waiting, want int64 }{
-		// alone it may double what it has on the way, where there is room
-		{0, 0, 400}, {400, 0, 268}, {380, 40, 248}, {400, 40, 234}, {500, 32, 234}, {0, 0, 400},
+		// the upload may use all of its part, where there is room
+		{0, 0, 468}, {400, 0, 268}, {380, 40, 248}, {400, 40, 234}, {500, 32, 234}, {0, 0, 468},
 	} {
 		// 200 packets are on the way, and nothing of the last promise is left
 		acked += 700 * uploadTestSegmentByteCount
@@ -1212,7 +1307,7 @@ func TestCallKeepsItsRoomWhenManyUploadsStart(t *testing.T) {
 		for _, uploads := range []int{16, 64} {
 			result := runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: (2 << 20) / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
 				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute, datagramEvery: 20 * time.Millisecond})
-			t.Logf("%d uploads, connections kept apart %t: no room for %d of %d datagrams, %d of the uploads' packets sent again", uploads, isolation, result.refused, result.datagrams, result.again)
+			t.Logf("%d uploads, connections kept apart %t: no room for %d of %d datagrams, %d stopped before, %d of the uploads' packets sent again", uploads, isolation, result.refused, result.datagrams, result.stoppedDatagrams, result.again)
 			if result.datagrams < 100 || 0 < result.refused {
 				t.Errorf("the device had no room for %d of %d datagrams beside %d uploads that start", result.refused, result.datagrams, uploads)
 			}
@@ -1357,14 +1452,54 @@ func TestUploadKeepsItsRoomBesideSmallRequests(t *testing.T) {
 	}
 }
 
-// Uploads that each had the room alone pause and then go on together, all at
-// once and with the window they had.
+// Uploads that each had the room alone pause and then go on together, all at once: some
+// that filled their part before, and some that ended while they still grew. What each was
+// promised alone holds still, also when it was alone for longer.
 func TestUploadsThatGoOnTogetherKeepGoing(t *testing.T) {
-	runUploadTest(t, uploadTestOptions{version: 4, uploads: 4, batches: true, bitRate: 100e6, oneWay: 50 * time.Millisecond,
-		windowByte: mib(2) / 3, gate: 512 * packetPoolSize, limit: 5 * time.Minute,
-		pieces: func(index int) []uploadTestPiece {
-			return []uploadTestPiece{{byteCount: 1000}, {after: time.Duration(1+3*index) * time.Second, byteCount: 3 << 20}, {after: 16 * time.Second, byteCount: 1 << 20}}
-		}}).check(t, 18*time.Second)
+	for _, c := range []struct {
+		uploads   int
+		byteCount int
+		every     time.Duration
+		isolation bool
+		bitRate   float64
+		limit     time.Duration
+	}{{4, 600 << 10, 3 * time.Second, false, 100e6, 2 * time.Second}, {4, 3 << 20, 3 * time.Second, false, 100e6, 2 * time.Second},
+		{4, 300 << 10, 12 * time.Second, true, 100e6, 3 * time.Second}, {3, 3 << 20, 15 * time.Second, false, 5e6, 6500 * time.Millisecond}} {
+		together := time.Duration(c.uploads)*c.every + 4*time.Second
+		runUploadTest(t, uploadTestOptions{version: 4, uploads: c.uploads, batches: true, bitRate: c.bitRate, oneWay: 50 * time.Millisecond,
+			windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: c.isolation, limit: 5 * time.Minute,
+			pieces: func(index int) []uploadTestPiece {
+				return []uploadTestPiece{{byteCount: 1000}, {after: time.Second + time.Duration(index)*c.every, byteCount: c.byteCount}, {after: together, byteCount: 1 << 20}}
+			}}).check(t, together+c.limit)
+	}
+}
+
+// An app sends one piece after the other, on its one connection or on four at once. When
+// their tcps have grown, each piece leaves at once, without a wait for the first answer,
+// over h1 and over h3, and also when another app has sent a picture in between.
+func TestUploadInPiecesWaitsForNoAnswerWithinAPiece(t *testing.T) {
+	const oneWay, last = 50 * time.Millisecond, 9 * 500 * time.Millisecond
+	for _, c := range []struct {
+		uploads   int
+		others    int
+		isolation bool
+		byteCount int
+	}{{1, 0, false, 200 << 10}, {1, 0, false, 400 << 10}, {1, 0, true, 200 << 10}, {4, 0, false, 70 << 10}, {4, 0, true, 50 << 10},
+		{1, 1, false, 200 << 10}, {1, 1, true, 200 << 10}} {
+		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: c.uploads + c.others, batches: true, bitRate: 100e6, oneWay: oneWay,
+			windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: c.isolation, limit: 5 * time.Minute,
+			pieces: func(index int) (pieces []uploadTestPiece) {
+				if c.uploads <= index {
+					return []uploadTestPiece{{byteCount: 1000}, {after: 1200 * time.Millisecond, byteCount: 100 << 10}}
+				}
+				for after := time.Duration(0); after <= last; after += 500 * time.Millisecond {
+					pieces = append(pieces, uploadTestPiece{after: after, byteCount: c.byteCount})
+				}
+				return
+			}})
+		result.check(t, last+2*oneWay)
+		t.Logf("the last pieces of %d bytes took %v", c.byteCount, slices.Max(result.took)-last)
+	}
 }
 
 // What an acknowledgement of an upload costs on its way to the app, with every
