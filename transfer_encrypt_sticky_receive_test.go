@@ -77,11 +77,14 @@ func stickyMeasureInFlight(t *testing.T, delay time.Duration, every time.Duratio
 		bMode:   EncryptionModeOpportunistic,
 		bSticky: true,
 		delay:   delay,
+		// the bubble's clock starts in 2000, before contracts were enabled
 		mutateB: func(s *ClientSettings) {
+			s.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(0, 0)
 			s.EncryptionSettings.TlsTimeout = 60 * time.Second
 			s.EncryptionSettings.StickyRequiredReceiveTimeout = receiveTimeout
 		},
 		mutateA: func(s *ClientSettings) {
+			s.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(0, 0)
 			s.SendBufferSettings.MinResendInterval = 4*delay + 500*time.Millisecond
 		},
 	})

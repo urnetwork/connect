@@ -24,17 +24,11 @@ func TestProviderStreamNetworkOnlyRefusesAGuest(t *testing.T) {
 			},
 		)
 
-		guestStreamId := NewId()
-		streamManagerOpenStream(t, client, NewId(), guestStreamId)
-		AssertEqual(t, !networkOnly, client.streamManager.IsStreamOpen(guestStreamId))
-
-		peerId := NewId()
+		guestId, peerId := NewId(), NewId()
 		client.streamManager.NetworkPeerWindowClientAuthenticated(peerId)
-		peerStreamId := NewId()
-		streamManagerOpenStream(t, client, peerId, peerStreamId)
-		if !client.streamManager.IsStreamOpen(peerStreamId) {
-			t.Fatal("a peer of this network got no stream")
-		}
+		AssertEqual(t, !networkOnly, client.streamManager.allowStreamOpen(&guestId, nil))
+		AssertEqual(t, !networkOnly, client.streamManager.allowStreamOpen(nil, &guestId))
+		AssertEqual(t, true, client.streamManager.allowStreamOpen(&peerId, nil))
 
 		client.Close()
 		cancel()
