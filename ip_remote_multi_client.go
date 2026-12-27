@@ -4010,15 +4010,18 @@ func NewRemoteUserNatMultiClient(
 		limitedWindow.resizeMonitor.NotifyAll()
 	}
 	// the normal windows' shared formation (ip_remote_multi_client_fill.go)
+	windows := []*multiClientWindow{}
 	normalWindows := []*multiClientWindow{}
 	resizeMonitors := []*Monitor{}
 	for windowType, window := range multiClient.windows {
+		windows = append(windows, window)
 		if windowType != WindowTypeLimited {
 			normalWindows = append(normalWindows, window)
 			resizeMonitors = append(resizeMonitors, window.resizeMonitor)
 		}
 	}
 	multiClient.formation = newWindowFormation(resizeMonitors...)
+	multiClient.formation.windows = windows
 	for _, window := range normalWindows {
 		window.formation.Store(multiClient.formation)
 	}
@@ -18570,8 +18573,8 @@ requestCandidates:
 		if settleSearch() && pass.publish != nil {
 			pass.publish()
 		}
-		// but not where all it could still find is the provider of an exit that
-		// has ended: the next pass asks for that one
+		// but not where every exit has ended, and all it could still find is
+		// one's provider: the next pass asks for that one
 		if searchLeftWithEndedExit() {
 			break requestCandidates
 		}

@@ -20,9 +20,9 @@
 // a request for one kind of provider alone, as a probe's or a waiting flow's.
 //
 // This only changes what the window reports. It searches on as before, but for
-// one thing: a pass that nobody else is offered to ends once an exit of the
-// window has ended (searchLeftWithEndedExit), so that the next asks for the
-// provider of that exit too.
+// one thing: a pass that nobody else is offered to ends once every exit has
+// ended (searchLeftWithEndedExit), so that the next asks for their providers
+// too.
 package connect
 
 // What a discovery window's searches found. Guarded by the window stateLock.
@@ -97,27 +97,41 @@ func (self *multiClientWindow) settleSearch(triedCount int, providerFailedCount 
 }
 
 // Whether nobody else is on offer to the current pass, whose requests leave out
-// the provider of an exit that has ended (discoveryRoundExclusions). The window
-// clears such an exit away between passes, so a pass that waited out its time
-// here would keep a window that has lost its exits without any, though their
-// providers are there to be had. The next pass asks for them, unless they are
-// left out for a reason of their own (ip_remote_multi_client_cooloff.go).
+// the provider of an exit that has ended (discoveryRoundExclusions), and no exit
+// of the connection is left. The window clears an ended exit away between
+// passes, so a pass that waited out its time here would keep the connection
+// without any exit, though the providers of those it had are there to be had.
+// The next pass asks for them, unless they are left out for a reason of their
+// own (ip_remote_multi_client_cooloff.go).
+//
+// Clearing an exit away resets the flows it still has. While another exit is
+// left, a connection attempt that the ended one never answered goes on there
+// with its next retransmit (clientDialFailure), so the pass then waits out its
+// time. A warned exit is one too: it carries flows until it ends.
 //
 // An exit that ended ends one pass at most: between passes the window lets it
 // go, or keeps it warned while many fail at once (verdictRemovalAllowed), and
 // the requests of a pass name no warned exit.
 func (self *multiClientWindow) searchLeftWithEndedExit() bool {
+	// the limited window has no formation, and doesn't know of the others' exits
+	formation := self.formation.Load()
+	// before this window's lock: two windows' locks are never held at once
+	if formation == nil || formation.holdsExitBeside(self) {
+		return false
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if !self.search.answeredEmpty {
 		return false
 	}
+	leftOut := false
 	for _, client := range self.clients {
-		if client.IsDone() && !client.isWarning() {
-			return true
+		if !client.IsDone() {
+			return false
 		}
+		leftOut = leftOut || !client.isWarning()
 	}
-	return false
+	return leftOut
 }
 
 // Notifies the pass of its next empty answer.
