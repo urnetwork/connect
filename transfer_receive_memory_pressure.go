@@ -25,6 +25,8 @@ type receiveMemoryPressureRequest struct {
 	opening bool
 	// queueByteCount is only what the message takes decoded, not its way on
 	part bool
+	// the next message, refused at an earlier copy already
+	again bool
 }
 
 // The RX root lock guards this state. The worker validates and installs active;
@@ -83,6 +85,7 @@ func (self *ReceiveSequence) requestReceiveMemoryPressure(scan receiveMemoryPack
 		root.admissionLock.Unlock()
 		return
 	}
+	self.noteReceiveMemoryPressureAgainWithLock(&request)
 	state.pending, state.pendingSet = request, true
 	root.admissionLock.Unlock()
 	// Reuse the existing worker-control edge. An empty close request does not
@@ -182,6 +185,7 @@ func (self *ReceiveSequence) requestReceiveMemoryGrowth(item *receiveItem, addit
 		state.part = true
 		self.countKeptRoomWithLock()
 	}
+	self.noteReceiveMemoryPressureAgainWithLock(&request)
 	state.pending, state.pendingSet = request, true
 	root.admissionLock.Unlock()
 	self.markPressureSince(request.messageId)
@@ -189,6 +193,15 @@ func (self *ReceiveSequence) requestReceiveMemoryGrowth(item *receiveItem, addit
 	case self.closeNotify <- struct{}{}:
 	default:
 	}
+}
+
+// Root admission lock held. Each refused copy of the next message asks once.
+func (self *ReceiveSequence) noteReceiveMemoryPressureAgainWithLock(request *receiveMemoryPressureRequest) {
+	if !self.receivesNextWithLock(request.sequenceNumber, request.head) {
+		return
+	}
+	request.again = self.heldHeadRepair.askedMessageId == request.messageId
+	self.heldHeadRepair.askedMessageId = request.messageId
 }
 
 func (self receiveMemoryPackScan) queueCostInvalid() bool {
@@ -245,6 +258,21 @@ func (self *ReceiveSequence) receiveMemoryPressureAuthorized(request receiveMemo
 	return self.client.ContractManager().ReceiveNoContract(self.source.SourceId)
 }
 
+// Root admission lock held. The room for a contract that is repeated with a held
+// message, as far as the refused one can borrow it. Its sender repeats one only with a
+// message it has none open before. While the exact next one is missing that happens
+// only when an earlier receiver took that one, and the held one takes the room back
+// then (takeReceiveHeldHeadRepairOwner).
+// The first copy that is refused borrows nothing: often others only pass their messages
+// on, and the next copy finds room without it. A connection that took all the room at
+// once kept the others waiting, which then got through one after the other.
+func (self *ReceiveSequence) receiveMemoryPressureContractCreditWithLock(request receiveMemoryPressureRequest) ByteCount {
+	if !request.again || !self.receivesNextWithLock(request.sequenceNumber, request.head) {
+		return 0
+	}
+	return self.heldHeadRepair.reservedByteCount
+}
+
 // Called only on the sequence's Run goroutine. Plan the complete replacement
 // before removing anything: an oversized request cannot discard a partial hold
 // and still fail funding. Committed/SACKed owners are never candidates.
@@ -267,7 +295,8 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 		root.admissionLock.Unlock()
 		return
 	}
-	credit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request.sequenceNumber))
+	credit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request))
+	credit = addReceiveQueueByteCount(credit, self.receiveMemoryPressureContractCreditWithLock(request))
 	// What is free counts too: held messages give only the part that lacks. One that
 	// was refused because it has to leave the other sequences their room doesn't get it
 	// this way.
@@ -328,8 +357,11 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 	}
 	// Another ingress may have borrowed unprotected prefix credit during the
 	// heap scan. Revalidate before publishing the protection or removing a tail.
-	currentCredit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request.sequenceNumber))
+	currentCredit := addReceiveQueueByteCount(state.reservedByteCount, self.receiveMemoryPressurePrefixCreditWithLock(request))
 	free := max(0, request.queueByteCount-addReceiveQueueByteCount(currentCredit, reclaimByteCount))
+	// What is free goes first, then the room for a repeated contract.
+	contract := min(self.receiveMemoryPressureContractCreditWithLock(request), max(0, free-budget.Available()))
+	free -= contract
 	if 0 < free && (!request.head && !self.leavesGapFreeRoomWithLock(root, request.sequenceNumber, free) || !budget.tryReserveWithLock(free)) {
 		if !state.pendingSet || request.sequenceNumber < state.pending.sequenceNumber {
 			state.pending, state.pendingSet = request, true
@@ -337,7 +369,9 @@ func (self *ReceiveSequence) applyReceiveMemoryPressure() {
 		root.admissionLock.Unlock()
 		return
 	}
-	state.reservedByteCount += free
+	self.heldHeadRepair.reservedByteCount -= contract
+	self.heldHeadRepair.lentByteCount += contract
+	state.reservedByteCount += free + contract
 	if 0 < removeCount {
 		self.gaveWayEnd = max(self.gaveWayEnd, gaveWayEnd)
 	}
@@ -396,7 +430,7 @@ func (self *ReceiveSequence) markPressureSince(messageId Id) {
 
 // The room kept for a missing message goes back when its gap would have ended, also
 // with nothing held behind it, and before that once memory isn't short any more.
-// Returns when its gap ends, zero with no room kept. Called by Run with nothing held.
+// Returns when to look again, zero with no room kept. Called by Run with nothing held.
 func (self *ReceiveSequence) expireReceiveMemoryPressure(now time.Time) time.Time {
 	budget := self.receiveQueue.budget
 	if self.pressureSince.IsZero() || budget == nil {
@@ -418,6 +452,11 @@ func (self *ReceiveSequence) expireReceiveMemoryPressure(now time.Time) time.Tim
 		self.pressureSince = time.Time{}
 		return time.Time{}
 	}
+	if interval := self.receiveBufferSettings.KeptRoomLookTimeout; 0 < interval {
+		if again := now.Add(interval); again.Before(deadline) {
+			return again
+		}
+	}
 	return deadline
 }
 
@@ -428,7 +467,7 @@ func (self *ReceiveSequence) clearReceiveMemoryPressureWithLock() ByteCount {
 	if state.reclaimOwner != nil {
 		panic("pressure revoked during tentative return")
 	}
-	released := state.reservedByteCount
+	released := self.repayReceiveHeldHeadRepairWithLock(state.reservedByteCount)
 	part := state.part
 	*state = receiveMemoryPressure{}
 	if part {
@@ -457,7 +496,7 @@ func (self *ReceiveSequence) returnReceiveMemoryPressureWithLock(owner *decodedP
 	if state.reclaimOwner == owner {
 		state.reclaimOwner = nil
 		if state.activeSet && !self.holdPromise.closed {
-			prefixCredit := self.receiveMemoryPressurePrefixCreditWithLock(state.active.sequenceNumber)
+			prefixCredit := self.receiveMemoryPressurePrefixCreditWithLock(state.active)
 			retained = min(byteCount, max(0, state.active.queueByteCount-state.reservedByteCount-prefixCredit))
 			state.reservedByteCount += retained
 		}

@@ -126,7 +126,7 @@ func TestPingPacerPingsWhereAResetPerWriteDid(t *testing.T) {
 			var pacer *pingPacer
 			var timer *time.Timer
 			if paced {
-				pacer = newPingPacer(epoch, epoch, 0, time.Now(), func() { armCount += 1 })
+				pacer = newPingPacer(epoch, epoch, 0, nil, func() { armCount += 1 })
 				defer pacer.stop()
 				timer = pacer.timer
 			} else {
@@ -144,18 +144,18 @@ func TestPingPacerPingsWhereAResetPerWriteDid(t *testing.T) {
 					return
 				case <-writes:
 					if paced {
-						pacer.wrote(time.Now())
+						pacer.wrote()
 					} else {
 						resetWakeupTimer(timer, epoch, epoch, 0)
 						armCount += 1
 					}
 				case <-timer.C:
 					if paced {
-						if !pacer.fired(time.Now()) {
+						if !pacer.fired() {
 							continue
 						}
 						pingTimes = append(pingTimes, time.Since(start))
-						pacer.pinged(time.Now())
+						pacer.pinged()
 					} else {
 						pingTimes = append(pingTimes, time.Since(start))
 						resetWakeupTimer(timer, epoch, epoch, 0)
@@ -207,14 +207,14 @@ func TestPingPacerOffsetShiftsThePing(t *testing.T) {
 		if WakeupTime(start, epoch) != start {
 			t.Fatal("the bubble clock does not start on a wakeup boundary")
 		}
-		pacer := newPingPacer(epoch, epoch, offset, start, nil)
+		pacer := newPingPacer(epoch, epoch, offset, nil, nil)
 		defer pacer.stop()
 		var pingTimes []time.Duration
 		for len(pingTimes) < 3 {
 			<-pacer.timer.C
-			if pacer.fired(time.Now()) {
+			if pacer.fired() {
 				pingTimes = append(pingTimes, time.Since(start))
-				pacer.pinged(time.Now())
+				pacer.pinged()
 			}
 		}
 		// pings complete in no time here, so each lands on the next boundary

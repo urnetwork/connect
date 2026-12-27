@@ -22,6 +22,8 @@ package connect
 //     (TestCellularHandoverRecoversAProviderPackTheOutageLost);
 //   - a radio that slept wakes without a verdict against any exit
 //     (TestCellularSleepingRadioWakesWithoutAVerdict);
+//   - the ping of a phone that naps reaches the platform within its read limit,
+//     through the radio's wake-up (TestCellularNapsKeepWithinTheReadLimit);
 //   - time to connect and to the first byte stay within their budgets
 //     (TestCellularTimeToConnectAndFirstByteWithinBudget,
 //     TestCellularPlatformTransportConnectsWithinBudget);
