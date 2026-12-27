@@ -6910,7 +6910,10 @@ paths:
         Zero or omission buys one step. For other SKUs omit `quantity`,
         or send zero or one. An invalid quantity returns 400. Closed
         sales, the network's daily limit or its balance cap can prevent
-        a quote and return 403. An unavailable compute ledger returns
+        a quote and return 403. Closed sales answer `error` and `reason`,
+        `sales_closed` or, while credit pays only for web search, whose
+        terms a person accepts, `agent_sales_closed`: a person can buy
+        then and an agent can't. An unavailable compute ledger returns
         503. Keep the quantity unchanged on the signed retry.
 
         The terms' `error` states the price. The x402 SDK clients refuse any
@@ -10669,7 +10672,9 @@ paths:
         `rate_limited` applies to too many invoices in a minute.
 
         For compute credits, `sales_closed` means sales are closed to this
-        network. `daily_limit` and `balance_cap` mean this purchase would
+        network, and `agent_sales_closed` that nobody but its agent is in it
+        while credit pays only for web search, whose terms a person accepts.
+        `daily_limit` and `balance_cap` mean this purchase would
         exceed the network's daily load or balance cap. `start_failed`
         includes a failure to read the ledger limits.
       operationId: cryptoPaymentIntent
@@ -26389,6 +26394,9 @@ components:
             product is configured for it).
             `item_unavailable`: the item cannot be sold now.
             `sales_closed`: compute credit sales are closed to this network.
+            `agent_sales_closed`: compute credit is sold to people and not to
+            agents for now, since it pays only for web search, whose terms a
+            person accepts.
             `daily_limit`: the invoice would exceed the network's daily compute purchases.
             `balance_cap`: the invoice would exceed the network's compute balance cap.
             `offer_unavailable`: the welcome offer is not, or no longer,
