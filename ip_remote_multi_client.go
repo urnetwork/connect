@@ -4035,15 +4035,18 @@ func NewRemoteUserNatMultiClient(
 		limitedWindow.resizeMonitor.NotifyAll()
 	}
 	// the normal windows' shared formation (ip_remote_multi_client_fill.go)
+	windows := []*multiClientWindow{}
 	normalWindows := []*multiClientWindow{}
 	resizeMonitors := []*Monitor{}
 	for windowType, window := range multiClient.windows {
+		windows = append(windows, window)
 		if windowType != WindowTypeLimited {
 			normalWindows = append(normalWindows, window)
 			resizeMonitors = append(resizeMonitors, window.resizeMonitor)
 		}
 	}
 	multiClient.formation = newWindowFormation(resizeMonitors...)
+	multiClient.formation.windows = windows
 	for _, window := range normalWindows {
 		window.formation.Store(multiClient.formation)
 	}
@@ -18631,6 +18634,14 @@ func (self *multiClientWindow) expand(
 		defer mutex.Unlock()
 		return self.settleSearch(tried, providerFailed, admitted)
 	}
+	searchLeftWithEndedExit := func() bool {
+		if fixedDestination {
+			return false
+		}
+		mutex.Lock()
+		defer mutex.Unlock()
+		return tried == providerFailed+admitted && self.searchLeftWithEndedExit()
+	}
 	// registered before the cleanup below, so every candidate ended by then
 	defer func() {
 		settleSearch()
@@ -18798,6 +18809,11 @@ requestCandidates:
 		searchChanged := self.searchNotify()
 		if settleSearch() && pass.publish != nil {
 			pass.publish()
+		}
+		// but not where every exit has ended, and all it could still find is
+		// one's provider: the next pass asks for that one
+		if searchLeftWithEndedExit() {
+			break requestCandidates
 		}
 		select {
 		case <-self.ctx.Done():

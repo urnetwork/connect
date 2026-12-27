@@ -60,6 +60,9 @@ type windowFormation struct {
 	windowExitDones map[WindowType][]<-chan struct{}
 	// wake the windows to publish under a new generation. Not changed once made.
 	resizeMonitors []*Monitor
+	// every window of the connection, the limited one too. Set before the
+	// windows read the formation, and not changed after.
+	windows []*multiClientWindow
 }
 
 func newWindowFormation(resizeMonitors ...*Monitor) *windowFormation {
@@ -93,6 +96,18 @@ func (self *windowFormation) currentGeneration() uint64 {
 		return 0
 	}
 	return self.generation.Load()
+}
+
+// Whether another window than except that takes the connection's traffic holds
+// an exit that has not ended. Takes each window's lock in turn, never two at
+// once, so it is called with no window lock held.
+func (self *windowFormation) holdsExitBeside(except *multiClientWindow) bool {
+	for _, window := range self.windows {
+		if window != except && !window.profileInactive() && window.hasUsableExit() {
+			return true
+		}
+	}
+	return false
 }
 
 func (self *windowFormation) wake() {
