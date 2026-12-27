@@ -839,3 +839,53 @@ func TestSearchEndsForAnEndedExitOnlyWhereNoneIsLeft(t *testing.T) {
 		})
 	}
 }
+
+// What an app sees of it: its exit ends while a connection attempt has no answer
+// yet, the window searches with nobody else on offer, and another exit is left.
+// The attempt goes on there with a retransmit, and the app hears of no error.
+func TestConnectionAttemptOutlivesItsExitWhereAnotherIsLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := reraceFlow(4, 0, 45100)
+		harness := newReraceHarness(t, []reraceExitSpec{
+			{name: "a", tier: 0, answer: func(candidate *IpPath) reraceAnswer {
+				if reraceSameFlow(candidate, path) {
+					return reraceSilent
+				}
+				return reraceAccept
+			}},
+			{name: "b", tier: 1},
+		}, nil)
+		// an exit is given up for its silence only while it carries others
+		reraceHealthySibling(t, harness, 4)
+		// the start of a search, which the platform answers at once
+		window := harness.multiClient.windows[WindowTypeQuality]
+		for pass := window.searchPass(); window.searchPass() == pass; time.Sleep(10 * time.Millisecond) {
+			if 5*time.Minute < time.Since(harness.start) {
+				t.Fatal("the window doesn't search")
+			}
+		}
+		windowSearchTestCase{windowType: WindowTypeQuality}.waitSearch(t, harness.multiClient, true)
+
+		start := time.Now()
+		harness.syn(path)
+		a := harness.channel("a")
+		if harness.boundTo(path) != a {
+			t.Fatal("the attempt is not with the exit of the best tier")
+		}
+		a.Cancel()
+		for _, offset := range reraceSynSchedule[1:4] {
+			if harness.waitForSynAck(path, start.Add(offset)) {
+				break
+			}
+			harness.syn(path)
+		}
+		harness.settle()
+		packets := harness.delivered(path)
+		if len(packets) != 1 {
+			t.Fatalf("the app received %d packets, want the answer alone", len(packets))
+		}
+		if _, ok := harness.synAck(path); !ok || harness.boundTo(path) != harness.channel("b") {
+			t.Fatal("the attempt did not go on at the exit that is left")
+		}
+	})
+}
