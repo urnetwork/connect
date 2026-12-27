@@ -4,6 +4,7 @@ package connect
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -341,6 +342,88 @@ func TestAPreparedReplacementSetsItsTcpSocketBuffers(t *testing.T) {
 	defer reservation.Release()
 	defer conn.Close()
 	sockets.requireSizes(t, "prepared replacement", address, testingTcpSocketSizesOf(settings.TcpSocketBuffer))
+}
+
+// Each connection a listener accepts takes the sizes: over the listener the
+// settings open, with Go's defaults, which on Linux is a multipath TCP socket
+// that does not pass the unsent size on, over one that was open already, which
+// takes no receive size, and below tls.
+func TestAnAcceptedConnectionTakesTheTcpSocketBuffers(t *testing.T) {
+	tcpSocketBuffer := testingTcpSocketBufferSettings()
+	want := testingTcpSocketSizesOf(tcpSocketBuffer)
+	accept := func(listener net.Listener) *net.TCPConn {
+		t.Helper()
+		t.Cleanup(func() { listener.Close() })
+		conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		acceptedConn, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { acceptedConn.Close() })
+		return acceptedConn.(*net.TCPConn)
+	}
+
+	controls := 0
+	listener, err := tcpSocketBuffer.Listen(t.Context(), net.ListenConfig{
+		Control: func(string, string, syscall.RawConn) error {
+			controls += 1
+			return nil
+		},
+	}, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sizes := readTestingTcpConnSizes(t, accept(listener)); sizes != want {
+		t.Errorf("over the settings' listener: %+v, want %+v", sizes, want)
+	}
+	if controls != 1 {
+		t.Errorf("the listener's own control ran %d times, want once", controls)
+	}
+
+	openListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := readTestingTcpConnSizes(t, accept(tcpSocketBuffer.Listener(openListener)))
+	if sizes.unsent != want.unsent || sizes.send != want.send || sizes.receive == want.receive {
+		t.Errorf("over an open listener: %+v, want the unsent and send sizes of %+v", sizes, want)
+	}
+
+	systemListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := accept(systemListener)
+	system := readTestingTcpConnSizes(t, conn)
+	if system.unsent == want.unsent || system.send == want.send {
+		t.Fatalf("the system's own sizes are the test's: %+v", system)
+	}
+	tcpSocketBuffer.Apply(tls.Server(conn, &tls.Config{}))
+	if sizes := readTestingTcpConnSizes(t, conn); sizes.unsent != want.unsent || sizes.send != want.send {
+		t.Errorf("below tls: %+v, want the unsent and send sizes of %+v", sizes, want)
+	}
+}
+
+// Without any size set, a listener is the system's own.
+func TestAListenerWithoutTcpSocketBuffersIsTheSystems(t *testing.T) {
+	listener, err := TcpSocketBufferSettings{}.Listen(t.Context(), net.ListenConfig{}, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if _, ok := listener.(*net.TCPListener); !ok {
+		t.Fatalf("the listener is a %T", listener)
+	}
+	if (TcpSocketBufferSettings{}).Listener(listener) != listener {
+		t.Fatal("an open listener was wrapped")
+	}
+	if missing := testingTcpSocketBufferSettings().Listener(nil); missing != nil {
+		t.Fatalf("a missing listener became a %T", missing)
+	}
 }
 
 // Only a transport's dial carries its sizes: the sockets its strategy opens for

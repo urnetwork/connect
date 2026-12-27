@@ -10,6 +10,11 @@
 // (ConnectSettings.DialContext). The sockets a strategy opens for anything else,
 // its api requests and the lookups a transport's dial waits for among them,
 // keep the system's sizes.
+//
+// The accepting end sets each connection it accepts (Listen, Listener). A listener
+// does not pass every size on: a Go listener is a multipath TCP socket on Linux,
+// and an ordinary connection it accepts there does not have the listener's
+// UnsentByteCount.
 package connect
 
 import (
@@ -37,8 +42,8 @@ type TcpSocketBufferSettings struct {
 	SendByteCount ByteCount
 	// The socket's receive buffer, which turns the system's automatic size off
 	// and bounds the speed as SendByteCount does. Applied before a socket
-	// connects and never later, since some kernels then keep the window of the
-	// handshake.
+	// connects or listens and never later, since some kernels then keep the
+	// window of the handshake.
 	ReceiveByteCount ByteCount
 }
 
@@ -47,14 +52,83 @@ func (self TcpSocketBufferSettings) enabled() bool {
 	return 0 < self.UnsentByteCount || 0 < self.SendByteCount || 0 < self.ReceiveByteCount
 }
 
-// Applies the unsent and send sizes to a connected TCP socket. A connection
-// that is not the system's own TCP socket is left as it is.
+// Applies the unsent and send sizes to a connected TCP socket, a dialed or an
+// accepted one, also below a tls connection. A connection that is not over the
+// system's own TCP socket is left as it is.
 func (self TcpSocketBufferSettings) Apply(conn net.Conn) {
-	if tcpConn, ok := conn.(*net.TCPConn); ok && self.enabled() {
-		if raw, err := tcpConn.SyscallConn(); err == nil {
-			self.applyRaw(raw, false)
+	if !self.enabled() {
+		return
+	}
+	for range tcpSocketBufferMaxConnDepth {
+		switch socket := conn.(type) {
+		case *net.TCPConn:
+			if raw, err := socket.SyscallConn(); err == nil {
+				self.applyRaw(raw, false)
+			}
+			return
+		case interface{ NetConn() net.Conn }:
+			conn = socket.NetConn()
+		default:
+			return
 		}
 	}
+}
+
+// How many connections Apply looks through for the socket: tls over a wrapped
+// connection over a wrapped socket, and one to spare.
+const tcpSocketBufferMaxConnDepth = 4
+
+// Opens a TCP listener whose connections take the settings, the receive size
+// among them, which the listener passes on. Without any size set this is
+// listenConfig.Listen.
+func (self TcpSocketBufferSettings) Listen(
+	ctx context.Context,
+	listenConfig net.ListenConfig,
+	network string,
+	address string,
+) (net.Listener, error) {
+	if !self.enabled() {
+		return listenConfig.Listen(ctx, network, address)
+	}
+	previous := listenConfig.Control
+	listenConfig.Control = func(network string, address string, raw syscall.RawConn) error {
+		if previous != nil {
+			if err := previous(network, address, raw); err != nil {
+				return err
+			}
+		}
+		self.applyRaw(raw, true)
+		return nil
+	}
+	listener, err := listenConfig.Listen(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return self.Listener(listener), nil
+}
+
+// The listener with the unsent and send sizes set on each connection it
+// accepts, for a listener that is open already. Without any size set, or
+// without a listener, this is what it was given.
+func (self TcpSocketBufferSettings) Listener(listener net.Listener) net.Listener {
+	if listener == nil || !self.enabled() {
+		return listener
+	}
+	return &tcpSocketBufferListener{Listener: listener, settings: self}
+}
+
+// Sets each connection it accepts.
+type tcpSocketBufferListener struct {
+	net.Listener
+	settings TcpSocketBufferSettings
+}
+
+func (self *tcpSocketBufferListener) Accept() (net.Conn, error) {
+	conn, err := self.Listener.Accept()
+	if err == nil {
+		self.settings.Apply(conn)
+	}
+	return conn, err
 }
 
 // Best effort: what the system refuses keeps the system's own size.
