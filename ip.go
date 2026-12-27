@@ -5960,6 +5960,9 @@ type ioDeadline struct {
 	// installed on the socket; zero before the first operation and after a
 	// failed install
 	deadline time.Time
+	// called when the socket has taken a part of a write that goes on; nil for
+	// none
+	progress func()
 }
 
 func newIoDeadline(timeout time.Duration, setDeadline func(time.Time) error) *ioDeadline {
@@ -6038,6 +6041,9 @@ func (self *ioDeadline) writeWithProgress(socket net.Conn, buffers net.Buffers) 
 		if netErr, ok := err.(net.Error); ok && netErr.Timeout() && 0 < wn {
 			// progress inside this deadline window: the peer is alive and
 			// draining, so give the remainder a fresh window
+			if self.progress != nil {
+				self.progress()
+			}
 			if start, err = self.restart(); err != nil {
 				return n, err
 			}
@@ -7000,6 +7006,9 @@ func (self *TcpSequence) Run() {
 		bufferStorage := make([][]byte, 0, self.tcpBufferSettings.WriteBatchSize)
 		// the writer owns the socket's write deadline
 		writeDeadline := newIoDeadline(self.tcpBufferSettings.WriteTimeout, socket.SetWriteDeadline)
+		// an upload that the upstream takes slowly is active before the whole
+		// write is through
+		writeDeadline.progress = self.UpdateLastActivityTime
 
 		for {
 			batch = batch[:0]
@@ -8105,10 +8114,11 @@ send:
 				}
 			}()
 			if done && readWaitsOnSource.Swap(false) {
-				// the reader resets the source; a second fire ends a flow whose
-				// reset found no way out
+				// The reader resets the source. The reset has as long to reach
+				// it as a write has to make progress, then the flow ends
+				// without it.
 				closeUpstream()
-				armIdleTimer(idleTimeout)
+				armIdleTimer(self.tcpBufferSettings.WriteTimeout)
 				continue
 			}
 			if done {

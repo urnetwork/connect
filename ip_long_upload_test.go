@@ -5,6 +5,7 @@
 package connect
 
 import (
+	"bytes"
 	"io"
 	"math"
 	"net"
@@ -15,6 +16,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Counts what the upstream reads until it ends.
@@ -236,6 +239,130 @@ func TestTcpFlowLongUploadToAStalledUpstreamIsReset(t *testing.T) {
 			t.Fatalf("the stalled upload was reset after %s, want %s", got.Sub(stalledAt), writeTimeout)
 		}
 	})
+}
+
+// A server that takes an upload slowly, a part of one write at a time, gets all
+// of it and answers. The source probes the closed window meanwhile.
+func TestTcpFlowSlowlyTakenUploadIsNotCutOff(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newTcpReapTestFlow(t, DefaultTcpBufferSettingsWithBufferSize(16))
+		upload := make([]byte, 100)
+		for i := range upload {
+			upload[i] = byte(i)
+		}
+		f.send(f.newSendItem(upload))
+		taken := []byte{}
+		part := make([]byte, 1)
+		for startTime := time.Now(); time.Since(startTime) < 3*f.settings.ReadTimeout; {
+			time.Sleep(f.settings.WriteTimeout / 2)
+			synctest.Wait()
+			if !f.reset().IsZero() || f.done() {
+				t.Fatalf("the upload was cut off %s after it began, while the server was taking it", time.Since(startTime))
+			}
+			if _, err := io.ReadFull(f.upstream, part); err != nil {
+				t.Fatalf("the upstream read after %d bytes: %v", len(taken), err)
+			}
+			taken = append(taken, part...)
+			f.keepAlive()
+		}
+		rest := make([]byte, len(upload)-len(taken))
+		if _, err := io.ReadFull(f.upstream, rest); err != nil {
+			t.Fatalf("the upstream read the rest of the upload: %v", err)
+		}
+		if taken = append(taken, rest...); !bytes.Equal(taken, upload) {
+			t.Fatalf("the upstream took %v, want %v", taken, upload)
+		}
+		if n, err := f.upstream.Write([]byte("answer")); n != len("answer") || err != nil {
+			t.Fatalf("the flow took %d bytes of the answer, %v", n, err)
+		}
+		synctest.Wait()
+		if !f.reset().IsZero() || f.done() {
+			t.Fatal("the flow ended at the answer")
+		}
+	})
+}
+
+// A quiet flow whose reset cannot reach the source ends without it, WriteTimeout
+// after it tried.
+func TestTcpFlowQuietAfterALongUploadEndsWhenItsResetIsStuck(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		var stuck atomic.Bool
+		f := newTcpReapTestFlowWithSetup(t, DefaultTcpBufferSettingsWithBufferSize(16), func(sequence *TcpSequence) {
+			receive := sequence.receiveCallback
+			sequence.receiveCallback = func(source TransferPath, transferKey TransferKey, provideMode protocol.ProvideMode, mode receiveRecoveryMode, ipPath *IpPath, packet []byte) {
+				if stuck.Load() {
+					<-sequence.ctx.Done()
+					return
+				}
+				receive(source, transferKey, provideMode, mode, ipPath, packet)
+			}
+		})
+		countUpstreamReads(f.upstream)
+		lastSourceAt := f.longUpload()
+		stuck.Store(true)
+		time.Sleep(time.Until(lastSourceAt.Add(f.settings.IdleTimeout + f.settings.WriteTimeout - time.Nanosecond)))
+		synctest.Wait()
+		if f.done() {
+			t.Fatal("the flow ended before its reset had WriteTimeout to reach the source")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !f.done() {
+			t.Fatalf("the flow goes on %s after the source's last bytes, its reset stuck", time.Since(lastSourceAt))
+		}
+	})
+}
+
+// A source that was last heard before the server spoke or closed waits for
+// nothing: its flow ends at IdleTimeout, on time and without a reset, whether
+// the upload before it was short or long.
+func TestTcpFlowOfAVanishedSourceEndsWithoutAReset(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, c := range []struct {
+		name   string
+		long   bool
+		server func(net.Conn) error
+	}{
+		{name: "answer to a short upload", server: writeUpstreamAnswer},
+		{name: "answer to a long upload", long: true, server: writeUpstreamAnswer},
+		{name: "close after a long upload", long: true, server: net.Conn.Close},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newTcpReapTestFlow(t, DefaultTcpBufferSettingsWithBufferSize(16))
+			countUpstreamReads(f.upstream)
+			var lastSourceAt time.Time
+			if c.long {
+				lastSourceAt = f.longUpload()
+			} else {
+				// the answer is read under the deadline of the first read
+				time.Sleep(time.Second)
+				f.send(f.newSendItem([]byte("part")))
+				synctest.Wait()
+				lastSourceAt = time.Now()
+			}
+			time.Sleep(time.Second)
+			if err := c.server(f.upstream); err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			time.Sleep(time.Until(lastSourceAt.Add(f.settings.IdleTimeout - time.Nanosecond)))
+			synctest.Wait()
+			if f.done() || !f.reset().IsZero() {
+				t.Fatalf("%s: the flow ended before IdleTimeout", c.name)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if reset := f.reset(); !f.done() || !reset.IsZero() {
+				t.Fatalf("%s: at IdleTimeout the flow ended=%t, reset=%t, want an end without a reset", c.name, f.done(), !reset.IsZero())
+			}
+		})
+	}
+}
+
+func writeUpstreamAnswer(upstream net.Conn) error {
+	_, err := upstream.Write([]byte("answer"))
+	return err
 }
 
 // Opens one flow through the provider egress path, over upstreams with a read
