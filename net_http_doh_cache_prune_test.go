@@ -184,11 +184,11 @@ func TestDohAnswerExpiresWhileTheHostSleeps(t *testing.T) {
 				t.Errorf("%s, %s: valid %t, want %t", step.name, c.label, valid, step.valid)
 			}
 			usable := c.stale && step.usable
-			if got := c.result.staleUsable(now); got != usable {
+			if got := c.result.staleUsable(now, dohStaleServeBound); got != usable {
 				t.Errorf("%s, %s: stale-usable %t, want %t", step.name, c.label, got, usable)
 			}
 			// the cache keeps what may still be served, and nothing else
-			if keep := hostBefore(now, c.result.pruneTime(missExpiration)); keep != (step.valid || usable) {
+			if keep := hostBefore(now, c.result.pruneTime(missExpiration, dohStaleServeBound)); keep != (step.valid || usable) {
 				t.Errorf("%s, %s: kept %t, want %t", step.name, c.label, keep, step.valid || usable)
 			}
 		}
