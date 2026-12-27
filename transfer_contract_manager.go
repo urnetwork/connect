@@ -1886,7 +1886,11 @@ func inboundProviderStreamPolicy(
 func (self *ContractManager) inboundProviderStreamPolicy() (allowAny bool, allowNetwork bool) {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
-	return inboundProviderStreamPolicy(self.provideModes, self.providePaused)
+	allowAny, allowNetwork = inboundProviderStreamPolicy(self.provideModes, self.providePaused)
+	if self.client != nil && self.client.settings != nil && self.client.settings.ProviderStreamNetworkOnly {
+		allowAny = false
+	}
+	return
 }
 
 func (self *ContractManager) reconcileInboundProviderStreams() {

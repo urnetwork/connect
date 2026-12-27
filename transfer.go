@@ -2169,6 +2169,13 @@ type ClientSettings struct {
 	// and must survive their return-traffic provide registration.
 	ProviderStreamPolicy bool
 
+	// Holds ProviderStreamPolicy to this network whatever the client provides: a
+	// P2P stream shows each end's address to the other, so a client that also
+	// serves guests (`ProvideMode_FriendsAndFamily`) opens one only with a peer
+	// of its own network, and a guest's stays on the platform transport. No
+	// effect without ProviderStreamPolicy. False, the default, changes nothing.
+	ProviderStreamNetworkOnly bool
+
 	// Holds a P2P carrier to its peer as source. A frame read from a P2P route
 	// whose source is not that route's peer is dropped and counted before it is
 	// decoded, and a route that names no peer delivers nothing. This holds every
@@ -3263,7 +3270,7 @@ func (self *Client) unwrapFrame(sourceId Id, roleHint protocol.SequenceRole, com
 		// while that session is still current (QD-1524,
 		// ReceiveSequence.verifiedClientKeyFor).
 		var verifiedClientKey *[ed25519.PublicKeySize]byte
-		if self.encryptionSessionManager.settings.ExposeVerifiedPeerClientKey {
+		if settings := self.encryptionSessionManager.settings; settings.ExposeVerifiedPeerClientKey && settings.verifiedHost() {
 			verifiedClientKey = session.verifiedClientKey()
 		}
 		return plaintext, session.role, session.companion, verifiedClientKey, sealedUnder, nil
@@ -20269,6 +20276,11 @@ type ReceiveSequence struct {
 	// alive for the stream's lifetime; released when the sequence terminates.
 	// Nil when encryption is disabled or this is control-plane traffic.
 	session *peerEncryptionSession
+	// Whether the peer has shown on this sequence that it seals, and in frames
+	// that ask for no acknowledgement (transfer_encrypt_sticky_receive.go). Only
+	// the receive worker writes them.
+	peerSealedInOrder   bool
+	peerSealedUnordered bool
 
 	// rejectRetransmits is set when this sequence presents a malformed,
 	// unverifiable, or otherwise unusable contract. The owning ReceiveBuffer
@@ -20537,6 +20549,9 @@ func newReceiveSequenceWithLogicalLaneBudget(
 		)
 		if seq.session == nil && client.encryptionSessionManager.settings.Mode != EncryptionModeOff {
 			seq.cancel()
+		}
+		if seq.session != nil && seq.session.peerHasSealed() {
+			seq.peerSealedInOrder, seq.peerSealedUnordered = true, true
 		}
 	}
 	return seq
@@ -23157,7 +23172,7 @@ func (self *ReceiveSequence) receiveNack(receivePack *ReceivePack) (bool, error)
 func (self *ReceiveSequence) verifiedClientKeyFor(item *receiveItem) (*[ed25519.PublicKeySize]byte, *Id) {
 	session := self.session
 	if item.unwrapped || session == nil || session.manager == nil ||
-		!session.manager.settings.ExposeVerifiedPeerClientKey {
+		!session.manager.settings.ExposeVerifiedPeerClientKey || !session.manager.settings.verifiedHost() {
 		return nil, nil
 	}
 	return session.currentVerifiedSession()
@@ -23246,7 +23261,7 @@ func (self *ReceiveSequence) receiveHead(item *receiveItem) {
 	if self.session != nil {
 		self.noteControlsInOrder(item, appFrames)
 		appFrames = self.deliverEncryptedControlFrames(appFrames, item.sequenceNumber, passed)
-		if item.unwrapped && 0 < len(appFrames) && self.session.RequireEncryption() {
+		if self.refusesPlaintextItem(item) && 0 < len(appFrames) {
 			// Fail-closed receive gate (EncryptionModeRequired, or a peer
 			// StickyRequired holds): only what came sealed reaches the
 			// application, so a plaintext application frame from a peer for

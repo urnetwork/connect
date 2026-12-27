@@ -122,6 +122,8 @@ type stickyRigSettings struct {
 	bContractLife time.Duration
 	mutateA       func(*ClientSettings)
 	mutateB       func(*ClientSettings)
+	// how long each message is on its way, in order; zero for none
+	delay time.Duration
 }
 
 // Two clients on a tapped loopback, granted Network contracts by each other.
@@ -204,8 +206,8 @@ func newStickyRig(t *testing.T, ctx context.Context, rigSettings stickyRigSettin
 	bTapped := make(chan []byte)
 	aTapDone := rig.aWire.relay(ctx, aSend, aTapped)
 	bTapDone := rig.bWire.relay(ctx, bSend, bTapped)
-	aConditioner, bReceive := newConditioner(ctx, aTapped)
-	bConditioner, aReceive := newConditioner(ctx, bTapped)
+	aConditioner, bReceive := newConditioner(ctx, stickyDelayLine(ctx, aTapped, rigSettings.delay))
+	bConditioner, aReceive := newConditioner(ctx, stickyDelayLine(ctx, bTapped, rigSettings.delay))
 
 	provideModes := map[protocol.ProvideMode]bool{protocol.ProvideMode_Network: true}
 	makeSettings := func(mode EncryptionMode, sticky bool, mutate func(*ClientSettings)) *ClientSettings {
