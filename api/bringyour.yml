@@ -26578,6 +26578,16 @@ components:
             in the past means with its next connection.
           type: string
           format: date-time
+        cause:
+          description: |
+            after a failed trial only: what it failed on. `network_checks`: no
+            network check of the trial passed. `reliability`: the device wasn't
+            connected steadily enough; `ranking` has its reliability. Absent
+            when the cause isn't known.
+          type: string
+          enum:
+            - network_checks
+            - reliability
 
     ProviderStatusProvided:
       description: |
