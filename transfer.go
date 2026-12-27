@@ -7412,6 +7412,13 @@ func (self *SendBuffer) lookupSendSequence(id sendSequenceId, skip *SendSequence
 	if self.wireSendSequences[wireId] == sendSequence {
 		delete(self.wireSendSequences, wireId)
 	}
+	if id.LogicalLane == 0 {
+		// Its close finds another lane zero in its place, or none, and leaves the
+		// data lanes that it opened (endLogicalLanes).
+		for _, logicalLane := range self.endLogicalLanesWithLock(id.logicalLaneBase()) {
+			logicalLane.Cancel()
+		}
+	}
 	return nil
 }
 

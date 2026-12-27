@@ -197,6 +197,34 @@ func TestFirstTriesMeetNoMoreSilentProvidersThanListed(t *testing.T) {
 	}
 }
 
+// The first tries of a window that holds no exit are an even draw of the answer,
+// however the platform listed it: two providers it listed first are both among
+// the first two tries no more often than any two are. In the order of the map
+// they stay together, and are so more than three times as often.
+func TestFirstTriesAreAnEvenDrawOfASmallAnswer(t *testing.T) {
+	const providerCount = 8
+	const drawCount = 10000
+	bothCount := 0
+	for range drawCount {
+		destinations := map[MultiHopId]DestinationStats{}
+		for i := range providerCount {
+			tier := 0
+			if 2 <= i {
+				tier = answerTierBandSize
+			}
+			destinations[RequireMultiHopId(NewId())] = DestinationStats{Tier: tier}
+		}
+		bands := answerOrderTestBands(answerOrder{firstExit: true}.destinations(destinations))
+		if bands[0] == 0 && bands[1] == 0 {
+			bothCount += 1
+		}
+	}
+	// one pair in the 28 there are, 357 of the draws, give or take 19
+	if bothCount < 257 || 457 < bothCount {
+		t.Errorf("the two listed first were the first two tries in %d of %d draws, want about %d", bothCount, drawCount, drawCount*2/(providerCount*(providerCount-1)))
+	}
+}
+
 // A live test's network, whose silent providers are the first band of its
 // answers.
 type answerOrderTestNetwork struct {
@@ -218,7 +246,7 @@ func (self *answerOrderTestNetwork) NextDestinations(count int, excludeDestinati
 
 // A window that wants one exit and tries one provider at a time, on an answer
 // whose first band does not answer: most starts have their first exit at once,
-// as with an answer in no order, where at most one start in five meets a silent
+// as with an answer in no order, where one start in five meets a silent
 // provider.
 func TestSilentFirstBandDoesNotHoldEveryStart(t *testing.T) {
 	const startCount = 20
@@ -226,13 +254,11 @@ func TestSilentFirstBandDoesNotHoldEveryStart(t *testing.T) {
 	for range startCount {
 		stickyNamedTestBubble(t, func(t *testing.T, stickyNetwork *stickyNamedTestNetwork) {
 			network := &answerOrderTestNetwork{newWindowSearchTestNetwork(stickyNetwork)}
-			// a map lists what it was given first more often, so the silent
-			// ones are given last
-			for range 8 {
-				network.addProvider(true)
-			}
 			for range 2 {
 				network.addDeadProvider()
+			}
+			for range 8 {
+				network.addProvider(true)
 			}
 			multi := newStickyNamedTestClientWithGenerator(t, stickyNetwork, network, unfixedTestProfile(WindowTypeQuality), false, func(settings *MultiClientSettings) {
 				settings.EvaluationPoolMultiple = 1
@@ -248,7 +274,7 @@ func TestSilentFirstBandDoesNotHoldEveryStart(t *testing.T) {
 		})
 	}
 	t.Logf("%d of %d starts waited for a silent provider", heldCount, startCount)
-	// at most one start in five by chance, and every start by band
+	// one start in five by chance, and every start by band
 	if 13 <= heldCount {
 		t.Errorf("%d of %d starts waited for a silent provider", heldCount, startCount)
 	}

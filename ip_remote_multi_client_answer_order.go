@@ -7,10 +7,15 @@
 // of that again from the fill's (GEOMAP.md §10.3, server FP2-PROTOCOL.md
 // §6). An answer often lists more than a window tries: at most
 // multiClientExpandStepMax at a time, of which it keeps the first that answer.
-// So a window tries the bands in turn, the lowest first. A generator answers
-// with a map, whose order says nothing.
+// So a window tries the bands in turn, the lowest first.
 //
-// Inside a band the order is the map's, random. The tier orders a band's
+// A generator answers with a map. Its order says nothing, and is no even draw
+// either: it starts at a random entry and mostly goes on as the entries were
+// put in, so the first band of a small answer, which the platform lists first,
+// stays together, its silent providers one behind the other. So a window
+// shuffles the answer before it orders it.
+//
+// Inside a band the order stays the shuffle's. The tier orders a band's
 // providers too, but a place with few providers answers every device alike, and
 // all of them would then try the same first ones. Among the exits it holds a
 // window prefers the lower tier by itself (minTierClients).
@@ -35,6 +40,7 @@ package connect
 
 import (
 	"cmp"
+	mathrand "math/rand/v2"
 	"slices"
 )
 
@@ -73,7 +79,8 @@ func (self *multiClientWindow) answerOrder(ipv6First bool) answerOrder {
 	}
 }
 
-// The destinations of one answer in the order a window tries them.
+// The destinations of one answer in the order a window tries them, from an even
+// draw of all of them.
 func (self answerOrder) destinations(destinations map[MultiHopId]DestinationStats) []enumeratedDestination {
 	listed := make([]enumeratedDestination, 0, len(destinations))
 	for destination, stats := range destinations {
@@ -82,6 +89,9 @@ func (self answerOrder) destinations(destinations map[MultiHopId]DestinationStat
 			stats:       stats,
 		})
 	}
+	mathrand.Shuffle(len(listed), func(i int, j int) {
+		listed[i], listed[j] = listed[j], listed[i]
+	})
 	return self.order(listed)
 }
 

@@ -62,6 +62,12 @@ func (self *flowAnswer) move() {
 	}
 }
 
+// Whether another exit has answered the flow, and the one that has it now has not.
+func (self *flowAnswer) waitsForNewExit() bool {
+	const waits = flowAnsweredBit | flowMovedBit
+	return self.state.Load()&waits == waits
+}
+
 // How many exits have refused the flow since it was moved.
 func (self *flowAnswer) refusalCount() int {
 	return int(self.state.Load() / flowRefusalUnit)
@@ -75,6 +81,10 @@ func (self *flowAnswer) forgetRefusals() {
 	self.state.And(flowRefusalUnit - 1)
 }
 
+func quicFlow(ipPath *IpPath) bool {
+	return ipPath != nil && ipPath.Protocol == IpProtocolUdp && ipPath.DestinationPort == 443
+}
+
 // Whether client has the flow, which another exit has answered and client has
 // not.
 //
@@ -82,6 +92,16 @@ func (self *flowAnswer) forgetRefusals() {
 func (self *multiClientChannelUpdate) movedToWithLock(client *multiClientChannel) bool {
 	return client != nil && self.client.Load() == client &&
 		self.receivedInbound.Load() && !self.receivedInbound.byCurrentExit()
+}
+
+// movesOnExitLoss is whether a flow goes to another exit when the one that has it
+// goes away, if there is another: an answered quic connection does, since its app
+// can go on over the new exit.
+func (self *RemoteUserNatMultiClient) movesOnExitLoss(update *multiClientChannelUpdate) bool {
+	return self.reliabilitySettings().QuicRebindOnExitLoss &&
+		update.ipPath.Protocol == IpProtocolUdp &&
+		update.ipPath.DestinationPort == 443 &&
+		update.receivedInbound.Load()
 }
 
 // startMoveWithLock hands an answered flow to another exit because the one that
@@ -92,6 +112,7 @@ func (self *multiClientChannelUpdate) movedToWithLock(client *multiClientChannel
 func (self *multiClientChannelUpdate) startMoveWithLock(client *multiClientChannel) {
 	self.dialFailedClients, self.dialFailureSignaledClients = nil, nil
 	self.receivedInbound.forgetRefusals()
+	self.movedPacket.put(nil)
 	self.selectAffinityClient(client)
 }
 
@@ -136,6 +157,8 @@ func (self *RemoteUserNatMultiClient) movedFlowRefused(client *multiClientChanne
 		live = append(live, window.unorderedClients()...)
 	}
 
+	var next *multiClientChannel
+	var kept *movedPacket
 	moved := false
 	var retired []retiredMultiClientFlow
 	func() {
@@ -144,7 +167,6 @@ func (self *RemoteUserNatMultiClient) movedFlowRefused(client *multiClientChanne
 		if movedFlow() != update {
 			return
 		}
-		var next *multiClientChannel
 		if !update.pinned && update.receivedInbound.refusalCount()+1 < movedFlowMaxRefusals {
 			next = self.movedFlowExitWithLock(update, client, offered, live, time.Now())
 		}
@@ -158,6 +180,7 @@ func (self *RemoteUserNatMultiClient) movedFlowRefused(client *multiClientChanne
 			update.dialFailedClients = append(update.dialFailedClients, client)
 			update.receivedInbound.addRefusal()
 			update.selectAffinityClient(next)
+			kept = update.movedPacket.take()
 			return true
 		}() {
 			return
@@ -184,6 +207,9 @@ func (self *RemoteUserNatMultiClient) movedFlowRefused(client *multiClientChanne
 	}()
 	if moved {
 		self.reliabilityMetrics.flowReraced()
+		self.sendMovedPacket(update, next, kept)
+	} else {
+		kept.release()
 	}
 	self.finishRetiredFlows(retired)
 	return true

@@ -82,7 +82,7 @@ func TestSilentRoutePreferredConflictIsNotHeldForAnUnwrittenCopy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		copyCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -111,7 +111,7 @@ func TestSilentRoutePreferredConflictIsNotHeldForAWrittenCopy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		copyCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -146,7 +146,7 @@ func TestSilentRouteConflictOfACopyIsTheAnswer(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+			strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 			preferredCalls := newSilentRouteTestCalls(nil, nil)
 			preferred := addGetHedgeTestRoute(strategy, true, 0, preferredCalls.roundTrip(func(request *http.Request) (*http.Response, error) {
 				getHedgeTestWritten(request)
@@ -179,7 +179,7 @@ func TestSilentRouteKeyedPostLoneInProgressAnswerIsTheAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path == "/hello" {
 				return silentRouteTestLost(request)
@@ -215,7 +215,7 @@ func TestSilentRouteKeyedPostSendsNoFurtherCopyAfterAnInProgressAnswer(t *testin
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		secondCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -254,7 +254,7 @@ func TestSilentRouteAuthObservationRecordsTheAnsweringAttempt(t *testing.T) {
 		observed, observation := beginAuthRequestObservation(base, base)
 		ctx, cancel := context.WithCancel(observed)
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		copyCalls := newSilentRouteTestCalls(nil, nil)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -284,7 +284,7 @@ func TestSilentRouteKeyedPostLeasesBalanceWhenTheCopyWins(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
 			return silentRouteTestLost(request)
@@ -312,7 +312,7 @@ func TestSilentRouteKeyedPostLeasesBalanceWhenThePreferredAttemptFailedFirst(t *
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
 			return silentRouteTestFailAfter(request, 3*time.Second/2)
@@ -340,7 +340,7 @@ func TestSilentRouteKeyedPostCopyThatRanOutItsShareIsARouteFailure(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
 			return silentRouteTestAnswerAfter(request, 7*time.Second, "preferred")
@@ -361,7 +361,7 @@ func TestSilentRouteKeyedPostPreferredAttemptThatRanOutItsShareIsARouteFailure(t
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, silentRouteTestLost)
 		addGetHedgeTestRoute(strategy, true, 1, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
@@ -517,7 +517,7 @@ func TestSilentRoutePreferredInProgressWhileTheCopyRunsIsNoAnswer(t *testing.T) 
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		server := newSilentRouteTestHoldingServer(true)
 		preferred, _ := silentRouteTestLateRoutes(strategy, server, 3*time.Second/2, 3*time.Second)
 		silentRouteTestSilentSocket(preferred)
@@ -543,7 +543,7 @@ func TestSilentRoutePreferredInProgressStandsWhenTheCopyGetsNoAnswer(t *testing.
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+		strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 		preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 			getHedgeTestWritten(request)
 			return silentRouteTestStatusAfter(request, 3*time.Second/2, http.StatusConflict, silentRouteTestInProgressBody)
@@ -572,7 +572,7 @@ func TestSilentRouteKeyedPostLeasesBalanceWhenTheCopyGetsNoAnswer(t *testing.T) 
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			strategy := newGetHedgeTestStrategy(ctx, silentRouteTestSettings(true))
+			strategy := newSilentRouteTestStrategy(ctx, silentRouteTestSettings(), true)
 			preferred := addGetHedgeTestRoute(strategy, true, 0, func(request *http.Request) (*http.Response, error) {
 				getHedgeTestWritten(request)
 				return silentRouteTestAnswerAfter(request, 4*time.Second, "preferred")
