@@ -111,6 +111,13 @@ func testingDohWithoutQuestion(response []byte) []byte {
 	return body
 }
 
+// response marked as truncated.
+func testingDohTruncated(response []byte) []byte {
+	body := bytes.Clone(response)
+	body[2] |= 0x02
+	return body
+}
+
 // Two DoH servers that are asked together: the first sends what body makes, and
 // the second its right answer once release is closed.
 func testingDohAnswerCache(t *testing.T, body testingDohBody, release <-chan struct{}) *DohCache {
@@ -549,10 +556,113 @@ func TestDnsAnswerHasTheIdOfTheAppsQuery(t *testing.T) {
 	}
 }
 
+// Answers that are truncated before the first record of the asked type.
+func testingDohTruncatedAnswers() []testingDohBody {
+	alias := func(t *testing.T, query []byte, right []byte) []byte {
+		var message dnsmessage.Message
+		if err := message.Unpack(right); err != nil {
+			t.Fatal(err)
+		}
+		message.Answers = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: message.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("host.example.")},
+		}}
+		body, err := message.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return testingDohTruncated(body)
+	}
+	return []testingDohBody{
+		{name: "no record", make: func(t *testing.T, query []byte, right []byte) []byte {
+			return testingDohTruncated(testingDohPolicyWire(t, query, testingDohNoError(-1)))
+		}},
+		{name: "an alias alone", make: alias},
+		{name: "a record that is not there", make: func(t *testing.T, query []byte, right []byte) []byte {
+			body := testingDohTruncated(testingDohPolicyWire(t, query, testingDohNoError(-1)))
+			binary.BigEndian.PutUint16(body[6:8], 1)
+			return body
+		}},
+		{name: "a record cut short", make: func(t *testing.T, query []byte, right []byte) []byte {
+			return testingDohTruncated(right[:len(right)-2])
+		}},
+	}
+}
+
+// A truncated answer without a record of the asked type does not say that the name has
+// none: the lookup has failed at that server, and nothing is kept. The next lookup, once
+// the server sends the record, has it.
+func TestDohLookupTakesNoTruncatedAnswerForNone(t *testing.T) {
+	for _, body := range testingDohTruncatedAnswers() {
+		for _, recordType := range []string{"A", "AAAA"} {
+			addr := map[string]netip.Addr{"A": testingDohAnswerAddr, "AAAA": netip.MustParseAddr("2001:db8::25")}[recordType]
+			truncates := true
+			cache := testingDohPolicyCache(t, nil, []string{testCustomDohA}, nil)
+			cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+				query := testingDohRequestQuery(t, request)
+				response := testingDohPolicyWire(t, query, testingDohNoError(-1, addr))
+				if truncates {
+					response = body.make(t, query, response)
+				}
+				return testingDohBodyResponse(request, response), nil
+			})
+			if addrs, authoritative := cache.QueryResult(t.Context(), recordType, "page.example"); authoritative || len(addrs) != 0 {
+				t.Errorf("%s, %s: the name has %v, authoritative %t", body.name, recordType, addrs, authoritative)
+			}
+			if testingDohCacheEntry(cache, recordType, "page.example") != nil {
+				t.Errorf("%s, %s: something is kept of it", body.name, recordType)
+			}
+			truncates = false
+			if addrs, _ := cache.QueryResult(t.Context(), recordType, "page.example"); len(addrs) != 1 || addrs[0] != addr {
+				t.Errorf("%s, %s: afterwards the name has %v, want %v", body.name, recordType, addrs, addr)
+			}
+		}
+	}
+}
+
+// An app that gets a truncated answer asks again over TCP. The answer is passed on to
+// it, and not kept: the second question is asked at a server again.
+func TestDohForwardKeepsNoTruncatedAnswer(t *testing.T) {
+	for _, body := range testingDohTruncatedAnswers() {
+		truncates := true
+		cache := testingDohPolicyCache(t, nil, []string{testCustomDohA}, nil)
+		cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
+			query := testingDohRequestQuery(t, request)
+			var message dnsmessage.Message
+			if err := message.Unpack(query); err != nil {
+				t.Fatal(err)
+			}
+			response := dnsFailoverResponse(t, message.ID, message.Questions[0], dnsFailoverAnswer{httpsHint: testingDohAnswerAddr, ttl: 300})
+			if truncates {
+				response = body.make(t, query, response)
+			}
+			return testingDohBodyResponse(request, response), nil
+		})
+		var parser dnsmessage.Parser
+		response, ok := cache.Forward(t.Context(), dnsTypeHttps, "page.example")
+		if header, err := parser.Start(response); !ok || err != nil || !header.Truncated {
+			t.Errorf("%s: forwarded %t, truncated %t, %v", body.name, ok, header.Truncated, err)
+		}
+		truncates = false
+		response, ok = cache.Forward(t.Context(), dnsTypeHttps, "page.example")
+		if hints := parseHttpsHints(response); !ok || !slices.Equal(hints, []netip.Addr{testingDohAnswerAddr}) {
+			t.Errorf("%s: asked again: forwarded %t with %v, want %v", body.name, ok, hints, testingDohAnswerAddr)
+		}
+	}
+}
+
 // A server that has no address for a name, or no such name, answers with the zone's
-// record beside the question, and that is what the name's lookup says.
+// record beside the question, and that is what the name's lookup says. That there is no
+// such name needs no record, so a truncated answer says it too.
 func TestDohTakesAnAnswerWithoutRecords(t *testing.T) {
-	for _, rcode := range []dnsmessage.RCode{dnsmessage.RCodeSuccess, dnsmessage.RCodeNameError} {
+	for _, c := range []struct {
+		rcode     dnsmessage.RCode
+		truncated bool
+	}{
+		{rcode: dnsmessage.RCodeSuccess},
+		{rcode: dnsmessage.RCodeNameError},
+		{rcode: dnsmessage.RCodeNameError, truncated: true},
+	} {
 		cache := testingDohPolicyCache(t, nil, []string{testCustomDohA}, nil)
 		cache.remoteClient.httpClient.Transport = dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 			var message dnsmessage.Message
@@ -560,7 +670,8 @@ func TestDohTakesAnAnswerWithoutRecords(t *testing.T) {
 				t.Fatal(err)
 			}
 			message.Response = true
-			message.RCode = rcode
+			message.RCode = c.rcode
+			message.Truncated = c.truncated
 			message.Authorities = []dnsmessage.Resource{{
 				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("example."), Class: dnsmessage.ClassINET, TTL: 60},
 				Body: &dnsmessage.SOAResource{
@@ -574,10 +685,10 @@ func TestDohTakesAnAnswerWithoutRecords(t *testing.T) {
 			return testingDohBodyResponse(request, body), nil
 		})
 		if addrs, authoritative := cache.QueryResult(t.Context(), "A", "page.example"); !authoritative || len(addrs) != 0 {
-			t.Errorf("%v: the name has %v, authoritative %t", rcode, addrs, authoritative)
+			t.Errorf("%v, truncated %t: the name has %v, authoritative %t", c.rcode, c.truncated, addrs, authoritative)
 		}
 		if _, ok := cache.Forward(t.Context(), dnsTypeHttps, "page.example"); !ok {
-			t.Errorf("%v: not forwarded", rcode)
+			t.Errorf("%v, truncated %t: not forwarded", c.rcode, c.truncated)
 		}
 	}
 }
