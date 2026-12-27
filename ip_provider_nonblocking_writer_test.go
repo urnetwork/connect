@@ -40,6 +40,7 @@ func TestProviderUdpShardProgressesPastBusyReliableWriter(t *testing.T) {
 		// Nothing can enter the paused fallback queue, just as when a
 		// reliable sender consumes its bounded admission capacity.
 		sequence.packs = make(chan *SendPack)
+		sequence.packScheduler = newSendPackScheduler()
 		selector := NewMultiRouteSelector(provider.ctx, "provider-udp", nil, DestinationId(peerId), true)
 		selector.updateTransport(NewSendClientTransport(DestinationId(peerId)), []Route{route})
 		// Publish an established no-contract lane, avoiding unrelated
