@@ -23852,8 +23852,9 @@ paths:
         other member of a team is refused by the role gate
         (`RolePermissionRefused`), and any other caller 403 with a plain text
         message; a team's Admins read its domains with
-        `GET /network/team-settings`. A one-command admin token does not reach
-        it. 503 while teams are not available.
+        `GET /network/team-settings`. A one-command admin token with the `all`
+        scope reads once (`ur admin domains`): a retry of the same token answers
+        the first read. 503 while teams are not available.
       operationId: networkDomains
       security:
         - BearerAuth: []
