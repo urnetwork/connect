@@ -37552,6 +37552,15 @@ components:
           type: string
         mimeType:
           type: string
+        iconUrl:
+          description: The service's icon, a PNG.
+          type: string
+        serviceName:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
 
     X402AcceptV2:
       type: object
@@ -37604,6 +37613,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/X402AcceptV2"
+        extensions:
+          description: x402 extensions, such as the Bazaar's `bazaar`, which a client echoes in its payment.
+          type: object
+          additionalProperties: true
 
     X402PurchaseArgs:
       type: object
@@ -37662,6 +37675,9 @@ components:
         x402_version:
           description: The x402 protocol version the payment was made in.
           type: integer
+        kind:
+          description: What the sku bought, as `kind` of `GET /x402/skus`.
+          type: string
 
     # ----- store and processor notifications -----
 
@@ -40048,6 +40064,12 @@ components:
             every other limit.
           type: string
           format: uuid
+        until_ms:
+          description: |
+            When the limit ends by itself, in Unix milliseconds: the end of the
+            network's first seven days. Absent for a limit with no such end.
+          type: integer
+          format: int64
     NetworkTeamCreateArgs:
       type: object
       properties:
