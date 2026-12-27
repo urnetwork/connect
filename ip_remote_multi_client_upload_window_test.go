@@ -858,8 +858,8 @@ func uploadUnitWindow(count int64) uint16 {
 }
 
 // Whatever the exit says and however the lane's room changes, the app is never
-// offered more than the exit offers or an edge below the last one, a repeat says
-// the same, and a new window of the exit is never taken for a repeat.
+// offered more than the exit offers or an edge two units of its window below the last one,
+// a repeat says the same, and a new window of the exit is never taken for a repeat.
 func TestUploadWindowOnlyEverLowersTheExitsWindow(t *testing.T) {
 	random := rand.New(rand.NewPCG(5, 6))
 	for run := range 20 {
@@ -886,7 +886,7 @@ func TestUploadWindowOnlyEverLowersTheExitsWindow(t *testing.T) {
 			switch {
 			case said < read:
 				t.Fatalf("run %d step %d: window %d, the exit's is %d", run, step, read, said)
-			case allowed < edge && read != said:
+			case allowed <= edge-2<<uploadTestScale && read != said:
 				t.Fatalf("run %d step %d: the edge moves back from %d to %d", run, step, edge, allowed)
 			case before < acked && read != said && int64(read)<<uploadTestScale < uploadMinPacketCount*uploadTestSegmentByteCount:
 				t.Fatalf("run %d step %d: %d bytes allowed", run, step, int64(read)<<uploadTestScale)
@@ -897,13 +897,56 @@ func TestUploadWindowOnlyEverLowersTheExitsWindow(t *testing.T) {
 			}
 			exitEdge += random.Int64N(1 << 20)
 			if more := uint16(min(0xffff, (exitEdge-acked)>>uploadTestScale)); more != said {
-				if next := flow.hear(uint32(acked), more); next <= read && read < said {
+				if next := flow.hear(uint32(acked), more); next == read && read < said {
 					t.Fatalf("run %d step %d: the exit's new window %d says %d after %d", run, step, more, next, read)
 				} else {
 					allowed = acked + int64(next)<<uploadTestScale
 				}
 			}
 			edge = max(edge, allowed)
+		}
+	}
+}
+
+// The exit acknowledges many packets while the lane has confirmed none of them, so the
+// upload is promised nothing new. A window tells that only in whole units, and the edge
+// that the app reads stays where it is to within one, however many acknowledgements come.
+// Before, each moved it on by a part of a unit, past what the memory has room for. New
+// windows of the exit for the same number move it on by no more than another unit, and
+// no two in a row look the same.
+func TestUploadWindowStaysWhereItIsWithoutNewRoom(t *testing.T) {
+	for _, scale := range []uint8{0, uploadTestScale, 9, 10, 14} {
+		room := newUploadUnitRoom(1032)
+		flow := newUploadUnitFlow(t, nil, 4, 1)
+		flow.update.sequenceRecovery.peerWindowScale = scale
+		flow.send(room, 0, 1000)
+		room.usedByteCount.Store(1032 * uploadUnitPacketByteCount)
+		const end = 1000 * uploadTestSegmentByteCount
+		// down to half of the upload's part, which it always keeps
+		acked := uint32(0)
+		for acked < 500*uploadTestSegmentByteCount {
+			acked += uploadTestSegmentByteCount
+			told := acked + uint32(flow.hear(acked, 0xffff))<<scale
+			if want := min(uint32(end), acked+0xffff<<scale); told < want || want+1<<scale <= told {
+				t.Errorf("scale %d: after %d packets the app may send up to %d, want %d and less than a unit more", scale, acked/uploadTestSegmentByteCount, told, want)
+				break
+			}
+			if edge := flow.update.upload.edge; edge < told || told+1<<scale <= edge-flow.base {
+				t.Errorf("scale %d: the lane takes data up to %d, and the app was told %d", scale, edge-flow.base, told)
+				break
+			}
+		}
+		last := flow.hear(acked, 0xffff)
+		for said := uint16(0xffff - 1); 0xffff-100 < said; said-- {
+			window := flow.hear(acked, said)
+			if told := acked + uint32(window)<<scale; window == last || end+2<<scale <= told {
+				t.Errorf("scale %d: for a new window the app may send up to %d, want less than two units after %d, and it reads %d after %d", scale, told, end, window, last)
+				break
+			}
+			if again := flow.hear(acked, said); again != window {
+				t.Errorf("scale %d: a repeat says %d after %d", scale, again, window)
+			}
+			last = window
 		}
 	}
 }

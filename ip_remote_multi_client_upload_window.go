@@ -30,7 +30,7 @@ import (
 // least half its part, so that another sender without a window, such as a QUIC
 // upload, can't take all of it.
 //
-// What was said once holds: the edge an app was told never moves back. So the first
+// What was said once holds: the edge an app is promised never moves back. So the first
 // window, in the answer to the SYN, is a small one already. And the edge stays close
 // to what the app has sent: a quarter of its part ahead, which is enough for it to
 // answer each acknowledgement. A connection that pauses keeps no more than that, so
@@ -209,11 +209,13 @@ func newUploadLaneRoom(windowByteCount ByteCount, budget *TransferMemoryBudget) 
 // What a connection that uploads was told, and where it sends. Guarded by its
 // generation's stateLock.
 type uploadWindow struct {
-	// the sequence number the app may send up to, the newest one acknowledged, and
-	// the end of what it has sent
-	edge uint32
-	ack  uint32
-	sent uint32
+	// the sequence number the app was told that it may send up to, the one it is
+	// promised, which a window can't always tell exactly, the newest one acknowledged,
+	// and the end of what it has sent
+	edge     uint32
+	promised uint32
+	ack      uint32
+	sent     uint32
 	// the window the exit said last, and the one that left in its place
 	said uint16
 	left uint16
@@ -259,7 +261,8 @@ func (self *multiClientChannelUpdate) noteUploadWithLock(room *uploadLaneRoom, s
 			upload = &uploadWindow{}
 			self.upload = upload
 		}
-		*upload = uploadWindow{edge: recovery.ack + uploadStartWindowByteCount, ack: recovery.ack, sent: recovery.ack,
+		edge := recovery.ack + uploadStartWindowByteCount
+		*upload = uploadWindow{edge: edge, promised: edge, ack: recovery.ack, sent: recovery.ack,
 			messagePacketCount: int32(len(sendPacketGroup.packets)) * uploadMessageCount}
 	}
 	if 0 < int32(sent-upload.sent) {
@@ -394,16 +397,24 @@ func (self *multiClientChannelUpdate) limitUpload(client *multiClientChannel, co
 	advanced := int32(ack - upload.ack)
 	if 0 < advanced {
 		upload.ack = ack
-		if edge := ack + upload.allowed(self.sequenceParent, ack, time.Now()); 0 < int32(edge-upload.edge) {
-			upload.edge = edge
+		if edge := ack + upload.allowed(self.sequenceParent, ack, time.Now()); 0 < int32(edge-upload.promised) {
+			upload.promised = edge
 		}
 	}
-	// up to the next whole unit; the edge stands where the app reads it
-	window := uint16(min(0xffff, (max(0, int64(int32(upload.edge-ack)))+unit-1)/unit))
-	if advanced == 0 && window <= upload.left && said != upload.said && window < said && control.payloadByteCount == 0 {
-		// The app's tcp takes the same number with the same window for a loss
-		// after three. The exit said a new window, so a new one leaves.
-		window = min(0xffff-1, upload.left) + 1
+	// Up to the next whole unit, each time from what is promised: from what the app was
+	// told, the edge would move on with each acknowledgement. So a window may end a little
+	// before the last one, less than two units. Every tcp must expect that (RFC 7323, 2.4),
+	// and the lane takes all that the app was ever told (insideUploadWindow).
+	window := uint16(min(0xffff, (max(0, int64(int32(upload.promised-ack)))+unit-1)/unit))
+	switch {
+	case advanced != 0:
+	case said == upload.said:
+		// the exit repeats itself, and the app's tcp takes that for a loss after three
+		window = upload.left
+	case window == upload.left && window < said && control.payloadByteCount == 0:
+		// The exit said a new window for the same number, so a new one leaves. The one
+		// after that is the first one again, so the edge doesn't move on.
+		window++
 	}
 	if said <= window {
 		window = said
