@@ -24,6 +24,10 @@
 //     while. A change to a longer path shows in the same way. So a report that
 //     the network changed measures nothing again: the next acknowledgements have
 //     the queue in them, and would hide it.
+//   - All this is measured against the fastest messages of the transfer. When it
+//     begins while something else already waits in front of the line, that wait
+//     looks like the path. Its own queue can then stay long, as without the
+//     bound, until it pauses.
 //   - A bound that was right can be too low later, with nothing in the
 //     acknowledgements that shows it. So no bound stands for long without a
 //     trial: more is under way for a round trip, and when more arrives, the bound

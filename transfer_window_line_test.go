@@ -275,18 +275,21 @@ func TestACallKeepsItsPlaceWhenTheBoundComes(t *testing.T) {
 }
 
 // The phone sleeps for longer than an exit keeps a silent client. It gives the
-// client up no sooner than without the bound, and the download goes on when the
+// client up no sooner than without the bound, and the downloads go on when the
 // phone wakes up. A phone that wakes up after a minute finds the bound. Soon
 // after that what waits for it at the exit is written as without the bound.
 func TestASilentClientIsKeptAsLongOnASlowLine(t *testing.T) {
 	const sleepAt = 10 * time.Second
-	afterAMinute, afterTwo := slowLineReading{}, slowLineReading{}
+	asleep, afterAMinute, afterTwo := slowLineReading{}, slowLineReading{}, slowLineReading{}
 	result := runSlowLine(t, slowLineCell{
-		bitRate: 4e6, roundTrip: 100 * time.Millisecond, routerQueue: 500 * time.Millisecond,
-		downloadCount: 1, downloadByteCount: 20 * 1024 * 1024,
+		bitRate: 2e6, roundTrip: 100 * time.Millisecond, routerQueue: time.Second,
+		downloadCount: 4, downloadByteCount: 2 * 1024 * 1024,
 		sleepAt: sleepAt, sleepFor: 400 * time.Second,
 		exitMemory: 128 * 1024 * 1024, phoneMemory: 32 * 1024 * 1024, limit: 600 * time.Second,
 		trace: func(at time.Duration, reading slowLineReading) {
+			if at <= sleepAt {
+				asleep = reading
+			}
 			if at <= sleepAt+time.Minute {
 				afterAMinute = reading
 			}
@@ -295,6 +298,9 @@ func TestASilentClientIsKeptAsLongOnASlowLine(t *testing.T) {
 			}
 		},
 	})
+	if !asleep.lineBound {
+		t.Fatal("premise: the line is not bounded when the phone falls asleep")
+	}
 	if !afterAMinute.lineBound {
 		t.Error("the bound ended within a minute")
 	}
@@ -306,8 +312,10 @@ func TestASilentClientIsKeptAsLongOnASlowLine(t *testing.T) {
 	if at := result.releasedAt; at != 0 && at < retained {
 		t.Errorf("the client was given up after %.2f s, it is kept for %.2f s", at.Seconds(), retained.Seconds())
 	}
-	if result.downloads[0] <= 0 {
-		t.Error("the download did not end after the phone woke up")
+	for i, took := range result.downloads {
+		if took <= 0 {
+			t.Errorf("download %d did not end after the phone woke up", i)
+		}
 	}
 }
 
@@ -985,8 +993,9 @@ func TestWindowLineGoesBackAfterATrial(t *testing.T) {
 	}
 }
 
-// Once what made the acknowledgements late is over, the queue is bounded again.
-func TestWindowLineIsBoundedAgainAfterwards(t *testing.T) {
+// Something makes the acknowledgements late after the transfer began. Once that
+// is over, the queue is bounded again.
+func TestWindowLineIsBoundedAgainAfterALaterDelay(t *testing.T) {
 	const until = 30 * time.Second
 	for name, line := range map[string]*countedLine{
 		"acknowledgements held up": {bitRate: constantly(4e6), later: func(at time.Duration) time.Duration {
