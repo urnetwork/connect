@@ -209,6 +209,15 @@ func (self *SendPack) preparedMemoryBytes(budget *TransferMemoryBudget) ByteCoun
 	return bytes
 }
 
+// What Packs, each with a credit of its own, have paid for a message with all of them.
+func preparedMemoryByteCount(sendPacks []*SendPack, budget *TransferMemoryBudget) ByteCount {
+	byteCount := ByteCount(0)
+	for _, sendPack := range sendPacks {
+		byteCount = addReceiveQueueByteCount(byteCount, sendPack.preparedMemoryBytes(budget))
+	}
+	return byteCount
+}
+
 // Serialization is the sole consumer of this ACK set. Other sequences may
 // reserve or release from the same parent, so the entire move (including any
 // necessary growth) shares the budget's exact admission linearization point.
