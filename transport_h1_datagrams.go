@@ -3,12 +3,8 @@ package connect
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 )
-
-// How long after a datagram the lanes keep from waiting inside a write (h1PlacesBesideDatagrams).
-const h1DatagramActiveTime = time.Second
 
 // The datagrams of a device's apps that go before the other messages of an H1 connection
 // (sendPackScheduler.goesBefore). Every lane writes to the connection by itself, so a call
@@ -26,8 +22,6 @@ type h1DatagramQueue struct {
 	// The bytes that datagrams may still send before the next ordinary message. Only the
 	// connection's writer uses it.
 	roomByteCount ByteCount
-	// when the last datagram found its place, a monotonicTime
-	placedAt atomic.Int64
 }
 
 // For a connection with so many places for acknowledgements and for ordinary messages.
@@ -44,39 +38,6 @@ func newH1DatagramQueue(ackPriorityBufferSize int, bufferSize int, retained *pla
 
 func (self *h1DatagramQueue) fits(message []byte) bool {
 	return self.retained == nil || ByteCount(cap(message)) <= self.retained.byteLimit
-}
-
-// A datagram has found its place.
-func (self *h1DatagramQueue) notePlaced(now time.Time) {
-	self.placedAt.Store(int64(monotonicTimeOf(now)))
-}
-
-// Whether datagrams come now.
-func (self *h1DatagramQueue) active(now time.Time) bool {
-	if self == nil {
-		return false
-	}
-	placedAt := monotonicTime(self.placedAt.Load())
-	return !placedAt.IsZero() && now.Sub(placedAt.time()) < h1DatagramActiveTime
-}
-
-// The places of the lane's H1 connection when it carries datagrams too, nil otherwise. The
-// lane has its place there before it takes the next ordinary message. One that waits for it
-// in the write takes nothing else until then, and one datagram that came to it meanwhile
-// keeps every later one of its app from the places that the connection has for them.
-func (self *MultiRouteSelector) h1PlacesBesideDatagrams(now time.Time) *sendPlaces {
-	if self == nil {
-		return nil
-	}
-	snapshot := self.activeRoutesSnapshot.Load()
-	if len(snapshot.routes) != 1 {
-		return nil
-	}
-	properties := snapshot.routeCarrierProperties[snapshot.routes[0]]
-	if !properties.h1Datagrams.active(now) {
-		return nil
-	}
-	return properties.sendPlaces
 }
 
 // The queue when a datagram may be next, nil otherwise. A writer that finds nothing else
@@ -247,7 +208,6 @@ func (self *MultiRouteSelector) writeH1Datagram(
 			}
 		}
 		if outcome == h1WriteAccepted {
-			datagrams.notePlaced(time.Now())
 			route := routes[0]
 			self.updateSendStats(route, 1, ByteCount(len(message)), time.Since(enterTime))
 			snapshot.observeDirectAffinityWrite(route)

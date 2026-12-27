@@ -1,8 +1,10 @@
 package connect
 
-// How many messages of up to 4 KiB have a place in a connection's send queue, beside a
-// large one.
+// How many small messages have a place in a connection's send queue, beside a large one.
 const smallSendPlaceCount = 3
+
+// The length of a small message at most.
+const smallSendPlaceByteCount = platformH1QueueSlotByteCount - MessagePoolMetaByteCount
 
 // The places of a connection's send queue. A message has one from when it comes in until
 // the connection has written it. A large message and the small ones have places of their
@@ -22,79 +24,31 @@ func (self *sendPlaces) newQueue() chan []byte {
 	return make(chan []byte, cap(self.large)+cap(self.small))
 }
 
-// The places for a message with a buffer of this size. Nil when the route has none.
+// The places for a message of this length. Nil when the route has none.
 func (self *sendPlaces) of(byteCount ByteCount) chan struct{} {
 	if self == nil {
 		return nil
 	}
-	if platformH1QueueSlotByteCount < byteCount {
+	if smallSendPlaceByteCount < byteCount {
 		return self.large
 	}
 	return self.small
 }
 
-// The connection has written a message with a buffer of this size, or dropped it. A small
-// one may have had the large place (heldSendPlace.give). It gives that back when no small
-// place is taken: beside a large message there is always one for each of the small ones.
+// The connection has written a message of this length, or dropped it. One that came without
+// a place leaves none.
 func (self *sendPlaces) release(byteCount ByteCount) {
-	if self == nil {
-		return
-	}
-	switch self.of(byteCount) {
-	case self.large:
-		<-self.large
+	select {
+	case <-self.of(byteCount):
 	default:
-		select {
-		case <-self.small:
-		default:
-			<-self.large
-		}
 	}
+}
+
+func (self *sendPlaces) releaseMessage(message []byte) {
+	self.release(ByteCount(len(message)))
 }
 
 // The memory that the messages with a place may have.
 func (self *PlatformTransportSettings) sendPlacesByteCount() ByteCount {
 	return addReceiveQueueByteCount(self.h1RetainedQueueByteCount(0), smallSendPlaceCount*platformH1QueueSlotByteCount)
-}
-
-// The place that a lane has for its next message, with a buffer of up to this size, before
-// it writes it. The zero value is none. Only the lane uses it.
-type heldSendPlace struct {
-	places    *sendPlaces
-	byteCount ByteCount
-}
-
-func (self *heldSendPlace) place() chan struct{} {
-	return self.places.of(self.byteCount)
-}
-
-// Whether the lane has the wanted place now, instead of the one it had.
-func (self *heldSendPlace) take(wanted heldSendPlace) bool {
-	if self.place() != wanted.place() {
-		self.release()
-		select {
-		case wanted.place() <- struct{}{}:
-		default:
-			return false
-		}
-	}
-	*self = wanted
-	return true
-}
-
-// The message that is written now has the place, if it is on this connection and large
-// enough.
-func (self *heldSendPlace) give(places *sendPlaces, byteCount ByteCount) bool {
-	if self == nil || self.places != places || self.byteCount < byteCount {
-		return false
-	}
-	*self = heldSendPlace{}
-	return true
-}
-
-func (self *heldSendPlace) release() {
-	if self != nil {
-		self.places.release(self.byteCount)
-		*self = heldSendPlace{}
-	}
 }

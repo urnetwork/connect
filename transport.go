@@ -4224,7 +4224,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					return nil
 				}
 				write := func(message []byte, lane messageRoom) error {
-					defer lane.release(ByteCount(cap(message)))
+					defer lane.releaseMessage(message)
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
 						MessagePoolReturn(message)
 						return err
@@ -4289,9 +4289,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					}()
 					writeBatchMessage := func(message []byte, kind h1SendKind) error {
 						if kind == h1SendOrdinary {
-							batchSendByteCounts = append(batchSendByteCounts, ByteCount(cap(message)))
+							batchSendByteCounts = append(batchSendByteCounts, ByteCount(len(message)))
 						} else {
-							defer sendLanes.lane(kind).release(ByteCount(cap(message)))
+							defer sendLanes.lane(kind).releaseMessage(message)
 						}
 						return writeSendMessage(message)
 					}

@@ -108,86 +108,6 @@ func writeTestSendQueueMessage(routes *RouteManager, value byte, byteCount int) 
 	return err
 }
 
-// What a lane holds for its next message goes to that message, and comes back when another
-// size is next, or the lane ends.
-func TestLaneGivesBackThePlaceItHolds(t *testing.T) {
-	places, other := newSendPlaces(), newSendPlaces()
-	taken := func(when string, want [2]int) {
-		t.Helper()
-		if got := places.takenForTest(); got != want {
-			t.Errorf("%s: %v places are taken, want %v", when, got, want)
-		}
-	}
-	large := heldSendPlace{places: places, byteCount: retainedMessageCapacity(9000)}
-	small := heldSendPlace{places: places, byteCount: retainedMessageCapacity(200)}
-	var held heldSendPlace
-	held.release()
-	if !held.take(large) || !held.take(large) {
-		t.Fatal("a free place was refused")
-	}
-	taken("a large message is next", [2]int{1, 0})
-	if !held.take(small) {
-		t.Fatal("a free place was refused")
-	}
-	taken("a small one is next now", [2]int{0, 1})
-	if held.give(places, large.byteCount) || held.give(other, small.byteCount) || held.give(nil, small.byteCount) {
-		t.Error("a larger message, or one on another connection, got the place")
-	}
-	taken("neither took it", [2]int{0, 1})
-	if !held.give(places, small.byteCount) || held.give(places, small.byteCount) {
-		t.Error("the message did not get the place, or a second one did")
-	}
-	held.release()
-	taken("the message has the place", [2]int{0, 1})
-	places.release(small.byteCount)
-	if !held.take(large) {
-		t.Fatal("a free place was refused")
-	}
-	var another heldSendPlace
-	if another.take(large) {
-		t.Error("two lanes hold the one place")
-	}
-	held.release()
-	held.release()
-	places.requireFree(t)
-}
-
-// A message that turns out small has the large place that its lane took for it. In
-// whichever order the messages are written, every place comes back.
-func TestSmallMessageMayHaveTheLargePlace(t *testing.T) {
-	largeByteCount, smallByteCount := retainedMessageCapacity(9000), retainedMessageCapacity(200)
-	for _, ends := range []string{"first", "between", "last"} {
-		places := newSendPlaces()
-		var held, waiting heldSendPlace
-		if !held.take(heldSendPlace{places: places, byteCount: largeByteCount}) || !held.give(places, smallByteCount) {
-			t.Fatal("the small message did not get the large place")
-		}
-		if ends == "first" {
-			places.release(smallByteCount)
-			places.requireFree(t)
-		}
-		// another lane holds a small place, and a message has one
-		if !waiting.take(heldSendPlace{places: places, byteCount: smallByteCount}) {
-			t.Fatal("a free place was refused")
-		}
-		places.small <- struct{}{}
-		if ends == "between" {
-			places.release(smallByteCount)
-		}
-		places.release(smallByteCount)
-		waiting.release()
-		if ends == "last" {
-			places.release(smallByteCount)
-		}
-		places.requireFree(t)
-		if !held.take(heldSendPlace{places: places, byteCount: largeByteCount}) {
-			t.Errorf("%s: a large message finds no place", ends)
-		}
-		held.release()
-		places.requireFree(t)
-	}
-}
-
 // A selector over routeCount connections of its own, some of which have places and all of
 // which have one large message, and no place for another.
 type sendPlacesSelectorFixture struct {
@@ -541,6 +461,54 @@ func TestPlatformH3SmallMessageBesideAnUpload(t *testing.T) {
 				order = append(order, <-sent)
 			}
 			checkTestUploadOrder(t, order)
+		})
+	}
+}
+
+// A connection may copy a short message out of a large buffer before it writes it. The copy
+// gives back the place that the message took.
+func TestCopyOfAShortMessageGivesBackItsPlace(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	places := newSendPlaces()
+	message := MessagePoolGet(uploadTestLargeByteCount)[:200]
+	places.of(ByteCount(len(message))) <- struct{}{}
+	if taken := places.takenForTest(); taken != [2]int{0, 1} {
+		t.Errorf("a short message has %v places, want a small one", taken)
+	}
+	compact := MessagePoolCopy(message)
+	MessagePoolReturn(message)
+	returnLaneMessage(compact, places)
+	places.requireFree(t)
+}
+
+// A message that came to the connection without a place is written as every other, and the
+// connection goes on.
+func TestPlatformMessageWithoutAPlaceIsWritten(t *testing.T) {
+	resetH1UpgradeTestState(t)
+	MessagePoolReturn(MessagePoolGet(1))
+	assertMessagePoolOwnership(t)
+	for _, h1Plus := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			fixture := newH1LivenessFixtureWithBackpressure(t, true, time.Hour, func(settings *PlatformTransportSettings) {
+				settings.EnableH1Plus = h1Plus
+			})
+			close(fixture.peerReadResume)
+			byteCounts := []int{64, 9000, 64, 9000, 64, 64}
+			for _, byteCount := range byteCounts {
+				message := MessagePoolGet(byteCount)
+				clear(message)
+				fixture.send <- message
+			}
+			for _, byteCount := range byteCounts {
+				if err := writeTestSendQueueMessage(fixture.routes, 1, byteCount); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			if count := int(fixture.payloads.Load()); count != 2*len(byteCounts) {
+				t.Errorf("h1plus=%t: %d messages arrived, want %d", h1Plus, count, 2*len(byteCounts))
+			}
+			testSendPlaces(t, fixture.routes).requireFree(t)
 		})
 	}
 }

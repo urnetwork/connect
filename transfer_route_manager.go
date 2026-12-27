@@ -2187,23 +2187,20 @@ func (self *routeSnapshot) transportType(route Route) TransportType {
 	return TransportTypeUnknown
 }
 
-// Sends without waiting, through the route's queue when it has one, and with the
-// place that the lane holds when it is one of the route's. Takes the message on
-// success.
-func (self *routeSnapshot) tryWrite(route Route, message []byte, held *heldSendPlace) bool {
+// Sends without waiting, through the route's queue when it has one, and with a
+// place when it has those. Takes the message on success.
+func (self *routeSnapshot) tryWrite(route Route, message []byte) bool {
 	if queue := self.routeQueues[route]; queue != nil {
 		return queue.TrySend(message)
 	}
-	if places, byteCount := self.routeCarrierProperties[route].sendPlaces, ByteCount(cap(message)); places != nil {
-		if !held.give(places, byteCount) {
-			select {
-			case places.of(byteCount) <- struct{}{}:
-			default:
-				return false
-			}
+	if place := self.routeCarrierProperties[route].sendPlaces.of(ByteCount(len(message))); place != nil {
+		select {
+		case place <- struct{}{}:
+			route <- message
+			return true
+		default:
+			return false
 		}
-		route <- message
-		return true
 	}
 	select {
 	case route <- message:
@@ -2216,7 +2213,7 @@ func (self *routeSnapshot) tryWrite(route Route, message []byte, held *heldSendP
 // What a message that waits for the route sends on: a place, or the route itself
 // when it has none.
 func (self *routeSnapshot) waitsAt(route Route, message []byte) (Route, chan struct{}) {
-	if place := self.routeCarrierProperties[route].sendPlaces.of(ByteCount(cap(message))); place != nil {
+	if place := self.routeCarrierProperties[route].sendPlaces.of(ByteCount(len(message))); place != nil {
 		return nil, place
 	}
 	return route, nil
@@ -3432,7 +3429,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 		self.log.Infof("[mrw] %s->%s s(%s) routes = %d\n", self.clientTag, self.destination.DestinationId, self.destination.StreamId, len(initialRoutes))
 	}
 	for _, route := range initialRoutes {
-		if initialSnapshot.tryWrite(route, transferFrameBytes, scope.held) {
+		if initialSnapshot.tryWrite(route, transferFrameBytes) {
 			self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 			initialSnapshot.observeDirectAffinityWrite(route)
 			initialSnapshot.releaseWriter()
@@ -3458,8 +3455,6 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 			failureInitiallyBlocked: true,
 		}, nil
 	}
-	// not for a message of this size, or for another connection
-	scope.held.release()
 
 	self.writeMutex.Lock()
 	defer self.writeMutex.Unlock()
@@ -3508,7 +3503,7 @@ func (self *MultiRouteSelector) writeDetailedWithRoutePolicyGeneration(
 
 		// non-blocking priority
 		for _, route := range activeRoutes {
-			if snapshot.tryWrite(route, transferFrameBytes, scope.held) {
+			if snapshot.tryWrite(route, transferFrameBytes) {
 				self.updateSendStats(route, 1, ByteCount(len(transferFrameBytes)), time.Since(enterTime))
 				snapshot.observeDirectAffinityWrite(route)
 				snapshot.releaseWriter()

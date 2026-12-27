@@ -105,6 +105,10 @@ func (self *platformH1RetainedLane) release(byteCount ByteCount) {
 	}
 }
 
+func (self *platformH1RetainedLane) releaseMessage(message []byte) {
+	self.release(ByteCount(cap(message)))
+}
+
 // Whether every reservation has come back.
 func (self *platformH1RetainedLane) isReleased() bool {
 	if self == nil {
@@ -256,15 +260,14 @@ func (self *platformH1ReceiveCredit) release() {
 // What a queue's messages have until the connection has written them. The methods
 // take nil.
 type messageRoom interface {
-	release(byteCount ByteCount)
+	releaseMessage(message []byte)
 }
 
 // A successful physical send takes one admitted share and returns its lane's
 // permission only after returning that share. No other lane is consulted.
 func returnLaneMessage(message []byte, lane messageRoom) {
-	byteCount := ByteCount(cap(message))
 	MessagePoolReturn(message)
-	lane.release(byteCount)
+	lane.releaseMessage(message)
 }
 
 // Takes the message on success; a failed immediate offer rolls back only its

@@ -936,13 +936,6 @@ func (self *SendPack) datagram() bool {
 	return apps && !self.Ack && self.schedulingKey.valid && self.schedulingKey.ipFlow.protocol == IpProtocolUdp
 }
 
-// Whether the Pack is any other of an app's, whose message is an ordinary one of an H1
-// connection (h1PlacesBesideDatagrams).
-func (self *SendPack) ordinaryOfApp() bool {
-	_, apps := self.ackTarget.(*parsedPacketGroup)
-	return apps && !self.datagram()
-}
-
 // Whether datagrams and other data wait beside each other.
 func (self *sendPackScheduler) alternates() bool {
 	return 0 < self.datagramCount && self.datagramCount < self.count
@@ -973,8 +966,8 @@ func (self *sendPackScheduler) noteTurn(flow *sendPackFlowQueue, sendPack *SendP
 	if !sendPack.goesFirst {
 		self.datagramRoomByteCount = addDatagramRoom(self.datagramRoomByteCount, byteCount)
 	} else if self.alternates() {
-		// While the rest has no room at the carrier it doesn't wait for its turn, and what
-		// datagrams send then is not taken off what they may send later.
+		// While the rest is held it doesn't wait for its turn, and what datagrams send then
+		// is not taken off what they may send later.
 		self.datagramRoomByteCount = max(0, self.datagramRoomByteCount-byteCount)
 	}
 }
@@ -1015,24 +1008,16 @@ func (self *sendPackScheduler) nextInTurn(held func(*SendPack) bool) *SendPack {
 	return first
 }
 
-// Takes the Pack whose turn it is when it is eligible, and nothing otherwise. One that
-// eligible finds to be held is passed.
+// Takes the Pack whose turn it is when it is eligible, and nothing otherwise.
 func (self *sendPackScheduler) TakeInTurn(
 	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) *SendPack {
-	for {
-		sendPack := self.nextInTurn(held)
-		if sendPack == nil {
-			return nil
-		}
-		if eligible(sendPack) {
-			return self.take(sendPack)
-		}
-		if !held(sendPack) {
-			return nil
-		}
+	sendPack := self.nextInTurn(held)
+	if sendPack == nil || !eligible(sendPack) {
+		return nil
 	}
+	return self.take(sendPack)
 }
 
 // Takes the Pack that is next in the first flow where that is eligible. The flows

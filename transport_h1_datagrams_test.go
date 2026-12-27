@@ -283,21 +283,3 @@ func TestCallsPacketThatFindsNoPlaceInTimeStaysWithItsLane(t *testing.T) {
 		MessagePoolReturn(<-datagrams.queue)
 	})
 }
-
-// Datagrams count for a while after the last one, whatever the phone sets its clock to.
-func TestDatagramsCountTheSameWhenTheClockIsSet(t *testing.T) {
-	for _, back := range []time.Duration{0, time.Hour, -time.Hour} {
-		clock, datagrams := newTestHostClock(t), &h1DatagramQueue{}
-		if datagrams.active(clock.Now()) {
-			t.Error("datagrams count before the first one")
-		}
-		datagrams.notePlaced(clock.Now())
-		clock.setBack(back)
-		if clock.awake(h1DatagramActiveTime / 2); !datagrams.active(clock.Now()) {
-			t.Errorf("set back by %v: a datagram of just now doesn't count", back)
-		}
-		if clock.awake(h1DatagramActiveTime / 2); datagrams.active(clock.Now()) {
-			t.Errorf("set back by %v: an old datagram counts", back)
-		}
-	}
-}

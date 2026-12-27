@@ -3,9 +3,11 @@ package connect
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"net"
 	"slices"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -88,27 +90,25 @@ func (self *uploadTestH1) run(ctx context.Context, send func(message []byte)) {
 			}
 			take(message, kind)
 		}
-		byteCounts := make([]ByteCount, len(messages))
-		for index, message := range messages {
-			byteCounts[index] = ByteCount(cap(message))
+		for _, message := range messages {
 			send(message)
 		}
 		for index, kind := range kinds {
-			self.lanes.lane(kind).release(byteCounts[index])
+			self.lanes.lane(kind).releaseMessage(messages[index])
 		}
 	}
 }
 
-// A phone's H1 connection has no room for an upload's next message, and for a moment none
-// for a call's packet. Once it has places for the call again, the call goes on, though
-// the upload of its lane still waits, and the upload goes on when there is room for it.
-// Before, the lane waited with the upload's message, and the packet behind it kept every
-// later one of the call back.
+// A phone's lane waits inside its write until its H1 connection has the place for a large
+// message of an upload. A call in that lane goes on: its packets leave at once while the
+// connection has places for them. When it has none for a moment, one stays in the lane, and
+// so do those behind it. They leave in their order once the upload's message has its place,
+// and then the call's packets leave at once again.
 func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		lane := newTunnelFullLane(t, nil)
+		lane := newTunnelFullLaneWithSettings(t, newUploadTestLaneBudget(), 0, func(settings *SendBufferSettings) { settings.SequenceBufferSize = 8 })
 		h1 := newUploadTestH1()
 		defer unregisterH1AckPriorityRoute(h1.ordinary)
 		lane.client.RouteManager().UpdateTransportWithProperties(lane.transport, []Route{h1.ordinary}, h1.properties())
@@ -129,41 +129,57 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 			}
 			return
 		}
-		require := func(what string, got [][]byte, want [][]byte) {
+		require := func(what string, got [][]byte, want ...[]byte) {
 			t.Helper()
 			if !slices.EqualFunc(got, want, bytes.Equal) {
 				t.Errorf("%s: the connection has %d packets, want %d in their order", what, len(got), len(want))
 			}
 		}
-		first := lane.call(1)
-		require("a call", take(h1.datagrams.queue, datagrams), first)
-
-		if !send.takeAllForTest() || !datagrams.tryReserve(datagrams.byteLimit) {
-			t.Fatal("premise: the connection holds something already")
-		}
-		lane.allowUpload(9000)
-		lane.countUpload()
-		upload := lane.upload(3000, 5000)
-		synctest.Wait()
-		call := lane.call(1)
-		synctest.Wait()
-		if len(upload) != 2 || len(call) != 1 || len(h1.ordinary) != 0 || len(h1.datagrams.queue) != 0 {
-			t.Fatalf("premise: the lane took %d packets of the upload and %d of the call", len(upload), len(call))
-		}
-		datagrams.release(datagrams.byteLimit)
-		require("the call that waited", take(h1.datagrams.queue, datagrams), call)
-		for range 5 {
-			call = lane.call(1)
-			if len(call) != 1 {
-				t.Error("the lane had no place for a packet of the call")
+		call := func(what string) {
+			t.Helper()
+			packets := lane.call(1)
+			if len(packets) != 1 {
+				t.Errorf("%s: the lane had no place for a packet of the call", what)
 			}
-			require("the call", take(h1.datagrams.queue, datagrams), call)
+			require(what, take(h1.datagrams.queue, datagrams), packets...)
 		}
-		if len(h1.ordinary) != 0 {
-			t.Error("the connection has a message without room for it")
+		sequenceNumber := uint32(3000)
+		uploadThatWaits := func() []byte {
+			t.Helper()
+			packet := groupRecoveryPacket(sequenceNumber, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 5000))
+			sequenceNumber += 5000
+			send.large <- struct{}{}
+			offered := lane.offer(packet)
+			if synctest.Wait(); offered != 1 || len(h1.ordinary) != 0 {
+				t.Fatalf("premise: the lane took %d packets of the upload, and %d are on the connection", offered, len(h1.ordinary))
+			}
+			return packet
 		}
-		send.releaseAllForTest()
+
+		call("a call")
+		upload := uploadThatWaits()
+		for range 5 {
+			call("while the lane waits")
+		}
+		if !datagrams.tryReserve(datagrams.byteLimit) {
+			t.Fatal("premise: the connection holds a packet of the call already")
+		}
+		packets := lane.call(2)
+		synctest.Wait()
+		datagrams.release(datagrams.byteLimit)
+		packets = append(packets, lane.call(3)...)
+		if synctest.Wait(); len(packets) != 5 {
+			t.Errorf("the lane took %d of 5 packets of the call", len(packets))
+		}
+		send.releaseMessage(upload)
 		require("the upload", take(h1.ordinary, send), upload)
+		require("the call that waited", take(h1.datagrams.queue, datagrams), packets...)
+		call("after the upload")
+
+		upload = uploadThatWaits()
+		call("while the lane waits again")
+		send.releaseMessage(upload)
+		require("the upload again", take(h1.ordinary, send), upload)
 		send.requireFree(t)
 		if used := h1RetainedTestByteCount(datagrams); used != 0 {
 			t.Errorf("%d bytes are still held for datagrams that left", used)
@@ -171,27 +187,98 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 	})
 }
 
-// An upload has used up the bound of a slow line, and more of it waits in line. A call's
-// packets still leave at once, and so does another connection's short request, once the H1
-// connection has a place for it. What the lane took of those it gives back each time, and
-// the upload goes on when its messages arrive.
-func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
+// Beside a call, a lane sends a message that could have been a large one and is not. Other
+// lanes always have a small message ready. A large message still goes in its turn, behind
+// those that have a place.
+func TestLargeMessageGoesInItsTurnBesideSmallOnes(t *testing.T) {
 	GetMessagePoolAggregateStats()
-	for _, budgeted := range []bool{false, true} {
-		t.Run(fmt.Sprintf("budget=%t", budgeted), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t, budgeted) })
+	synctest.Test(t, func(t *testing.T) {
+		lane := newTunnelFullLane(t, newUploadTestLaneBudget())
+		h1 := newUploadTestH1()
+		defer unregisterH1AckPriorityRoute(h1.ordinary)
+		routes := lane.client.RouteManager()
+		// to every peer
+		routes.RemoveTransport(lane.transport)
+		routes.UpdateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{h1.ordinary}, h1.properties())
+		places := h1.lanes.ordinary
+		lane.unpark()
+		lane.call(1)
+		if synctest.Wait(); len(h1.datagrams.queue) != 1 {
+			t.Fatal("premise: the connection carries no call")
+		}
+		returnLaneMessage(<-h1.datagrams.queue, h1.lanes.datagrams)
+		offered := lane.offer(groupRecoveryPacket(3000, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 3800)))
+		if synctest.Wait(); offered != 1 || len(h1.ordinary) != 1 {
+			t.Fatalf("premise: the lane took %d packets, and %d are on the connection", offered, len(h1.ordinary))
+		}
+		var senders sync.WaitGroup
+		stop := make(chan struct{})
+		for range 4 {
+			senders.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						if err := writeTestSendQueueMessage(routes, 7, 500); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}
+			})
+		}
+		synctest.Wait()
+		large := false
+		senders.Go(func() {
+			if err := writeTestSendQueueMessage(routes, 9, 9000); err != nil {
+				t.Error(err)
+			}
 		})
-	}
+		before := 0
+		for ; !large && before < 100; before++ {
+			synctest.Wait()
+			message := <-h1.ordinary
+			large = 9000 <= len(message)
+			time.Sleep(5 * time.Millisecond)
+			returnLaneMessage(message, places)
+		}
+		if before -= 1; cap(h1.ordinary) < before {
+			t.Errorf("%d small messages went before the large one, want at most %d", before, cap(h1.ordinary))
+		}
+		close(stop)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			senders.Wait()
+		}()
+		for ended := false; !ended; {
+			select {
+			case message := <-h1.ordinary:
+				returnLaneMessage(message, places)
+			case <-done:
+				ended = true
+			}
+		}
+		for len(h1.ordinary) != 0 {
+			returnLaneMessage(<-h1.ordinary, places)
+		}
+		places.requireFree(t)
+	})
 }
 
-func testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T, budgeted bool) {
+// An upload has used up the bound of a slow line, and more of it waits in line. A call's
+// packets still leave at once, and so does another connection's short request, once the H1
+// connection has a place for it. The upload goes on when its messages arrive.
+func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload)
+}
+
+func testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	const bound = 8 * 1024
-	var budget *TransferMemoryBudget
-	if budgeted {
-		budget = newUploadTestLaneBudget()
-	}
-	lane := newTunnelFullLane(t, budget)
+	lane := newTunnelFullLane(t, newUploadTestLaneBudget())
 	h1 := newUploadTestH1()
 	defer unregisterH1AckPriorityRoute(h1.ordinary)
 	lane.client.RouteManager().UpdateTransportWithProperties(lane.transport, []Route{h1.ordinary}, h1.properties())
@@ -267,19 +354,6 @@ func testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T, budget
 		t.Errorf("%d packets are on the connection without room for them", len(got))
 	}
 	call("the request waits for the connection")
-	// one that waits in the lane as well leaves before the request
-	datagrams := h1.lanes.datagrams
-	if !datagrams.tryReserve(datagrams.byteLimit) {
-		t.Fatal("premise: the connection holds a packet of the call already")
-	}
-	waiting := lane.call(1)
-	if got := take(h1.datagrams.queue, datagrams); len(waiting) != 1 || len(got) != 0 {
-		t.Fatalf("premise: %d packets of the call left without room for them, %d are in the lane", len(got), len(waiting))
-	}
-	datagrams.release(datagrams.byteLimit)
-	if got := take(h1.datagrams.queue, datagrams); !slices.EqualFunc(got, waiting, bytes.Equal) {
-		t.Errorf("%d packets of the call left before the request, want the 1 that waited", len(got))
-	}
 	send.releaseAllForTest()
 	require("the request", take(h1.ordinary, send), request)
 	call("the request has left")
@@ -300,93 +374,6 @@ func testCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T, budget
 // What a phone's lane may hold.
 func newUploadTestLaneBudget() *TransferMemoryBudget {
 	return NewTransferMemoryBudgetWithParent(mib(4), NewTransferMemoryBudget(mib(4)))
-}
-
-// Beside a call, a lane has an upload whose window is used up, and another app's request
-// that has no place on the connection. While it waits it keeps none, also not one that the
-// upload could have, and both go on when there is something for them.
-func TestLaneThatWaitsBesideACallLeavesThePlaces(t *testing.T) {
-	GetMessagePoolAggregateStats()
-	synctest.Test(t, func(t *testing.T) {
-		assertMessagePoolOwnership(t)
-		const bound, payload = 8 * 1024, 5000
-		lane := newTunnelFullLane(t, newUploadTestLaneBudget())
-		h1 := newUploadTestH1()
-		defer unregisterH1AckPriorityRoute(h1.ordinary)
-		lane.client.RouteManager().UpdateTransportWithProperties(lane.transport, []Route{h1.ordinary}, h1.properties())
-		send, underWay := h1.lanes.ordinary, []*protocol.Ack{}
-		// what the connection sends beside the call, as large messages and small ones
-		take := func() (count [2]int) {
-			for synctest.Wait(); len(h1.ordinary) != 0; synctest.Wait() {
-				message := <-h1.ordinary
-				if send.of(ByteCount(cap(message))) == send.large {
-					count[0] += 1
-				} else {
-					count[1] += 1
-				}
-				if pack := decodeSendPackLifecycleWirePack(t, message); !pack.Nack {
-					underWay = append(underWay, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId})
-				}
-				returnLaneMessage(message, send)
-				h1.datagrams.notePlaced(time.Now())
-			}
-			return
-		}
-		offered, left := 0, 0
-		offer := func() bool {
-			if lane.offer(groupRecoveryPacket(uint32(3000+offered*payload), 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, payload))) != 1 {
-				return false
-			}
-			offered += 1
-			return true
-		}
-		if !offer() {
-			t.Fatal("premise: the lane refused the upload's first packet")
-		}
-		sequence := lane.laneZero()
-		lane.client.boundWindowsByLine()
-		sequence.windowLine.Store(&windowLine{bounded: true, limit: bound, answeredAt: time.Now()})
-		sequence.resendQueue.budget.Count(windowLineByteCount())
-		h1.datagrams.notePlaced(time.Now())
-		lane.unpark()
-		left += take()[0]
-		lane.allowUpload(1000 + 1000*100)
-		lane.countUpload()
-		for offered < 4 && offer() {
-			left += take()[0]
-		}
-		if left == 0 || offered <= left {
-			t.Fatalf("premise: %d of the upload's %d messages left, and none waits", left, offered)
-		}
-		for range cap(send.small) {
-			send.small <- struct{}{}
-		}
-		request := lane.startWith(1, 0, func(path *IpPath, update *multiClientChannelUpdate) []byte {
-			return ipOosTcpPacketSequence(path, tcpFlagAck, 1000, bytes.Repeat([]byte{7}, 200))
-		})
-		if got := take(); len(request) != 1 || got != [2]int{} {
-			t.Fatalf("premise: the lane took %d requests, and %v messages left without a place", len(request), got)
-		}
-		if taken := send.takenForTest(); taken[0] != 0 {
-			t.Error("the lane waits, and keeps the place for a large message")
-		}
-		for range cap(send.small) {
-			<-send.small
-		}
-		if got := take(); got != [2]int{0, 1} {
-			t.Errorf("%v messages left when the request had a place, want the request", got)
-		}
-		for len(underWay) != 0 {
-			ack := underWay[0]
-			underWay = underWay[1:]
-			lane.client.sendBuffer.Ack(lane.peer, ack, 0)
-			left += take()[0]
-		}
-		if left != offered {
-			t.Errorf("%d of the upload's %d messages left", left, offered)
-		}
-		send.requireFree(t)
-	})
 }
 
 // The lanes of a client to several peers, on the one H1 connection of a phone.
@@ -412,39 +399,57 @@ func newH1TestLanes(t *testing.T, ctx context.Context, id Id, oob OutOfBandContr
 	return lanes
 }
 
-// A lane that needs no contract, and has sent its first message. The connection carries a
-// call from now on.
+// A lane that needs no contract, and has sent its first message.
 func (self *h1TestLanes) open() Id {
 	self.t.Helper()
 	peer := NewId()
 	self.client.ContractManager().AddNoContractPeer(peer)
-	if !self.send(peer) || self.take(peer) != 1 {
+	if !self.send(peer, 1200) || self.take(peer) != 1 {
 		self.t.Fatal("premise: a lane that needs no contract sends nothing")
 	}
 	return peer
 }
 
-// Offers the next packet of an app's upload to the peer's lane.
-func (self *h1TestLanes) send(peer Id) bool {
+// Offers the next packets of an app's connection to the peer's lane, each with so much data.
+func (self *h1TestLanes) send(peer Id, byteCounts ...int) bool {
 	self.t.Helper()
-	channel := newPacketTransferTestChannel()
-	channel.client, channel.args = self.client, &multiClientChannelArgs{Destination: RequireMultiHopId(peer)}
-	parsed := groupRecoveryParsed(self.t, groupRecoveryPacket(1000+self.sent[peer], 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, 1200)))
-	parsed.packet = MessagePoolCopy(parsed.packet)
-	sent, err := channel.SendGroupDetailedWithAck(&parsedPacketGroup{ipPath: parsed.ipPath, packets: []parsedPacket{*parsed}, byteCount: ByteCount(len(parsed.packet))}, 0, true)
-	if err != nil {
-		self.t.Fatal(err)
+	packets, sequenceNumber := [][]byte{}, 1000+self.sent[peer]
+	for _, byteCount := range byteCounts {
+		packets = append(packets, groupRecoveryPacket(sequenceNumber, 500, 64, tcpFlagAck, bytes.Repeat([]byte{0x5a}, byteCount)))
+		sequenceNumber += uint32(byteCount)
 	}
-	if !sent {
-		MessagePoolReturn(parsed.packet)
+	if !self.sendPackets(peer, true, packets...) {
 		return false
 	}
-	self.sent[peer] += 1200
+	self.sent[peer] = sequenceNumber - 1000
 	return true
 }
 
-// Takes what the connection sends beside a call, and returns how much it was. The given
-// peers confirm theirs.
+// Offers packets of one connection of an app to the peer's lane, as the device does.
+func (self *h1TestLanes) sendPackets(peer Id, ack bool, packets ...[]byte) bool {
+	self.t.Helper()
+	channel := newPacketTransferTestChannel()
+	channel.client, channel.args = self.client, &multiClientChannelArgs{Destination: RequireMultiHopId(peer)}
+	group := &parsedPacketGroup{}
+	for _, packet := range packets {
+		parsed := *groupRecoveryParsed(self.t, packet)
+		parsed.packet = MessagePoolCopy(packet)
+		group.ipPath, group.packets, group.byteCount = parsed.ipPath, append(group.packets, parsed), group.byteCount+ByteCount(len(packet))
+	}
+	sent, err := channel.SendGroupDetailedWithAck(group, 0, ack)
+	if err != nil {
+		self.t.Error(err)
+	}
+	if !sent {
+		for _, parsed := range group.packets {
+			MessagePoolReturn(parsed.packet)
+		}
+	}
+	return sent
+}
+
+// Takes what the connection sends, and returns how much it was. The given peers confirm
+// theirs.
 func (self *h1TestLanes) take(peers ...Id) (count int) {
 	for synctest.Wait(); len(self.h1.ordinary) != 0; synctest.Wait() {
 		message := <-self.h1.ordinary
@@ -457,17 +462,7 @@ func (self *h1TestLanes) take(peers ...Id) (count int) {
 		}
 		returnLaneMessage(message, self.h1.lanes.ordinary)
 	}
-	self.h1.datagrams.notePlaced(time.Now())
 	return
-}
-
-// The lanes that wait keep nothing of the connection, and another one still sends.
-func (self *h1TestLanes) requireRoom(ready Id) {
-	self.t.Helper()
-	self.h1.lanes.ordinary.requireFree(self.t)
-	if !self.send(ready) || self.take(ready) != 1 {
-		self.t.Error("the message of another lane waits as well")
-	}
 }
 
 func (self *h1TestLanes) close(cancel context.CancelFunc) {
@@ -479,145 +474,109 @@ func (self *h1TestLanes) close(cancel context.CancelFunc) {
 	unregisterH1AckPriorityRoute(self.h1.ordinary)
 }
 
-// Several lanes of a phone's H1 connection wait for their next contract beside a call. A
-// lane that has one still sends at once. Before, each of them kept room on the connection
-// for the message it could not send yet, until none was left for the others.
-func TestLanesThatWaitForAContractLeaveTheConnectionToOthers(t *testing.T) {
+// A call shares its lane with an upload, on a phone's H1 connection of 1 Mbit/s that carries
+// another upload too, and in the second case four lanes that always have a small message
+// ready. Both uploads get as much of the line, and every packet of the call arrives soon and
+// in its order. While the call and the upload shared the places of one queue, 1 % of its
+// packets arrived, a second or two after they were sent.
+func TestCallAndUploadShareALaneBesideAnotherUpload(t *testing.T) {
 	GetMessagePoolAggregateStats()
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		id, secret := NewId(), bytes.Repeat([]byte{7}, 32)
-		oob := &laneContractOob{ctx: ctx, openingByteCount: kib(16),
-			granting: &grantingClientOob{sourceId: id, settings: DefaultContractManagerSettingsNoNetworkEvents(),
-				destSecretKey: func(Id) ([]byte, bool) { return secret, true }},
-			// a lane's first contract comes, and no other
-			answerDelay: func(opening bool, count int) time.Duration {
-				if opening && count == 1 {
-					return laneContractControlDelay
-				}
-				return -1
-			}}
-		lanes := newH1TestLanes(t, ctx, id, oob, func(settings *ClientSettings) {
-			settings.ContractManagerSettings.InitialContractTransferByteCount = kib(16)
+	for _, smallCount := range []int{0, 4} {
+		t.Run(fmt.Sprintf("small=%d", smallCount), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testCallAndUploadShareALaneBesideAnotherUpload(t, smallCount) })
 		})
-		defer lanes.close(cancel)
-		ready := lanes.open()
-		waiting, sent, left := make([]Id, 8), 0, 0
-		for index := range waiting {
-			waiting[index] = NewId()
-		}
-		for range 24 {
-			for _, peer := range waiting {
-				if lanes.send(peer) {
-					sent += 1
-				}
-			}
-			left += lanes.take(waiting...)
-			time.Sleep(laneContractControlDelay)
-			left += lanes.take(waiting...)
-		}
-		if left < len(waiting) || sent-left < len(waiting) {
-			t.Fatalf("premise: %d of %d messages left, and no lane waits for a contract", left, sent)
-		}
-		lanes.requireRoom(ready)
-	})
+	}
 }
 
-// As above, with lanes that wait until their peers confirm what they have. They get their
-// messages while the connection has no room, so that each has more than its window holds.
-func TestLanesWithAFullWindowLeaveTheConnectionToOthers(t *testing.T) {
-	GetMessagePoolAggregateStats()
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		lanes := newH1TestLanes(t, ctx, NewId(), NewNoContractClientOob(), func(settings *ClientSettings) {
-			settings.SendBufferSettings.ResendQueueMaxByteCount = kib(8)
+func testCallAndUploadShareALaneBesideAnotherUpload(t *testing.T, smallCount int) {
+	ctx, cancel := context.WithCancel(context.Background())
+	lanes := newH1TestLanes(t, ctx, NewId(), NewNoContractClientOob(), func(*ClientSettings) {})
+	peers := []Id{}
+	for range 2 + smallCount {
+		peers = append(peers, lanes.open())
+	}
+	var line, senders sync.WaitGroup
+	var stateLock sync.Mutex
+	callTimes, came, longest := []time.Time{}, 0, time.Duration(0)
+	carried := make([]int, len(peers))
+	line.Go(func() {
+		lanes.h1.run(ctx, func(message []byte) {
+			defer MessagePoolReturn(message)
+			byteCount := len(message)
+			time.Sleep(time.Duration(byteCount) * 8 * time.Microsecond)
+			pack := decodeSendPackLifecycleWirePack(t, message)
+			if !pack.Nack {
+				ack := &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}
+				time.AfterFunc(100*time.Millisecond, func() {
+					for index, peer := range peers {
+						if lanes.client.sendBuffer.Ack(peer, ack, 0) {
+							stateLock.Lock()
+							defer stateLock.Unlock()
+							carried[index] += byteCount
+							return
+						}
+					}
+				})
+				return
+			}
+			stateLock.Lock()
+			defer stateLock.Unlock()
+			for _, frame := range pack.Frames {
+				if number := int(binary.BigEndian.Uint32(frame.MessageBytes[Ipv4HeaderSizeWithoutExtensions+UdpHeaderSize:])); number != came {
+					t.Errorf("packet %d of the call came, want %d", number, came)
+				}
+				longest = max(longest, time.Since(callTimes[came]))
+				came += 1
+			}
 		})
-		defer lanes.close(cancel)
-		ready, send := lanes.open(), lanes.h1.lanes.ordinary
-		waiting, sent := make([]Id, 8), 0
-		for index := range waiting {
-			waiting[index] = lanes.open()
-		}
-		if !send.takeAllForTest() {
-			t.Fatal("premise: the connection holds something already")
-		}
-		for _, peer := range waiting {
-			for range 12 {
-				if lanes.send(peer) {
-					sent += 1
-				}
-			}
-		}
-		synctest.Wait()
-		send.releaseAllForTest()
-		left := lanes.take()
-		if left < len(waiting) || sent-left < len(waiting) {
-			t.Fatalf("premise: %d of %d messages left, and no lane has a full window", left, sent)
-		}
-		lanes.requireRoom(ready)
 	})
-}
-
-// Beside a call, a phone's H1 connection has one place left. A lane that took it for its
-// next message sends that, and needs no other.
-func TestLaneSendsWithThePlaceItTookOnTheConnection(t *testing.T) {
-	GetMessagePoolAggregateStats()
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		lanes := newH1TestLanes(t, ctx, NewId(), NewNoContractClientOob(), func(settings *ClientSettings) {})
-		defer lanes.close(cancel)
-		ready := lanes.open()
-		send := lanes.h1.lanes.ordinary
-		if !send.takeAllForTest() {
-			t.Fatal("premise: the connection holds something already")
+	end := time.Now().Add(time.Minute)
+	for index, peer := range peers {
+		byteCounts := []int{200}
+		if index < 2 {
+			byteCounts = slices.Repeat([]int{1200}, 8)
 		}
-		<-send.small
-		for range 3 {
-			if !lanes.send(ready) || lanes.take(ready) != 1 {
-				t.Error("the lane waits for a place beside its own")
-			}
-		}
-		send.small <- struct{}{}
-		send.releaseAllForTest()
-		lanes.take(ready)
-	})
-}
-
-// A lane that ends beside a call, with the connection's place for its next message in hand,
-// leaves it to the others.
-func TestLaneThatEndsLeavesThePlaceItHolds(t *testing.T) {
-	GetMessagePoolAggregateStats()
-	synctest.Test(t, func(t *testing.T) {
-		var beforeWrite atomic.Pointer[func()]
-		lane := newTunnelFullLaneWithSettings(t, nil, 0, func(settings *SendBufferSettings) {
-			settings.afterTransferWriteDeadlineForTest = func(time.Time) {
-				if before := beforeWrite.Load(); before != nil {
-					(*before)()
+		lane := &h1TestLanes{t: t, client: lanes.client, sent: map[Id]uint32{peer: lanes.sent[peer]}}
+		senders.Go(func() {
+			for time.Now().Before(end) {
+				if !lane.send(peer, byteCounts...) {
+					time.Sleep(time.Millisecond)
 				}
 			}
 		})
-		h1 := newUploadTestH1()
-		defer unregisterH1AckPriorityRoute(h1.ordinary)
-		lane.client.RouteManager().UpdateTransportWithProperties(lane.transport, []Route{h1.ordinary}, h1.properties())
-		lane.unpark()
-		lane.call(1)
-		for synctest.Wait(); len(h1.datagrams.queue) != 0; synctest.Wait() {
-			returnLaneMessage(<-h1.datagrams.queue, h1.lanes.datagrams)
+	}
+	senders.Go(func() {
+		path := &IpPath{Version: 4, Protocol: IpProtocolUdp, SourcePort: 45000, DestinationPort: 443,
+			SourceIp: net.IPv4(192, 0, 2, 91), DestinationIp: net.IPv4(198, 51, 100, 93)}
+		for time.Now().Before(end) {
+			payload := make([]byte, 200)
+			func() {
+				stateLock.Lock()
+				defer stateLock.Unlock()
+				binary.BigEndian.PutUint32(payload, uint32(len(callTimes)))
+				callTimes = append(callTimes, time.Now())
+			}()
+			if !lanes.sendPackets(peers[0], false, ipOosUdpPacket(path, payload)) {
+				t.Error("the lane had no place for a packet of the call")
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		send, held := h1.lanes.ordinary, [2]int{}
-		before := func() {
-			held = send.takenForTest()
-			lane.client.Cancel()
-		}
-		beforeWrite.Store(&before)
-		lane.upload(3000, 4000)
-		synctest.Wait()
-		if held == [2]int{} {
-			t.Fatal("premise: the lane had no place before it wrote")
-		}
-		for 0 < len(h1.ordinary) {
-			returnLaneMessage(<-h1.ordinary, send)
-		}
-		send.requireFree(t)
 	})
+	senders.Wait()
+	time.Sleep(10 * time.Second)
+	cancel()
+	line.Wait()
+	lanes.close(cancel)
+	uploads := carried[0] + carried[1]
+	t.Logf("the uploads had %d and %d bytes, all lanes %v, %d packets of the call took %v at most", carried[0], carried[1], carried, came, longest)
+	if came != len(callTimes) {
+		t.Errorf("%d of %d packets of the call came", came, len(callTimes))
+	}
+	// two large messages may be before it on the line
+	if 250*time.Millisecond < longest {
+		t.Errorf("a packet of the call took %v, want 250ms at most", longest)
+	}
+	if share := float64(carried[0]) / float64(uploads); share < 0.4 || 0.6 < share {
+		t.Errorf("the upload in the call's lane had %.0f%% of what both had, want about half", 100*share)
+	}
 }

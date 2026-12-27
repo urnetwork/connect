@@ -289,7 +289,7 @@ func (self *h1RetainedSelectorBenchmark) fillOrdinaryRoutes(b *testing.B) {
 		snapshot := self.selector.activeRoutesSnapshot.Load()
 		for {
 			message := MessagePoolShareReadOnly(self.frame)
-			if !snapshot.tryWrite(route, message, nil) {
+			if !snapshot.tryWrite(route, message) {
 				MessagePoolReturn(message)
 				break
 			}
