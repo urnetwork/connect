@@ -2308,17 +2308,18 @@ paths:
         Gain permission to use the `connect` protocol as the requested clientId,
         or assign a new clientId.
 
-        Two limits apply to creating a top-level client (a client with no
-        `source_client_id`; top-level clients are the network's peers). Both
-        are enforced only while the deployment enforces concurrent clients,
-        and ancillary clients (with a `source_client_id`) count toward
-        neither:
-        - The client limit: 100 active top-level clients. Over it the call
-          answers 200 with `error.client_limit_exceeded` and the message
-          "Client limit exceeded."
+        A network may create as many top-level clients (clients with no
+        `source_client_id`) as it likes. Two limits can still refuse one.
+        Both are enforced only while the deployment enforces concurrent
+        clients, and ancillary clients (with a `source_client_id`) count
+        toward neither:
         - The plan's limit on concurrently connected top-level clients. Over
           it the call answers 200 with `error.client_limit_exceeded` and
           `error.upgrade_required` -- a plan limit, not a hard cap.
+        - The client allowance of a network on an Embed plan, counted in
+          active top-level clients. Over it the call answers 200 with
+          `error.client_limit_exceeded` and the message "Client limit
+          exceeded."
 
         An agent that pays over x402 may ask for the terms instead of the
         error: with the request header `X-UR-X402: 1`, a refusal with
@@ -2377,7 +2378,7 @@ paths:
 
         A provider install (a device that only provides, such as an embedded
         provider) sets `provide_intent`. Creating a top-level client with it is
-        exempt from the 100 top-level client cap and from the concurrent
+        exempt from an Embed plan's client allowance and from the concurrent
         connected client check, because providers do not count toward the
         plan's client limit. The client is a provider install for its life: it
         never appears in the network's peer list (`/network/peers`), does not
@@ -2813,10 +2814,10 @@ paths:
         `error.message` "Embed isn't enabled for this network." This read is
         not gated: a network without Embed reads `enabled: false`.
 
-        `client_limit` is the network's top-level client allowance: its Embed
-        plan allowance, or the default of 100. `active_client_count` counts
-        exactly what that limit counts: the network's active top-level
-        clients, not counting provider installs.
+        `client_limit` is the network's Embed plan allowance of top-level
+        clients, or 0 without one: such a network may have any number.
+        `active_client_count` counts exactly what that limit counts: the
+        network's active top-level clients, not counting provider installs.
 
         Self-serve Embed adds where the network is: `status` is `none`,
         `requested` (a request is pending; `POST /network/embed/request`
@@ -17879,8 +17880,9 @@ paths:
         other member of a team is refused by the role gate
         (`RolePermissionRefused`), and any other caller 403 with a plain text
         message; a team's Admins read its domains with
-        `GET /network/team-settings`. A one-command admin token does not reach
-        it. 503 while teams are not available.
+        `GET /network/team-settings`. A one-command admin token with the `all`
+        scope reads once (`ur admin domains`): a retry of the same token answers
+        the first read. 503 while teams are not available.
       operationId: networkDomains
       security:
         - BearerAuth: []
@@ -22914,7 +22916,7 @@ components:
           description: True when the URnetwork team has enabled Embed for the network.
           type: boolean
         client_limit:
-          description: The network's top-level client allowance; 100 without an Embed plan allowance.
+          description: The network's Embed plan allowance of top-level clients; 0 without one, which is no limit.
           type: integer
         active_client_count:
           description: The network's active top-level clients that count toward `client_limit` (provider installs do not).
