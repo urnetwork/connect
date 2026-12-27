@@ -33594,15 +33594,6 @@ components:
                 binding to `POST /sidecar/bind` again, re-registers, and refreshes
                 again.
               type: string
-        restored_since_ms:
-          description: |
-            To a sidecar's client only, while the server's database was
-            restored from a backup: the backup's time, in unix milliseconds,
-            from which it may miss what was written. In a network that keeps
-            its own log, the sidecar then posts the removals that it signed
-            since that time to `POST /network/remove-client` again.
-          type: integer
-          format: int64
 
     NetworkRefreshTokenResult:
       type: object
