@@ -5988,15 +5988,20 @@ func (self *ioDeadline) restart() (time.Time, error) {
 	return now, self.install(now.Add(self.timeout))
 }
 
+// Whether err is the expiry of a socket's deadline. The system giving up on the
+// connection reads as a timeout too, and is not: the next read of that socket
+// returns EOF, as if the peer had closed in order.
+func isDeadlineExpiry(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout() && !errors.Is(err, syscall.ETIMEDOUT)
+}
+
 // Reports whether an operation that began at start and failed with err should
 // try again, having installed the full bound start+timeout: err is a deadline
 // expiry, and the deadline that expired was earlier than that bound. Any other
-// failure, and an expiry at the full bound, is the operation's result. So is
-// the system giving up on the connection, which reads as a timeout too: the
-// next read of that socket returns EOF, as if the peer had closed in order.
+// failure, and an expiry at the full bound, is the operation's result.
 func (self *ioDeadline) retry(start time.Time, err error) bool {
-	var netErr net.Error
-	if !errors.As(err, &netErr) || !netErr.Timeout() || errors.Is(err, syscall.ETIMEDOUT) {
+	if !isDeadlineExpiry(err) {
 		return false
 	}
 	bound := start.Add(self.timeout)
@@ -6038,7 +6043,7 @@ func (self *ioDeadline) writeWithProgress(socket net.Conn, buffers net.Buffers) 
 		if err == nil {
 			return n, nil
 		}
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() && 0 < wn {
+		if 0 < wn && isDeadlineExpiry(err) {
 			// progress inside this deadline window: the peer is alive and
 			// draining, so give the remainder a fresh window
 			if self.progress != nil {
@@ -6556,6 +6561,9 @@ func (self *TcpSequence) receiveBatch(packets [][]byte, recoveryMode receiveReco
 	}
 }
 
+// How long the reader waits at EOF for a write that is under way.
+const tcpWriteErrorTimeout = 100 * time.Millisecond
+
 func (self *TcpSequence) Run() {
 	defer self.memory.release()
 	var readPackets *tcpReturnReadQueue
@@ -6951,6 +6959,22 @@ func (self *TcpSequence) Run() {
 		}()
 		socket.Close()
 	}
+	// A connection that fails gives its error to one call only. When a write
+	// takes it, the reader's next read returns EOF, as if the upstream had
+	// closed in order, and a part of a response would pass for the whole. Such a
+	// write is about to close the upstream, so at EOF the reader first gives a
+	// write that is under way a moment.
+	//
+	// Set from before a write until a failure of it has closed the upstream.
+	var writeUnderWay atomic.Bool
+	isUpstreamFin := func() bool {
+		for end := time.Now().Add(tcpWriteErrorTimeout); writeUnderWay.Load() && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		// some sockets read EOF once the flow has closed them, which is not the
+		// upstream's FIN
+		return !self.upstreamClosed.Load()
+	}
 	// The reader has waited past its read's own deadline because the source
 	// sent, and the upstream has said nothing since. Set by the reader until
 	// the upstream speaks or closes. A flow that then falls quiet both ways
@@ -7051,6 +7075,7 @@ func (self *TcpSequence) Run() {
 			// `WriteTo` retries partial writes until fully written, a timeout, or an error.
 			buffers := net.Buffers(bufferStorage)
 
+			writeUnderWay.Store(true)
 			n, err := writeDeadline.writeWithProgress(socket, buffers)
 
 			if err == nil {
@@ -7073,9 +7098,16 @@ func (self *TcpSequence) Run() {
 			clear(batch)
 			clear(bufferStorage)
 			if err != nil {
-				// timeout or socket error
-				closeUpstream()
+				// After EPIPE, where the upstream ended its response before it
+				// closed, the reader goes on to the end of that response.
+				if !errors.Is(err, syscall.EPIPE) {
+					// timeout or socket error
+					closeUpstream()
+				}
 				uploadClosed = true
+			}
+			writeUnderWay.Store(false)
+			if uploadClosed {
 				return
 			}
 			if closed {
@@ -7189,9 +7221,7 @@ func (self *TcpSequence) Run() {
 				}
 				n, err = socket.Read(buffer)
 			}
-			// some sockets read EOF once the flow has closed them, which is not
-			// the upstream's FIN
-			upstreamFin := err == io.EOF && !self.upstreamClosed.Load()
+			upstreamFin := err == io.EOF && isUpstreamFin()
 			if 0 < n || upstreamFin {
 				readWaitsOnSource.Store(false)
 			}
