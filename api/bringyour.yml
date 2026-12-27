@@ -38749,28 +38749,36 @@ components:
 
     Jwk:
       type: object
+      description: |
+        A public RSA key, `n` and `e` in base64url. A key pair also has its
+        ML-DSA-65 key in `pub`, and a verifier checks both signatures.
       required:
         - kty
-        - crv
         - kid
         - alg
         - use
-        - x
-        - y
+        - n
+        - e
       properties:
         kty:
-          type: string
-        crv:
+          description: "`RSA`."
           type: string
         kid:
           type: string
         alg:
+          description: "`RS256`, or `PS256+ML-DSA-65` for a pair."
           type: string
         use:
+          description: "`sig`."
           type: string
-        x:
+        n:
+          description: The RSA modulus.
           type: string
-        "y":
+        e:
+          description: The RSA public exponent.
+          type: string
+        pub:
+          description: A pair's ML-DSA-65 public key, in base64url.
           type: string
 
     JwkSet:
