@@ -40,12 +40,22 @@ func (self *RemoteUserNatMultiClient) affinityDonorServiceFailedWithLock(update 
 	if path == nil || path.Protocol != IpProtocolTcp || !path.Syn || path.Ack {
 		return false
 	}
-	key, ok := destinationServiceFailureKeyFor(path, client)
+	return !self.destinationServiceFailureTimeWithLock(client, path, now).IsZero()
+}
+
+// When client last failed the path's destination, zero if it is not known to.
+//
+// called with stateLock
+func (self *RemoteUserNatMultiClient) destinationServiceFailureTimeWithLock(client *multiClientChannel, ipPath *IpPath, now time.Time) time.Time {
+	key, ok := destinationServiceFailureKeyFor(ipPath, client)
 	if !ok {
-		return false
+		return time.Time{}
 	}
 	failure, failed := self.destinationServiceFailures[key]
-	return failed && now.Sub(failure.time) < destinationServiceFailureTtl
+	if !failed || destinationServiceFailureTtl <= now.Sub(failure.time) {
+		return time.Time{}
+	}
+	return failure.time
 }
 
 func destinationServiceFailureKeyFor(

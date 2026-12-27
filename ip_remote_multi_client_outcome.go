@@ -524,6 +524,9 @@ func (self *multiClientWindow) notifyNetworkChanged() {
 	self.errorStreak.Store(0)
 	// a discovery window's expansion backoff grew on the old path too
 	self.clearDiscoveryExpandRetry()
+	// as were the passes without an answer
+	// (ip_remote_multi_client_unanswered_listing.go)
+	self.unansweredListing.noteNetworkChanged()
 	// and the providers it found failing failed on the old path, but for a
 	// verdict whose failure already outlived an earlier change
 	// (ip_remote_multi_client_cooloff.go)
