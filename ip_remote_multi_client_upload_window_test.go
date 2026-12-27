@@ -233,6 +233,8 @@ type uploadTestResult struct {
 	// before any lane saw them
 	stopped          int
 	stoppedDatagrams int
+	// the packets of the apps' connections that a lane had no room for
+	uploadRefused int
 	// the other app's datagrams, those the device had no room for, and of these the
 	// ones after the first second
 	datagrams   int
@@ -530,7 +532,11 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 						if result.streamed++; !accepted[index] {
 							result.streamRefused++
 						}
-					} else if port != 0 {
+					} else if port == 0 {
+						if !accepted[index] {
+							result.uploadRefused++
+						}
+					} else {
 						result.datagrams++
 						if !accepted[index] {
 							result.refused++
@@ -1268,8 +1274,9 @@ func TestUploadsBesideEachOtherKeepGoing(t *testing.T) {
 
 // Uploads that start together on a slow line, where each acknowledgement lets an app
 // send a packet or two: none of them stands still, and the lane has a place for nearly
-// every message they send, over h1 and over h3. An upload that sends many packets again
-// ends later, so how long they take is only logged.
+// every message they send, over h1 and over h3. How long they take and how much they send
+// again is only logged: after a few refused packets an upload may end late, or send again
+// what has arrived.
 func TestUploadsThatStartTogetherOnASlowLineKeepGoing(t *testing.T) {
 	const byteCount = 2 << 20
 	for _, isolation := range []bool{false, true} {
@@ -1277,15 +1284,16 @@ func TestUploadsThatStartTogetherOnASlowLineKeepGoing(t *testing.T) {
 			result := runUploadTest(t, uploadTestOptions{version: 4, uploads: uploads, batches: true, byteCount: byteCount / uploads, bitRate: 5e6, oneWay: 40 * time.Millisecond,
 				windowByte: mib(2) / 3, gate: 512 * packetPoolSize, isolation: isolation, limit: 5 * time.Minute})
 			packets := byteCount / uploadTestSegmentByteCount
-			t.Logf("%d uploads, connections kept apart %t: took %v, the longest standstill %v, %d of %d packets sent again", uploads, isolation, result.took, result.standstill, result.again, packets)
+			refused := result.uploadRefused + result.stopped
+			t.Logf("%d uploads, connections kept apart %t: took %v, the longest standstill %v, no room for %d of %d packets, %d sent again", uploads, isolation, result.took, result.standstill, refused, packets, result.again)
 			// well above the pauses that these uploads take while they send packets again
 			if limit := 3 * time.Second; limit < result.standstill {
 				t.Errorf("one of %d uploads stood still for %v, want at most %v", uploads, result.standstill, limit)
 			}
-			// halfway between the most that uploads send again when each is told only what
-			// the lane has a place for, and the least when they are told more
-			if limit := packets / 20; limit < result.again {
-				t.Errorf("the device had no room for %d of %d packets of %d uploads, want at most %d", result.again, packets, uploads, limit)
+			// halfway between the most that are refused when each upload is told only what
+			// the lane has a place for, and the least, 153 in a run, when it is told more
+			if limit := packets / 20; limit < refused {
+				t.Errorf("the device had no room for %d of %d packets of %d uploads, want at most %d", refused, packets, uploads, limit)
 			}
 		}
 	}
