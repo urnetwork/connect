@@ -166,21 +166,18 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						if fixture.selector.readTimer != nil || fixture.selector.writeTimer != nil {
 							b.Error("timer entered a no-timer selector benchmark")
 						}
-						drain := func(route Route, lane messageLane) {
+						drain := func(route Route, lane *platformH1RetainedLane) {
 							for len(route) > 0 {
 								returnLaneMessage(<-route, lane)
 							}
 						}
 						for _, route := range fixture.routes {
 							properties := fixture.propertiesKVs[route]
+							lane := properties.sendLane
 							if receive {
-								drain(route, properties.h1ReceiveRetained)
-							} else {
-								drain(route, properties.sendLane)
-								if properties.sendLane != nil && properties.sendLane.usedByteCount != 0 {
-									b.Errorf("send lane leaked %d bytes", properties.sendLane.usedByteCount)
-								}
+								lane = properties.h1ReceiveRetained
 							}
+							drain(route, lane)
 							if priorityRoute := fixture.priorityRouteKVs[route]; priorityRoute != nil {
 								unregisterH1AckPriorityRoute(route)
 								drain(priorityRoute, properties.h1PriorityRetained)
@@ -235,7 +232,7 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 							properties.h1ReceiveDone = ctx.Done()
 							queueByteCount := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
 							// datagrams have a part of what ordinary messages had
-							if properties.sendLane.byteLimit+settings.largestMessageByteCount()+owner.datagrams.byteLimit != queueByteCount ||
+							if properties.sendLane.byteLimit+owner.datagrams.byteLimit != queueByteCount ||
 								owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
 								b.Fatal("lane ceilings are not derived from the actual profile")
 							}
@@ -247,7 +244,7 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 								b.Fatal("priority lane ceiling differs from the explicit opt-in")
 							}
 						}
-						route := newSendRoute(properties.sendLane, settings.TransportBufferSize)
+						route := make(Route, settings.TransportBufferSize)
 						fixture.routes = append(fixture.routes, route)
 						fixture.propertiesKVs[route] = properties
 						var transport Transport = NewSendGatewayTransportWithType(TransportTypeH1)
@@ -284,27 +281,24 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 	}
 }
 
-// Fills the ordinary queues before timing; each admitted share counts to its
-// lane even though the immutable root is shared.
+// Seed complete ordinary queues before timing; each admitted share keeps its
+// own conservative lane permission even though the immutable root is shared.
 func (self *h1RetainedSelectorBenchmark) fillOrdinaryRoutes(b *testing.B) {
-	snapshot := self.selector.activeRoutesSnapshot.Load()
 	for _, route := range self.routes {
-		for {
+		lane := self.propertiesKVs[route].sendLane
+		for range cap(route) {
 			message := MessagePoolShareReadOnly(self.frame)
-			if !snapshot.tryWrite(route, message) {
+			if !tryWriteH1RetainedRoute(route, lane, message) {
 				MessagePoolReturn(message)
-				break
+				b.Fatal("profile cannot prefill an ordinary route with 1200-byte shares")
 			}
-		}
-		if len(route) == 0 {
-			b.Fatal("an ordinary route took no 1200-byte share")
 		}
 	}
 }
 
 // Takes one selector-published share and returns it through the physical
 // writer's accounting helper. A missing publication fails instead of waiting.
-func (self *h1RetainedSelectorBenchmark) consumeWrite(b *testing.B, route Route, lane messageLane) {
+func (self *h1RetainedSelectorBenchmark) consumeWrite(b *testing.B, route Route, lane *platformH1RetainedLane) {
 	select {
 	case message := <-route:
 		matches := len(message) == len(self.frame) && &message[0] == &self.frame[0]

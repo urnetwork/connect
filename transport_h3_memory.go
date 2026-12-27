@@ -175,8 +175,8 @@ func (self *PlatformTransportSettings) h3Ledger() platformH3Ledger {
 	}
 	messageByteCount := retainedMessageCapacity(ByteCount(datagrams.MaxMessageByteCount))
 	send := ByteCount(transport.h3TransportBufferSize()) * messageByteCount
-	if 0 < self.TransportSendBufferByteCount {
-		send = self.sendLaneClaimByteCount()
+	if lane := self.newSendLane(); lane != nil {
+		send = min(send, lane.byteLimit)
 	}
 	flightTables := ByteCount(limits.frames+limits.datagrams)*ByteCount(unsafe.Sizeof(quicSendFlightFrame{})) +
 		quicSendFlightPackets*ByteCount(unsafe.Sizeof(quicSendFlightPacket{})) +

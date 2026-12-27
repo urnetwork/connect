@@ -37,8 +37,8 @@ func writeTestSendQueueMessage(routes *RouteManager, value byte, byteCount int) 
 }
 
 // Fills the connection of routes with an upload until one more of its messages
-// waits, then sends a small message. Returns once both wait, and what they end
-// with. The connection's line stands still meanwhile.
+// waits, then sends a small message. Returns what both end with. The
+// connection's line stands still meanwhile.
 func startTestUploadWithSmallMessage(t *testing.T, routes *RouteManager) (done chan error) {
 	t.Helper()
 	done = make(chan error, 2)
@@ -58,20 +58,17 @@ func startTestUploadWithSmallMessage(t *testing.T, routes *RouteManager) (done c
 		done <- nil
 	}()
 	synctest.Wait()
+	if len(done) != 0 {
+		t.Fatalf("premise: the connection took the whole upload: %v", <-done)
+	}
 	go func() { done <- writeTestSendQueueMessage(routes, uploadTestSmallValue, 200) }()
 	synctest.Wait()
-	select {
-	case err := <-done:
-		t.Fatalf("a message found room on a full connection: %v", err)
-	default:
-	}
 	return done
 }
 
 // Checks that every message arrived once and that the small one was behind no
-// more of the upload than the connection may take, and the one message of the
-// upload that waited before it. order has the first byte of each message the
-// line carried after it stood still.
+// more of the upload than the connection may take. order has the first byte of
+// each message the line carried after it stood still.
 func checkTestUploadOrder(t *testing.T, byteLimit ByteCount, order []byte) {
 	t.Helper()
 	smallIndex := -1
@@ -84,7 +81,7 @@ func checkTestUploadOrder(t *testing.T, byteLimit ByteCount, order []byte) {
 		t.Fatalf("the line carried %d messages, the small one at %d, want %d", len(order), smallIndex, uploadTestLargeCount+1)
 	}
 	ahead := ByteCount(smallIndex * uploadTestLargeByteCount)
-	if most := byteLimit + 2*uploadTestLargeByteCount; most < ahead {
+	if most := max(byteLimit, retainedMessageCapacity(16*1024)); most < ahead {
 		t.Errorf("limit %d: the small message was behind %d bytes of the upload, want at most %d", byteLimit, ahead, most)
 	}
 }

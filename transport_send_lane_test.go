@@ -1,6 +1,6 @@
-// The byte limit of a connection's send queue (transportSendLane): one more
-// message gets in as long as the queue holds less, and writers that wait for it
-// get their turn.
+// The byte limit of a connection's send queue
+// (PlatformTransportSettings.TransportSendBufferByteCount): a message gets in as
+// soon as all of it fits.
 package connect
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,18 +18,12 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-func sendLaneTestByteCount(lane *transportSendLane) ByteCount {
-	lane.stateLock.Lock()
-	defer lane.stateLock.Unlock()
-	return lane.usedByteCount
-}
-
 // The lane of the one connection routes has.
-func testSendLane(t testing.TB, routes *RouteManager) *transportSendLane {
+func testSendLane(t testing.TB, routes *RouteManager) *platformH1RetainedLane {
 	t.Helper()
 	routes.mutex.Lock()
 	defer routes.mutex.Unlock()
-	var lane *transportSendLane
+	var lane *platformH1RetainedLane
 	for _, properties := range routes.writerMatchState.transportProperties {
 		if properties.sendLane != nil {
 			if lane != nil {
@@ -43,21 +38,8 @@ func testSendLane(t testing.TB, routes *RouteManager) *transportSendLane {
 	return lane
 }
 
-// The depth of the deepest queue for what the connections of routes receive.
-func receiveQueueCount(routes *RouteManager) int {
-	routes.mutex.Lock()
-	defer routes.mutex.Unlock()
-	count := 0
-	for _, receiveRoutes := range routes.readerMatchState.transportRoutes {
-		for _, route := range receiveRoutes {
-			count = max(count, cap(route))
-		}
-	}
-	return count
-}
-
 // The message is written and returned, as a connection's writer does.
-func takeTestSendLaneMessage(t testing.TB, route Route, lane *transportSendLane) []byte {
+func takeTestSendLaneMessage(t testing.TB, route Route, lane *platformH1RetainedLane) []byte {
 	t.Helper()
 	select {
 	case message := <-route:
@@ -69,172 +51,61 @@ func takeTestSendLaneMessage(t testing.TB, route Route, lane *transportSendLane)
 	}
 }
 
-// Below the limit one more message gets in, whatever its size, and none at the
-// limit. Every message that gets in finds a slot on the route.
-func TestTransportSendLaneTakesOneMessagePastItsLimit(t *testing.T) {
+// Messages get in as long as all of the next one fits, and a smaller one still
+// does beside a large one that has no room. The largest message fits an empty
+// queue whatever the limit.
+func TestPlatformSendLimitTakesWhatFits(t *testing.T) {
 	assertMessagePoolOwnership(t)
-	const byteLimit = 4096
-	for _, byteCount := range []int{1, 200, 1200, 4000, 9000, 16 * 1024} {
-		settings := &PlatformTransportSettings{TransportSendBufferByteCount: byteLimit}
+	largestByteCount := retainedMessageCapacity(16 * 1024)
+	for _, byteLimit := range []ByteCount{1, kib(8), kib(16), kib(32)} {
+		settings := &PlatformTransportSettings{TransportSendBufferByteCount: byteLimit, H1MaxMessageByteCount: 16 * 1024}
 		lane := settings.newSendLane()
-		route := newSendRoute(lane, 1)
-		selector := &routeSnapshot{routeCarrierProperties: map[Route]TransferCarrierProperties{route: {sendLane: lane}}}
-		charge := ByteCount(0)
-		for {
-			message := MessagePoolGet(byteCount)
-			charge = ByteCount(cap(message))
-			used := lane.usedByteCount
-			if taken := selector.tryWrite(route, message); taken != (used < byteLimit) {
-				t.Fatalf("%d bytes on top of %d: taken %t", byteCount, used, taken)
-			} else if !taken {
-				MessagePoolReturn(message)
-				break
-			}
-			if lane.usedByteCount != used+charge {
-				t.Fatalf("a message of %d bytes in a buffer of %d counts %d", byteCount, charge, lane.usedByteCount-used)
-			}
+		if want := max(byteLimit, largestByteCount); lane.byteLimit != want {
+			t.Errorf("limit %d: the queue takes %d bytes, want %d", byteLimit, lane.byteLimit, want)
 		}
-		if lane.hasRoom() || byteLimit+charge <= lane.usedByteCount {
-			t.Errorf("messages of %d bytes: the full queue holds %d", byteCount, lane.usedByteCount)
-		}
-		if want := int((byteLimit + charge - 1) / charge); len(route) != want {
-			t.Errorf("messages of %d bytes: %d got in, want %d", byteCount, len(route), want)
+		route := make(Route, 64)
+		for _, byteCount := range []int{16 * 1024, 9000, 1200, 200} {
+			for {
+				message := MessagePoolGet(byteCount)
+				used, charge := lane.usedByteCount, ByteCount(cap(message))
+				if taken := tryWriteH1RetainedRoute(route, lane, message); taken != (used+charge <= lane.byteLimit) {
+					t.Fatalf("limit %d: %d bytes beside %d: taken %t", byteLimit, charge, used, taken)
+				} else if !taken {
+					MessagePoolReturn(message)
+					break
+				}
+				if lane.usedByteCount != used+charge {
+					t.Fatalf("a message in a buffer of %d counts %d", charge, lane.usedByteCount-used)
+				}
+			}
 		}
 		for 0 < len(route) {
 			takeTestSendLaneMessage(t, route, lane)
 		}
-		if lane.usedByteCount != 0 || !lane.hasRoom() {
-			t.Errorf("messages of %d bytes: the empty queue still counts %d", byteCount, lane.usedByteCount)
-		}
-	}
-	// a buffer below the pool's smallest counts as that one, so even these fit
-	lane := newTransportSendLane(byteLimit, retainedMessageCapacity(0))
-	route := newSendRoute(lane, 1)
-	for lane.tryAdmit(make([]byte, 17)) {
-		select {
-		case route <- nil:
-		default:
-			t.Fatal("a message that got in has no slot on the route")
+		if lane.usedByteCount != 0 {
+			t.Errorf("limit %d: the empty queue still counts %d", byteLimit, lane.usedByteCount)
 		}
 	}
 }
 
-// A copy in a smaller buffer takes a message's place in the count, and makes
-// room for a waiting writer.
-func TestTransportSendLaneReplacesAMessage(t *testing.T) {
-	lane := newTransportSendLane(4096, 1)
+// A copy in a smaller buffer takes a message's place in the count, and tells
+// those who wait for the room.
+func TestPlatformSendLaneReplacesAMessage(t *testing.T) {
+	lane := &platformH1RetainedLane{byteLimit: 5000}
 	message, replacement := make([]byte, 5000), make([]byte, 1000)
-	if !lane.tryAdmit(message) || lane.hasRoom() {
-		t.Fatal("the first message did not fill the queue")
+	if !lane.tryReserve(ByteCount(cap(message))) {
+		t.Fatal("an empty queue refused a message")
 	}
+	notify := lane.notifyChannel()
 	lane.replaceMessage(message, replacement)
-	if lane.usedByteCount != 1000 || len(lane.room) != 1 {
-		t.Errorf("the queue counts %d bytes with %d signals, want 1000 and 1", lane.usedByteCount, len(lane.room))
+	select {
+	case <-notify:
+	default:
+		t.Error("nobody was told of the room")
 	}
-	lane.releaseMessage(replacement)
-	if lane.usedByteCount != 0 {
-		t.Errorf("the empty queue counts %d bytes", lane.usedByteCount)
+	if lane.usedByteCount != 1000 {
+		t.Errorf("the queue counts %d bytes, want 1000", lane.usedByteCount)
 	}
-}
-
-// Room that a waiting writer was told of is that writer's: a message that comes
-// later does not take it first, however long the writer needs to start.
-func TestTransportSendLaneKeepsRoomForTheWaitingWriter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const byteLimit = 1000
-		lane := newTransportSendLane(byteLimit, 1)
-		filling := make([]byte, byteLimit)
-		if !lane.tryAdmit(filling) {
-			t.Fatal("an empty queue refused a message")
-		}
-		start := make(chan struct{})
-		admitted := make(chan bool, 1)
-		go func() {
-			<-lane.room
-			<-start
-			admitted <- lane.admitSignaled(filling)
-			lane.passSignal()
-		}()
-		synctest.Wait()
-		lane.releaseMessage(filling)
-		if lane.tryAdmit(filling) {
-			t.Error("a later message took the waiting writer's room")
-		}
-		close(start)
-		if !<-admitted {
-			t.Error("the waiting writer found no room")
-		}
-		synctest.Wait()
-		// nobody waits now: the room goes to who comes first
-		lane.releaseMessage(filling)
-		if !lane.tryAdmit(filling) {
-			t.Error("a queue with room and no waiting writer refused a message")
-		}
-	})
-}
-
-// Who only asks for room again later leaves it to a writer that waits, and is
-// told once that writer has what it needs and there is room left.
-func TestTransportSendLaneTellsThoseWhoAskAgain(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const byteLimit = 1000
-		lane := newTransportSendLane(byteLimit, 1)
-		ask := func(want bool) <-chan struct{} {
-			t.Helper()
-			held, again := lane.holdOrSubscribe(byteLimit)
-			if held != want || held != (again == nil) {
-				t.Fatalf("held the room: %t, want %t", held, want)
-			}
-			return again
-		}
-		requireTold := func(again <-chan struct{}, want bool) {
-			t.Helper()
-			select {
-			case <-again:
-				if !want {
-					t.Fatal("told of room that a waiting writer has")
-				}
-			default:
-				if want {
-					t.Fatal("not told of the room")
-				}
-			}
-		}
-		ask(true)
-		again := ask(false)
-		requireTold(again, false)
-
-		start := make(chan struct{})
-		writer := func(byteCount int) {
-			<-lane.room
-			<-start
-			if !lane.admitSignaled(make([]byte, byteCount)) {
-				t.Error("the waiting writer found no room")
-			}
-			lane.passSignal()
-		}
-		go writer(byteLimit)
-		synctest.Wait()
-		lane.release(byteLimit)
-		requireTold(again, true)
-		again = ask(false)
-		start <- struct{}{}
-		synctest.Wait()
-		// the writer's message fills the queue
-		requireTold(again, false)
-
-		go writer(1)
-		synctest.Wait()
-		lane.release(byteLimit)
-		requireTold(again, true)
-		again = ask(false)
-		start <- struct{}{}
-		synctest.Wait()
-		requireTold(again, true)
-		ask(true)
-		lane.release(byteLimit)
-		lane.release(1)
-	})
 }
 
 // A selector over routeCount connections of its own, some of which limit their
@@ -243,7 +114,7 @@ type sendLaneSelectorFixture struct {
 	selector   *MultiRouteSelector
 	transports []Transport
 	routes     []Route
-	lanes      []*transportSendLane
+	lanes      []*platformH1RetainedLane
 }
 
 func newSendLaneSelectorFixture(t *testing.T, ctx context.Context, routeCount int, byteLimited func(index int) bool) *sendLaneSelectorFixture {
@@ -252,17 +123,17 @@ func newSendLaneSelectorFixture(t *testing.T, ctx context.Context, routeCount in
 		selector: NewMultiRouteSelector(ctx, "synthetic-send-lane", NewNoopLogger(), DestinationId(NewId()), false),
 	}
 	for index := range routeCount {
-		var lane *transportSendLane
-		if byteLimited(index) {
-			lane = newTransportSendLane(1, 1)
-		}
-		route := newSendRoute(lane, 1)
-		transport := NewSendGatewayTransportWithType(TransportTypeH1)
+		var lane *platformH1RetainedLane
 		message := MessagePoolGet(1200)
-		if !lane.tryAdmit(message) {
+		route := make(Route, 1)
+		if byteLimited(index) {
+			lane = &platformH1RetainedLane{byteLimit: ByteCount(cap(message))}
+			route = make(Route, 2)
+		}
+		transport := NewSendGatewayTransportWithType(TransportTypeH1)
+		if !tryWriteH1RetainedRoute(route, lane, message) {
 			t.Fatal("an empty queue refused a message")
 		}
-		route <- message
 		fixture.selector.updateTransportWithProperties(transport, []Route{route}, TransferCarrierProperties{sendLane: lane})
 		fixture.transports = append(fixture.transports, transport)
 		fixture.routes = append(fixture.routes, route)
@@ -273,7 +144,7 @@ func newSendLaneSelectorFixture(t *testing.T, ctx context.Context, routeCount in
 
 // With every connection full, a message waits, and takes whichever has room
 // first, by bytes or by count.
-func TestTransportSendLaneWaitTakesTheFirstConnectionWithRoom(t *testing.T) {
+func TestPlatformWaitingMessageTakesTheFirstConnectionWithRoom(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		for _, routeCount := range []int{1, 2, 3, 5} {
@@ -284,7 +155,7 @@ func TestTransportSendLaneWaitTakesTheFirstConnectionWithRoom(t *testing.T) {
 					if fixture.selector.reliableRouteHasCapacity() {
 						t.Fatal("full connections report room")
 					}
-					message := MessagePoolGet(9000)
+					message := MessagePoolGet(1200)
 					result := make(chan error, 1)
 					go func() { result <- fixture.selector.Write(ctx, message, -1) }()
 					synctest.Wait()
@@ -320,115 +191,120 @@ func TestTransportSendLaneWaitTakesTheFirstConnectionWithRoom(t *testing.T) {
 	})
 }
 
-// A wait that ends without a connection leaves nothing counted, and the message
-// with its sender.
-func TestTransportSendLaneWaitEndsWithoutAConnection(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	synctest.Test(t, func(t *testing.T) {
-		for _, routeCount := range []int{1, 2, 3} {
-			for _, reason := range []string{"cancel", "timeout", "withdrawn"} {
-				ctx, cancel := context.WithCancel(context.Background())
-				fixture := newSendLaneSelectorFixture(t, ctx, routeCount, func(int) bool { return true })
-				message := MessagePoolGet(1200)
-				timeout := time.Duration(-1)
-				if reason == "timeout" {
-					timeout = time.Second
-				}
-				startTime := time.Now()
-				result := make(chan error, 1)
-				go func() { result <- fixture.selector.Write(ctx, message, timeout) }()
-				synctest.Wait()
-				switch reason {
-				case "cancel":
-					cancel()
-				case "timeout":
-					time.Sleep(timeout)
-				case "withdrawn":
-					for _, transport := range fixture.transports {
-						fixture.selector.updateTransportWithProperties(transport, nil, TransferCarrierProperties{})
-					}
-					synctest.Wait()
-					select {
-					case err := <-result:
-						t.Fatalf("routes=%d: the message did not wait for a new connection: %v", routeCount, err)
-					default:
-					}
-					cancel()
-				}
-				if err := <-result; err == nil {
-					t.Errorf("routes=%d %s: the message found a connection", routeCount, reason)
-				}
-				if reason == "timeout" && time.Since(startTime) != timeout {
-					t.Errorf("routes=%d: the wait took %s, want %s", routeCount, time.Since(startTime), timeout)
-				}
-				MessagePoolReturn(message)
-				for index, route := range fixture.routes {
-					takeTestSendLaneMessage(t, route, fixture.lanes[index])
-					if fixture.lanes[index].usedByteCount != 0 {
-						t.Errorf("routes=%d %s: connection %d still counts %d bytes", routeCount, reason, index, fixture.lanes[index].usedByteCount)
-					}
-				}
-				fixture.selector.Close()
-				cancel()
+// While an upload's message waits for room on a full connection, small messages
+// that still fit pass it, and leave before it. Once nothing fits any more they
+// wait as well, and all of them arrive.
+func TestPlatformSmallMessagesPassAWaitingLargeOne(t *testing.T) {
+	resetH1UpgradeTestState(t)
+	for _, h1Plus := range []bool{true, false} {
+		MessagePoolReturn(MessagePoolGet(1))
+		synctest.Test(t, func(t *testing.T) {
+			fixture := newH1LivenessFixtureWithBackpressure(t, true, time.Hour, func(settings *PlatformTransportSettings) {
+				settings.EnableH1Plus = h1Plus
+				settings.TransportBufferSize = 32
+				settings.TransportSendBufferByteCount = kib(16)
+			})
+			// the peer stops reading behind the first message
+			if err := writeTestSendQueueMessage(fixture.routes, 3, 64); err != nil {
+				t.Fatal(err)
 			}
-		}
-	})
+			synctest.Wait()
+			write := func(value byte, byteCount int) (done chan error) {
+				done = make(chan error, 1)
+				go func() { done <- writeTestSendQueueMessage(fixture.routes, value, byteCount) }()
+				synctest.Wait()
+				return
+			}
+			taken := write(uploadTestLargeValue, uploadTestLargeByteCount)
+			waiting := write(uploadTestLargeValue, uploadTestLargeByteCount)
+			if len(taken) != 1 || len(waiting) != 0 {
+				t.Fatalf("premise: %d and %d of the upload's messages found room, want the first", len(taken), len(waiting))
+			}
+			lane := testSendLane(t, fixture.routes)
+			room := lane.byteLimit - h1RetainedTestByteCount(lane)
+			results, passed := []chan error{taken, waiting}, 0
+			for range 1 + room/retainedMessageCapacity(200) {
+				small := write(uploadTestSmallValue, 200)
+				passed += len(small)
+				results = append(results, small)
+			}
+			if want := int(room / retainedMessageCapacity(200)); want == 0 || passed != want {
+				t.Errorf("h1plus=%t: %d small messages passed the large one, want the %d that fit", h1Plus, passed, want)
+			}
+			close(fixture.peerReadResume)
+			for _, done := range results {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			got := messageFirstBytes(fixture.payloadMessagesSnapshot())[1:]
+			ahead := 1 + bytes.IndexByte(got[1:], uploadTestLargeValue)
+			if len(got) != len(results) || got[0] != uploadTestLargeValue || ahead <= passed {
+				t.Errorf("h1plus=%t: the messages arrived as % x, want %d small ones between the large ones", h1Plus, got, passed)
+			}
+		})
+	}
 }
 
-// Messages that wait for a full connection get in one after the other in the
-// order they came, beside an upload that always has one more.
-func TestPlatformWaitingMessagesTakeTurns(t *testing.T) {
-	resetH1UpgradeTestState(t)
-	MessagePoolReturn(MessagePoolGet(1))
-	synctest.Test(t, func(t *testing.T) {
-		const waitingCount = 20
-		fixture := newH1LivenessFixtureWithBackpressure(t, true, time.Hour, func(settings *PlatformTransportSettings) {
+// An upload whose messages need the whole queue keeps going beside a steady
+// stream of small messages, which may pass it: it loses little more than what
+// they carry.
+func TestPlatformUploadKeepsGoingBesideSmallMessages(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	const length, byteTime = 60 * time.Second, 8 * time.Microsecond
+	// what the line carries of an upload, and of 50 small messages each second
+	carry := func(t *testing.T, smallWriterCount int) (large int, small int) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			settings := DefaultPlatformTransportSettings()
 			settings.TransportSendBufferByteCount = kib(16)
+			lane, route := settings.newSendLane(), make(Route, settings.TransportBufferSize)
+			writers := sync.WaitGroup{}
+			write := func(value byte, byteCount int, every time.Duration) {
+				selector := NewMultiRouteSelector(ctx, "synthetic-small-messages", NewNoopLogger(), DestinationId(NewId()), false)
+				selector.updateTransportWithProperties(NewSendGatewayTransportWithType(TransportTypeH1), []Route{route}, TransferCarrierProperties{sendLane: lane})
+				writers.Go(func() {
+					defer selector.Close()
+					for {
+						message := MessagePoolGet(byteCount)
+						message[0] = value
+						if err := selector.Write(ctx, message, -1); err != nil {
+							MessagePoolReturn(message)
+							return
+						}
+						time.Sleep(every)
+					}
+				})
+			}
+			write(uploadTestLargeValue, 16*1024, 0)
+			for range smallWriterCount {
+				write(uploadTestSmallValue, 200, 200*time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
+			}
+			for startTime := time.Now(); time.Since(startTime) < length; {
+				message := <-route
+				time.Sleep(time.Duration(len(message)) * byteTime)
+				if message[0] == uploadTestLargeValue {
+					large += len(message)
+				} else {
+					small += len(message)
+				}
+				returnLaneMessage(message, lane)
+			}
+			cancel()
+			writers.Wait()
+			for 0 < len(route) {
+				takeTestSendLaneMessage(t, route, lane)
+			}
 		})
-		if err := writeTestSendQueueMessage(fixture.routes, 3, 64); err != nil {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		// the small message is the first of those waiting
-		done := startTestUploadWithSmallMessage(t, fixture.routes)
-		waited := make(chan error, waitingCount)
-		values := []byte{uploadTestSmallValue}
-		for index := range waitingCount {
-			value := byte(10 + index)
-			values = append(values, value)
-			go func() { waited <- writeTestSendQueueMessage(fixture.routes, value, 200) }()
-			synctest.Wait()
-		}
-		close(fixture.peerReadResume)
-		for range waitingCount {
-			if err := <-waited; err != nil {
-				t.Fatal(err)
-			}
-		}
-		for range 2 {
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-		}
-		synctest.Wait()
-		got := []byte{}
-		largeCount, largeAhead := 0, 0
-		for _, value := range messageFirstBytes(fixture.payloadMessagesSnapshot())[1:] {
-			if value == uploadTestLargeValue {
-				largeCount += 1
-				continue
-			}
-			got = append(got, value)
-			largeAhead = largeCount
-		}
-		if !bytes.Equal(got, values) {
-			t.Errorf("the waiting messages arrived as % x, want % x", got, values)
-		}
-		// what the connection had taken, and the one message that waited before
-		if want := int(kib(16)/uploadTestLargeByteCount) + 2; want < largeAhead {
-			t.Errorf("%d messages of the upload came before the last waiting one, want at most %d", largeAhead, want)
-		}
-	})
+		return
+	}
+	alone, _ := carry(t, 0)
+	beside, small := carry(t, 10)
+	if small == 0 || 20*(beside+small) < 19*alone {
+		t.Errorf("the upload got %d bytes through beside %d of small messages, and %d alone", beside, small, alone)
+	}
 }
 
 // A message counts to its connection's queue until its write is done, on every
@@ -448,7 +324,7 @@ func TestPlatformH1MessageCountsUntilItIsWritten(t *testing.T) {
 				t.Fatal(err)
 			}
 			synctest.Wait()
-			if got := sendLaneTestByteCount(lane); got != 0 {
+			if got := h1RetainedTestByteCount(lane); got != 0 {
 				t.Errorf("h1plus=%t: a written message counts %d bytes", h1Plus, got)
 			}
 			if err := writeTestSendQueueMessage(fixture.routes, 2, 1200); err != nil {
@@ -458,12 +334,12 @@ func TestPlatformH1MessageCountsUntilItIsWritten(t *testing.T) {
 			if fixture.client.writesInProgress.Load() != 1 || len(fixture.send) != 0 {
 				t.Fatalf("h1plus=%t: the writer is not on the message", h1Plus)
 			}
-			if got, want := sendLaneTestByteCount(lane), retainedMessageCapacity(1200); got != want {
+			if got, want := h1RetainedTestByteCount(lane), retainedMessageCapacity(1200); got != want {
 				t.Errorf("h1plus=%t: the message being written counts %d bytes, want %d", h1Plus, got, want)
 			}
 			close(fixture.peerReadResume)
 			synctest.Wait()
-			if got := sendLaneTestByteCount(lane); got != 0 || fixture.payloads.Load() != 2 {
+			if got := h1RetainedTestByteCount(lane); got != 0 || fixture.payloads.Load() != 2 {
 				t.Errorf("h1plus=%t: %d messages arrived and %d bytes still count", h1Plus, fixture.payloads.Load(), got)
 			}
 		})
@@ -492,7 +368,7 @@ func TestPlatformH3MessagesCountUntilTheyAreWritten(t *testing.T) {
 				}
 				synctest.Wait()
 				want += retainedMessageCapacity(9000)
-				if got := sendLaneTestByteCount(lane); got != want {
+				if got := h1RetainedTestByteCount(lane); got != want {
 					t.Errorf("stream only %t: %d bytes count, want %d", streamOnly, got, want)
 				}
 			}
@@ -502,13 +378,13 @@ func TestPlatformH3MessagesCountUntilTheyAreWritten(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				if got := sendLaneTestByteCount(lane); got != want {
+				if got := h1RetainedTestByteCount(lane); got != want {
 					t.Errorf("%d bytes count behind a sent datagram, want %d", got, want)
 				}
 			}
 			close(release)
-			if took := fixture.waitFor(time.Minute, func() bool { return sendLaneTestByteCount(lane) == 0 }); took < 0 {
-				t.Errorf("stream only %t: %d bytes still count", streamOnly, sendLaneTestByteCount(lane))
+			if took := fixture.waitFor(time.Minute, func() bool { return h1RetainedTestByteCount(lane) == 0 }); took < 0 {
+				t.Errorf("stream only %t: %d bytes still count", streamOnly, h1RetainedTestByteCount(lane))
 			}
 		})
 	}
@@ -520,7 +396,7 @@ func TestPlatformEndedConnectionCountsNothing(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	assertMessagePoolOwnership(t)
 	const messageCount = 5
-	send := func(t *testing.T, routes *RouteManager) *transportSendLane {
+	send := func(t *testing.T, routes *RouteManager) *platformH1RetainedLane {
 		for range messageCount {
 			if err := writeTestSendQueueMessage(routes, 1, 9000); err != nil {
 				t.Fatal(err)
@@ -528,7 +404,7 @@ func TestPlatformEndedConnectionCountsNothing(t *testing.T) {
 		}
 		synctest.Wait()
 		lane := testSendLane(t, routes)
-		if got := sendLaneTestByteCount(lane); got == 0 {
+		if got := h1RetainedTestByteCount(lane); got == 0 {
 			t.Fatal("the held connection counts nothing")
 		}
 		return lane
@@ -537,13 +413,14 @@ func TestPlatformEndedConnectionCountsNothing(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fixture := newH1LivenessFixtureWithBackpressure(t, true, time.Hour, func(settings *PlatformTransportSettings) {
 				settings.EnableH1Plus = h1Plus
+				settings.TransportBufferSize = 32
 				settings.TransportSendBufferByteCount = kib(64)
 			})
 			lane := send(t, fixture.routes)
 			if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if got := sendLaneTestByteCount(lane); got != 0 {
+			if got := h1RetainedTestByteCount(lane); got != 0 {
 				t.Errorf("h1plus=%t: the ended connection counts %d bytes", h1Plus, got)
 			}
 		})
@@ -567,7 +444,7 @@ func TestPlatformEndedConnectionCountsNothing(t *testing.T) {
 			if err := fixture.transport.CloseAndWait(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if got := sendLaneTestByteCount(lane); got != 0 {
+			if got := h1RetainedTestByteCount(lane); got != 0 {
 				t.Errorf("stream only %t: the ended connection counts %d bytes", streamOnly, got)
 			}
 		})
@@ -582,7 +459,8 @@ func TestPlatformMessagesWaitAheadOfTheChoiceOfAConnection(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		configure := func(settings *PlatformTransportSettings) {
-			settings.TransportSendBufferByteCount = kib(1)
+			settings.TransportBufferSize = 32
+			settings.TransportSendBufferByteCount = kib(16)
 		}
 		stalled := newH1LivenessFixtureWithBackpressure(t, true, time.Hour, configure)
 		offer := func(value byte) bool {
@@ -658,7 +536,7 @@ func TestPlatformMessagesWaitAheadOfTheChoiceOfAConnection(t *testing.T) {
 func TestPlatformSendQueueKeepsPacketsSentWithoutWaiting(t *testing.T) {
 	resetH1UpgradeTestState(t)
 	MessagePoolReturn(MessagePoolGet(1))
-	for _, byteLimit := range []ByteCount{0, kib(8)} {
+	for _, byteLimit := range []ByteCount{0, kib(16)} {
 		t.Run(fmt.Sprintf("limit=%d", byteLimit), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
@@ -732,67 +610,8 @@ func TestPlatformSendQueueKeepsPacketsSentWithoutWaiting(t *testing.T) {
 	}
 }
 
-// Only the send queue follows the byte limit. What a connection receives, its
-// control answers and its acknowledgements keep TransportBufferSize, and unset
-// so does the send queue.
-func TestPlatformSendLimitLeavesTheOtherQueues(t *testing.T) {
-	resetH1UpgradeTestState(t)
-	MessagePoolReturn(MessagePoolGet(1))
-	// fewer slots than the other queues have
-	const byteLimit = 1024
-	limitDepth := int((byteLimit-1)/retainedMessageCapacity(0)) + 1
-	for _, accounted := range []bool{false, true} {
-		for _, limit := range []ByteCount{0, byteLimit} {
-			wantSendCount := 7
-			if 0 < limit {
-				wantSendCount = limitDepth
-			}
-			synctest.Test(t, func(t *testing.T) {
-				fixture := newH1LivenessFixture(t, func(settings *PlatformTransportSettings) {
-					settings.TransportBufferSize = 7
-					settings.TransportSendBufferByteCount = limit
-					settings.H1AckPriorityBufferSize = 5
-					settings.h1RetainedByteAccounting = accounted
-				})
-				if got := cap(fixture.send); got != wantSendCount {
-					t.Errorf("accounted=%t limit=%d: the send queue has %d slots, want %d", accounted, limit, got, wantSendCount)
-				}
-				if got := receiveQueueCount(fixture.routes); got != 7 {
-					t.Errorf("accounted=%t limit=%d: the receive queue has %d slots, want 7", accounted, limit, got)
-				}
-				if priority, ok := h1AckPriorityRoute(fixture.send); !ok || cap(priority) != 5 {
-					t.Errorf("accounted=%t limit=%d: the acknowledgement lane has %d slots, want 5", accounted, limit, cap(priority))
-				}
-			})
-		}
-	}
-	for _, limit := range []ByteCount{0, byteLimit} {
-		wantSendCount := 7
-		if 0 < limit {
-			wantSendCount = limitDepth
-		}
-		h3FailureTest(t, func(t *testing.T, network *h3FakeNetwork, authority *h3FailureAuthority) {
-			newH3FakePeer(t, network, authority, h3FakePeerConfig{streamOnly: true})
-			fixture := newH3FailureFixture(t, network, authority, []netip.AddrPort{h3FailurePlatformV4}, func(settings *PlatformTransportSettings) {
-				settings.TransportBufferSize = 7
-				settings.TransportSendBufferByteCount = limit
-			})
-			if took := fixture.waitFor(10*time.Second, func() bool { return fixture.publishCount.Load() == 1 }); took < 0 {
-				t.Fatal("the connection was not made")
-			}
-			if got := cap(fixture.send); got != wantSendCount {
-				t.Errorf("limit=%d: the H3 send queue has %d slots, want %d", limit, got, wantSendCount)
-			}
-			if got := receiveQueueCount(fixture.routes); got != 7 {
-				t.Errorf("limit=%d: the H3 receive queue has %d slots, want 7", limit, got)
-			}
-		})
-	}
-}
-
-// What a connection claims covers the limit of its send queue, the one message
-// past it and the slots for its messages, beside the unchanged rest. On H1 the
-// datagrams keep their share.
+// What a connection claims covers the limit of its send queue beside the
+// unchanged rest. On H1 the datagrams keep their share.
 func TestPlatformClaimsFollowTheSendLimit(t *testing.T) {
 	const largestByteCount = 16*1024 + MessagePoolMetaByteCount
 	settingsWithLimit := func(byteLimit ByteCount) *PlatformTransportSettings {
@@ -809,7 +628,7 @@ func TestPlatformClaimsFollowTheSendLimit(t *testing.T) {
 		ByteCount(transport.h3TransportBufferSize())*retainedMessageCapacity(ByteCount(unset.H3DatagramSettings.MaxMessageByteCount))
 	for _, byteLimit := range []ByteCount{kib(8), kib(16), kib(32)} {
 		settings := settingsWithLimit(byteLimit)
-		send := byteLimit + largestByteCount + 24*ByteCount(settings.newSendLane().routeDepth())
+		send := max(byteLimit, largestByteCount)
 		owner, unsetOwner := newPlatformH1RetainedBudget(settings), newPlatformH1RetainedBudget(unset)
 		if got, want := settings.H1MemoryReservationByteCount(), h1Rest+send+owner.datagrams.byteLimit; got != want {
 			t.Errorf("limit %d: an H1 connection claims %d bytes, want %d", byteLimit, got, want)

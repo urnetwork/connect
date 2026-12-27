@@ -23,6 +23,9 @@ const h1DatagramActiveTime = time.Second
 type h1DatagramQueue struct {
 	queue    chan []byte
 	retained *platformH1RetainedLane
+	// the queue as a carrier, for a write that waits (waitH1RetainedRouteWrite)
+	routes     []Route
+	properties map[Route]TransferCarrierProperties
 	// The bytes that datagrams may still send before the next ordinary message. Only the
 	// connection's writer uses it.
 	roomByteCount ByteCount
@@ -38,8 +41,10 @@ func newH1DatagramQueue(ackPriorityBufferSize int, bufferSize int, retained *pla
 	}
 	queue := make(chan []byte, max(ackPriorityBufferSize/2, bufferSize*datagramTurnShare/(datagramTurnShare+1)))
 	return &h1DatagramQueue{
-		queue:    queue,
-		retained: retained,
+		queue:      queue,
+		retained:   retained,
+		routes:     []Route{queue},
+		properties: map[Route]TransferCarrierProperties{queue: {sendLane: retained}},
 	}
 }
 
@@ -67,13 +72,13 @@ func (self *h1DatagramQueue) active(now time.Time) bool {
 // every later one of its app from the places that the connection has for them. The zero
 // value holds nothing. Only the lane's loop uses it.
 type h1OrdinaryRoom struct {
-	lane      *transportSendLane
+	retained  *platformH1RetainedLane
 	byteCount ByteCount
 }
 
 func (self *h1OrdinaryRoom) release() {
-	if self.lane != nil {
-		self.lane.release(self.byteCount)
+	if self.retained != nil {
+		self.retained.release(self.byteCount)
 		*self = h1OrdinaryRoom{}
 	}
 }
@@ -88,15 +93,22 @@ func (self *MultiRouteSelector) takeH1OrdinaryRoom(room *h1OrdinaryRoom, now tim
 	if len(snapshot.routes) != 1 {
 		return nil
 	}
-	properties := snapshot.routeCarrierProperties[snapshot.routes[0]]
-	lane := properties.sendLane
-	if lane == nil || !properties.h1Datagrams.active(now) {
+	route := snapshot.routes[0]
+	properties := snapshot.routeCarrierProperties[route]
+	retained := properties.sendLane
+	if retained == nil || !properties.h1Datagrams.active(now) {
 		return nil
 	}
-	byteCount := retainedMessageCapacity(ByteCount(properties.MaxMessageByteCount))
-	taken, wait := lane.holdOrSubscribe(byteCount)
+	if cap(route) <= len(route) {
+		// the bytes of what waits there come back after its places
+		if wait = retained.notifyChannel(); cap(route) <= len(route) {
+			return wait
+		}
+	}
+	byteCount := min(retained.byteLimit, retainedMessageCapacity(ByteCount(properties.MaxMessageByteCount)))
+	taken, wait := retained.tryReserveOrSubscribe(byteCount)
 	if taken {
-		*room = h1OrdinaryRoom{lane: lane, byteCount: byteCount}
+		*room = h1OrdinaryRoom{retained: retained, byteCount: byteCount}
 	}
 	return wait
 }
@@ -125,49 +137,6 @@ func (self *h1DatagramQueue) noteTurn(kind h1SendKind, message []byte, ordinary 
 	}
 }
 
-const (
-	h1WriteRetry = iota
-	h1WriteCallerClosed
-	h1WriteSelectorClosed
-	h1WriteTimeout
-	h1WriteAccepted
-)
-
-// Waits for a place in the queue, or for one of the other events. Takes the
-// message on h1WriteAccepted. A connection without the queue has no place.
-func (self *h1DatagramQueue) waitWrite(
-	ctx context.Context,
-	selectorDone <-chan struct{},
-	changed <-chan struct{},
-	timeout <-chan time.Time,
-	message []byte,
-) (outcome int) {
-	byteCount := ByteCount(cap(message))
-	reserved, notify := self.retained.tryReserveOrSubscribe(byteCount)
-	queue := self.queue
-	if !reserved {
-		queue = nil
-	}
-	select {
-	case <-ctx.Done():
-		outcome = h1WriteCallerClosed
-	case <-selectorDone:
-		outcome = h1WriteSelectorClosed
-	case <-changed:
-		outcome = h1WriteRetry
-	case <-timeout:
-		outcome = h1WriteTimeout
-	case <-notify:
-		outcome = h1WriteRetry
-	case queue <- message:
-		return h1WriteAccepted
-	}
-	if reserved {
-		self.retained.release(byteCount)
-	}
-	return outcome
-}
-
 // Which queue of an H1 connection a message comes from.
 type h1SendKind uint8
 
@@ -179,12 +148,12 @@ const (
 
 // What counts the messages of each queue until they are written.
 type h1SendLanes struct {
-	ordinary  *transportSendLane
+	ordinary  *platformH1RetainedLane
 	acks      *platformH1RetainedLane
 	datagrams *platformH1RetainedLane
 }
 
-func (self *h1SendLanes) lane(kind h1SendKind) messageLane {
+func (self *h1SendLanes) lane(kind h1SendKind) *platformH1RetainedLane {
 	switch kind {
 	case h1SendAck:
 		return self.acks
@@ -278,7 +247,7 @@ func (self *MultiRouteSelector) writeH1Datagram(
 			if 0 <= timeout {
 				expired = resetOrCreateCensusTimer(&self.writeTimer, remaining, TimerCensusSiteRouteWriteTimer)
 			}
-			outcome = datagrams.waitWrite(ctx, self.ctx.Done(), snapshot.notify, expired, message)
+			_, outcome = waitH1RetainedRouteWrite(ctx, self.ctx.Done(), snapshot.notify, expired, datagrams.routes, datagrams.properties, message)
 			if self.writeTimer != nil {
 				self.writeTimer.Stop()
 			}

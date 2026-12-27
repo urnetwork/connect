@@ -621,15 +621,16 @@ type PlatformTransportSettings struct {
 	AuthFrameObserver func(authFrameBytes []byte)
 	// TransportBufferSize is how many messages each queue of a connection
 	// holds: received ones on their way to the client, control answers, and
-	// ones to send unless TransportSendBufferByteCount bounds that queue. Zero
-	// hands each message over directly.
+	// ones to send. Zero hands each message over directly.
 	TransportBufferSize int
 	// TransportSendBufferByteCount bounds what one H1 or H3 connection has
-	// taken to send and not written yet, in bytes. As long as it is less, the
-	// connection takes one more message, whatever its size. A message it has
-	// taken stays with it; one that finds no room waits before a connection is
-	// chosen, so that another connection can take it. Zero bounds the queue by
-	// TransportBufferSize.
+	// taken to send and not written yet, in bytes, beside the messages of
+	// TransportBufferSize. A message gets in as soon as all of it fits, so a
+	// small one can go ahead of a large one that waits. The largest message
+	// always fits an empty queue, also with a smaller value. A message the
+	// connection has taken stays with it; one that finds no room waits before a
+	// connection is chosen, so that another connection can take it. Zero bounds
+	// the queue by TransportBufferSize.
 	TransportSendBufferByteCount ByteCount
 	// H1AckPriorityBufferSize enables a separate bounded writer lane used only
 	// by Transfer acknowledgements. Zero (the server/default policy) leaves the
@@ -3979,7 +3980,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			var readCounter atomic.Uint64
 			var writeCounter atomic.Uint64
 			sendLane := self.settings.newH1SendLane()
-			send := newSendRoute(sendLane, self.settings.TransportBufferSize)
+			send := make(chan []byte, self.settings.TransportBufferSize)
 			receive := make(chan []byte, self.settings.TransportBufferSize)
 			controlSend := make(chan []byte, self.settings.TransportBufferSize)
 			var receiveLane, controlLane *platformH1RetainedLane
@@ -4002,7 +4003,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			}
 			datagrams := newH1DatagramQueue(ackPriorityBufferSize, self.settings.TransportBufferSize, sendLanes.datagrams)
 
-			drain := func(c chan []byte, lane messageLane) {
+			drain := func(c chan []byte, lane *platformH1RetainedLane) {
 				for {
 					select {
 					case message, ok := <-c:
@@ -4219,15 +4220,15 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					}
 					return nil
 				}
-				write := func(message []byte, lane messageLane) error {
-					defer lane.releaseMessage(message)
+				write := func(message []byte, lane *platformH1RetainedLane) error {
+					defer lane.release(ByteCount(cap(message)))
 					if err := ws.SetWriteDeadline(time.Now().Add(self.settings.WriteTimeout)); err != nil {
 						MessagePoolReturn(message)
 						return err
 					}
 					return writeMessage(message)
 				}
-				writePayload := func(message []byte, lane messageLane) error {
+				writePayload := func(message []byte, lane *platformH1RetainedLane) error {
 					if err := write(message, lane); err != nil {
 						return err
 					}
@@ -4281,9 +4282,9 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					defer func() { sendLane.release(batchSendByteCount) }()
 					writeBatchMessage := func(message []byte, kind h1SendKind) error {
 						if kind == h1SendOrdinary {
-							batchSendByteCount += sendLane.charge(message)
+							batchSendByteCount += ByteCount(cap(message))
 						} else {
-							defer sendLanes.lane(kind).releaseMessage(message)
+							defer sendLanes.lane(kind).release(ByteCount(cap(message)))
 						}
 						return writeSendMessage(message)
 					}
@@ -5427,7 +5428,7 @@ func (self *PlatformTransport) runH3(
 			)
 
 			sendLane := self.settings.newSendLane()
-			send := newSendRoute(sendLane, self.h3TransportBufferSize())
+			send := make(chan []byte, self.h3TransportBufferSize())
 			// Stream-only H3 retains its bounded burst queue. Hybrid H3
 			// gives the existing bounded queue to DATAGRAM while the reliable stream
 			// route is unbuffered: its reader may retain exactly one already-read
@@ -5443,7 +5444,7 @@ func (self *PlatformTransport) runH3(
 				unreliableReceive = make(chan []byte, unreliableReceiveBufferSize)
 			}
 
-			drain := func(c chan []byte, lane *transportSendLane) {
+			drain := func(c chan []byte, lane *platformH1RetainedLane) {
 				for {
 					select {
 					case message, ok := <-c:

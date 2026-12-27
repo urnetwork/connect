@@ -28,7 +28,7 @@ func newUploadTestH1() *uploadTestH1 {
 	settings.H1AckPriorityBufferSize = 8
 	retained, sendLane := newPlatformH1RetainedBudget(settings), settings.newH1SendLane()
 	h1 := &uploadTestH1{
-		ordinary:  newSendRoute(sendLane, settings.TransportBufferSize),
+		ordinary:  make(Route, settings.TransportBufferSize),
 		acks:      make(chan []byte, settings.H1AckPriorityBufferSize),
 		datagrams: newH1DatagramQueue(settings.H1AckPriorityBufferSize, settings.TransportBufferSize, &retained.datagrams),
 		lanes:     h1SendLanes{ordinary: sendLane, acks: &retained.priority, datagrams: &retained.datagrams},
@@ -87,23 +87,14 @@ func (self *uploadTestH1) run(ctx context.Context, send func(message []byte)) {
 			}
 			take(message, kind)
 		}
-		for _, message := range messages {
+		byteCounts := make([]ByteCount, len(messages))
+		for index, message := range messages {
+			byteCounts[index] = ByteCount(cap(message))
 			send(message)
 		}
 		for index, kind := range kinds {
-			self.lanes.lane(kind).releaseMessage(messages[index])
+			self.lanes.lane(kind).release(byteCounts[index])
 		}
-	}
-}
-
-// Takes room of a connection that holds nothing yet.
-func holdH1TestRoom(t *testing.T, lane *transportSendLane, byteCount ByteCount) {
-	t.Helper()
-	if sendLaneTestByteCount(lane) != 0 {
-		t.Fatal("premise: the connection holds something already")
-	}
-	if taken, _ := lane.holdOrSubscribe(byteCount); !taken {
-		t.Fatal("premise: an empty connection has no room")
 	}
 }
 
@@ -123,7 +114,7 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 		lane.unpark()
 		send, datagrams := h1.lanes.ordinary, h1.lanes.datagrams
 		// what the connection sends of one kind
-		take := func(queue <-chan []byte, counted messageLane) (packets [][]byte) {
+		take := func(queue <-chan []byte, retained *platformH1RetainedLane) (packets [][]byte) {
 			for synctest.Wait(); len(queue) != 0; synctest.Wait() {
 				message := <-queue
 				pack := decodeSendPackLifecycleWirePack(t, message)
@@ -133,7 +124,7 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 				if !pack.Nack {
 					lane.client.sendBuffer.Ack(lane.peer, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId}, 0)
 				}
-				returnLaneMessage(message, counted)
+				returnLaneMessage(message, retained)
 			}
 			return
 		}
@@ -146,8 +137,7 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 		first := lane.call(1)
 		require("a call", take(h1.datagrams.queue, datagrams), first)
 
-		holdH1TestRoom(t, send, send.byteLimit)
-		if !datagrams.tryReserve(datagrams.byteLimit) {
+		if !send.tryReserve(send.byteLimit) || !datagrams.tryReserve(datagrams.byteLimit) {
 			t.Fatal("premise: the connection holds something already")
 		}
 		lane.allowUpload(9000)
@@ -173,8 +163,8 @@ func TestCallGoesOnWhileAnUploadOfItsLaneWaitsForTheConnection(t *testing.T) {
 		}
 		send.release(send.byteLimit)
 		require("the upload", take(h1.ordinary, send), upload)
-		for _, used := range []ByteCount{sendLaneTestByteCount(send), h1RetainedTestByteCount(datagrams)} {
-			if used != 0 {
+		for _, retained := range []*platformH1RetainedLane{send, datagrams} {
+			if used := h1RetainedTestByteCount(retained); used != 0 {
 				t.Errorf("%d bytes are still held for messages that left", used)
 			}
 		}
@@ -197,7 +187,7 @@ func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
 		send := h1.lanes.ordinary
 		// what the connection sends of one kind, and what the peer may confirm of it
 		underWay := []*protocol.Ack{}
-		take := func(queue <-chan []byte, counted messageLane) (packets [][]byte) {
+		take := func(queue <-chan []byte, retained *platformH1RetainedLane) (packets [][]byte) {
 			for synctest.Wait(); len(queue) != 0; synctest.Wait() {
 				message := <-queue
 				pack := decodeSendPackLifecycleWirePack(t, message)
@@ -207,7 +197,7 @@ func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
 				if !pack.Nack {
 					underWay = append(underWay, &protocol.Ack{MessageId: pack.MessageId, SequenceId: pack.SequenceId})
 				}
-				returnLaneMessage(message, counted)
+				returnLaneMessage(message, retained)
 			}
 			return
 		}
@@ -216,7 +206,7 @@ func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
 			if !slices.EqualFunc(got, want, bytes.Equal) {
 				t.Errorf("%s: the connection has %d packets, want %d in their order", what, len(got), len(want))
 			}
-			if used := sendLaneTestByteCount(send); used != 0 {
+			if used := h1RetainedTestByteCount(send); used != 0 {
 				t.Errorf("%s: the lane keeps %d bytes of the connection's room", what, used)
 			}
 		}
@@ -253,7 +243,9 @@ func TestCallAndRequestLeaveWhileTheLinesBoundHoldsAnUpload(t *testing.T) {
 		require("the bound is used up", nil, nil)
 		call("the bound is used up")
 
-		holdH1TestRoom(t, send, send.byteLimit)
+		if !send.tryReserve(send.byteLimit) {
+			t.Fatal("premise: the connection holds something already")
+		}
 		request := lane.startWith(1, 0, func(path *IpPath, update *multiClientChannelUpdate) []byte {
 			return ipOosTcpPacketSequence(path, tcpFlagAck, 1000, bytes.Repeat([]byte{7}, 200))
 		})
@@ -357,7 +349,7 @@ func (self *h1TestLanes) take(peers ...Id) (count int) {
 // The lanes that wait keep nothing of the connection, and another one still sends.
 func (self *h1TestLanes) requireRoom(ready Id) {
 	self.t.Helper()
-	if used := sendLaneTestByteCount(self.h1.lanes.ordinary); used != 0 {
+	if used := h1RetainedTestByteCount(self.h1.lanes.ordinary); used != 0 {
 		self.t.Errorf("the lanes that wait keep %d of the connection's %d bytes", used, self.h1.lanes.ordinary.byteLimit)
 	}
 	if !self.send(ready) || self.take(ready) != 1 {
@@ -432,7 +424,9 @@ func TestLanesWithAFullWindowLeaveTheConnectionToOthers(t *testing.T) {
 		for index := range waiting {
 			waiting[index] = lanes.open()
 		}
-		holdH1TestRoom(t, send, send.byteLimit)
+		if !send.tryReserve(send.byteLimit) {
+			t.Fatal("premise: the connection holds something already")
+		}
 		for _, peer := range waiting {
 			for range 12 {
 				if lanes.send(peer) {
@@ -460,8 +454,10 @@ func TestLaneSendsWithTheRoomItTookOnTheConnection(t *testing.T) {
 		defer lanes.close(cancel)
 		ready := lanes.open()
 		send := lanes.h1.lanes.ordinary
-		others := send.byteLimit - 1
-		holdH1TestRoom(t, send, others)
+		others := send.byteLimit - retainedMessageCapacity(ByteCount(lanes.h1.limit))
+		if !send.tryReserve(others) {
+			t.Fatal("premise: the connection holds something already")
+		}
 		for range 3 {
 			if !lanes.send(ready) || lanes.take(ready) != 1 {
 				t.Error("the lane waits for room beside its own")
