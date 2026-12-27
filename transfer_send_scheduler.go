@@ -506,12 +506,12 @@ func (self *sendPackAdmission) waitPack(sendPack *SendPack, follows bool) (waits
 // Takes a slot of either kind for an upload's Pack that found none of its own and can't
 // wait in line itself, or has its sender wait for the first that comes free. Only one
 // of its own while an earlier Pack of its connection waits in line: it would leave
-// before that one. keepHalf leaves half of the other slots for other Packs. taken is key
-// with the kind of the slot.
+// before that one. It takes one of the others while fewer than otherLimit are taken.
+// taken is key with the kind of the slot.
 func (self *sendPackAdmission) tryAcquireAnyKind(
 	key sendSchedulingKey,
 	connection sendSchedulingKey,
-	keepHalf bool,
+	otherLimit int,
 	wait bool,
 ) (taken sendSchedulingKey, acquired bool, closed bool, waiter *sendPackAdmissionWaiter) {
 	self.mutex.Lock()
@@ -521,10 +521,7 @@ func (self *sendPackAdmission) tryAcquireAnyKind(
 	}
 	waiter = &sendPackAdmissionWaiter{key: key}
 	if !self.packWaitsWithLock(connection) {
-		waiter.otherLimit = self.capacity
-		if keepHalf {
-			waiter.otherLimit -= self.capacity / 2
-		}
+		waiter.otherLimit = otherLimit
 	}
 	if self.tryTakeForWithLock(waiter) {
 		return waiter.key, true, false, nil

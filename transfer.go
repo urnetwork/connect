@@ -9599,7 +9599,7 @@ func (self *SendSequence) acquirePackAdmissionWithin(
 		if sendPack.enterBeyondPlaces(admission, admissionKey) {
 			return true, nil
 		}
-		admissionKey, acquired, closed, waiter = admission.tryAcquireAnyKind(admissionKey, sendPack.schedulingKey, sendPack.waitsWhenTheLineHasRoom(admission), timeout != 0)
+		admissionKey, acquired, closed, waiter = admission.tryAcquireAnyKind(admissionKey, sendPack.schedulingKey, sendPack.otherPlaces(admission), timeout != 0)
 	}
 	if waiter != nil {
 		var timeoutChannel <-chan time.Time

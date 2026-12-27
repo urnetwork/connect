@@ -28,11 +28,19 @@
 // packet like any other: it takes one of the other places when one is free, and only
 // then is it refused. That is data past the window that the app was told, of a
 // connection whose window the device can't lower, or data that comes while the line is
-// full. The last takes one only until half of them are taken: the line is full when many
-// uploads go on at once, and a call beside them would find no place. While an earlier
-// packet of its connection waits in line, data stays refused, because it would leave
-// before that one. A sender that waits instead of being refused waits for whichever
-// place comes free first, or behind that earlier packet.
+// full. Three kinds would fill those places when many uploads go on at once, and a call
+// or a short request beside them would find none (otherPlaces):
+//
+//   - An upload's data that only finds the line full takes none of them. The line has
+//     its connection's part, and its app sends it again.
+//   - The first data of a connection that finds the line full takes one until half of
+//     them are taken. So does an upload's whose window the device can't lower, except a
+//     probe of a closed window: that is one packet now and then, and its app would wait
+//     longer for the next.
+//
+// While an earlier packet of its connection waits in line, data stays refused, because
+// it would leave before that one. A sender that waits instead of being refused waits for
+// whichever place comes free first, of those that its data may take.
 //
 // A connection counts as an upload only once it has sent something. Until then its data
 // takes the places for other packets, as a short request does, which would wait behind
@@ -199,11 +207,25 @@ func (self *SendPack) enterUploadLine(admission *sendPackAdmission, admissionKey
 	return true
 }
 
-// Whether a Pack that the line refused may wait there at another time: its app was told
-// that it may send it, and only the room was missing.
-func (self *SendPack) waitsWhenTheLineHasRoom(admission *sendPackAdmission) bool {
-	bound, _, _, _ := self.uploadPromise(admission, self.ackTarget.(*parsedPacketGroup))
-	return bound != nil
+// How many of the places that are not for uploads may be taken for such a Pack to take
+// one too when it can't wait in line now: none of them for an upload's that the line had
+// no room for, half for a new connection's, which may come to upload, and for an
+// upload's that can never wait there, and all for the rest. One byte alone is how a tcp
+// asks whether a closed window has opened.
+func (self *SendPack) otherPlaces(admission *sendPackAdmission) int {
+	group := self.ackTarget.(*parsedPacketGroup)
+	update, half := group.collapseAdmission.update, admission.capacity-admission.capacity/2
+	uploads := update != nil && update.uploads(time.Now())
+	if bound, _, _, _ := self.uploadPromise(admission, group); bound != nil {
+		if uploads {
+			return 0
+		}
+		return half
+	}
+	if !uploads || len(group.packets) == 1 && group.ipPath.TcpPayloadByteCount == 1 {
+		return admission.capacity
+	}
+	return half
 }
 
 // Ends the Pack's part in the bound: it has a place now, or never gets one.
