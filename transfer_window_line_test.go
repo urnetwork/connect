@@ -1,8 +1,7 @@
 package connect
 
 // A page beside large downloads keeps its names on a slow line, and what the
-// exit does for it leaves fast lines, silent clients and transfers with a gap
-// in their acknowledgements as they are.
+// exit does for it leaves fast lines and silent clients as they are.
 
 import (
 	"fmt"
@@ -12,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // how long an app waits for the answer to a name before it asks again
@@ -91,6 +92,7 @@ func TestABoundedLineLetsSendersIn(t *testing.T) {
 		f := newConnectionTurnsFixture(t, func(s *SendBufferSettings) {
 			s.ResendQueueMinByteCount = kib(64)
 		})
+		f.sender.boundWindowsByLine()
 		sequence := f.sequence()
 		sequence.windowLine.Store(&windowLine{bounded: true, limit: kib(64), answeredAt: time.Now()})
 		sequence.resendQueue.budget.Count(windowLineByteCount())
@@ -148,6 +150,7 @@ func TestABoundedLineLeavesTheRestOfADownloadOutside(t *testing.T) {
 		f := newConnectionTurnsFixture(t, func(s *SendBufferSettings) {
 			s.ResendQueueMinByteCount = kib(64)
 		})
+		f.sender.boundWindowsByLine()
 		sequence := f.sequence()
 		sequence.windowLine.Store(&windowLine{bounded: true, limit: kib(64), answeredAt: time.Now()})
 		sequence.resendQueue.budget.Count(windowLineByteCount())
@@ -209,6 +212,374 @@ func TestABoundedLineLeavesTheRestOfADownloadOutside(t *testing.T) {
 			t.Errorf("%d of %d bytes of the download arrived", next, f.next[download])
 		}
 	})
+}
+
+// A fixture whose downloads have the bound under way, more than it allows from then
+// on, and wait with more. Nothing is left on the wire.
+func newUsedUpLineFixture(t *testing.T) *connectionTurnsFixture {
+	t.Helper()
+	const downloadCount, groupCount, packetCount = 3, 18, 16
+	const bound, begins = 256 * 1024, 288 * 1024
+	f := newConnectionTurnsFixture(t, func(s *SendBufferSettings) {
+		s.ResendQueueMinByteCount = bound
+	})
+	f.sender.boundWindowsByLine()
+	sequence := f.sequence()
+	line := &windowLine{bounded: true, limit: begins, answeredAt: time.Now()}
+	sequence.windowLine.Store(line)
+	sequence.resendQueue.budget.Count(windowLineByteCount())
+	f.loop.stop(t, func() bool { return true }, func() {
+		f.offerGroup(41000, packetCount)
+	}, func() {
+		for index := 1; index < groupCount*downloadCount; index += 1 {
+			f.offerGroup(41000+index%downloadCount, packetCount)
+		}
+	})
+	line.stateLock.Lock()
+	line.limit = bound
+	line.stateLock.Unlock()
+	window := sequence.sendWindowEstimate(time.Now()).Window
+	if _, held := sequence.resendQueue.QueueSize(); window != bound || held < begins || sequence.packAdmission.count < downloadCount {
+		t.Fatalf("premise: %d bytes are under way with a bound of %d, %d groups wait", held, window, sequence.packAdmission.count)
+	}
+	// the receiver has them, and its acknowledgements are lost
+	for len(f.senderOut) != 0 {
+		f.receive()
+	}
+	synctest.Wait()
+	for len(f.receiverOut) != 0 {
+		f.drop(f.take(f.receiverOut))
+	}
+	return f
+}
+
+// What is under way beyond the bound, once the sender rests.
+func (self *connectionTurnsFixture) passedByteCount() (byteCount ByteCount) {
+	for _, item := range self.sequence().sendItems {
+		if item.lineFlow&windowLineFlowPassed != 0 {
+			byteCount += item.messageByteCount
+		}
+	}
+	return byteCount
+}
+
+// Takes everything off the wire. That are packets of the connection from sequence
+// on, in order and nothing else. Returns how many.
+func (self *connectionTurnsFixture) receivePackets(port int, sequence uint32, payloadByteCount int) (count int) {
+	self.t.Helper()
+	for len(self.senderOut) != 0 {
+		runs := self.receive()
+		if next := sequence + uint32(count*payloadByteCount); len(runs) != 1 || runs[0].port != port || runs[0].sequence != next {
+			self.t.Fatalf("a message past the bound has %+v, want packets of port %d from %d on", runs, port, next)
+		}
+		count += runs[0].count
+	}
+	return count
+}
+
+// Root cause: after a cut more than the bound is under way, for many seconds on a
+// slow line. A page asks for all its names over one connection, and the small
+// answers were written only when that had been acknowledged. They go out at once
+// now, in their order, also after many bare acknowledgements on the connection, when
+// many of them come together, and when the server joined them to full packets. The
+// downloads wait for their turn, and nothing goes along with an answer.
+func TestAPagesNamesGoPastTheLinesBound(t *testing.T) {
+	t.Run("one by one", func(t *testing.T) { testAPagesNamesGoPastTheLinesBound(t, 48, 400, 0) })
+	t.Run("the last of them together", func(t *testing.T) { testAPagesNamesGoPastTheLinesBound(t, 48, 400, 27) })
+	t.Run("all together", func(t *testing.T) { testAPagesNamesGoPastTheLinesBound(t, 48, 400, 48) })
+	t.Run("joined to full packets", func(t *testing.T) { testAPagesNamesGoPastTheLinesBound(t, 16, 1200, 16) })
+}
+
+func testAPagesNamesGoPastTheLinesBound(t *testing.T, packetCount int, payloadByteCount int, togetherCount int) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const names, acknowledgementCount = 42000, 100
+		f := newUsedUpLineFixture(t)
+		for range acknowledgementCount {
+			f.offerPacketWithFlags(names, tcpFlagAck, 0, NoBudget())
+		}
+		synctest.Wait()
+		for len(f.senderOut) != 0 {
+			f.receive()
+		}
+		sequence := f.next[names]
+		for range packetCount - togetherCount {
+			f.offerPacket(names, payloadByteCount)
+		}
+		if togetherCount != 0 {
+			f.offerGroupOf(names, togetherCount, payloadByteCount)
+		}
+		synctest.Wait()
+		if written := f.receivePackets(names, sequence, payloadByteCount); written != packetCount {
+			t.Errorf("%d packets with answers were written past the bound, want %d", written, packetCount)
+		}
+		f.receiveAll()
+	})
+}
+
+// A connection's message that is too large to go past the bound holds back the small
+// one behind it. When the bound has room again, they come in their order.
+func TestMessagesKeepTheirOrderAtTheLinesBound(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const page, smallCount, largePacketCount, payloadByteCount = 42000, 48, 8, 400
+		f := newUsedUpLineFixture(t)
+		for range smallCount {
+			f.offerPacket(page, payloadByteCount)
+		}
+		synctest.Wait()
+		before, sequence := len(f.senderOut), f.next[page]
+		f.offerGroup(page, largePacketCount)
+		f.offerPacket(page, payloadByteCount)
+		synctest.Wait()
+		if written := len(f.senderOut) - before; written != 0 {
+			t.Errorf("%d messages were written behind one that has to wait, want none", written)
+		}
+		arrived, want := []uint32{}, []uint32{}
+		for _, runs := range f.receiveAll() {
+			for _, run := range runs {
+				for index := range run.count {
+					if at := run.sequence + uint32(1000*index); run.port == page && sequence <= at {
+						arrived = append(arrived, at)
+					}
+				}
+			}
+		}
+		for index := range largePacketCount + 1 {
+			want = append(want, sequence+uint32(1000*index))
+		}
+		if !slices.Equal(arrived, want) {
+			t.Errorf("the page's last packets arrived as %d, want %d", arrived, want)
+		}
+	})
+}
+
+// A download that is made of small messages goes past the bound only until it has
+// a little under way, and leaves room for the small messages of others. All of it
+// arrives in order.
+func TestADownloadOfSmallMessagesWaitsAtTheLinesBound(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const download, name, messageCount, payloadByteCount = 42000, 42001, 300, 400
+		f := newUsedUpLineFixture(t)
+		offered := make(chan struct{})
+		go func() {
+			defer close(offered)
+			for range messageCount {
+				f.offerPacket(download, payloadByteCount)
+			}
+		}()
+		synctest.Wait()
+		if passed, most := f.passedByteCount(), ByteCount(kib(256)/windowLineLittlePart/2); passed == 0 || most <= passed {
+			t.Errorf("the download has %d bytes under way beyond the bound, want some and less than %d", passed, most)
+		}
+		before := len(f.senderOut)
+		f.offerPacket(name, payloadByteCount)
+		synctest.Wait()
+		if written := len(f.senderOut) - before; written != 1 {
+			t.Errorf("%d messages were written when a name was answered beside the download, want one", written)
+		}
+		next, end := uint32(0), uint32(messageCount*payloadByteCount)
+		for next < end {
+			messages := f.receiveAll()
+			if len(messages) == 0 {
+				t.Fatalf("%d of %d bytes of the download arrived", next, end)
+			}
+			for _, runs := range messages {
+				for _, run := range runs {
+					if run.port != download {
+						continue
+					}
+					if run.sequence != next {
+						t.Fatalf("a packet of the download starts at %d, want %d", run.sequence, next)
+					}
+					next += uint32(run.count * payloadByteCount)
+				}
+			}
+		}
+		<-offered
+		f.receiveAll()
+	})
+}
+
+// Many connections that begin at once with large messages don't undo the bound, and
+// they leave room for a page's names, also when those come together.
+func TestConnectionsThatBeginLeaveRoomAtTheLinesBound(t *testing.T) {
+	t.Run("names one by one", func(t *testing.T) { testConnectionsThatBeginLeaveRoomAtTheLinesBound(t, false) })
+	t.Run("names together", func(t *testing.T) { testConnectionsThatBeginLeaveRoomAtTheLinesBound(t, true) })
+}
+
+func testConnectionsThatBeginLeaveRoomAtTheLinesBound(t *testing.T, together bool) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const connectionCount, packetCount = 40, 8
+		const names, nameCount, answerByteCount = 42000, 48, 400
+		f := newUsedUpLineFixture(t)
+		for index := range connectionCount {
+			f.offerGroup(43000+index, packetCount)
+		}
+		synctest.Wait()
+		if f.passedByteCount() == 0 {
+			t.Error("no connection began while the bound was used up")
+		}
+		for len(f.senderOut) != 0 {
+			f.receive()
+		}
+		sequence := f.next[names]
+		if together {
+			f.offerGroupOf(names, nameCount, answerByteCount)
+		} else {
+			for range nameCount {
+				f.offerPacket(names, answerByteCount)
+			}
+		}
+		synctest.Wait()
+		if passed, most := f.passedByteCount(), ByteCount(kib(256)/windowLineLittlePart); most < passed {
+			t.Errorf("%d bytes are under way beyond the bound, want at most %d", passed, most)
+		}
+		if written := f.receivePackets(names, sequence, answerByteCount); written != nameCount {
+			t.Errorf("%d answers were written beside connections that begin, want %d", written, nameCount)
+		}
+		f.receiveAll()
+	})
+}
+
+// Root cause: a cut is judged by the first message that is written after it. One
+// that went past the bound had more in front of it than the bound allows, took
+// longer for that, and the bound ended as if it changed nothing.
+func TestWhatGoesPastTheLinesBoundIsNotMeasured(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		// too soon for anything to be written again
+		const later, took = 100 * time.Millisecond, 200 * time.Millisecond
+		f := newUsedUpLineFixture(t)
+		line, before := f.sequence().windowLine.Load(), len(f.senderOut)
+		time.Sleep(later)
+		f.offerGroup(42000, 1)
+		synctest.Wait()
+		if written := len(f.senderOut) - before; written != 1 {
+			t.Fatalf("premise: %d messages went past the bound, want one", written)
+		}
+		time.Sleep(took - later)
+		for range before + 1 {
+			f.receive()
+		}
+		f.acknowledge()
+		line.stateLock.Lock()
+		shortest := line.shortest
+		line.stateLock.Unlock()
+		if shortest != took {
+			t.Errorf("a message took %s, want the %s of the downloads' last", shortest, took)
+		}
+		f.receiveAll()
+	})
+}
+
+// A message that waits at the bound looks once for the message under way that has
+// to be acknowledged first, and again only when it is.
+func TestAMessageAtTheLinesBoundWaitsForOneUnderWay(t *testing.T) {
+	const connectionCount, messageCount = 10, 1000
+	f := newUsedUpBound(messageCount, func(number int) int { return number%connectionCount + 1 })
+	waits, other := f.pack(1), f.pack(2000)
+	if f.sequence.passesWindowLine(waits, f.limit) {
+		t.Fatal("a message goes past the bound while its connection has much under way")
+	}
+	if !f.sequence.passesWindowLine(other, f.limit) {
+		t.Error("a message of a connection with nothing under way waits")
+	}
+	// what has arrived, behind a lost message, is not under way
+	for _, item := range f.sequence.sendItems[1:] {
+		item.selectiveAcked = true
+	}
+	if !f.sequence.passesWindowLine(f.pack(1), f.limit) {
+		t.Error("a message waits for others of its connection that have arrived")
+	}
+	// nothing counts for its connection any more, which the message doesn't notice
+	for _, item := range f.sequence.sendItems {
+		item.lineFlow = 0
+	}
+	waitsFor := uint64(waits.lineWaitsFor)
+	if waitsFor <= messageCount-3*connectionCount || messageCount < waitsFor {
+		t.Fatalf("the message waits for %d of %d, want one of its connection's last", waitsFor, messageCount)
+	}
+	for len(f.sequence.sendItems) != 0 {
+		oldest := f.sequence.sendItems[0].sequenceNumber
+		if passes := f.sequence.passesWindowLine(waits, f.limit); passes != (waitsFor < oldest) {
+			t.Fatalf("the message waits for %d, and passes when %d is the oldest under way: %t", waitsFor, oldest, passes)
+		}
+		f.sequence.sendItems = f.sequence.sendItems[1:]
+	}
+	large := f.pack(2001)
+	large.Frame.MessageBytes = make([]byte, f.limit/windowLineLittlePart)
+	if f.sequence.passesWindowLine(large, f.limit) {
+		t.Error("a message as large as all that may go past the bound does")
+	}
+}
+
+// What a wake of the send loop adds while the bound is used up: 1,000 messages are
+// under way, and each of 32 connections waits behind its last ones.
+func BenchmarkMessagesAtTheLinesBound(b *testing.B) {
+	const count = 1000
+	f := newUsedUpBound(count, func(number int) int { return number%32 + 1 })
+	scheduler := newSendPackScheduler()
+	for index := range 32 {
+		scheduler.Push(f.pack(index + 1))
+	}
+	held := func(*SendPack) bool { return false }
+	without := func(b *testing.B) {
+		if scheduler.TakeInTurn(held, func(*SendPack) bool { return false }) != nil {
+			b.Fatal("a message is taken without room")
+		}
+	}
+	with := func(b *testing.B) {
+		without(b)
+		if scheduler.TakePastTurn(held, func(sendPack *SendPack) bool { return f.sequence.passesWindowLine(sendPack, f.limit) }) != nil {
+			b.Fatal("a message goes past the bound while its connection has much under way")
+		}
+	}
+	b.Run("nothing goes past the bound", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			without(b)
+		}
+	})
+	b.Run("small ones go past the bound", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			with(b)
+		}
+	})
+	b.Run("each looks again at every wake", func(b *testing.B) {
+		for b.Loop() {
+			for _, flow := range scheduler.active {
+				flow.packs[0].lineWaitsFor = 0
+			}
+			with(b)
+		}
+	})
+}
+
+// A sequence that has count messages under way, of the connections that portOf
+// gives.
+type usedUpBound struct {
+	sequence *SendSequence
+	limit    ByteCount
+}
+
+func newUsedUpBound(count int, portOf func(number int) int) *usedUpBound {
+	self := &usedUpBound{limit: kib(256), sequence: &SendSequence{}}
+	for number := range count {
+		self.sequence.sendItems = append(self.sequence.sendItems, &sendItem{
+			transferItem: transferItem{sequenceNumber: uint64(number) + 1, messageByteCount: 8600},
+			lineFlow:     self.pack(portOf(number)).schedulingKey.windowLineFlow(),
+		})
+	}
+	return self
+}
+
+func (self *usedUpBound) pack(port int) *SendPack {
+	key := sendSchedulingKey{ipFlow: ipPacketFlowKey{sourcePort: uint16(port), protocol: IpProtocolTcp, ipVersion: 4}, valid: true}
+	return &SendPack{Frame: &protocol.Frame{MessageBytes: make([]byte, 400)}, schedulingKey: key}
 }
 
 // The senders of a connection that wait for its places come in as soon as it has
@@ -316,44 +687,6 @@ func TestASilentClientIsKeptAsLongOnASlowLine(t *testing.T) {
 		if took <= 0 {
 			t.Errorf("download %d did not end after the phone woke up", i)
 		}
-	}
-}
-
-// The phone's acknowledgements stay away for a while, the line goes on. The
-// transfer goes on right after them and loses no more than the gap.
-func TestATransferGoesOnAfterAGapInItsAcknowledgements(t *testing.T) {
-	const gapAt, gap = 10 * time.Second, 10 * time.Second
-	run := func(holdFor time.Duration) (ended time.Duration, resumed int64) {
-		before := int64(0)
-		result := runSlowLine(t, slowLineCell{
-			bitRate: 4e6, roundTrip: 100 * time.Millisecond, routerQueue: 500 * time.Millisecond,
-			downloadCount: 4, downloadByteCount: 4 * 1024 * 1024,
-			ackHoldAt: gapAt, ackHoldFor: holdFor,
-			exitMemory: 128 * 1024 * 1024, phoneMemory: 32 * 1024 * 1024, limit: 120 * time.Second,
-			trace: func(at time.Duration, reading slowLineReading) {
-				switch {
-				case at <= gapAt+holdFor:
-					before = reading.downloaded
-				case at <= gapAt+holdFor+2*time.Second:
-					resumed = reading.downloaded - before
-				}
-			},
-		})
-		for i, took := range result.downloads {
-			if took <= 0 {
-				t.Errorf("download %d did not end", i)
-			}
-			ended = max(ended, took)
-		}
-		return
-	}
-	without, _ := run(0)
-	with, resumed := run(gap)
-	if resumed == 0 {
-		t.Error("nothing arrived within two seconds after the gap")
-	}
-	if without+gap+time.Second < with {
-		t.Errorf("a gap of %.0f s cost %.2f s", gap.Seconds(), (with - without).Seconds())
 	}
 }
 

@@ -37,6 +37,12 @@
 //   - The bound is on what is written. A connection comes into the sequence also
 //     when the downloads have filled that, with as much as its next message can
 //     take. Connections take turns there, so a page's answer is next.
+//   - A connection that has only little under way goes past the bound: the answers
+//     to a page's names, or the begin of a page. After a cut much more than the
+//     bound can be under way, and they would wait here until that is acknowledged,
+//     and in front of the line again. All of them together are a small part of the
+//     bound, and the window behind it holds for them too. How long they take says
+//     nothing about the bound, so it is not measured.
 //   - Carriers with flow isolation have a control of their own and are not
 //     bounded here.
 package connect
@@ -67,6 +73,40 @@ const windowLinePausePart = 8
 
 // after how many round trips in a row with a gap a bound is too low
 const windowLineGapCount = 2
+
+// The part of the bound that connections with little under way may have beyond it.
+// One of them may have three eighths of that, enough for the answers to all names of
+// a page, which come over one connection.
+const windowLineLittlePart = 4
+
+// The first part of that, one of so many, is all that large messages may use. So a
+// few of them leave room for small ones. A large one has several packets, and they
+// are more than half full: answers to names that share a message are not large. But
+// a server can join the answers to full packets, so a page's fit in this part too.
+const windowLineLargePart = 3
+
+// a full packet with its frame
+const windowLinePacketByteCount = DefaultTunnelMtu + 64
+
+// The connection of a message under way, as a hash, and in the lowest bit whether
+// the message went past the bound. The hash is zero when the connection is not
+// known, and for what always goes past it, as a bare acknowledgement.
+//
+// The hash is only a hint. Two connections with the same one count as one, so they
+// wait earlier. When packets of several share a message, all of it counts for the
+// first. Nothing else may be decided by it.
+type windowLineFlow uint16
+
+const windowLineFlowPassed = windowLineFlow(1)
+
+func (self sendSchedulingKey) windowLineFlow() windowLineFlow {
+	if !self.valid {
+		return 0
+	}
+	hash := self.hash()
+	hash ^= hash >> 32
+	return windowLineFlow(max(1, uint16(hash^hash>>16)>>1)) << 1
+}
 
 // What the line of a sequence's destination carries, read from its
 // acknowledgements. The send loop observes, statistics may read concurrently.
@@ -398,7 +438,7 @@ func (self *Client) boundWindowsByLine() {
 
 // The run goroutine's, for each acknowledgement. The times are of the client's
 // feedback clock; latestSentAtNanos is of the last write that it answers and
-// that was not repeated, zero for none.
+// that was not repeated and did not go past the bound, zero for none.
 func (self *SendSequence) observeWindowLine(byteCount ByteCount, latestSentAtNanos int64, at time.Time) {
 	lineTime := self.sendBufferSettings.windowLineTime
 	if lineTime <= 0 || byteCount <= 0 || !self.client.windowsBoundByLine.Load() {
@@ -417,6 +457,57 @@ func (self *SendSequence) observeWindowLine(byteCount ByteCount, latestSentAtNan
 	_, underWay := self.resendQueue.QueueSize()
 	line.observe(windowLineAck{byteCount: byteCount, underWay: underWay, took: took, at: at}, lineTime,
 		self.sendBufferSettings.ResendQueueMinByteCount, self.sendBufferSettings.ResendQueueMaxByteCount)
+}
+
+// Whether the message, for which the bound has no room, goes past it: its connection
+// has only little under way, also with it. The run goroutine's. A message that has to
+// wait keeps the one under way that it waits for, and looks again only when that is
+// acknowledged, not each time the loop comes by.
+func (self *SendSequence) passesWindowLine(sendPack *SendPack, limit ByteCount) bool {
+	flow := sendPack.schedulingKey.windowLineFlow()
+	if flow == 0 || len(self.sendItems) != 0 && sendPack.lineWaitsFor != 0 && int32(uint32(self.sendItems[0].sequenceNumber)-sendPack.lineWaitsFor) <= 0 {
+		return false
+	}
+	if sendPack.logicalGroup && self.contractMultiRouteWriter != nil {
+		// as in retainedSendPackFits, or the message can become larger than it counts here
+		self.pinLogicalGroupChunkLimits(sendPack, self.transferFlightPolicy())
+	}
+	byteCount := sendPack.nextSerializedMessageByteCount()
+	// what is left for the message, of what all may have and of what one may
+	all := limit/windowLineLittlePart - byteCount
+	one := limit*3/8/windowLineLittlePart - byteCount
+	if windowLinePacketByteCount < byteCount && windowLinePacketByteCount/2*ByteCount(sendPack.nextSerializedMessageFrameCount()) < byteCount {
+		all = limit/windowLineLittlePart/windowLineLargePart - byteCount
+	}
+	if all < 0 || one < 0 {
+		return false
+	}
+	count := func(item *sendItem, sign ByteCount) {
+		if item.selectiveAcked {
+			// it has arrived
+			return
+		}
+		if item.lineFlow&windowLineFlowPassed != 0 && item.lineFlow != windowLineFlowPassed {
+			all += sign * item.messageByteCount
+		}
+		if item.lineFlow&^windowLineFlowPassed == flow {
+			one += sign * item.messageByteCount
+		}
+	}
+	for _, item := range self.sendItems {
+		count(item, -1)
+	}
+	if 0 <= all && 0 <= one {
+		return true
+	}
+	for _, item := range self.sendItems {
+		// they are acknowledged in this order
+		if count(item, 1); 0 <= all && 0 <= one {
+			sendPack.lineWaitsFor = uint32(item.sequenceNumber)
+			break
+		}
+	}
+	return false
 }
 
 // The run goroutine's, at the end of the sequence.

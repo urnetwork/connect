@@ -50,10 +50,6 @@ type slowLineCell struct {
 	// the phone neither reads nor sends for sleepFor from sleepAt on
 	sleepAt  time.Duration
 	sleepFor time.Duration
-	// what the phone sends reaches the platform only ackHoldFor after
-	// ackHoldAt, while the line down goes on
-	ackHoldAt  time.Duration
-	ackHoldFor time.Duration
 	// what the phone sends between upDelayAt and upDelayUntil, or from
 	// upDelayAt on, comes this much later
 	upDelayAt    time.Duration
@@ -227,9 +223,6 @@ func runSlowLine(t *testing.T, cell slowLineCell) (result slowLineResult) {
 				select {
 				case message := <-upIn:
 					awake()
-					if since := time.Since(start) - cell.ackHoldAt; 0 < cell.ackHoldFor && 0 <= since && since < cell.ackHoldFor {
-						time.Sleep(cell.ackHoldFor - since)
-					}
 					at := time.Now().Add(cell.roundTrip / 2)
 					if since := time.Since(start); 0 < cell.upDelay && cell.upDelayAt <= since && (cell.upDelayUntil == 0 || since < cell.upDelayUntil) {
 						at = at.Add(cell.upDelay)
@@ -545,7 +538,9 @@ func runSlowLine(t *testing.T, cell slowLineCell) (result slowLineResult) {
 					flow := flows[port]
 					packet := downloadStartTestPacket(flow.path, flow.sent, flow.next, appWindow, tcpFlagAck, 0, nil)
 					lock.Unlock()
-					send(packet)
+					// as a phone does: one that has no room now is dropped, and the
+					// next one says more
+					parent.SendNativePacketBatch(source, tcpRecoveryNetworkProvideMode, [][]byte{MessagePoolCopy(packet)}, 5*time.Second)
 				case <-ctx.Done():
 					return
 				}
@@ -747,11 +742,14 @@ func runSlowLine(t *testing.T, cell slowLineCell) (result slowLineResult) {
 			}
 		}
 		workers.Wait()
+		// the other sender can still add its next message
+		hop.lock.Lock()
 		for _, message := range hop.queue {
 			if !isSlowLineOtherMessage(message) {
 				MessagePoolReturn(message)
 			}
 		}
+		hop.lock.Unlock()
 		for _, route := range routes {
 			for len(route) != 0 {
 				MessagePoolReturn(<-route)

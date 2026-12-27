@@ -724,6 +724,26 @@ func (self *sendPackScheduler) TakeInTurn(
 	return self.take(sendPack)
 }
 
+// Takes the Pack that is next in the first flow where that is eligible. The flows
+// before it keep their turns.
+func (self *sendPackScheduler) TakePastTurn(
+	held func(*SendPack) bool,
+	eligible func(*SendPack) bool,
+) *SendPack {
+	for _, flow := range self.active {
+		for _, sendPack := range flow.packs {
+			if held(sendPack) {
+				continue
+			}
+			if eligible(sendPack) {
+				return self.take(sendPack)
+			}
+			break
+		}
+	}
+	return nil
+}
+
 // The Pack that may join a message of the flow with this key: what follows in
 // the flow, then what is next in turn. It passes the flows whose next is a
 // logical group, which joins nothing: they keep their turns, and the small

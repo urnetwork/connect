@@ -1365,6 +1365,9 @@ type SendPack struct {
 	pureTcpAck bool
 	// First pin selected the independent non-H1 policy; later narrowing keeps it.
 	groupPureTcpAckPolicy bool
+	// The lower bits of the sequence number that it waits for at the line's bound
+	// (passesWindowLine), zero for none; in spare flag padding.
+	lineWaitsFor uint32
 	// Logical-group chunk limits are pinned when the first chunk enters its
 	// SendSequence. H1 can safely carry a larger WebSocket message; pinning
 	// keeps completion accounting stable if carrier availability changes while
@@ -4048,6 +4051,15 @@ func (self *SendPack) nextSerializedMessageByteCount() ByteCount {
 		maxMessageByteCount,
 	)
 	return MessageByteCount(self.Frames[self.groupFrameIndex:end])
+}
+
+// nextSerializedMessageFrameCount returns how many frames that unit has.
+func (self *SendPack) nextSerializedMessageFrameCount() int {
+	if !self.logicalGroup {
+		return len(self.frameList())
+	}
+	maxFrames, maxMessageByteCount := self.groupChunkLimits()
+	return nextSendGroupChunkEndWithLimits(self.Frames, self.groupFrameIndex, maxFrames, maxMessageByteCount) - self.groupFrameIndex
 }
 
 // returnFrames frees every frame's message bytes back to the pool
@@ -8746,7 +8758,9 @@ type SendSequence struct {
 	// spends what the caller has left rather than a fresh write timeout.
 	// Owned by the sequence goroutine, which is the only writer and reader.
 	currentPackDeadline time.Time
-	windowPacer         windowBurstPacer
+	// The connection of that pack (windowLineFlow), for its item.
+	currentLineFlow windowLineFlow
+	windowPacer     windowBurstPacer
 	// At most one due retry may be selected while the current write owns
 	// the physical waiter. This record owns no bytes or service reservation.
 	pendingRecovery *sendRecoverySelection
@@ -10426,6 +10440,9 @@ func (self *SendSequence) processLogicalGroupChunk(
 	item, effectiveAck, groupMemoryBytes, prepareErr := self.prepareSendItem(
 		frames, acks, sendPack.Ack, nil, disposition, true,
 	)
+	if item != nil {
+		item.lineFlow = self.currentLineFlow
+	}
 	if prepareErr != nil {
 		self.rollbackUnwrittenContractDebit(messageByteCount)
 		if self.ctx.Err() == nil && (errors.Is(prepareErr, ErrSendPackNotAdmitted) ||
@@ -12357,6 +12374,15 @@ sendSequenceLoop:
 			// Only a genuine NoAck bypass suppresses contract promotion.
 			bypassedRecoveryAdmission = sendPack != nil && self.noAckPackCanBypassRecoveryAdmission(sendPack)
 		}
+		passesLine := false
+		if sendPack == nil && senderCapacity && !resendCapacity && !nextMessagePasses {
+			// only the line's bound is used up
+			sendPack = scheduler.TakePastTurn(held, func(candidate *SendPack) bool {
+				return flightEligible(candidate) && self.passesWindowLine(candidate, windowEstimate.Window) &&
+					self.retainedSendPackFits(candidate)
+			})
+			passesLine = sendPack != nil
+		}
 		// The Pack that the memory is for when nothing could be taken: the one
 		// that is written next.
 		memoryHead := func(nothingInFlight bool) *SendPack {
@@ -12416,6 +12442,15 @@ sendSequenceLoop:
 				continue
 			}
 			self.currentPackDeadline = sendPack.deadline
+			self.currentLineFlow = 0
+			if self.client.windowsBoundByLine.Load() {
+				if !sendPack.NoBudget {
+					self.currentLineFlow = sendPack.schedulingKey.windowLineFlow()
+				}
+				if senderCapacity && !resendCapacity {
+					self.currentLineFlow |= windowLineFlowPassed
+				}
+			}
 			processingPacks[0] = sendPack
 			// The first selected Pack is the earliest point at which opening a
 			// destination writer is useful. Refresh its carrier policy here so the
@@ -12472,7 +12507,7 @@ sendSequenceLoop:
 				// without that reserve go on with the flows next in turn. H1 drains
 				// only Packs that are already ready; it never waits to fill a batch,
 				// so a sparse request or TCP ACK keeps its original latency.
-				for !bypassedRecoveryAdmission &&
+				for !bypassedRecoveryAdmission && !passesLine &&
 					sendPackCount < len(sendPacks) &&
 					frameCount < maxFrames {
 					var nextSendPack *SendPack
@@ -12667,6 +12702,9 @@ sendSequenceLoop:
 					item, effectiveAck, groupMemoryBytes, prepareErr := self.prepareSendItem(
 						frames, acks, sendPack.Ack, nil, sendGroupDisposition{}, true,
 					)
+					if item != nil {
+						item.lineFlow = self.currentLineFlow
+					}
 					if prepareErr != nil {
 						self.rollbackUnwrittenContractDebit(messageByteCount)
 						if self.ctx.Err() == nil && (errors.Is(prepareErr, errPreparedSendCanceled) ||
@@ -14908,6 +14946,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 		acks:               acks,
 		forceUnwrapped:     forceUnwrapped,
 		contractControl:    len(sendFrames) == 0 && (setContract || aheadContract != nil),
+		lineFlow:           item.lineFlow,
 		noBudget:           item.noBudget,
 		deliverImmediately: ack && item.deliverImmediately,
 		schedulingKey:      schedulingKey,
@@ -16707,7 +16746,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 
 		cumulativeByteCount += implicitItem.MessageByteCount()
 		firstSentAtNanos = min(firstSentAtNanos, implicitItem.pacingSentAtNanos)
-		if implicitItem.sendCount == 1 && !implicitItem.selectiveAcked {
+		if implicitItem.sendCount == 1 && !implicitItem.selectiveAcked && implicitItem.lineFlow&windowLineFlowPassed == 0 {
 			latestSentAtNanos = max(latestSentAtNanos, implicitItem.pacingSentAtNanos)
 		}
 		if !implicitItem.deliveryObserved {
@@ -17768,7 +17807,10 @@ type sendItem struct {
 	rewriteSettled bool
 	// Two captured/current receiver-withdrawal bits, under queue.stateLock.
 	pendingEvictionPhases uint8
-	schedulingKey         sendSchedulingKey
+	// The connection of the message on an exit, also where schedulingKey is
+	// empty; in spare flag padding.
+	lineFlow      windowLineFlow
+	schedulingKey sendSchedulingKey
 	// carrierRoute is the route of the newest successful write, any carrier;
 	// acknowledgement progress is reported per route from it (M6 watchdog).
 	carrierRoute Route
