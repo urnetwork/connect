@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// TcpSocketRoom tells when a TCP socket holds less than UnsentByteCount of what
-// it has not sent yet. It is for the one writer of the connection: the room it
+// TcpSocketRoom tells when a TCP socket holds less than half of UnsentByteCount of
+// what it has not sent yet. It is for the one writer of the connection: the room it
 // found is there until that writer writes. A nil TcpSocketRoom always has room.
 type TcpSocketRoom struct {
 	conn net.Conn
