@@ -111,19 +111,22 @@ func natReturnChunkByteCount(mtu int) ByteCount {
 // free). What a TCP flow holds behind a missing segment is not on its way: it
 // waits for that segment, which is therefore the flow's next upload and may
 // take the last room, while a segment behind the gap never may
-// (TcpSequence.isNextUpload). Any other upload is taken only when the ledger
-// keeps a reader's whole return chunk free after it (natReturnChunkByteCount);
-// else the upload is refused, dropped for its sender to resend or, on provider
-// reliable ingress, waiting for the ledger holding none of it, as a TCP sender
-// backs off. An upstream that stops reading keeps its flow's uploads until the
-// flow's write timeout (TcpBufferSettings.WriteTimeout, 60 s by default); when
-// they could take the ledger's last room, one such flow held 9,904 bytes of a
-// 14,136-byte progress room and no other flow got a byte back. Now it holds one
-// upload. The chunk is the ledger's, not a flow's: a reader's chunk goes back
-// as its callback returns and its source acknowledges it, none of which waits
-// for the ledger, so one chunk's room serves every flow's downloads in turn.
-// A nat's batches of packets are charged only until its send shard hands them
-// to their flows, and are not counted here.
+// (TcpSequence.isNextUpload). It is spare besides (holdSpare): the flow keeps
+// it only while a return chunk is free, and its source, which has no
+// acknowledgement of it, sends again what the flow dropped. Any other upload
+// is taken only when the ledger keeps a reader's whole return chunk free after
+// it (natReturnChunkByteCount); else the upload is refused, dropped for its
+// sender to resend or, on provider reliable ingress, waiting for the ledger
+// holding none of it, as a TCP sender backs off. An upstream that stops
+// reading keeps its flow's uploads until the flow's write timeout
+// (TcpBufferSettings.WriteTimeout, 60 s by default); when they could take the
+// ledger's last room, one such flow held 9,904 bytes of a 14,136-byte progress
+// room and no other flow got a byte back. Now it holds one upload. The chunk
+// is the ledger's, not a flow's: a reader's chunk goes back as its callback
+// returns and its source acknowledges it, none of which waits for the ledger,
+// so one chunk's room serves every flow's downloads in turn. A nat's batches
+// of packets are charged only until its send shard hands them to their flows,
+// and are not counted here.
 type natFlowUploads struct {
 	byteCount atomic.Int64
 	// those of them that wait behind a missing segment
@@ -146,17 +149,23 @@ func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCoun
 
 // Counts an upload the ledger already charged in the flow's uploads: a
 // charge taken before the flow was known, such as a SYN's or a datagram's, or
-// a provider's packet credit. False, counting nothing, when the flow holds
-// uploads and the ledger has no return chunk at mtu free beside it.
+// a provider's packet credit. False, counting nothing, when uploads of the
+// flow are on their way and the ledger has no return chunk at mtu free beside
+// it.
 func (self *natFlowUploads) hold(memory natMemoryReservation, mtu int) bool {
 	if memory.budget == nil || memory.bytes <= 0 {
 		return true
 	}
-	if 0 < self.byteCount.Add(memory.bytes)-memory.bytes && memory.budget.Available() < natReturnChunkByteCount(mtu) {
+	if self.gapByteCount.Load() < self.byteCount.Add(memory.bytes)-memory.bytes && memory.budget.Available() < natReturnChunkByteCount(mtu) {
 		self.byteCount.Add(-memory.bytes)
 		return false
 	}
 	return true
+}
+
+// Whether uploads of the flow are on their way to the upstream.
+func (self *natFlowUploads) onTheirWay() bool {
+	return self.gapByteCount.Load() < self.byteCount.Load()
 }
 
 // Counts bytes of the flow's uploads that now wait behind a missing segment,

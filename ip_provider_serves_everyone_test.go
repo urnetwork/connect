@@ -12,13 +12,22 @@ import (
 )
 
 func TestPhoneThatSharesItsConnectionServesEveryoneWhileItIsBusy(t *testing.T) {
-	testPhoneServesEveryoneBesideUploads(t, 1, true)
+	testPhoneServesEveryoneBesideUploads(t, 1, false, true)
 }
 
-// A page beside connections that upload gets its answer at once, also while the
-// phone, where busy, cannot pass the uploads on yet. Every site then gets all it
-// was sent.
-func testPhoneServesEveryoneBesideUploads(t *testing.T, uploadCount int, busy bool) {
+func TestPhoneThatSharesItsConnectionServesEveryoneWhenAPacketIsLost(t *testing.T) {
+	testPhoneServesEveryoneBesideUploads(t, 4, true, false)
+}
+
+func TestPhoneThatSharesItsConnectionServesEveryoneWhenAPacketIsLostWhileItIsBusy(t *testing.T) {
+	testPhoneServesEveryoneBesideUploads(t, 1, true, true)
+}
+
+// A page beside connections that upload gets its answer at once: while a packet
+// of each is lost, where lost, also when the phone gets more work, after it has
+// come, and while the phone, where busy, cannot pass the uploads on yet. Every
+// site then gets all it was sent.
+func testPhoneServesEveryoneBesideUploads(t *testing.T, uploadCount int, lost bool, busy bool) {
 	t.Helper()
 	// start the message pool's worker outside the isolated clock
 	GetMessagePoolAggregateStats()
@@ -48,7 +57,8 @@ func testPhoneServesEveryoneBesideUploads(t *testing.T, uploadCount int, busy bo
 		}
 		synctest.Wait()
 		// other work of the phone
-		others := fixture.budget.Available() - natFlowProgressByteCount(fixture.exitNat.settings.TcpBufferSettings.Mtu)
+		progress := natFlowProgressByteCount(fixture.exitNat.settings.TcpBufferSettings.Mtu)
+		others := fixture.budget.Available() - progress
 		if !fixture.budget.TryReserve(others) {
 			t.Fatal("the phone has no room for its other work")
 		}
@@ -86,13 +96,41 @@ func testPhoneServesEveryoneBesideUploads(t *testing.T, uploadCount int, busy bo
 		}
 
 		requirePage("before the uploads")
-		for index := range segmentCount + 1 {
+		first := 0
+		if lost {
+			first = 1
+		}
+		for index := first; index <= segmentCount; index++ {
 			for upload := range uploads {
 				send(upload, index)
 			}
 		}
 		time.Sleep(time.Second)
 		requirePage("beside the uploads")
+		if lost {
+			// work for which the phone has no room at all changes nothing
+			free := fixture.budget.Available()
+			if fixture.budget.TryReserve(fixture.budget.TotalByteCount()) {
+				t.Fatal("the phone has room for more than it has")
+			}
+			synctest.Wait()
+			if now := fixture.budget.Available(); now != free {
+				t.Errorf("%d bytes free after work that has no room, %d before", now, free)
+			}
+			// and work that leaves room for one answer alone holds up none
+			more := progress - 5500
+			if !fixture.budget.TryReserve(more) {
+				t.Fatalf("the phone has no room for more work, %d of %d bytes free", free, progress)
+			}
+			requirePage("beside more work")
+			fixture.budget.Release(more)
+
+			for upload := range uploads {
+				send(upload, 0)
+			}
+			time.Sleep(time.Second)
+			requirePage("after the lost packet had come")
+		}
 
 		if busy {
 			for i, site := range sites {

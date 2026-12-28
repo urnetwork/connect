@@ -129,8 +129,9 @@ type TransferMemoryBudget struct {
 	// the admissionLock.
 	inTurnWaiterCount int
 	// Closed when work of the tree is refused memory or has to wait for it, for
-	// the holders that give their own back then (tryReserveSpare). Nil without
-	// one. Only the admission root keeps it, under its admissionLock.
+	// the holders that give their own back then (tryReserveSpare, holdSpare).
+	// Nil without one. Only the admission root keeps it, under its
+	// admissionLock.
 	spareRefused chan struct{}
 	// The shares carved out of the budget for work that takes turns of its own
 	// (newTransferMemoryBudgetTurnShareWithParent): their reservations do not
@@ -612,7 +613,7 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 }
 
 // Whether tryReserveUnderWithLock would reserve byteCount. Where the memory does
-// not reach, the holders of tryReserveSpare are asked for theirs.
+// not reach, the holders of tryReserveSpare and holdSpare are asked for theirs.
 func (self *TransferMemoryBudget) fitsUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
 	if byteCount < 0 {
 		return false
@@ -837,14 +838,33 @@ func (self *TransferMemoryBudget) tryReserveSpare(byteCount ByteCount) (refused 
 	if !reserved {
 		return nil, false
 	}
-	if root.spareRefused == nil {
-		root.spareRefused = make(chan struct{})
-	}
-	return root.spareRefused, true
+	return root.spareRefusedWithLock(), true
 }
 
-// Asks the holders of tryReserveSpare for their memory. Called on the admission
-// root with its admissionLock held.
+// As tryReserveSpare, for bytes that the caller holds already and keeps while
+// leaveByteCount is free beside them: false when less is, and the caller asks
+// again when refused closes.
+func (self *TransferMemoryBudget) holdSpare(leaveByteCount ByteCount) (refused <-chan struct{}, spare bool) {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if self.roomByteCount(false) < leaveByteCount {
+		return nil, false
+	}
+	return root.spareRefusedWithLock(), true
+}
+
+// What closes when the holders of spare memory are asked for it. Called on the
+// admission root with its admissionLock held.
+func (self *TransferMemoryBudget) spareRefusedWithLock() <-chan struct{} {
+	if self.spareRefused == nil {
+		self.spareRefused = make(chan struct{})
+	}
+	return self.spareRefused
+}
+
+// Asks the holders of tryReserveSpare and holdSpare for their memory. Called on
+// the admission root with its admissionLock held.
 func (self *TransferMemoryBudget) endSparesWithLock() {
 	if self.spareRefused != nil {
 		close(self.spareRefused)
