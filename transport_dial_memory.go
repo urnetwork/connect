@@ -206,6 +206,22 @@ func (self *PlatformTransport) waitDialAttemptMemory(ctx context.Context, mode T
 	return self.newDialAttemptMemory(budget, byteCount, retryByteCount), dialWaitElapsed
 }
 
+// The attempt memory of a dial that reserves its own only with its first attempt that
+// needs it, nil without a ledger.
+func (self *PlatformTransport) lateDialAttemptMemory(mode TransportMode) *dialAttemptMemory {
+	if self.settings == nil || self.settings.DialMemoryBudget == nil {
+		return nil
+	}
+	budget := self.settings.DialMemoryBudget
+	byteCount := min(self.settings.dialMemoryByteCount(mode), budget.TotalByteCount())
+	if byteCount <= 0 {
+		return nil
+	}
+	memory := newLateDialAttemptMemory(budget.dialShare(mode), byteCount, self.settings.dialRetryMemoryByteCount(mode))
+	memory.backstop = self.settings.MemoryBackstop
+	return memory
+}
+
 // The attempt memory of a dial that reserved byteCount, with the owner's
 // backstop (PlatformTransportSettings.MemoryBackstop).
 func (self *PlatformTransport) newDialAttemptMemory(budget *TransferMemoryBudget, byteCount ByteCount, retryByteCount ByteCount) *dialAttemptMemory {

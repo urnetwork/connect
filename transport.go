@@ -874,7 +874,9 @@ type PlatformTransportSettings struct {
 	// claim it keeps its precedence over optional h3 leases, and the standby
 	// is admitted when it is released. From its first release on the
 	// transport keeps the claim for its lifetime, as every parked transport
-	// does (IPV6.md). True acquires it at the start, as before.
+	// does (IPV6.md). True acquires it at the start, as before. A transport that
+	// takes its claim only with a connection (claimsH1OnceConnected) has none before
+	// that either way.
 	AcquireH1ClaimWhileDisabled bool
 	// Whether an Auto transport holds its optional h3 lease while every one of
 	// its h3 modes stands down for a strictly better active mode (an h1 ranked
@@ -2576,11 +2578,12 @@ func NewPlatformTransportWithTargetMode(
 	}
 	if settings.PlatformTransportBudget != nil {
 		if h1Enabled && transport.h1BudgetReservation == nil {
-			transport.h1BudgetReservation = settings.PlatformTransportBudget.registerWithPriority(
+			transport.h1BudgetReservation = settings.PlatformTransportBudget.registerWithPriorityDeferred(
 				platformTransportBudgetH1,
 				transport.h1BudgetByteCount(),
 				true,
 				settings.PlatformTransportBudgetPriority,
+				transport.claimsH1OnceConnected(),
 			)
 		}
 		// registered now, acquired once the transport is first released
@@ -2637,8 +2640,8 @@ func NewPlatformTransportWithTargetMode(
 			transport.run()
 		}, cancel)
 	}
-	if transport.h1ClaimDeferred.Load() {
-		// the claim waits for the transport's first release, in run
+	if transport.h1ClaimDeferred.Load() || transport.claimsH1OnceConnected() {
+		// the claim waits for the transport's first release, in run, or for a connection
 		start()
 	} else {
 		// a carrier past the budget's claims waits for its h1 claim with no
@@ -3088,7 +3091,7 @@ func (self *PlatformTransport) run() {
 			}
 			self.h1ClaimDeferred.Store(false)
 		}
-		if !self.h1BudgetReservation.Acquire(self.ctx) {
+		if !self.claimsH1OnceConnected() && !self.h1BudgetReservation.Acquire(self.ctx) {
 			return
 		}
 	}
@@ -3450,6 +3453,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 	// (transport_move.go)
 	moveTargetAttempted := false
 	carrierWait := &h1CarrierWait{claim: h1Claim, kickGeneration: self.kickGeneration.Load()}
+	// the last dial connected, so the next one has the claim before it: a lost
+	// connection keeps its place, and one that found no memory waits for it
+	claimsFirst := false
+	// the last dial found no room for its memory, so the next one waits for it first
+	waitsForDialMemory := false
 
 	for {
 		// parked until the dial's pacing (transport_refusal_hold.go)
@@ -3502,15 +3510,20 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			hadConnection = false
 		}
 		waitGeneration := self.kickGeneration.Load()
-		switch self.waitH1Claim(ctx, carrierWait) {
-		case dialWaitClosed:
-			return
-		case dialWaitHeld:
-			hadConnection = false
-			continue
-		}
-		if self.settings.h1ClaimedForTest != nil {
-			self.settings.h1ClaimedForTest()
+		if retained := self.h1RetainedBudget; !claimsFirst && self.claimsH1OnceConnected() && (retained == nil || retained.receive.isReleased()) {
+			h1Claim.Yield()
+			h1Claim.SetDeferred(true)
+		} else {
+			switch self.waitH1Claim(ctx, carrierWait) {
+			case dialWaitClosed:
+				return
+			case dialWaitHeld:
+				hadConnection = false
+				continue
+			}
+			if self.settings.h1ClaimedForTest != nil {
+				self.settings.h1ClaimedForTest()
+			}
 		}
 		// every kick after this point belongs to this iteration: it skips the
 		// pre-dial wait, cancels the dial, skips the retry wait, or closes the
@@ -3711,7 +3724,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		}
 		// the dial's memory, from the owner's dial ledger, waiting its turn
 		// while the ledger is full (transport_dial_memory.go)
-		dialMemory, dialMemoryWait := self.waitDialAttemptMemory(ctx, TransportModeH1)
+		// or reserved as the dial needs it, unless the ledger had no room for that
+		dialMemory, dialMemoryWait := self.lateDialAttemptMemory(TransportModeH1), dialWaitElapsed
+		if waitsForDialMemory || prepared != nil {
+			dialMemory, dialMemoryWait = self.waitDialAttemptMemory(ctx, TransportModeH1)
+		}
 		releaseDialMemory := dialMemory.endDial
 		if dialMemoryWait != dialWaitElapsed {
 			releaseReconnect()
@@ -3772,13 +3789,19 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 		} else {
 			ws, err = connect(dialCtx)
 		}
-		self.noteH1DialEnd(h1DialGeneration, err == nil)
+		// the connection runs with the transport's claim. In the place of its h3
+		// connection it takes it once it has its routes, and has the dial's memory until then
+		claimed := err == nil && (h1Claim.acquireForConnection(dialCtx) || h1Claim.isCarriedByH3())
+		self.noteH1DialEnd(h1DialGeneration, claimed)
 		stopDialKickWatch()
 		if prepared != nil {
 			prepared.close()
 		}
 		releaseReconnect()
-		releaseDialMemory()
+		if !claimed || h1Claim.IsAcquired() {
+			releaseDialMemory()
+		}
+		waitsForDialMemory = err != nil && dialMemory.isRefused()
 		// a kick during the dial: the attempt was made on the path that changed
 		kickedDuringDial := self.kicked(kickGeneration)
 		if err != nil {
@@ -3816,6 +3839,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			if rateLimited {
 				h1Claim.noteRateLimited()
 			}
+			if waitsForDialMemory && !closing && !kickedDuringDial && !heldDuringDial {
+				hadConnection = true
+				afterKick = true
+				continue
+			}
 			carrierWait.returns = carrierWait.returns || extenderDial.extenderOnly && 0 < extenderDial.refused()
 			if refusedByteCount := extenderDial.refused(); 0 < refusedByteCount && !closing && !kickedDuringDial &&
 				!heldDuringDial && refusal == 0 && !rateLimited &&
@@ -3844,6 +3872,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 				self.noteDialFailure(TransportModeH1, err)
 				if !rateLimited {
 					self.setH1DialFailed(true)
+					claimsFirst = false
 				}
 			}
 			// err here is the strategy's exhaustion, whose own message names
@@ -3887,6 +3916,14 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			continue
 		}
 
+		claimsFirst = true
+		if !claimed {
+			// no memory for the connection: the claim is waited for before the next dial
+			ws.Close()
+			cancelDial()
+			hadConnection, afterKick = kickedDuringDial, kickedDuringDial
+			continue
+		}
 		// auth succeeded: the backend is reachable
 		self.noteDialSuccess()
 		self.setH1DialFailed(false)
@@ -3900,6 +3937,7 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			h1Claim.setConnected(dialExtenderIp.IsValid())
 			ws.Close()
 			cancelDial()
+			releaseDialMemory()
 			hadConnection = true
 			afterKick = true
 			continue
@@ -4688,6 +4726,11 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 					return extenderWatch.leaves(ctx)
 				}
 			}
+			if !h1Claim.acquireForConnection(handleCtx) {
+				// another connection took the memory
+				handleCancel()
+			}
+			releaseDialMemory()
 			self.runConnectionWatchUntilLeaves(handleCtx, kick, leaves, func(reason string) {
 				// The kick monitor also fires when the transport becomes
 				// held, so a network change close with no kick is a hold's
