@@ -19,7 +19,9 @@ package connect
 //	                         (clamped to syntheticSpeedMaxByteCount)
 //	GET <anything else>   -> 200, streams syntheticSpeedDefaultByteCount
 //	POST/PUT <any>        -> reads the request body, then 200 with a small
-//	                         body reporting the byte count: upload rush sink
+//	                         body reporting the byte count: upload rush sink.
+//	                         A chunked body counts without its framing
+//	HEAD <any>            -> the headers of the same GET, no body
 //
 // Connections are close-delimited per response (Connection: close), which
 // keeps the state machine one-shot and measurement bursts independent.
@@ -30,6 +32,7 @@ package connect
 // disabled a flow is refused, never dialed.
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -51,6 +54,8 @@ const (
 	// payload chunk served repeatedly. Patterned (not constant) so link-level
 	// compression cannot inflate measured speed.
 	syntheticSpeedChunkByteCount = 64 * 1024
+	// the most that is held of a request: its header, or a chunk's size line
+	syntheticSpeedMaxRequestByteCount = 64 * 1024
 )
 
 // isSyntheticSpeedIp reports whether ip is inside the benchmarking ranges:
@@ -93,7 +98,8 @@ type syntheticSpeedConn struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 
-	// request accumulation until the header terminator
+	// request accumulation until the header terminator, then of a chunked
+	// upload's unfinished size line
 	request []byte
 	// non-empty once a response is staged; Read drains head then payload
 	head     string
@@ -104,6 +110,10 @@ type syntheticSpeedConn struct {
 	uploadActive    bool
 	uploadRemaining ByteCount
 	uploadTotal     ByteCount
+	// a chunked upload has no declared size: what is left of the current chunk,
+	// with the line end after its data
+	uploadChunked  bool
+	chunkRemaining ByteCount
 }
 
 func newSyntheticSpeedConn() *syntheticSpeedConn {
@@ -132,6 +142,10 @@ func (self *syntheticSpeedConn) Write(b []byte) (int, error) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 
+	if self.uploadActive && self.uploadChunked {
+		self.readChunksWithLock(b)
+		return n, nil
+	}
 	if self.uploadActive {
 		consume := min(ByteCount(n), self.uploadRemaining)
 		self.uploadRemaining -= consume
@@ -148,19 +162,18 @@ func (self *syntheticSpeedConn) Write(b []byte) (int, error) {
 	}
 	// accumulate until end of headers, with a sanity cap
 	self.request = append(self.request, b...)
-	if len(self.request) > 64*1024 {
+	if len(self.request) > syntheticSpeedMaxRequestByteCount {
 		self.respondWithLock("400 Bad Request", []byte("request too large"))
 		return n, nil
 	}
 	if i := strings.Index(string(self.request), "\r\n\r\n"); i >= 0 {
-		header := string(self.request[:i])
-		bodyStart := len(self.request) - (i + 4)
-		self.routeWithLock(header, ByteCount(bodyStart))
+		self.routeWithLock(string(self.request[:i]), self.request[i+4:])
 	}
 	return n, nil
 }
 
-func (self *syntheticSpeedConn) routeWithLock(header string, bodyStartByteCount ByteCount) {
+// bodyStart is what arrived of the body together with the header.
+func (self *syntheticSpeedConn) routeWithLock(header string, bodyStart []byte) {
 	lines := strings.Split(header, "\r\n")
 	parts := strings.SplitN(lines[0], " ", 3)
 	if len(parts) < 2 {
@@ -173,18 +186,18 @@ func (self *syntheticSpeedConn) routeWithLock(header string, bodyStartByteCount 
 	case "GET", "HEAD":
 		if target == "/ping" {
 			self.respondWithLock("200 OK", []byte("p"))
+			if method == "HEAD" {
+				self.head = syntheticSpeedHead("200 OK", "text/plain", 1)
+			}
 			return
 		}
 		byteCount := syntheticSpeedDefaultByteCount
 		if rest, ok := strings.CutPrefix(target, "/download/"); ok {
-			if v, err := strconv.ParseInt(strings.TrimSuffix(rest, "/"), 10, 64); err == nil && v > 0 {
+			if v, err := strconv.ParseInt(strings.TrimSuffix(rest, "/"), 10, 64); err == nil && 0 <= v {
 				byteCount = min(ByteCount(v), syntheticSpeedMaxByteCount)
 			}
 		}
-		self.head = fmt.Sprintf(
-			"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-			byteCount,
-		)
+		self.head = syntheticSpeedHead("200 OK", "application/octet-stream", byteCount)
 		if method == "HEAD" {
 			byteCount = 0
 		}
@@ -198,11 +211,19 @@ func (self *syntheticSpeedConn) routeWithLock(header string, bodyStartByteCount 
 				if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
 					contentLength = ByteCount(n)
 				}
+			} else if ok && strings.EqualFold(strings.TrimSpace(k), "Transfer-Encoding") {
+				self.uploadChunked = strings.HasSuffix(strings.ToLower(strings.TrimSpace(v)), "chunked")
 			}
 		}
 		self.uploadActive = true
+		if self.uploadChunked {
+			// the framing gives the size, also beside a Content-Length (RFC 9112 6.3)
+			self.request = nil
+			self.readChunksWithLock(bodyStart)
+			return
+		}
 		self.uploadTotal = contentLength
-		self.uploadRemaining = contentLength - bodyStartByteCount
+		self.uploadRemaining = contentLength - ByteCount(len(bodyStart))
 		self.request = nil
 		if self.uploadRemaining <= 0 {
 			self.finishUploadWithLock()
@@ -212,18 +233,56 @@ func (self *syntheticSpeedConn) routeWithLock(header string, bodyStartByteCount 
 	}
 }
 
+// Consumes a chunked body in whatever pieces it arrives, and answers at its last
+// chunk. The trailer after that is drained like all that follows an answer.
+func (self *syntheticSpeedConn) readChunksWithLock(b []byte) {
+	for 0 < len(b) {
+		if 0 < self.chunkRemaining {
+			consume := min(ByteCount(len(b)), self.chunkRemaining)
+			self.chunkRemaining -= consume
+			b = b[consume:]
+			continue
+		}
+		line, rest, ended := bytes.Cut(b, []byte("\n"))
+		self.request, b = append(self.request, line...), rest
+		tooLong := len(self.request) > syntheticSpeedMaxRequestByteCount
+		if !ended && !tooLong {
+			return
+		}
+		// a size in hex, and maybe extensions after a semicolon
+		size, _, _ := strings.Cut(string(self.request), ";")
+		self.request = nil
+		byteCount, err := strconv.ParseUint(strings.TrimSpace(size), 16, 64)
+		if tooLong || err != nil || uint64(syntheticSpeedMaxByteCount) < byteCount {
+			self.uploadActive = false
+			self.respondWithLock("400 Bad Request", []byte("bad chunk size"))
+			return
+		}
+		if byteCount == 0 {
+			self.finishUploadWithLock()
+			return
+		}
+		self.uploadTotal += ByteCount(byteCount)
+		self.chunkRemaining = ByteCount(byteCount) + ByteCount(len("\r\n"))
+	}
+}
+
 func (self *syntheticSpeedConn) finishUploadWithLock() {
 	self.uploadActive = false
 	self.respondWithLock("200 OK", []byte(fmt.Sprintf("received %d\n", self.uploadTotal)))
 }
 
-func (self *syntheticSpeedConn) respondWithLock(status string, body []byte) {
-	self.head = fmt.Sprintf(
-		"HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+func syntheticSpeedHead(status string, contentType string, byteCount ByteCount) string {
+	return fmt.Sprintf(
+		"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
 		status,
-		len(body),
-		body,
+		contentType,
+		byteCount,
 	)
+}
+
+func (self *syntheticSpeedConn) respondWithLock(status string, body []byte) {
+	self.head = syntheticSpeedHead(status, "text/plain", ByteCount(len(body))) + string(body)
 	self.remaining = 0
 	self.request = nil
 	self.signal()
