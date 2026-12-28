@@ -537,12 +537,17 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 						more = false
 					}
 				}
-				// the port of a datagram, zero of anything else
-				datagrams, within := []int{}, batch[:0]
+				// the port of a datagram, zero of anything else, and the app of a
+				// tcp packet, both read before the send takes the packets
+				datagrams, apps, within := []int{}, []int{}, batch[:0]
 				for _, packet := range batch {
-					port := 0
-					if path, err := ParseIpPath(packet); err == nil && path.Protocol == IpProtocolUdp {
-						port = path.SourcePort
+					port, app := 0, -1
+					if path, err := ParseIpPath(packet); err == nil {
+						if path.Protocol == IpProtocolUdp {
+							port = path.SourcePort
+						} else {
+							app = path.SourcePort - 44000
+						}
 					}
 					// the device lets so much out at once and no more (sdk
 					// mobile_packet_pressure.go)
@@ -553,7 +558,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 						MessagePoolReturn(packet)
 						continue
 					}
-					datagrams, within = append(datagrams, port), append(within, packet)
+					datagrams, apps, within = append(datagrams, port), append(apps, app), append(within, packet)
 				}
 				accepted := make([]bool, len(within))
 				parent.SendNativePacketBatchWithResults(source, protocol.ProvideMode_Network, within, 5*time.Second, accepted)
@@ -565,8 +570,8 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 					} else if port == 0 {
 						if !accepted[index] {
 							result.uploadRefused++
-							if path, err := ParseIpPath(within[index]); err == nil {
-								result.refusedOf[path.SourcePort-44000]++
+							if app := apps[index]; 0 <= app {
+								result.refusedOf[app]++
 							}
 						}
 					} else {
