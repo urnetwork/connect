@@ -17,7 +17,13 @@ import (
 // drains when the head returns. Both arms explicitly use a constant sender that
 // ignores the hold; modern advertised sizing would prevent the intended overrun.
 // Actual wire acknowledgements establish the lease before its withdrawal.
+//
+// One that names all it holds tells the same without the notice.
 func TestTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T) {
+	withBothAckForms(t, testTheEvictionNoticeStillServesAReceiverThatEvicts)
+}
+
+func testTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	for _, notice := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -29,7 +35,9 @@ func TestTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T) {
 				settings.ReceiveQueueMaxByteCount = hold
 				settings.ReceiveHoldPolicy = ReceiveHoldEvict
 				settings.EvictionNotice = notice
+				settings.SuppressGroupedAck = !grouped
 			})
+			told := notice || grouped
 			fixture.forward(fixture.receive(fixture.write(payloadByteCount)), fixture.senderIn)
 			head := fixture.write(payloadByteCount)
 			middle := fixture.write(payloadByteCount)
@@ -42,7 +50,7 @@ func TestTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T) {
 			for range heldCount {
 				newest = fixture.write(payloadByteCount)
 				ack := fixture.receive(newest)
-				if !ack.ack.Selective {
+				if !ackHolds(t, ack.ack, newest.pack) {
 					t.Fatal("a tail Pack crossed the deliberately held head")
 				}
 				fixture.forward(ack, fixture.senderIn)
@@ -89,7 +97,7 @@ func TestTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T) {
 				fixture.forward(ack, fixture.senderIn)
 			}
 			var resent *windowRoundFrame
-			if notice {
+			if told {
 				resent = fixture.takePack(newestNumber)
 				if !bytes.Equal(resent.pack.MessageId, newest.pack.MessageId) {
 					t.Fatal("the notice resend changed the evicted Pack's identity")
@@ -97,7 +105,7 @@ func TestTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T) {
 			}
 			resends := fixture.sender.SendRecoveryStats().SendEvictionResendCount
 			want := uint64(0)
-			if notice {
+			if told {
 				want = 1
 			}
 			if resends != want {
@@ -110,7 +118,7 @@ func TestTheEvictionNoticeStillServesAReceiverThatEvicts(t *testing.T) {
 			if fixture.deliveredCount != heldCount+2 {
 				t.Fatalf("head release delivered %d, want %d before the evicted Pack", fixture.deliveredCount, heldCount+2)
 			}
-			if notice {
+			if told {
 				fixture.forward(fixture.receive(resent), fixture.senderIn)
 				if fixture.deliveredCount != heldCount+3 || fixture.ackedCount != heldCount+3 {
 					t.Fatalf("notice recovery delivered/acknowledged %d/%d, want %d", fixture.deliveredCount, fixture.ackedCount, heldCount+3)
@@ -426,8 +434,17 @@ func TestWindowRoundAcknowledgementsKeepEachAdvertisementCarrier(t *testing.T) {
 // A valid withdrawal can name a released head as its ACK carrier. The exact
 // source owner must resume without another ACK, admission event or timer.
 func TestEvictionNoticeOnReleasedCarrierWakesParkedSource(t *testing.T) {
+	withBothAckForms(t, testEvictionNoticeOnReleasedCarrierWakesParkedSource)
+}
+
+func testEvictionNoticeOnReleasedCarrierWakesParkedSource(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	for _, noticeFirst := range []bool{true, false} {
+		if grouped && !noticeFirst {
+			// the ordinary acknowledgement wakes it before the notice, for it no longer
+			// names the tail (TestGroupedAckTakesBackWhatIsGoneAsANoticeDoes)
+			continue
+		}
 		synctest.Test(t, func(t *testing.T) {
 			const hold = ByteCount(2 * 1024)
 			const payloadByteCount = 1024
@@ -438,6 +455,7 @@ func TestEvictionNoticeOnReleasedCarrierWakesParkedSource(t *testing.T) {
 				settings.ReceiveQueueMaxByteCount = hold
 				settings.ReceiveHoldPolicy = ReceiveHoldEvict
 				settings.EvictionNotice = true
+				settings.SuppressGroupedAck = !grouped
 			})
 			delivered := fixture.write(payloadByteCount)
 			fixture.forward(fixture.receive(delivered), fixture.senderIn)
@@ -476,8 +494,7 @@ func TestEvictionNoticeOnReleasedCarrierWakesParkedSource(t *testing.T) {
 			fixture.forward(duplicate, fixture.receiverIn)
 			ordinary := fixture.takeAcknowledgements()
 			for _, ack := range ordinary {
-				if !ack.ack.Selective || len(ack.ack.EvictedSequenceNumbers) != 0 ||
-					!bytes.Equal(ack.ack.MessageId, middle.pack.MessageId) {
+				if !ackHolds(t, ack.ack, middle.pack) || len(ack.ack.EvictedSequenceNumbers) != 0 {
 					t.Fatal("physical duplicate did not produce only its ordinary middle SACK")
 				}
 			}

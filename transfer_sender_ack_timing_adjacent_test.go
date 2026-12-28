@@ -47,7 +47,7 @@ func TestRttReceiverTimingKeepsRawRecoveryAndPairedWindowResidence(t *testing.T)
 	if got := unsafe.Sizeof(sendItem{}); got != 576+retainedBudgetOwnerByteCount+immediateSendItemPolicyStateByteCount-queuePositionSavedByteCount {
 		t.Fatalf("timing duplicated the existing physical timestamp: sendItem=%d", got)
 	}
-	if got := unsafe.Sizeof(sequenceAck{}); got != 96+immediateAckOrdinalStateByteCount {
+	if got := unsafe.Sizeof(sequenceAck{}); got != 96+immediateAckOrdinalStateByteCount+groupedAckArrivalStateByteCount {
 		t.Fatalf("timing grew per-ACK record: %d", got)
 	}
 }

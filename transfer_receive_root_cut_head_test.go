@@ -8,6 +8,7 @@ package connect
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -158,10 +159,16 @@ func (self *receiveRootCutFixture) refusals() uint64 {
 // nominal total, the hold drains, and the root falls below its cut. Nothing
 // acknowledged is withdrawn, and the cut still refuses ordinary data.
 func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
+	withBothAckForms(t, testReceiveRootCutAdmitsHeldSequenceHead)
+}
+
+func testReceiveRootCutAdmitsHeldSequenceHead(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		f := newReceiveRootCutFixture(t)
+		f := newReceiveRootCutFixture(t, func(settings *ReceiveBufferSettings) {
+			settings.SuppressGroupedAck = !grouped
+		})
 
 		head := f.send(1, 8)
 		var tails []*windowRoundFrame
@@ -173,10 +180,12 @@ func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
 		}
 		acks := f.takeAcknowledgements()
 		selective := 0
-		for _, ack := range acks {
-			if ack.ack.Selective {
+		for _, tail := range tails {
+			if slices.ContainsFunc(acks, func(ack *windowRoundFrame) bool { return ackHolds(t, ack.ack, tail.pack) }) {
 				selective++
 			}
+		}
+		for _, ack := range acks {
 			if len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("the hold withdrew an acknowledgement before the cut")
 			}

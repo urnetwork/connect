@@ -50,21 +50,33 @@ func TestReceiveConsumerCurrentSwitchLegacyEnvelopeRemainsExcluded(t *testing.T)
 // Invalid proof still reaches the ordinary live verifier after paying its
 // full child owner; delivery, ACK, debit and foreign custody remain unchanged.
 func TestReceiveConsumerCurrentSwitchPaidStorageDoesNotVerifyBadMac(t *testing.T) {
-	if !testConsumerEstablishedProofAuthority(t, "bad-mac", true) && !t.Failed() {
+	withBothAckForms(t, testReceiveConsumerCurrentSwitchPaidStorageDoesNotVerifyBadMac)
+}
+
+func testReceiveConsumerCurrentSwitchPaidStorageDoesNotVerifyBadMac(t *testing.T, grouped bool) {
+	if !testConsumerEstablishedProofAuthority(t, "bad-mac", true, grouped) && !t.Failed() {
 		t.Fatal("non-Head MAC refusal did not exercise its independently paid worker")
 	}
 }
 
 // A historical established bit cannot extend the contract's signed deadline.
 func TestReceiveConsumerCurrentSwitchPaidStorageDoesNotExtendExpiry(t *testing.T) {
-	if !testConsumerEstablishedProofAuthority(t, "expired", true) && !t.Failed() {
+	withBothAckForms(t, testReceiveConsumerCurrentSwitchPaidStorageDoesNotExtendExpiry)
+}
+
+func testReceiveConsumerCurrentSwitchPaidStorageDoesNotExtendExpiry(t *testing.T, grouped bool) {
+	if !testConsumerEstablishedProofAuthority(t, "expired", true, grouped) && !t.Failed() {
 		t.Fatal("non-Head expiry refusal did not exercise its independently paid worker")
 	}
 }
 
 // A valid MAC for another source is insufficient on this actual generation.
 func TestReceiveConsumerCurrentSwitchPaidStorageDoesNotChangeSignedSource(t *testing.T) {
-	if !testConsumerEstablishedProofAuthority(t, "source", true) && !t.Failed() {
+	withBothAckForms(t, testReceiveConsumerCurrentSwitchPaidStorageDoesNotChangeSignedSource)
+}
+
+func testReceiveConsumerCurrentSwitchPaidStorageDoesNotChangeSignedSource(t *testing.T, grouped bool) {
+	if !testConsumerEstablishedProofAuthority(t, "source", true, grouped) && !t.Failed() {
 		t.Fatal("non-Head signed-source refusal did not exercise its independently paid worker")
 	}
 }

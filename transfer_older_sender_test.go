@@ -1,0 +1,102 @@
+// The apps that are out there ask for an answer to each held message, for they do not know
+// Pack.grouped_ack. The tests here say what a receiver may promise and pay for. On their own
+// they run with a sender that does know it, and here as they do for such an app.
+package connect
+
+import (
+	"strings"
+	"testing"
+)
+
+const olderSenderTestName = "TestReceiverKeepsItsRulesForAnOlderSender"
+
+// The fixtures ask this for their sender's settings.
+func senderIsOlder(t *testing.T) bool {
+	return strings.HasPrefix(t.Name(), olderSenderTestName+"/")
+}
+
+func TestReceiverKeepsItsRulesForAnOlderSender(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		// These want the wire silent after a message that is refused, or kept without a
+		// promise. For a sender that reads grouped acknowledgements there is one answer,
+		// which promises nothing, and forward takes it off (takePromiseless).
+		{"TestProtocolFutureOwnerSurvivesDataWindowEviction", TestProtocolFutureOwnerSurvivesDataWindowEviction},
+		{"TestReceiveConsumerEstablishedPhysicalPermissionDoesNotExtendSignedExpiry", TestReceiveConsumerEstablishedPhysicalPermissionDoesNotExtendSignedExpiry},
+		{"TestReceiveConsumerFullRxPredecodeDropDoesNotReachFinalCallback", TestReceiveConsumerFullRxPredecodeDropDoesNotReachFinalCallback},
+		{"TestReceiveConsumerFullRxRealFinalCallbackRejectsRxQuota", TestReceiveConsumerFullRxRealFinalCallbackRejectsRxQuota},
+		{"TestReceiveConsumerFullRxRealFinalCallbackSiblingPack", TestReceiveConsumerFullRxRealFinalCallbackSiblingPack},
+		{"TestReceiveConsumerSameSequenceBacklogKeepsCurrentHeadProgress", TestReceiveConsumerSameSequenceBacklogKeepsCurrentHeadProgress},
+		{"TestReceiveConsumerFreshFullProofDataHeadWithoutOwnTailProgresses", TestReceiveConsumerFreshFullProofDataHeadWithoutOwnTailProgresses},
+		{"TestReceiveConsumerFreshSignedOpeningWithoutOwnTailProgresses", TestReceiveConsumerFreshSignedOpeningWithoutOwnTailProgresses},
+		{"TestReceiveConsumerFutureAdjacentDuplicateStaleAndCancel", TestReceiveConsumerFutureAdjacentDuplicateStaleAndCancel},
+		{"TestReceiveConsumerFutureAdjacentIdentityAndRoleExclusions", TestReceiveConsumerFutureAdjacentIdentityAndRoleExclusions},
+		{"TestReceiveConsumerFutureAdjacentInvalidMacUsesOrdinaryVerifier", TestReceiveConsumerFutureAdjacentInvalidMacUsesOrdinaryVerifier},
+		{"TestReceiveProtocolOpeningAdjacentDuplicateCloseAndRefund", TestReceiveProtocolOpeningAdjacentDuplicateCloseAndRefund},
+		{"TestReceiveProtocolOpeningAdjacentIdentityDoesNotCreateDataAuthority", TestReceiveProtocolOpeningAdjacentIdentityDoesNotCreateDataAuthority},
+		{"TestReceiveProtocolOpeningAdjacentNeedsNoDataConsumerClaim", TestReceiveProtocolOpeningAdjacentNeedsNoDataConsumerClaim},
+		{"TestReceiveConsumerFullRxContiguousRecoveryTrainAdmitsPaidSuccessors", TestReceiveConsumerFullRxContiguousRecoveryTrainAdmitsPaidSuccessors},
+		{"TestReceiveConsumerFullRxRecoveryTrainCanceledOwnerCannotAuthorize", TestReceiveConsumerFullRxRecoveryTrainCanceledOwnerCannotAuthorize},
+		{"TestReceiveConsumerFullRxRecoveryTrainCannotJumpUnpaidGap", TestReceiveConsumerFullRxRecoveryTrainCannotJumpUnpaidGap},
+		{"TestReceiveConsumerFullRxRecoveryTrainCannotUseOtherSequencePrefix", TestReceiveConsumerFullRxRecoveryTrainCannotUseOtherSequencePrefix},
+		{"TestReceiveConsumerFullRxRecoveryTrainKeepsChildCap", TestReceiveConsumerFullRxRecoveryTrainKeepsChildCap},
+		{"TestReceiveConsumerRecoveryTrainUnknownCompactPredecessorRefundsWithoutAck", TestReceiveConsumerRecoveryTrainUnknownCompactPredecessorRefundsWithoutAck},
+		{"TestReceiveConsumerRecoveryTrainUnsupportedWireRoleCannotExtendPrefix", TestReceiveConsumerRecoveryTrainUnsupportedWireRoleCannotExtendPrefix},
+		{"TestReceiveConsumerTentativeCurrentOriginalUsesPaidChild", TestReceiveConsumerTentativeCurrentOriginalUsesPaidChild},
+		{"TestReceiveConsumerTentativeFullProofBadMacUsesPaidChild", TestReceiveConsumerTentativeFullProofBadMacUsesPaidChild},
+		{"TestReceiveConsumerTentativeFullProofRetryUsesPaidChild", TestReceiveConsumerTentativeFullProofRetryUsesPaidChild},
+		{"TestReceiveMemoryProviderGrowthCancellationReturnsBothOwners", TestReceiveMemoryProviderGrowthCancellationReturnsBothOwners},
+		{"TestReceiveMemoryProviderGrowthCreditExcludesCompetingFlow", TestReceiveMemoryProviderGrowthCreditExcludesCompetingFlow},
+		{"TestReceiveMemoryProviderGrowthRevalidatesActualSignedProof", TestReceiveMemoryProviderGrowthRevalidatesActualSignedProof},
+		{"TestReceiveMemoryPressureChangedFullProofCannotReclaim", TestReceiveMemoryPressureChangedFullProofCannotReclaim},
+		{"TestReceiveMemoryPressureExpiredFullProofCannotReclaim", TestReceiveMemoryPressureExpiredFullProofCannotReclaim},
+		{"TestReceiveMemoryPressureForeignGenerationCannotReclaim", TestReceiveMemoryPressureForeignGenerationCannotReclaim},
+		{"TestReceiveMemoryPressureRepeatedFullHeadUsesVerifiedProof", TestReceiveMemoryPressureRepeatedFullHeadUsesVerifiedProof},
+		{"TestReceiveMemoryPressureRequiredPlaintextCannotReclaim", TestReceiveMemoryPressureRequiredPlaintextCannotReclaim},
+		{"TestReceiveMemoryProviderSameSizeRetryReclaimsDownstreamCredit", TestReceiveMemoryProviderSameSizeRetryReclaimsDownstreamCredit},
+		{"TestReceiveMemoryProviderSameSizeRetryUsesReleasedDownstreamCapacity", TestReceiveMemoryProviderSameSizeRetryUsesReleasedDownstreamCapacity},
+		{"TestReceiveMemoryPressureNeverPreemptsCommittedOwners", TestReceiveMemoryPressureNeverPreemptsCommittedOwners},
+		{"TestReceiveMemoryTentativePressureRetargetsUnusedCredit", TestReceiveMemoryTentativePressureRetargetsUnusedCredit},
+		{"TestReceiveMemoryTentativePressureRetryCompletesPrefix", TestReceiveMemoryTentativePressureRetryCompletesPrefix},
+		{"TestFullReceiveRootRepeatsALostAnswer", TestFullReceiveRootRepeatsALostAnswer},
+		{"TestReceiveRootCutRepeatsALostAnswer", TestReceiveRootCutRepeatsALostAnswer},
+		{"TestReceiveRootCutAdmitsNextMessageOfQuietSequence", TestReceiveRootCutAdmitsNextMessageOfQuietSequence},
+		{"TestReceiveWindowRootFloorDoesNotDeadlock", TestReceiveWindowRootFloorDoesNotDeadlock},
+		// These need no such help.
+		{"TestNonRetainedAckTimeoutPreservesRetainedItems", TestNonRetainedAckTimeoutPreservesRetainedItems},
+		{"TestH1ResidenceLaterSackKeepsMissingTailDeadline", TestH1ResidenceLaterSackKeepsMissingTailDeadline},
+		{"TestReceiveHoldSelectivePromisePreservesPacingReceiverHold", TestReceiveHoldSelectivePromisePreservesPacingReceiverHold},
+		{"TestImmediatePublicTenThousandReceiptsKeepLostMiddleAndExactOnce", TestImmediatePublicTenThousandReceiptsKeepLostMiddleAndExactOnce},
+		{"TestImmediateHistoryFullAcknowledgesDataBehindAHeldControl", TestImmediateHistoryFullAcknowledgesDataBehindAHeldControl},
+		{"TestImmediateReceiptTrainDoesNotSpendDataHoldPromise", TestImmediateReceiptTrainDoesNotSpendDataHoldPromise},
+		{"TestOrderedDataHoldPromiseWithoutImmediateTrain", TestOrderedDataHoldPromiseWithoutImmediateTrain},
+		{"TestProtocolControlNoBudgetReliableCarrierLossExpiresActualOriginals", TestProtocolControlNoBudgetReliableCarrierLossExpiresActualOriginals},
+		{"TestProviderFlowLaneCollisionKeepsMissingDataOrderAndReceipts", TestProviderFlowLaneCollisionKeepsMissingDataOrderAndReceipts},
+		{"TestReceiveConsumerFreshOpeningPaidStorageDoesNotAuthorizeWrongSignedSource", TestReceiveConsumerFreshOpeningPaidStorageDoesNotAuthorizeWrongSignedSource},
+		{"TestReceiveConsumerFreshOpeningPaidStorageDoesNotExtendSignedExpiry", TestReceiveConsumerFreshOpeningPaidStorageDoesNotExtendSignedExpiry},
+		{"TestReceiveConsumerFreshOpeningPaidStorageDoesNotVerifyBadMac", TestReceiveConsumerFreshOpeningPaidStorageDoesNotVerifyBadMac},
+		{"TestReceiveConsumerProtocolOpeningDoesNotAuthorizeWrongSignedSource", TestReceiveConsumerProtocolOpeningDoesNotAuthorizeWrongSignedSource},
+		{"TestReceiveConsumerProtocolOpeningDoesNotExtendSignedExpiry", TestReceiveConsumerProtocolOpeningDoesNotExtendSignedExpiry},
+		{"TestReceiveConsumerProtocolOpeningDoesNotVerifyBadMac", TestReceiveConsumerProtocolOpeningDoesNotVerifyBadMac},
+		{"TestReceiveConsumerFreshOpeningCannotExceedPhysicalRoot", TestReceiveConsumerFreshOpeningCannotExceedPhysicalRoot},
+		{"TestReceiveConsumerFreshOpeningDuplicateKeepsOnePaidOwner", TestReceiveConsumerFreshOpeningDuplicateKeepsOnePaidOwner},
+		{"TestReceiveProtocolOpeningContractAtFullDataBudget", TestReceiveProtocolOpeningContractAtFullDataBudget},
+		{"TestReceiveProtocolOpeningContractBadMacAtFullDataBudget", TestReceiveProtocolOpeningContractBadMacAtFullDataBudget},
+		{"TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail", TestReceiveConsumerEstablishedCurrentHeadPreservesUnpublishedTail},
+		{"TestReceiveConsumerFutureProofDuringOriginalRootReturn", TestReceiveConsumerFutureProofDuringOriginalRootReturn},
+		{"TestReceiveConsumerRecoveryFutureRefusalPreservesCommittedSuffix", TestReceiveConsumerRecoveryFutureRefusalPreservesCommittedSuffix},
+		{"TestReceiveConsumerRecoveryFutureRefusalPreservesTentativeSuffix", TestReceiveConsumerRecoveryFutureRefusalPreservesTentativeSuffix},
+		{"TestReceiveMemoryProviderFreshDecodeCanRecoverDownstreamCredit", TestReceiveMemoryProviderFreshDecodeCanRecoverDownstreamCredit},
+		{"TestReceiveMemoryProviderFreshPrefixDecodeCanRecoverDownstreamCredit", TestReceiveMemoryProviderFreshPrefixDecodeCanRecoverDownstreamCredit},
+		{"TestReceiveMemoryProviderRestoredDecodeCreditUsesReleasedDeficit", TestReceiveMemoryProviderRestoredDecodeCreditUsesReleasedDeficit},
+		{"TestReceiveConsumerOrdinaryRxPrefixAdmitsContiguousPaidHead", TestReceiveConsumerOrdinaryRxPrefixAdmitsContiguousPaidHead},
+		{"TestReceiveConsumerOrdinaryRxPrefixCannotJumpGap", TestReceiveConsumerOrdinaryRxPrefixCannotJumpGap},
+		{"TestReceiveConsumerOrdinaryRxPrefixKeepsCanceledGeneration", TestReceiveConsumerOrdinaryRxPrefixKeepsCanceledGeneration},
+		{"TestReceiveConsumerOrdinaryRxPrefixKeepsCurrentOriginalWithoutHead", TestReceiveConsumerOrdinaryRxPrefixKeepsCurrentOriginalWithoutHead},
+		{"TestReceiveConsumerOrdinaryRxPrefixKeepsPhysicalCaps", TestReceiveConsumerOrdinaryRxPrefixKeepsPhysicalCaps},
+	} {
+		t.Run(test.name, test.run)
+	}
+}

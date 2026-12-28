@@ -61,6 +61,7 @@ func newUnusedFifoRepairRoundFixture(t *testing.T, configure ...func(receiver bo
 				change(receiver, settings)
 			}
 		})
+	self.everyAnswer = true
 	return self
 }
 
@@ -174,7 +175,8 @@ func (self *fifoRepairRoundFixture) flightBehindProgress(count int, lost func(in
 	acknowledged := 0
 	self.carryAnswers(func(ack *protocol.Ack) bool {
 		acknowledged += 1
-		return acknowledged == 2 || ack.Selective
+		// a grouped one that follows names what the selective ones name
+		return acknowledged == 2 || ack.Selective || 2 < acknowledged && ack.Held != nil
 	})
 	self.first += 2
 	if self.late == nil || self.late.ack.Selective || self.ackedCount != 3+1 {
@@ -409,13 +411,27 @@ func TestFifoRepairStartsOverAtOneMessageWhenARoundIsRefused(t *testing.T) {
 // were lost. The one that covers them shows that it held more than the sender
 // knew, so the next round is one message: what a receiver holds is not to be
 // written twice.
+//
+// One that names all that it holds says so with its next answer. So neither is
+// written twice, the three before them are known to be missing at once, and the
+// rounds go on growing.
 func TestFifoRepairStartsOverAtOneMessageWhenTheReceiverHeldMore(t *testing.T) {
+	withBothAckForms(t, testFifoRepairStartsOverAtOneMessageWhenTheReceiverHeldMore)
+}
+
+func testFifoRepairStartsOverAtOneMessageWhenTheReceiverHeldMore(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		f := newFifoRepairRoundFixture(t)
+		f := newFifoRepairRoundFixture(t, func(receiver bool, settings *ClientSettings) {
+			settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
+		})
 		f.flightBehindProgress(16, func(index int) bool { return index != 4 && index != 5 })
-		f.requireRounds(f.numbers(1, 1), f.numbers(2, 2), f.numbers(6, 1), f.numbers(7, 2), f.numbers(9, 4), f.numbers(13, 3))
+		if grouped {
+			f.requireRounds(f.numbers(1, 3), f.numbers(6, 2), f.numbers(8, 4), f.numbers(12, 4))
+		} else {
+			f.requireRounds(f.numbers(1, 1), f.numbers(2, 2), f.numbers(6, 1), f.numbers(7, 2), f.numbers(9, 4), f.numbers(13, 3))
+		}
 		f.requireComplete(2 + 16)
 	})
 }

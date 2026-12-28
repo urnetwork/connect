@@ -191,7 +191,8 @@ func receiveHoldPromiseCommittedOwners(t *testing.T, fixture *windowRoundFixture
 }
 
 // A predecode refusal must preserve both exact physical owners and the source's
-// selective leases. No acceptance or withdrawal may appear on the wire.
+// selective leases. A receiver that answers each message on its own says nothing
+// after it. One that names all that it holds may only name those leases again.
 func assertReceiveHoldPromiseCommittedOwners(t *testing.T, fixture *windowRoundFixture, sequence *ReceiveSequence, owners map[uint64]*receiveItem) {
 	t.Helper()
 	for number, owner := range owners {
@@ -205,8 +206,16 @@ func assertReceiveHoldPromiseCommittedOwners(t *testing.T, fixture *windowRoundF
 			leased++
 		}
 	}
-	if leased != len(owners) || len(fixture.receiverOut) != 0 {
-		t.Fatalf("pressure changed selective custody: leased=%d owners=%d wire=%d", leased, len(owners), len(fixture.receiverOut))
+	if leased != len(owners) {
+		t.Fatalf("pressure changed selective custody: leased=%d owners=%d", leased, len(owners))
+	}
+	for len(fixture.receiverOut) != 0 {
+		ack := fixture.take(fixture.receiverOut).ack
+		named := heldMessagesOf(t, ack).numbers()
+		if len(named) != len(owners) || slices.ContainsFunc(named, func(number uint64) bool { return owners[number] == nil }) ||
+			ack.Tag != nil || len(ack.EvictedSequenceNumbers) != 0 {
+			t.Fatalf("pressure changed selective custody: %d owners are answered with %+v", len(owners), ack)
+		}
 	}
 }
 

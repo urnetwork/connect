@@ -44,6 +44,11 @@ const (
 	// plus alignment to both ACK values: actual arm64 descriptors are 112/120
 	// versus 96/104 before this option. Ordinary message IDs are unchanged.
 	immediateAckOrdinalStateByteCount = 16
+	// A grouped acknowledgement returns the tag of the message that it answers, which need
+	// not be its head. The number of that one follows the ack until it is written.
+	groupedAckArrivalStateByteCount = 8
+	// What it says is held stays where it was decoded. The sender's message has the pointer.
+	groupedAckHeldStateByteCount = 8
 	// The generated ACK optional ordinal adds8 and its owned decoder's scalar
 	// storage adds8; the fixed256 wrapper cache retains the same pool count.
 	immediateDecodeWrapperStateByteCount = 16
@@ -55,18 +60,18 @@ const (
 )
 
 func TestLandingStructsMatchMergedLessTheDeferState(t *testing.T) {
-	if got, want := unsafe.Sizeof(sequenceAck{}), uintptr(mergedSequenceAckByteCount+ackArrivalStateByteCount+immediateAckOrdinalStateByteCount); got != want {
-		t.Errorf("sequenceAck is %d bytes, want baseline plus arrival and Immediate receipt state, %d",
+	if got, want := unsafe.Sizeof(sequenceAck{}), uintptr(mergedSequenceAckByteCount+ackArrivalStateByteCount+immediateAckOrdinalStateByteCount+groupedAckArrivalStateByteCount); got != want {
+		t.Errorf("sequenceAck is %d bytes, want baseline plus arrival, Immediate receipt and grouped answer state, %d",
 			got, want)
 	}
 	if got, want := unsafe.Sizeof(receiveAckMessage{}),
 		uintptr(mergedReceiveAckMessageByteCount+
 			receiveAdvertisementStateByteCount+
-			evictionNoticeStateByteCount+ackCompressionStateByteCount+ackArrivalStateByteCount+immediateAckOrdinalStateByteCount); got != want {
+			evictionNoticeStateByteCount+ackCompressionStateByteCount+ackArrivalStateByteCount+immediateAckOrdinalStateByteCount+groupedAckHeldStateByteCount); got != want {
 		t.Errorf(
-			"receiveAckMessage is %d bytes, want merged's %d plus %d for capacity, %d for evictions, %d for compression and 8 for arrival plus %d for Immediate receipt state",
+			"receiveAckMessage is %d bytes, want merged's %d plus %d for capacity, %d for evictions, %d for compression and 8 for arrival plus %d for Immediate receipt state and %d for a grouped answer",
 			got, mergedReceiveAckMessageByteCount,
-			receiveAdvertisementStateByteCount, evictionNoticeStateByteCount, ackCompressionStateByteCount, immediateAckOrdinalStateByteCount,
+			receiveAdvertisementStateByteCount, evictionNoticeStateByteCount, ackCompressionStateByteCount, immediateAckOrdinalStateByteCount, groupedAckHeldStateByteCount,
 		)
 	}
 	want := uintptr(

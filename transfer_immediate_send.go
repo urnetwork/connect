@@ -111,8 +111,8 @@ func (self *SendSequence) receiveImmediateAck(ack sequenceAck) bool {
 		queue.stateLock.Unlock()
 		panic("immediate receipt lost exact resend ownership")
 	}
+	self.dropSendItemWithLock(index)
 	queue.stateLock.Unlock()
-	self.sendItems = slices.Delete(self.sendItems, index, index+1)
 
 	now := time.Now()
 	deliveryTime := now

@@ -213,14 +213,14 @@ func testH1NonprogressCannotStarveDueRecovery(t *testing.T, selective bool) {
 // applying an already-snapshotted prefix. Its head identity retires later in
 // that same application; the duplicate cannot then prove new progress.
 func TestH1RepeatedApplyingHeadDoesNotPreemptDueHole(t *testing.T) {
-	testH1ApplyingPrefixNonprogress(t, false)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { testH1ApplyingPrefixNonprogress(t, false, grouped) })
 }
 
 func TestH1CoveredApplyingSelectiveDoesNotPreemptDueHole(t *testing.T) {
-	testH1ApplyingPrefixNonprogress(t, true)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { testH1ApplyingPrefixNonprogress(t, true, grouped) })
 }
 
-func testH1ApplyingPrefixNonprogress(t *testing.T, selective bool) {
+func testH1ApplyingPrefixNonprogress(t *testing.T, selective bool, grouped bool) {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
@@ -256,7 +256,9 @@ func testH1ApplyingPrefixNonprogress(t *testing.T, selective bool) {
 					dueCount.Add(1)
 				}
 			}
-		}, nil, TransportTypeH1)
+		}, func(settings *ReceiveBufferSettings) {
+			settings.SuppressGroupedAck = !grouped
+		}, TransportTypeH1)
 		settings, defaults := fixture.sender.settings.SendBufferSettings, DefaultSendBufferSettings()
 		if settings.MinResendInterval != defaults.MinResendInterval ||
 			settings.RttMinResendInterval != defaults.RttMinResendInterval || settings.AckTimeout != defaults.AckTimeout ||
@@ -271,7 +273,7 @@ func testH1ApplyingPrefixNonprogress(t *testing.T, selective bool) {
 		acks := fixture.takeAcknowledgements()
 		var selectiveReplay []byte
 		for _, ack := range acks {
-			if ack.ack.Selective && bytes.Equal(ack.ack.MessageId, head.pack.MessageId) && selectiveReplay == nil {
+			if ackHolds(t, ack.ack, head.pack) && selectiveReplay == nil {
 				selectiveReplay = MessagePoolCopy(ack.bytes)
 			}
 			fixture.forward(ack, fixture.senderIn)
@@ -316,7 +318,13 @@ func testH1ApplyingPrefixNonprogress(t *testing.T, selective bool) {
 		fixture.senderIn <- MessagePoolCopy(replay)
 		synctest.Wait()
 		pending := sequence.ackWindow.Snapshot(false)
-		if pending.ackUpdateCount != 1 || pending.headAck.messageId != headId ||
+		// A replay of the head's own answer is one update again. A grouped answer that names
+		// it as held is older than the last one, and is none.
+		updates := 1
+		if grouped && selective {
+			updates = 0
+		}
+		if int(pending.ackUpdateCount) != updates || pending.headAck.messageId != headId ||
 			sequence.ackWindow.PendingDispositionFor(3, missingId) {
 			t.Fatal("real duplicate ingress did not preserve its response independently of missing-tail disposition")
 		}

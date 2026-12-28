@@ -150,8 +150,12 @@ func (self *ReceiveSequence) repeatAnswer(scan receiveMemoryPackScan, decrypted 
 	if !decrypted && self.session != nil && self.session.RequireEncryption() {
 		return false
 	}
-	return self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
-		compactContractRecoverySupported: true, unwrapped: !decrypted})
+	if self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
+		compactContractRecoverySupported: true, unwrapped: !decrypted}) {
+		return true
+	}
+	self.ackWindow.turnedAway(scan.sequenceNumber, !decrypted, TransportTypeUnknown)
+	return false
 }
 
 // Root admission lock held. Pays byteCount for the next message (receivesNextWithLock)

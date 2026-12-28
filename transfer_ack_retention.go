@@ -101,7 +101,9 @@ func (self *SendSequence) expireSendItem(item *sendItem, now time.Time) {
 	self.ackLifetimes.remove(item)
 	self.forgetUnreliableFlight(item)
 	self.abandonPacingService(item)
-	self.sendItems = slices.Delete(self.sendItems, index, index+1)
+	self.resendQueue.stateLock.Lock()
+	self.dropSendItemWithLock(index)
+	self.resendQueue.stateLock.Unlock()
 	self.retireFifoRepairAdmission()
 	if item.contractId != nil {
 		if contract := self.openSendContracts[*item.contractId]; contract != nil {
@@ -130,7 +132,7 @@ func (self *SendSequence) scheduleAckTimeoutHead(now time.Time) {
 	if self.detachResendItem(item.messageId) != item {
 		panic("ACK timeout head without resend ownership")
 	}
-	item.selectiveAcked = false
+	self.reopen(item)
 	item.resendTime = now
 	item.recoveryKind = sendRecoveryCumulativeProbe
 	self.addResendItem(item)

@@ -65,7 +65,7 @@ type evictionFeedbackFixture struct {
 	notice        *windowRoundFrame
 }
 
-func newEvictionFeedbackFixture(t *testing.T, holdBeforeSnapshot bool, configure ...func(*SendBufferSettings)) *evictionFeedbackFixture {
+func newEvictionFeedbackFixture(t *testing.T, grouped bool, holdBeforeSnapshot bool, configure ...func(*SendBufferSettings)) *evictionFeedbackFixture {
 	t.Helper()
 	f := &evictionFeedbackFixture{
 		afterSnapshot: newEvictionFeedbackGate(),
@@ -91,6 +91,7 @@ func newEvictionFeedbackFixture(t *testing.T, holdBeforeSnapshot bool, configure
 		settings.ReceiveQueueMaxByteCount = 2 * 1024
 		settings.ReceiveHoldPolicy = ReceiveHoldEvict
 		settings.EvictionNotice = true
+		settings.SuppressGroupedAck = !grouped
 	})
 	// LIFO cleanup releases every test gate before the fixture cancels/joins.
 	t.Cleanup(func() {
@@ -111,8 +112,7 @@ func newEvictionFeedbackFixture(t *testing.T, holdBeforeSnapshot bool, configure
 	// The receiver does not exist until the seed round, so fetch it above only
 	// after the actual public seed exchange. Victim remains behind gap1.
 	f.sack = f.wire.receive(f.victim)
-	if f.sack.ack == nil || !f.sack.ack.Selective ||
-		!bytes.Equal(f.sack.ack.MessageId, f.victim.pack.MessageId) ||
+	if f.sack.ack == nil || !ackHolds(t, f.sack.ack, f.victim.pack) ||
 		len(f.sack.ack.EvictedSequenceNumbers) != 0 {
 		t.Fatal("actual victim admission did not produce its exact ordinary SACK")
 	}
@@ -218,9 +218,13 @@ func (self *evictionFeedbackFixture) finishRepairAndReconcile(t *testing.T, labe
 
 // Intended source-supported OLD-red/FIX-green discriminator, not yet executed.
 func TestEvictionFeedbackPendingSackCannotOutliveWithdrawal(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackPendingSackCannotOutliveWithdrawal)
+}
+
+func testEvictionFeedbackPendingSackCannotOutliveWithdrawal(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, false)
+		f := newEvictionFeedbackFixture(t, grouped, false)
 		f.stopAfterSnapshot(t)
 		at := time.Now()
 		f.wire.forward(f.sack, f.wire.senderIn)
@@ -235,9 +239,13 @@ func TestEvictionFeedbackPendingSackCannotOutliveWithdrawal(t *testing.T) {
 
 // Both records precede the next real Run snapshot; OLD should already pass.
 func TestEvictionFeedbackBeforeSnapshotRepairsExactOwner(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackBeforeSnapshotRepairsExactOwner)
+}
+
+func testEvictionFeedbackBeforeSnapshotRepairsExactOwner(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, true)
+		f := newEvictionFeedbackFixture(t, grouped, true)
 		f.wire.forward(f.sack, f.wire.senderIn)
 		f.wire.forward(f.notice, f.wire.senderIn)
 		if !f.sequence.ackWindow.Pending() || f.pendingCount() != 1 {
@@ -250,9 +258,13 @@ func TestEvictionFeedbackBeforeSnapshotRepairsExactOwner(t *testing.T) {
 
 // A previously applied lease also remains repairable on an old ACK carrier.
 func TestEvictionFeedbackAppliedSackRepairsExactOwner(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackAppliedSackRepairsExactOwner)
+}
+
+func testEvictionFeedbackAppliedSackRepairsExactOwner(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, false)
+		f := newEvictionFeedbackFixture(t, grouped, false)
 		f.wire.forward(f.sack, f.wire.senderIn)
 		f.stopAfterSnapshot(t)
 		item := f.sequence.resendQueue.GetBySequenceNumber(f.victim.pack.SequenceNumber)
@@ -268,9 +280,13 @@ func TestEvictionFeedbackAppliedSackRepairsExactOwner(t *testing.T) {
 // A bounded exact-owner successor must repair the independently reproduced
 // vector growth, not merely keep the earlier feedback ordering tests green.
 func TestEvictionFeedbackDuplicateNoticesAreOwnerBounded(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackDuplicateNoticesAreOwnerBounded)
+}
+
+func testEvictionFeedbackDuplicateNoticesAreOwnerBounded(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, false)
+		f := newEvictionFeedbackFixture(t, grouped, false)
 		f.wire.forward(f.sack, f.wire.senderIn)
 		f.stopAfterSnapshot(t)
 		const copies = 1024
@@ -296,9 +312,13 @@ func TestEvictionFeedbackDuplicateNoticesAreOwnerBounded(t *testing.T) {
 // Cancellation retires the stopped child, not its live Client or the sibling
 // force-stream sequence. Late old-generation notices must not recreate owners.
 func TestEvictionFeedbackCanceledOwnerLeavesSharedSiblingRunnable(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackCanceledOwnerLeavesSharedSiblingRunnable)
+}
+
+func testEvictionFeedbackCanceledOwnerLeavesSharedSiblingRunnable(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, false)
+		f := newEvictionFeedbackFixture(t, grouped, false)
 		f.stopAfterSnapshot(t)
 		f.wire.forward(f.sack, f.wire.senderIn)
 		oldNotice := &windowRoundFrame{
@@ -349,9 +369,13 @@ func TestEvictionFeedbackCanceledOwnerLeavesSharedSiblingRunnable(t *testing.T) 
 // Preserve that result, and require the new fixed marker state to reconcile
 // independently of the payload pool. No old cleanup defect is claimed.
 func TestEvictionFeedbackCanceledOwnerReleasesPendingMetadata(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackCanceledOwnerReleasesPendingMetadata)
+}
+
+func testEvictionFeedbackCanceledOwnerReleasesPendingMetadata(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, false)
+		f := newEvictionFeedbackFixture(t, grouped, false)
 		f.stopAfterSnapshot(t)
 		f.wire.forward(f.sack, f.wire.senderIn)
 		f.wire.forward(f.notice, f.wire.senderIn)

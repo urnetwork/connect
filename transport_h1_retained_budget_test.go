@@ -546,7 +546,7 @@ func TestPlatformH1RetainedPhysicalWriterAndControl(t *testing.T) {
 		}
 		ack := MessagePoolGet(64)
 		ackCost := ByteCount(cap(ack))
-		if ok, _ := fixture.writer.(*MultiRouteSelector).tryWriteH1AckPriorityWithCarrierPreference(ack, TransportTypeH1); !ok {
+		if ok, _ := fixture.writer.(*MultiRouteSelector).tryWriteH1AckPriorityWithCarrierPreference(ack, TransportTypeH1, 0); !ok {
 			MessagePoolReturn(ack)
 			t.Fatal("independent acknowledgement admission failed")
 		}
