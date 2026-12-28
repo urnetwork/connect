@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -96,7 +97,7 @@ func ExtenderKeySeedHex(seed []byte) string {
 func ParseExtenderKeySeedHex(seedHex string) ([]byte, error) {
 	seed, err := hex.DecodeString(strings.TrimSpace(seedHex))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("extender key seed is not hex")
 	}
 	if len(seed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("extender key seed must be %d bytes, got %d", ed25519.SeedSize, len(seed))
