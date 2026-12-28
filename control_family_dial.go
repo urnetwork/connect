@@ -83,8 +83,14 @@ func dialControlTlsWithFamilyFallback(
 	network string,
 	addr string,
 	dial DialContextFunction,
-	handshake func(ctx context.Context, conn net.Conn) (net.Conn, error),
+	tlsHandshake func(ctx context.Context, conn net.Conn) (net.Conn, error),
 ) (net.Conn, error) {
+	handshake := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		if err := startDialHandshake(ctx); err != nil {
+			return nil, err
+		}
+		return tlsHandshake(ctx, conn)
+	}
 	// A family-pinned platform transport (transport_family.go) tags its dials
 	// with the family it proves. The narrowing happens HERE, above the
 	// strategy's ConnectSettings.DialContext, so name resolution below it

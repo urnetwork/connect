@@ -45,7 +45,9 @@ package connect
 // took the room to take over: h3 connected its transports again, no lease could
 // be revoked, and none of them came to h1 on a network on which tcp works.
 //
-// An h1 claim that was never given back keeps its precedence over every lease.
+// An h1 claim that was never given back revokes every lease but one whose h3
+// connection is the only one of its transport. A transport that h3 carries takes its
+// h1 claim when the h1 connection has its routes, and its lease is free then.
 //
 // All of it is guarded by the root's mutex, and kept on the claim of the
 // device's own budget (owner), whose levels share one carrier.
@@ -123,9 +125,11 @@ func (self *platformTransportBudgetReservation) endLeaseTurn(turn uint64) {
 	budget.notifyCarrierRulesLocked()
 }
 
-// Whether this h1 claim may revoke the h3 lease.
+// Whether this h1 claim may revoke the h3 lease. It does not take the only connection
+// of a transport.
 func (self *platformTransportBudgetReservation) canRevokeLeaseLocked(lease *platformTransportBudgetReservation) bool {
-	return !self.owner.givenBack || lease.owner.turnOver ||
+	carries := 0 < lease.owner.connectedModeCount && !lease.isSupersededLocked()
+	return !self.owner.givenBack && !carries || lease.owner.turnOver ||
 		self.owner.move.goesDirect && lease.owner.isSpareLocked()
 }
 

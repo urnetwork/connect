@@ -788,6 +788,9 @@ func testApiWindowAutoH1SaturatedBudgetToExplicitH3IsMakeBeforeBreak(t *testing.
 		InstanceId: NewId(),
 		AppVersion: "testing",
 	}
+	// the first h3 connection of the server is to be the replacement's
+	oldSettings := *settings
+	oldSettings.ModeInitialDelay = time.Minute
 	old := NewPlatformTransportWithTargetMode(
 		client.Ctx(),
 		strategy,
@@ -795,7 +798,7 @@ func testApiWindowAutoH1SaturatedBudgetToExplicitH3IsMakeBeforeBreak(t *testing.
 		platform.url,
 		&auth,
 		TransportModeAuto,
-		settings,
+		&oldSettings,
 	)
 	t.Cleanup(old.Close)
 	if !testingWaitForActiveMode(old, TransportModeH1, 5*time.Second) {
