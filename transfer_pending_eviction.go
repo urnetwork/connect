@@ -26,9 +26,7 @@ func (self *SendSequence) pendingEvictionPhaseWithLock() uint8 {
 // Publishes the carrier's acceptance before its withdrawal becomes extractable.
 // Released ACK carriers still carry valid state for other retained owners.
 func (self *SendSequence) publishEvictionFeedback(window *sequenceAckWindow, ack receiveAckMessage) {
-	// A grouped one wakes also if it changes nothing: it can bring a larger window to a
-	// sender that waits for one.
-	if self.observeEvictions(ack) || ack.grouped() {
+	if self.observeEvictions(ack) {
 		window.Wake()
 	}
 }
