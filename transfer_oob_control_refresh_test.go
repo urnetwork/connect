@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -82,6 +83,14 @@ func TestApiOutOfBandControlUsesRefreshedJwt(t *testing.T) {
 // A cleanup request launched after Client.CloseAndWait must retain lifecycle
 // ownership through its callback and decoded response Pack's final pool return.
 func TestApiOutOfBandControlCloseAndWaitJoinsPostClientClosePoolOwnership(t *testing.T) {
+	// The counts below are the whole process's, and buffers of earlier tests can
+	// still be on their way back.
+	if allocationsInFreshProcess(t) {
+		return
+	}
+	// The child starts with one processor, where the join could hardly overtake the
+	// callback's last steps.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	forEachIpVersion(t, func(t *testing.T, ipVersion int) {
 		server := newFamilyHttptestServer(t, ipVersion, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/hello" {
