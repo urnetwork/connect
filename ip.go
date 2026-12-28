@@ -5796,13 +5796,17 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return false, ErrNatMemoryBudget
 	}
 
-	// held until the upstream takes it: a flow's first upload may take the
-	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
+	// held until the upstream takes it: an upload leaves the ledger a return
+	// chunk, but the flow's next may take the last room (natFlowUploads)
 	if !tcp.syn && credit == nil && !protocolOnly {
+		budget, packetByteCount := self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket)
 		var admitted bool
-		memory, admitted = sequence.uploads.reserve(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket), self.tcpBufferSettings.Mtu)
+		memory, admitted = sequence.uploads.reserve(budget, packetByteCount, natReturnChunkByteCount(self.tcpBufferSettings.Mtu))
+		if !admitted && sequence.isNextUpload(tcp) {
+			memory, admitted = sequence.uploads.reserve(budget, packetByteCount, 0)
+		}
 		if !admitted {
-			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
+			self.flowCounters.packetLedgerRefused(budget, packetByteCount)
 			return false, nil
 		}
 		flowUploads = &sequence.uploads
@@ -6333,6 +6337,19 @@ func newTcpSequenceWithTransferKey(
 	}
 	sequence.UpdateLastActivityTime()
 	return sequence
+}
+
+// Whether tcp is the segment the upstream needs next, with none of the flow's
+// uploads on its way there: what the flow holds waits behind this segment and
+// gives its room back only once it has come. A flow whose SYN is not taken yet
+// has no gap.
+func (self *TcpSequence) isNextUpload(tcp *parsedTcp) bool {
+	if self.uploads.gapByteCount.Load() < self.uploads.byteCount.Load() {
+		return false
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return !self.established || int32(tcp.seq-self.sendSeq) <= 0
 }
 
 func (self *TcpSequence) send(sendItem *TcpSendItem, timeout time.Duration) (bool, error) {
@@ -7638,6 +7655,7 @@ func (self *TcpSequence) Run() {
 	removeReorderItem := func(itemIndex int) *TcpSendItem {
 		sendItem := reorderItems[itemIndex]
 		reorderPacketByteCount -= len(sendItem.ipPacket)
+		sendItem.flowUploads.addBehindGap(-sendItem.memory.bytes)
 		copy(reorderItems[itemIndex:], reorderItems[itemIndex+1:])
 		reorderItems[len(reorderItems)-1] = nil
 		reorderItems = reorderItems[:len(reorderItems)-1]
@@ -7683,6 +7701,7 @@ func (self *TcpSequence) Run() {
 		}
 		reorderItems = append(reorderItems, sendItem)
 		reorderPacketByteCount += len(sendItem.ipPacket)
+		sendItem.flowUploads.addBehindGap(sendItem.memory.bytes)
 		return true
 	}
 	takeReadyReorderItem := func(nextSeq uint32) *TcpSendItem {
@@ -8098,12 +8117,9 @@ func (self *TcpSequence) Run() {
 				close(writePayloads)
 				writePayloadsClosed = true
 				// whatever the reorder buffer still holds lies past the FIN
-				for _, reorderItem := range reorderItems {
-					returnSendItem(reorderItem)
+				for 0 < len(reorderItems) {
+					returnSendItem(removeReorderItem(len(reorderItems) - 1))
 				}
-				clear(reorderItems)
-				reorderItems = reorderItems[:0]
-				reorderPacketByteCount = 0
 				return true
 			}
 
