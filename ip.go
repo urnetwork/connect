@@ -5334,12 +5334,12 @@ func (self *Tcp6Buffer) holdsUploads(source TransferPath, tcp *parsedTcp) bool {
 	))
 }
 
-// Whether the flow at bufferId holds uploads (natFlowUploads).
+// Whether uploads of the flow at bufferId are on their way (natFlowUploads).
 func (self *TcpBuffer[BufferId]) flowHoldsUploads(bufferId BufferId) bool {
 	self.mutex.Lock()
 	sequence := self.sequences[bufferId]
 	self.mutex.Unlock()
-	return sequence != nil && 0 < sequence.uploads.byteCount.Load()
+	return sequence != nil && sequence.uploads.onTheirWay()
 }
 
 func (self *TcpBuffer[BufferId]) tcpSend(
@@ -6277,7 +6277,7 @@ func newTcpSequenceWithTransferKey(
 // gives its room back only once it has come. A flow whose SYN is not taken yet
 // has no gap.
 func (self *TcpSequence) isNextUpload(tcp *parsedTcp) bool {
-	if self.uploads.gapByteCount.Load() < self.uploads.byteCount.Load() {
+	if self.uploads.onTheirWay() {
 		return false
 	}
 	self.mutex.Lock()
@@ -7427,6 +7427,9 @@ func (self *TcpSequence) Run() {
 	)
 	reorderItems := []*TcpSendItem{}
 	reorderPacketByteCount := 0
+	// closes when others need room, and reorderItems may have to give theirs
+	// (natFlowUploads)
+	var reorderRefused <-chan struct{}
 	returnSendItem := func(sendItem *TcpSendItem) {
 		if sendItem != nil && sendItem.ipPacket != nil {
 			sendItem.release()
@@ -7459,6 +7462,26 @@ func (self *TcpSequence) Run() {
 		reorderItems = reorderItems[:len(reorderItems)-1]
 		return sendItem
 	}
+	// Whether reorderItems leave a return chunk free. They hear then of the next
+	// that others need.
+	leavesReorderRoom := func() bool {
+		budget := self.tcpBufferSettings.MemoryBudget
+		if budget == nil {
+			return true
+		}
+		refused, spare := budget.holdSpare(natReturnChunkByteCount(self.tcpBufferSettings.Mtu))
+		if spare {
+			reorderRefused = refused
+		}
+		return spare
+	}
+	// Gives reorderItems back, the last first, until they leave room.
+	returnReorderItems := func() {
+		reorderRefused = nil
+		for 0 < len(reorderItems) && !leavesReorderRoom() {
+			returnSendItem(removeReorderItem(len(reorderItems) - 1))
+		}
+	}
 	bufferReorderItem := func(sendItem *TcpSendItem, nextSeq uint32) bool {
 		start, end := sequenceBounds(sendItem, nextSeq)
 		if start <= 0 || int64(maxReorderPacketByteCount) < end {
@@ -7483,7 +7506,8 @@ func (self *TcpSequence) Run() {
 		retainedItemCount := len(reorderItems) - coveredItemCount
 		retainedPacketByteCount := reorderPacketByteCount - coveredPacketByteCount
 		if maxReorderItemCount < retainedItemCount+1 ||
-			maxReorderPacketByteCount-retainedPacketByteCount < len(sendItem.ipPacket) {
+			maxReorderPacketByteCount-retainedPacketByteCount < len(sendItem.ipPacket) ||
+			!leavesReorderRoom() {
 			return false
 		}
 
@@ -7500,6 +7524,8 @@ func (self *TcpSequence) Run() {
 		reorderItems = append(reorderItems, sendItem)
 		reorderPacketByteCount += len(sendItem.ipPacket)
 		sendItem.flowUploads.addBehindGap(sendItem.memory.bytes)
+		// an upload that waits for those on their way no longer waits for this one
+		self.admissionCapacity.notify()
 		return true
 	}
 	takeReadyReorderItem := func(nextSeq uint32) *TcpSendItem {
@@ -7725,12 +7751,17 @@ func (self *TcpSequence) Run() {
 				case writePayloads <- writePayload:
 					nonBlockingByteCount += uint32(len(payload))
 				default:
-					select {
-					case writePayloads <- writePayload:
-						blockingByteCount += uint32(len(payload))
-					case <-self.ctx.Done():
-						returnSendItem(sendItem)
-						return false
+					for written := false; !written; {
+						select {
+						case writePayloads <- writePayload:
+							blockingByteCount += uint32(len(payload))
+							written = true
+						case <-reorderRefused:
+							returnReorderItems()
+						case <-self.ctx.Done():
+							returnSendItem(sendItem)
+							return false
+						}
 					}
 				}
 				// The socket writer now owns this packet.
@@ -7891,6 +7922,8 @@ send:
 					continue send
 				}
 			}
+		case <-reorderRefused:
+			returnReorderItems()
 		case <-idleTimer.C:
 			if remaining := time.Duration(lastSendNanos + int64(idleTimeout) - monotonicNanos()); 0 < remaining {
 				armIdleTimer(remaining)
