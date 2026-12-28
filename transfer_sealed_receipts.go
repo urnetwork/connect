@@ -239,7 +239,10 @@ func (self *ReceiveSequence) noteListedNumbers(wire []uint64) {
 
 // What of a receipt that came in plaintext counts where receipts come sealed: only what names a Pack this side wrote in
 // plaintext. A cumulative one then says nothing of a sealed Pack below it, so with one outstanding it is of its own alone.
-func (self *SendSequence) plaintextReceipt(ack receiveAckMessage) (receiveAckMessage, bool) {
+// A receiver writes the receipt of its sealed Packs first and the one in plaintext right after it, so both can come before
+// the send loop applies either: what ackWindow holds as acknowledged is not outstanding, though the resend queue still has it.
+func (self *SendSequence) plaintextReceipt(ackWindow *sequenceAckWindow, ack receiveAckMessage) (receiveAckMessage, bool) {
+	acknowledgedBefore := ackWindow.acknowledgedBefore()
 	queue := self.resendQueue
 	queue.stateLock.Lock()
 	defer queue.stateLock.Unlock()
@@ -252,7 +255,7 @@ func (self *SendSequence) plaintextReceipt(ack receiveAckMessage) (receiveAckMes
 	if !readable {
 		return ack, false
 	}
-	if ack.selective || ack.contractMissing || !self.sealedBelowWithLock(number) {
+	if ack.selective || ack.contractMissing || !self.sealedOutstandingWithLock(acknowledgedBefore, number) {
 		return ack, true
 	}
 	ack.selective = true
@@ -263,13 +266,15 @@ func (self *SendSequence) plaintextReceipt(ack receiveAckMessage) (receiveAckMes
 	return ack, true
 }
 
-// Whether a Pack below number that this side only ever wrote sealed is outstanding. Caller holds the resend queue's lock.
-func (self *SendSequence) sealedBelowWithLock(number uint64) bool {
-	if self.detachedAck.active && self.detachedAck.sequenceNumber < number && !self.detachedAck.readable {
+// Whether a Pack from number first up to end, which is not among them, is outstanding that this side only ever wrote sealed.
+// Caller holds the resend queue's lock.
+func (self *SendSequence) sealedOutstandingWithLock(first uint64, end uint64) bool {
+	numbers := sequenceNumberRange{first: first, end: end}
+	if self.detachedAck.active && numbers.has(self.detachedAck.sequenceNumber) && !self.detachedAck.readable {
 		return true
 	}
 	for itemNumber, item := range self.resendQueue.sequenceNumberItems {
-		if itemNumber < number && !item.readable {
+		if numbers.has(itemNumber) && !item.readable {
 			return true
 		}
 	}

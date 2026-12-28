@@ -393,6 +393,16 @@ func (self *sequenceAckWindow) reaches(number uint64) bool {
 	return self.hasHeadAck && number <= self.headAck.sequenceNumber
 }
 
+// The number after the last that a cumulative receipt acknowledges, whether or not the owner has applied it. Zero for none.
+func (self *sequenceAckWindow) acknowledgedBefore() uint64 {
+	self.ackLock.Lock()
+	defer self.ackLock.Unlock()
+	if !self.hasHeadAck {
+		return 0
+	}
+	return self.headAck.sequenceNumber + 1
+}
+
 func (self *sequenceAckWindow) consumeHeadConnectedRaceResetWithLock() {
 	if self.headAck.hasRaceResetFeedback() {
 		self.emittedHeadConnectedRaceReset = self.headAck.connectedRaceReset

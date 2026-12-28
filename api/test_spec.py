@@ -1295,16 +1295,16 @@ class CheckRoutesTest(unittest.TestCase):
         self.assertIn(line, table)
         return table.replace(line, "")
 
-    def unplanned(self, method, path):
-        """sidecar.yml's text with one operation's planned mark lifted, as the
-        task that serves it lifts it."""
+    def planned(self, method, path):
+        """sidecar.yml's text with one served operation marked planned, as it
+        stands until the task that serves it."""
         text = sidecar_spec().read_text()
         start = text.index(f"\n  {path}:\n")
         end = text.index("\n  /", start + 1)
-        operation = text.index(f"\n    {method}:\n", start, end)
-        mark = "\n      x-status: planned\n"
-        at = text.index(mark, operation, end)
-        return text[:at] + text[at + len(mark) - 1 :]
+        line = f"\n    {method}:\n"
+        at = text.index(line, start, end) + len(line)
+        self.assertNotIn("x-status", self.paths[path][method])
+        return text[:at] + "      x-status: planned\n" + text[at:]
 
     def check_routes(
         self, table=None, api_routes=(), spec=None, sidecar=None, symlinked=False, competition=None
@@ -1365,19 +1365,19 @@ class CheckRoutesTest(unittest.TestCase):
 
     def test_check_routes_lets_a_planned_route_wait(self):
         # gkmservice's table grows a task at a time, as api's does
-        result = self.check_routes(self.table_without("POST /gkm/groups/{group_id}/ack"))
+        result = self.check_routes(
+            self.table_without("POST /gkm/groups/{group_id}/ladder"),
+            sidecar=self.planned("post", "/gkm/groups/{group_id}/ladder"),
+        )
         self.assertEqual(0, result.returncode, result.stderr)
         count = len(self.operations(True))
         self.assertIn(f"gkm: {count - 1} routes in gkmservice's table, {count} documented", result.stdout)
 
     def test_check_routes_refuses_a_served_route_the_table_lacks(self):
-        result = self.check_routes(
-            self.table_without("POST /gkm/groups/{group_id}/ack"),
-            sidecar=self.unplanned("post", "/gkm/groups/{group_id}/ack"),
-        )
+        result = self.check_routes(self.table_without("POST /gkm/groups/{group_id}/ladder"))
         self.assertEqual(1, result.returncode)
         self.assertIn("in sidecar.yml but NOT in gkmservice's route table", result.stderr)
-        self.assertIn("POST /gkm/groups/*/ack", result.stderr)
+        self.assertIn("POST /gkm/groups/*/ladder", result.stderr)
 
     def test_check_routes_refuses_a_table_route_the_spec_lacks(self):
         table = self.table().removesuffix("}") + '\t"GET /gkm/undocumented",\n}'

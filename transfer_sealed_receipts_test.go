@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -303,6 +304,201 @@ func TestReceiptsOfSealedPacksAreSealed(t *testing.T) {
 			if messageId != own && !log.plaintextIds[messageId] {
 				t.Fatalf("a receipt in plaintext names a sealed Pack")
 			}
+		}
+	})
+}
+
+// Two clients whose first one has sent a sealed message and, after it on the same sequence, Packs of its own in plaintext. The
+// test holds the receipts of it all and gives them to the first client in one go: it takes both before it applies either.
+type receiptsTogether struct {
+	*tlsWirePair
+	log *sealedReceiptsLog
+	// what the wire carried of the sequence since: its Packs, and the last cumulative receipt of either kind, which the wire
+	// did not give to the first client
+	packs            []*protocol.Pack
+	sealedReceipt    []byte
+	plaintextReceipt []byte
+	// labels whose Packs the wire loses
+	lost []string
+	// the send loop of the first client stops here once armed
+	armed   atomic.Bool
+	barrier *ackHandoffLifetimeBarrier
+}
+
+func newReceiptsTogether(t *testing.T) *receiptsTogether {
+	t.Helper()
+	together := &receiptsTogether{barrier: newAckHandoffLifetimeBarrier()}
+	together.tlsWirePair = newSealedReceiptsPair(t, [2]bool{true, true}, func(side int, s *ClientSettings) {
+		if side == 0 {
+			s.SendBufferSettings.afterTakePendingEvictionsForTest = func(sendSequenceId) {
+				if together.armed.Load() {
+					together.barrier.wait()
+				}
+			}
+		}
+	})
+	together.log = newSealedReceiptsLog(together.tlsWirePair)
+	together.setWirePolicy(func(side int, wire []byte) bool {
+		together.log.note(side, wire)
+		return true
+	})
+	together.requireReaches(0, "first")
+	// its answer to the list of the first receipt
+	together.requireReaches(0, "second")
+	together.setWirePolicy(func(side int, wire []byte) bool {
+		frame, sealed := together.log.note(side, wire)
+		if pack := frame.Pack; side == 0 && pack != nil && RequireIdFromBytes(pack.SequenceId) == together.log.sequenceId {
+			together.packs = append(together.packs, pack)
+			return !slices.ContainsFunc(tlsWireApplicationLabels(t, pack.Frames), func(label string) bool {
+				return slices.Contains(together.lost, label)
+			})
+		}
+		if ack := frame.Ack; side == 1 && ack != nil && RequireIdFromBytes(ack.SequenceId) == together.log.sequenceId {
+			if ack.Selective {
+				return false
+			}
+			if sealed {
+				together.sealedReceipt = bytes.Clone(wire)
+			} else {
+				together.plaintextReceipt = bytes.Clone(wire)
+			}
+			return false
+		}
+		return true
+	})
+	return together
+}
+
+// The Pack that carried label, nil for none so far. Called under the pair's wireLock.
+func (self *receiptsTogether) packOf(label string) *protocol.Pack {
+	for _, pack := range self.packs {
+		if slices.Contains(tlsWireApplicationLabels(self.t, pack.Frames), label) {
+			return pack
+		}
+	}
+	return nil
+}
+
+// Whether receipt is there and names pack. Called under the pair's wireLock.
+func (self *receiptsTogether) names(receipt []byte, pack *protocol.Pack) bool {
+	if receipt == nil || pack == nil {
+		return false
+	}
+	frame, _ := self.open(receipt)
+	return bytes.Equal(frame.GetAck().GetMessageId(), pack.MessageId)
+}
+
+func (self *receiptsTogether) closeAll() {
+	self.barrier.close()
+	self.close()
+}
+
+// Sends a control in plaintext after what the first client sent before, and answers its Pack.
+func (self *receiptsTogether) sendControl() *protocol.Pack {
+	self.t.Helper()
+	self.wireLock.Lock()
+	before := self.log.number
+	self.wireLock.Unlock()
+	if !self.clients[0].sendBuffer.SendEncryptedControl(self.ctx, self.ids[1], sequenceTlsRoleClient, &protocol.EncryptedControl{}, false, false, false, false) {
+		self.t.Fatal("the control was refused")
+	}
+	var control *protocol.Pack
+	self.await("the control on the wire", func() bool {
+		for _, pack := range self.packs {
+			if pack.SequenceNumber == before+1 && self.log.plaintextIds[RequireIdFromBytes(pack.MessageId)] {
+				control = pack
+			}
+		}
+		return control != nil
+	})
+	return control
+}
+
+// Gives both receipts to the first client. Its send loop applies nothing before it has taken them.
+func (self *receiptsTogether) giveReceipts(sealed []byte, plaintext []byte) {
+	self.t.Helper()
+	synctest.Wait()
+	self.armed.Store(true)
+	self.carry(0, MessagePoolCopy(sealed))
+	self.barrier.requireReached(self.t)
+	self.carry(0, MessagePoolCopy(plaintext))
+	synctest.Wait()
+	self.wireLock.Lock()
+	self.packs = nil
+	self.wireLock.Unlock()
+	self.barrier.close()
+	synctest.Wait()
+}
+
+// A receiver writes the receipt of a sealed message first and then the one of the Packs in plaintext that follow it. Where the
+// sender takes both before it applies either they leave nothing outstanding: it writes none of it again, and its next message
+// is the head of what it has out.
+func TestReceiptsThatComeTogetherLeaveNothingOutstanding(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		p := newReceiptsTogether(t)
+		defer p.closeAll()
+		sealed := p.sendFrom(0, "sealed")
+		p.await("the sealed message", func() bool { return slices.Contains(p.deliveries(1), "sealed") })
+		p.sendControl()
+		last := p.sendControl()
+		p.await("both receipts", func() bool {
+			return p.names(p.sealedReceipt, p.packOf("sealed")) && p.names(p.plaintextReceipt, last)
+		})
+		p.giveReceipts(p.sealedReceipt, p.plaintextReceipt)
+		if err := p.waitResult("the end of the sealed message", sealed); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		p.wireLock.Lock()
+		again := slices.Clone(p.packs)
+		p.wireLock.Unlock()
+		for _, pack := range again {
+			t.Errorf("Pack %d was acknowledged and written again", pack.SequenceNumber)
+		}
+		p.sendFrom(0, "next")
+		p.await("the next message", func() bool { return slices.Contains(p.deliveries(1), "next") })
+		p.wireLock.Lock()
+		next := p.packs[len(again)]
+		p.wireLock.Unlock()
+		if next.SequenceNumber != last.SequenceNumber+1 || !next.Head {
+			t.Fatalf("the message after Pack %d has the number %d, head %t", last.SequenceNumber, next.SequenceNumber, next.Head)
+		}
+	})
+}
+
+// Of a sealed message after the one that the sealed receipt names, a receipt in plaintext that comes together with it says
+// nothing. The message stays outstanding until it is delivered.
+func TestReceiptsThatComeTogetherLeaveALaterSealedMessageOutstanding(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		p := newReceiptsTogether(t)
+		defer p.closeAll()
+		sealed := p.sendFrom(0, "sealed")
+		p.await("the receipt of the sealed message", func() bool { return p.names(p.sealedReceipt, p.packOf("sealed")) })
+		p.wireLock.Lock()
+		p.lost = []string{"later"}
+		p.wireLock.Unlock()
+		later := p.sendFrom(0, "later")
+		p.await("the later message on the wire", func() bool { return p.packOf("later") != nil })
+		control := p.sendControl()
+		plaintext, err := proto.Marshal(&protocol.TransferFrame{
+			TransferPath: sendTransferPath(p.ids[1], DestinationId(p.ids[0])).ToProtobuf(),
+			Ack:          &protocol.Ack{MessageId: control.MessageId, SequenceId: control.SequenceId},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.giveReceipts(p.sealedReceipt, plaintext)
+		if err := p.waitResult("the end of the sealed message", sealed); err != nil {
+			t.Fatal(err)
+		}
+		requireNoResult(t, "the later message", later)
+		p.setWirePolicy(nil)
+		if err := p.waitResult("the end of the later message", later); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(p.deliveries(1), "later") {
+			t.Fatal("the later message was acknowledged and not delivered")
 		}
 	})
 }

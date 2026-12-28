@@ -18871,6 +18871,13 @@ paths:
         that lands in the log with no denial before it ends the member's auth
         keys and API keys the same way.
 
+        Every open invitation to the team that the person could still accept
+        is deleted in the same write: each made to the member's email or to
+        another email address the person signs in with. An invitation made
+        after the removal lets the person join the team anew. A `MemberRevoke`
+        that lands in the log with no denial before it ends these invitations
+        the same way.
+
         Every application the member approved for the team on the consent
         page is ended in the same write, and the access tokens it still has
         are refused once that is done: `ended_application_count` counts them.
