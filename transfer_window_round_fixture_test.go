@@ -29,6 +29,7 @@ type windowRoundFixture struct {
 	cancel         context.CancelFunc
 	sender         *Client
 	receiver       *Client
+	sendTransport  Transport
 	senderOut      Route
 	senderIn       Route
 	receiverOut    Route
@@ -138,6 +139,7 @@ func newWindowRoundFixtureWithIdFuncs(
 	if len(sendCarrier) != 0 {
 		sendTransport = NewSendGatewayTransportWithType(sendCarrier[0])
 	}
+	fixture.sendTransport = sendTransport
 	fixture.sender.RouteManager().UpdateTransport(sendTransport, []Route{fixture.senderOut})
 	fixture.sender.RouteManager().UpdateTransport(NewReceiveGatewayTransport(), []Route{fixture.senderIn})
 	fixture.receiver.RouteManager().UpdateTransport(NewSendGatewayTransport(), []Route{fixture.receiverOut})
