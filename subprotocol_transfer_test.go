@@ -62,10 +62,21 @@ func TestSubprotocolTransfer(t *testing.T) {
 	b.RouteManager().UpdateTransport(bReceiveTransport, []Route{bReceive})
 	b.ContractManager().SetProvideModes(provideModes)
 
-	// contracts in both directions so b can reply to a
-	for _, direction := range []struct{ from, to *Client }{{a, b}, {b, a}} {
+	// contracts in both directions so b can reply to a. A reply within a
+	// network is the server role's
+	for _, direction := range []struct {
+		from, to *Client
+		key      ContractKey
+	}{
+		{a, b, ContractKey{Destination: DestinationId(bClientId)}},
+		{b, a, ContractKey{
+			Destination:    DestinationId(aClientId),
+			NetworkPeer:    true,
+			EncryptionRole: sequenceTlsRoleServer,
+		}},
+	} {
 		err := direction.from.ContractManager().HandleControlFrame(
-			ContractKey{Destination: DestinationId(direction.to.ClientId())},
+			direction.key,
 			requireContractResult(
 				protocol.ProvideMode_Network,
 				direction.to.ContractManager().RequireProvideSecretKey(protocol.ProvideMode_Network),
