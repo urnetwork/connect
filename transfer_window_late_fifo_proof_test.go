@@ -53,9 +53,7 @@ func testWindowPacingLateFifoProof(t *testing.T, proof, tagged bool) {
 		settings.SendBufferSettings.ApplyWindowSizing()
 		// the message is watched at its own time
 		settings.SendBufferSettings.EarlyResendRttScale = 0
-		if settings.SendBufferSettings.ReliableLaneProvenRecovery ||
-			settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard ||
-			settings.SendBufferSettings.SelectiveAckGapThreshold != 3 {
+		if settings.SendBufferSettings.SelectiveAckGapThreshold != 3 {
 			t.Fatal("fixture changed the production recovery policy")
 		}
 		settings.SendBufferSettings.afterInitialWriteQueuedForTest = func(id sendSequenceId, number uint64) {

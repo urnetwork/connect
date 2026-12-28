@@ -294,6 +294,9 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 		t.Logf("[recovery-train] mode=%s missing=4 admitted_child_bytes=%d first_child_bytes=%d refused=%d rx=%d head_cap=%d timer_advance=0", mode, gotBytes, firstCost, drops, rx.UsedByteCount(), head.TotalByteCount())
 		release()
 		synctest.Wait()
+		for _, original := range originals[1:] {
+			fixture.takePromiseless(original.pack)
+		}
 		if mode == "canceled" {
 			// The already-admitted first owner may complete before Run observes
 			// cancellation. It cannot authorize the subsequently offered Pack.

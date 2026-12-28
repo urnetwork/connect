@@ -1163,7 +1163,8 @@ func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func
 		return nil, nil, 0, false
 	}
 	self.workers.Add(1)
-	cancelCtx, linkedCancel := context.WithCancelCause(ctx)
+	// a lookup a transport's dial waits for opens sockets of its own
+	cancelCtx, linkedCancel := context.WithCancelCause(withTcpSocketBuffer(ctx, TcpSocketBufferSettings{}))
 	self.lastAdmissionId += 1
 	admissionId := self.lastAdmissionId
 	self.pathCancels[admissionId] = linkedCancel

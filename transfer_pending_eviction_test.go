@@ -328,9 +328,13 @@ func TestPendingEvictionEmptyApplyDoesNotInspectFlight(t *testing.T) {
 // Source and sequence-generation gates stay at the actual SendBuffer entry;
 // an old ACK carrier is not permission for a foreign peer/current-number match.
 func TestPendingEvictionForeignPeerAndGenerationCannotMark(t *testing.T) {
+	withBothAckForms(t, testPendingEvictionForeignPeerAndGenerationCannotMark)
+}
+
+func testPendingEvictionForeignPeerAndGenerationCannotMark(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f := newEvictionFeedbackFixture(t, true)
+		f := newEvictionFeedbackFixture(t, grouped, true)
 		stale := proto.Clone(f.notice.ack).(*protocol.Ack)
 		stale.SequenceId = NewId().Bytes()
 		if f.wire.sender.sendBuffer.Ack(f.wire.receiver.ClientId(), stale, 0) ||
@@ -348,10 +352,14 @@ func TestPendingEvictionForeignPeerAndGenerationCannotMark(t *testing.T) {
 // Real constructor/admission accounting must cover the actual owner layout;
 // a saturated retained budget still needs no auxiliary reservation for notices.
 func TestPendingEvictionLayoutIsCoveredByActualRetainedBudget(t *testing.T) {
+	withBothAckForms(t, testPendingEvictionLayoutIsCoveredByActualRetainedBudget)
+}
+
+func testPendingEvictionLayoutIsCoveredByActualRetainedBudget(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		budget := NewTransferMemoryBudget(128 * 1024)
-		f := newEvictionFeedbackFixture(t, false, func(settings *SendBufferSettings) {
+		f := newEvictionFeedbackFixture(t, grouped, false, func(settings *SendBufferSettings) {
 			settings.ResendQueueBudget = budget
 			settings.ResendQueueMinByteCount = 0
 			settings.ResendQueueRetainedByteAccounting = true

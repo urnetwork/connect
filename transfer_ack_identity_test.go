@@ -2,7 +2,6 @@ package connect
 
 import (
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
@@ -43,33 +42,6 @@ func TestRetainedAckIdentityCannotOverwriteDetachedOwner(t *testing.T) {
 		t.Fatal("rejected nested rewrite removed the second owner")
 	}
 	sequence.resendQueue.Clear()
-}
-
-// A recovery changes its carrier before it rejoins the heap. Promoting the
-// old lane's successor is genuinely nested work and must preserve both ACK
-// identities without a second detached slot or an overwritten first slot.
-func TestRetainedAckIdentitySurvivesNestedLanePromotion(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	synctest.Test(t, func(t *testing.T) {
-		sequence, items, _ := newLaneHeadPromotionSequence(t)
-		head, next := items[0], items[1]
-		sequence.detachResendItem(head.messageId)
-		before := sequence.detachedAck
-		wantDue := time.Now().Add(sequence.rttWindow.ProbeRtt())
-		sequence.observeCarrierWrite(head, transferWriteDisposition{route: make(Route, 4), reliable: true})
-		if sequence.detachedAck != before || next.resendTime != wantDue {
-			t.Fatal("nested lane promotion lost its parent's ACK identity or successor schedule")
-		}
-		for _, item := range []*sendItem{head, next} {
-			if number, ok := sequence.retainedAckSequenceNumber(item.messageId); !ok || number != item.sequenceNumber {
-				t.Fatal("nested lane promotion withdrew a retained ACK identity")
-			}
-		}
-		sequence.addResendItem(head)
-		if sequence.detachedAck != (sendAckIdentity{}) {
-			t.Fatal("requeue did not clear the detached slot")
-		}
-	})
 }
 
 // Repeated rewrites keep one fixed identity and reuse the existing queue and

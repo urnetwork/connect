@@ -64,7 +64,6 @@ func newPrivateProviderEncryptedAckFixture(t *testing.T, configure ...func(*Clie
 		value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.ContractManagerSettings.InitialContractTransferByteCount = 256 * 1024 * 1024
 		value.ContractManagerSettings.InitialNetworkPeerContractTransferByteCount = 256 * 1024 * 1024
 		value.ContractManagerSettings.StandardContractTransferByteCount = 256 * 1024 * 1024

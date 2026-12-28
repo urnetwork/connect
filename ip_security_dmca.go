@@ -73,7 +73,7 @@ type DmcaSecurityPolicySettings struct {
 	// DropBittorrentSignature enforces on flows matching a positive, plaintext
 	// BitTorrent signature.
 	DropBittorrentSignature bool
-	// ReportBittorrentIncident returns SecurityPolicyResultIncident (ReportAbuse)
+	// ReportBittorrentIncident returns SecurityPolicyResultIncident
 	// rather than a silent Drop for signature matches.
 	ReportBittorrentIncident bool
 

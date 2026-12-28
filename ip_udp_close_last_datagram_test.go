@@ -97,6 +97,7 @@ func TestLocalUserNatFinishesClosingAfterItsFlowsLastDatagrams(t *testing.T) {
 			socket.datagrams <- []byte("first")
 			<-received
 		}
+		synctest.Wait()
 
 		nat.Close()
 		// the workers have ended

@@ -22,7 +22,6 @@ func TestProtocolReceiveColdBurstPreservesConfiguredHandoff(t *testing.T) {
 		fixture, _, _ := newAckRetirementFixture(t, TransportTypeH1, 2, NewNoopLogger(), func(settings *ClientSettings) {
 			settings.ReceiveBufferSettings.SequenceBufferSize = 4
 			settings.ReceiveBufferSettings.H1SequenceBufferSize = 4
-			settings.ReceiveBufferSettings.H1SequenceBufferAdaptiveMaxSize = 0
 			settings.ReceiveBufferSettings.beforeRunReceiveSequenceForTest = func(receiveSequenceId) {
 				enterOnce.Do(func() { close(entered) })
 				<-resume

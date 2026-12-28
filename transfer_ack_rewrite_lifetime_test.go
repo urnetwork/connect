@@ -59,6 +59,7 @@ func newAckRetirementFixture(t *testing.T, carrier TransportType, version int, l
 		settings.EncryptionSettings.Mode = EncryptionModeOff
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		settings.SendBufferSettings.WindowSizing = WindowSizingConstant
+		settings.SendBufferSettings.SuppressGroupedAck = senderIsOlder(t)
 		settings.SendBufferSettings.ApplyWindowSizing()
 		settings.SendBufferSettings.AckTimeout = DefaultMultiClientSettings().AckTimeout
 		settings.SendBufferSettings.ProtocolVersion = version

@@ -13,10 +13,19 @@ import (
 )
 
 func syntheticRequest(t *testing.T, request string) (header string, bodyByteCount int) {
+	header, body := syntheticResponse(t, request)
+	return header, len(body)
+}
+
+// The answer to a request that arrives in the given pieces.
+func syntheticResponse(t *testing.T, pieces ...string) (header string, body string) {
+	t.Helper()
 	c := newSyntheticSpeedConn()
 	defer c.Close()
-	if _, err := c.Write([]byte(request)); err != nil {
-		t.Fatalf("write: %s", err)
+	for _, piece := range pieces {
+		if _, err := c.Write([]byte(piece)); err != nil {
+			t.Fatalf("write: %s", err)
+		}
 	}
 	var response []byte
 	buf := make([]byte, 32*1024)
@@ -36,7 +45,7 @@ func syntheticRequest(t *testing.T, request string) (header string, bodyByteCoun
 	if i < 0 {
 		t.Fatalf("no header terminator in response")
 	}
-	return string(response[:i]), len(response) - (i + 4)
+	return string(response[:i]), string(response[i+4:])
 }
 
 func TestSyntheticSpeedPing(t *testing.T) {
@@ -67,6 +76,59 @@ func TestSyntheticSpeedUpload(t *testing.T) {
 	header, _ := syntheticRequest(t, "POST /upload HTTP/1.1\r\nHost: 198.18.0.1\r\nContent-Length: 5000\r\n\r\n"+body)
 	if !strings.HasPrefix(header, "HTTP/1.1 200 OK") {
 		t.Fatalf("unexpected status: %s", header)
+	}
+}
+
+// A HEAD has the headers of its GET and no body, on every path.
+func TestSyntheticSpeedHeadHasNoBody(t *testing.T) {
+	for _, target := range []string{"/ping", "/download/0", "/download/1000"} {
+		header, body := syntheticResponse(t, "HEAD "+target+" HTTP/1.1\r\n\r\n")
+		getHeader, _ := syntheticResponse(t, "GET "+target+" HTTP/1.1\r\n\r\n")
+		if header != getHeader || body != "" {
+			t.Errorf("%s: %q with body %q, want %q with none", target, header, body, getHeader)
+		}
+	}
+}
+
+// A download of no bytes is one, and not a request without a size.
+func TestSyntheticSpeedDownloadOfNoBytes(t *testing.T) {
+	header, bodyByteCount := syntheticRequest(t, "GET /download/0 HTTP/1.1\r\n\r\n")
+	if !strings.Contains(header, "Content-Length: 0\r\n") || bodyByteCount != 0 {
+		t.Fatalf("%q with %d body bytes", header, bodyByteCount)
+	}
+}
+
+// The data of a chunked body counts without its framing, however the body is
+// cut into pieces, and the answer waits for the last chunk.
+func TestSyntheticSpeedChunkedUpload(t *testing.T) {
+	const request = "POST /upload HTTP/1.1\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"10\r\n0123456789\r\n\r\nab\r\n3;x=y\r\nxyz\r\n"
+	const end = "0\r\nTrailer: z\r\n\r\n"
+	for i := range len(request) {
+		c := newSyntheticSpeedConn()
+		for _, piece := range []string{request[:i], request[i:]} {
+			if _, err := c.Write([]byte(piece)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.head != "" {
+			t.Fatalf("cut at %d: answered before the last chunk: %q", i, c.head)
+		}
+		c.Close()
+		if header, body := syntheticResponse(t, request[:i], request[i:], end); !strings.HasPrefix(header, "HTTP/1.1 200 OK") || body != "received 19\n" {
+			t.Fatalf("cut at %d: %q %q", i, header, body)
+		}
+	}
+}
+
+// A chunk size that is none, or a size line without an end, ends the upload
+// with an answer instead of a wait.
+func TestSyntheticSpeedChunkedUploadRefusesABadSize(t *testing.T) {
+	for _, line := range []string{"\r\n", "-1\r\n", "g\r\n", "ffffffffffffffff\r\n", strings.Repeat("0", syntheticSpeedMaxRequestByteCount+1)} {
+		header, _ := syntheticResponse(t, "POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", line)
+		if !strings.HasPrefix(header, "HTTP/1.1 400 ") {
+			t.Errorf("size line of %d bytes: %q", len(line), header)
+		}
 	}
 }
 

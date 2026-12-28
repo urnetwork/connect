@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -56,6 +57,13 @@ func testPlatformAutoCanceledH1AdmissionReleasesPendingH3(t *testing.T, blockH1 
 				socketOpenCount.Add(1)
 				return nil, errors.New("synthetic canceled Auto reached socket factory")
 			},
+		}
+		if blockH1 {
+			// with an extender the h1 claim is taken before the dial
+			strategySettings.ExtenderConfigs = []*ExtenderConfig{{
+				Profile: ExtenderProfile{ConnectMode: ExtenderConnectModeTcpTls, ServerName: "extender.test", Port: 443},
+				Ip:      netip.MustParseAddr("192.0.2.2"),
+			}}
 		}
 		strategy := NewClientStrategy(context.Background(), strategySettings)
 		defer strategy.Close()

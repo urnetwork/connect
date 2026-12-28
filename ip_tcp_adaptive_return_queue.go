@@ -188,7 +188,7 @@ func (self *tcpReturnReadQueue) offerWithContext(ctx context.Context, packet []b
 
 		if promote {
 			// No queue lock is held across the shared budget's admission lock.
-			memory, admitted := reserveNatMemory(self.workspace.budget, self.workspace.incrementBytes)
+			memory, admitted := reserveNatMemory(self.chunkBudget, self.workspace.incrementBytes)
 			if self.afterFundingAttemptForTest != nil {
 				self.afterFundingAttemptForTest(admitted)
 			}

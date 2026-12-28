@@ -197,16 +197,11 @@ func (self *SendSequence) selectDueRecovery(
 			return sendRecoverySelection{}, sendRecoverySelectionDeferred, nil
 		}
 	}
-	laneVerdict := laneTimerNotApplicable
-	if item.recoveryKind == sendRecoveryNone {
-		laneVerdict = self.laneTimerVerdictFor(item)
-	}
-	// Confirmed raw H1 residence applies to an unproved ordinary
-	// timeout, anchored to this item's actual first physical write.
-	// Explicit recovery and a proved same-lane hole retain their
-	// own due boundary. Drained probes share the same fixed bound.
+	// Confirmed raw H1 residence applies to an ordinary timeout,
+	// anchored to this item's actual first physical write. Explicit
+	// recovery keeps its own due boundary.
 	if service := self.windowPacer.service; service != nil &&
-		item.recoveryKind == sendRecoveryNone && laneVerdict != laneTimerEndpointDrop &&
+		item.recoveryKind == sendRecoveryNone &&
 		!self.fifoRepairPassed(item) && item.sendCount == 1 &&
 		item.reliableCarrierObserved && !item.unreliableCarrierObserved &&
 		!item.carrierChanged && flightPolicy.h1Only {
@@ -239,93 +234,14 @@ func (self *SendSequence) selectDueRecovery(
 	// earlier relay-carried hole a direct-lane loss.
 	holeCarrier := gapHoleCarrierOf(item)
 	item.recoveryKind = sendRecoveryNone
-	// §34.3: what this firing means is decided by this item's own
-	// lane and by its position in it. Anything acknowledged above
-	// it means write it; anything below it since it last looked
-	// means the lane is draining toward it, so wait; neither means
-	// write it if it is the lane's oldest unacknowledged item and
-	// otherwise ride that head.
 	if recoveryKind == sendRecoveryNone {
-		if laneVerdict != laneTimerNotApplicable {
-			// this firing has now looked: the next one asks what
-			// moved on this lane since
-			if highest, acked := self.laneHighestAcked(item.carrierRoute); acked {
-				item.laneAckedAtLastFiring = highest
-			}
-		}
 		self.observeReliableLaneFiring(
 			item,
 			self.resendIntervalForItem(item, item.sendCount),
 			sendTime,
 		)
 	}
-	if laneVerdict == laneTimerEndpointDrop {
-		// the route delivered past this item, so it was dropped at
-		// an endpoint: written with backoff, as today
-		self.client.laneProvenTimeoutWriteCount.Add(1)
-	} else if laneVerdict == laneTimerSilent {
-		// §34.3 rule 3. Nothing on this item's lane has moved
-		// since it last looked, so no acknowledgement is coming to
-		// prove it and none will: the receiver's own drops can
-		// remove every later same-lane item, which is how the
-		// proof chain breaks. The lane's oldest unacknowledged
-		// item is written on its own timer, with setHead where it
-		// is the sequence head, which is also the only path that
-		// re-establishes a receiver that silently lost the
-		// sequence. Everything else on the lane rides that head,
-		// so one write recovers a dropped batch a position at a
-		// time rather than a window at a time.
-		head := self.laneOldestOutstanding(item.carrierRoute)
-		if head != nil && head != item {
-			// Held until the head's next firing. When the head is
-			// due in this pass and not yet written, that is the
-			// interval its write is about to schedule; never a
-			// time already past, which would spin this item
-			// through the loop.
-			holdUntil := head.resendTime
-			if !sendTime.Before(holdUntil) {
-				holdUntil = sendTime.Add(
-					self.resendIntervalForItem(head, head.sendCount+1))
-			}
-			item.resendTime = holdUntil
-			item.recoveryKind = sendRecoveryNone
-			self.addResendItem(item)
-			self.client.laneProbeRideCount.Add(1)
-			return sendRecoverySelection{}, sendRecoverySelectionDeferred, nil
-		}
-		self.client.laneProbeWriteCount.Add(1)
-	} else if laneVerdict == laneTimerDraining {
-		// §34.3 rule 2. Something below this item was
-		// acknowledged on its own lane since it last looked, so
-		// on a FIFO lane the lane is draining toward it and it is
-		// next: re-armed with backoff, no limit, no since-last
-		// term and no estimate read. §32.4 re-armed here on the
-		// absence of a later same-lane acknowledgement instead,
-		// which is unbounded when the receiver's own drops remove
-		// every item that could carry that proof; this re-arm
-		// rests on an acknowledgement that arrived, so a lane
-		// that stops answering leaves it at once. This is §13.5's
-		// deferral and §27.3's ride collapsed into the one action
-		// they were both answers to.
-		// The count is advanced before the interval is read, so
-		// the re-arms keep the rewrite's own timer: a timer that
-		// fired at one interval is next due at three, then seven.
-		item.timeoutDeferCount += 1
-		item.timeoutDeferAckTime = self.lastCumulativeAckTime
-		item.deferralOutstanding = true
-		// No bound on this re-arm, and in particular no
-		// liveness due time to clamp the sequence head to.
-		// Re-establishing a receiver that silently lost the
-		// sequence needs a setHead rewrite, and rule 3 is what
-		// produces it: a receiver in that state acknowledges
-		// nothing, so nothing on the lane ever moves, so the head
-		// is never held here in the first place.
-		item.resendTime = sendTime.Add(
-			self.deferredResendInterval(item, self.rttWindow.ScaledRtt()))
-		self.addResendItem(item)
-		self.client.timeoutResendDeferCount.Add(1)
-		return sendRecoverySelection{}, sendRecoverySelectionDeferred, nil
-	} else if recoveryKind == sendRecoveryNone && !self.lastCumulativeAckTime.IsZero() {
+	if recoveryKind == sendRecoveryNone && !self.lastCumulativeAckTime.IsZero() {
 		scaledRtt := self.rttWindow.ScaledRtt()
 		if sendTime.Sub(self.lastCumulativeAckTime) < scaledRtt {
 			// M4: a whole-window timeout while the cumulative ack is
@@ -357,7 +273,7 @@ func (self *SendSequence) selectDueRecovery(
 	if recoveryKind == sendRecoveryNone && item.unreliableFlightTracked {
 		reliableOnlyResend = self.observeUnreliableResendTimeout(item, flightPolicy)
 	}
-	item.selectiveAcked = false
+	self.reopen(item)
 
 	// resend
 	var transferFrameBytes []byte
@@ -459,8 +375,10 @@ func (self *SendSequence) writeSelectedRecovery(item *sendItem, selection sendRe
 		switch recoveryKind {
 		case sendRecoveryNone, sendRecoverySelectiveGap, sendRecoveryCarrierChange:
 			// the receiver did not get a Pack, and the flows behind it on
-			// lane zero wait for this write: what data lanes are for
-			if self.logicalLane == 0 {
+			// lane zero wait for this write: what data lanes are for. Until a
+			// flow has met the hold there is none that a lane would have spared
+			// the wait, as when the pair's first Pack is written again.
+			if hold := self.logicalLaneOpeningHold; self.logicalLane == 0 && (hold == nil || 0 < hold.admittedByteCount.Load()) {
 				self.releaseLogicalLaneOpeningHold()
 			}
 		}

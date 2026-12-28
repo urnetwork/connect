@@ -34,8 +34,8 @@ func newConsumerPaidPackByteFixture(t *testing.T, layout consumerPaidPackByteLay
 		value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
+		value.SendBufferSettings.SuppressGroupedAck = senderIsOlder(t)
 		value.SendBufferSettings.ApplyWindowSizing()
 		value.SendBufferSettings.SequenceBufferSize = 0
 		value.SendBufferSettings.ProtocolVersion = 2
@@ -53,12 +53,6 @@ func newConsumerPaidPackByteFixture(t *testing.T, layout consumerPaidPackByteLay
 			receive.ReceiveQueueMaxByteCount = layout.leafBytes
 			receive.SequenceBufferSize, receive.H1SequenceBufferSize = layout.countLimit, layout.countLimit
 			receive.SequenceBufferByteCount, receive.H1SequenceBufferByteCount = layout.byteLimit, layout.byteLimit
-			receive.H1SequenceBufferAdaptiveMaxSize = 0
-			receive.H1SequenceBufferAdaptiveStepSize = 0
-			receive.H1SequenceBufferAdaptiveSaturationThreshold = 0
-			receive.H1SequenceBufferAdaptiveSaturationWindow = 0
-			receive.H1SequenceBufferAdaptiveMaxByteCount = 0
-			receive.H1SequenceBufferAdaptiveStepByteCount = 0
 			receive.ReceiveHoldPolicy = ReceiveHoldCommittedPrefix
 			receive.AdvertiseReceiveWindow = false
 			receive.PackQueueBudget = pack

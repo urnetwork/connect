@@ -31,11 +31,6 @@ func TestReceiveSequenceMalformedContractRejectsRetransmits(t *testing.T) {
 		settings.ReceiveBufferSettings,
 	)
 	defer sequence.Close()
-	sequence.peerAudit = NewSequencePeerAudit(
-		client,
-		source,
-		settings.ReceiveBufferSettings.MaxPeerAuditDuration,
-	)
 	err := sequence.registerContracts(&receiveItem{
 		contractFrame: &protocol.Frame{
 			MessageType:  protocol.MessageType_TransferContract,

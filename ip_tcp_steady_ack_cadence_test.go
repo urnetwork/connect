@@ -22,13 +22,6 @@ import (
 // the ceiling. A cadence in segments is a clock that does not wait on the
 // window having grown.
 //
-// This is not §26's recovery quickack, which is a separate mechanism with its
-// own rows in ip_tcp_ack_starvation_test.go. That phase is entered only on
-// evidence that the peer's window is small — loss, connection start,
-// resumption after idle — and is bounded so that it cannot run in steady
-// state, which is the regime this row is in. It is off here, and this row
-// still holds.
-//
 // Driven by ordering rather than by a clock, because the defect is an ordering
 // property: k in-order segments are a count, and on the tree before this the
 // nothing counts them. The row asserts the decisions the send loop takes and
@@ -53,9 +46,6 @@ func TestSteadyUploadIsAcknowledgedOnACadenceNotOnTheWindowHavingGrown(t *testin
 		// further away, and the cadence counts segments rather than time.
 		sequence.tcpBufferSettings.AckCompressTimeout = 50 * time.Millisecond
 		sequence.tcpBufferSettings.SteadyAckEverySegments = steadyAckEverySegments
-		// §26's phase is off: this is the steady state, which that phase is
-		// bounded to stay out of
-		sequence.tcpBufferSettings.QuickackEverySegments = 0
 		sequence.afterAckClockForTest = func(clock tcpAckClock) {
 			switch clock {
 			case tcpAckClockHalfWindow:
@@ -136,7 +126,6 @@ func TestSteadyCadenceDoesNotAcknowledgeShortOfItsSpacing(t *testing.T) {
 	harness := newTcpReorderTestHarnessWithSetup(t, 1000, 128, 0, func(sequence *TcpSequence) {
 		sequence.tcpBufferSettings.AckCompressTimeout = 50 * time.Millisecond
 		sequence.tcpBufferSettings.SteadyAckEverySegments = steadyAckEverySegments
-		sequence.tcpBufferSettings.QuickackEverySegments = 0
 		sequence.afterAckClockForTest = func(clock tcpAckClock) {
 			if clock == tcpAckClockSteadyCadence {
 				cadenceCount.Add(1)

@@ -161,7 +161,7 @@ func runReceiptBurstBenchmarkOwner(cancelQueued bool) (result receiptBurstBenchm
 	settings.SkipClientKeyPublication = true
 	receive := DefaultReceiveBufferSettingsWithBufferSize(receiptBurstBenchmarkCount)
 	receive.ProgressObserver = nil
-	receive.IdleTimeout, receive.GapTimeout, receive.MaxPeerAuditDuration = time.Hour, time.Hour, time.Hour
+	receive.IdleTimeout, receive.GapTimeout = time.Hour, time.Hour
 	receive.AckCompressTimeout, receive.WriteTimeout = 0, 0
 	receive.ReliablePackHandoffTimeout, receive.H1PackHandoffTimeout = 0, 0
 	receive.ReceiveQueueBudget, receive.ReceiveQueueMinByteCount = receiveBudget, 0

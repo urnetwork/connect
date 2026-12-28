@@ -49,7 +49,7 @@ func TestReceiveHoldSelectivePromisePreservesPacingReceiverHold(t *testing.T) {
 		held := fixture.write(receiveHoldPromisePayloadByteCount)
 		time.Sleep(receiverHoldTestPath / 2)
 		selective := fixture.receive(held)
-		if !selective.ack.Selective || !bytes.Equal(selective.ack.MessageId, held.pack.MessageId) || fixture.deliveredCount != 1 {
+		if !ackHolds(t, selective.ack, held.pack) || fixture.deliveredCount != 1 {
 			t.Fatal("fixture did not promise the held frame before delivery")
 		}
 		time.Sleep(receiverHoldTestPath / 2)

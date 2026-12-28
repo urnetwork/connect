@@ -164,6 +164,10 @@ message Pack {
     // On the original singleton opening, permits a separate ownership
     // notification and a typed pre-dial cancellation receipt.
     bool queued_opening_feedback = 16;
+
+    // The sender reads Ack.held. On every Pack, so any arrival tells the receiver, which
+    // keeps it for this sequence. Without it, each held message gets an Ack of its own.
+    bool grouped_ack = 17;
 }
 
 // Identifies a provider's accepted original opening in its authenticated
@@ -337,6 +341,39 @@ message Ack {
     // Optional confirmation for an opted-in, queued generation canceled by
     // its own reset before the dial-start transition.
     optional QueuedOpeningCancellation queued_opening_cancellation = 18;
+
+    // Everything that has arrived, in one Ack. Only to a sender that set Pack.grouped_ack.
+    // message_id is then the newest message through which nothing is missing, also when that
+    // is unchanged. Before the first there is none: then selective is set, and message_id is
+    // one that is held.
+    HeldMessages held = 19;
+}
+
+// What a receiver has of a sequence beyond a missing message. All of it every time that it
+// fits (more), so an Ack that is lost or late leaves nothing open. It acknowledges nothing for
+// good: a message that a later complete Ack does not name is gone, and has to be sent again.
+// One that was delivered ahead of its order (Pack.deliver_immediately) has an Ack of its own
+// and is not named here.
+message HeldMessages {
+    // A random number that each receiver of the sequence draws once. A receiver that lost its
+    // state is another one.
+    fixed32 receiver = 1;
+
+    // Counts this receiver's Acks. The sender takes only the newest, for an older one can name
+    // a message that is gone since.
+    uint64 order = 2;
+
+    // Sequence number of the message that is answered, if it is not that of message_id. It is
+    // held, or was turned away. The Ack's tag, if there is one, is then this message's.
+    optional uint64 arrival = 3;
+
+    // Varints in pairs: how many sequence numbers are not held since the end of the last pair,
+    // first since zero, and how many follow that are held. Only the first of all can be zero.
+    // They are read where they are, so an Ack with many ranges takes no memory.
+    bytes ranges = 4;
+
+    // The ranges are incomplete: more is held than fits. What is not named may still be held.
+    bool more = 5;
 }
 
 // Absolute ordinals in the acknowledged sequence and the same provider

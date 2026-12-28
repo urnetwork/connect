@@ -117,7 +117,7 @@ func TestPublicRepeatedFutureRetriesDoNotDelayNewCurrentDataProbe(t *testing.T) 
 			})
 		ownedSender.Store(fixture.sender)
 		defaults, configured := DefaultSendBufferSettings(), fixture.sender.settings.SendBufferSettings
-		if configured.ReliableLaneProvenRecovery || !configured.DeferTimeoutResendWhileCumulativeProgress ||
+		if !configured.DeferTimeoutResendWhileCumulativeProgress ||
 			!configured.DeferTimeoutResendBackoff || configured.MinResendInterval != defaults.MinResendInterval ||
 			configured.RttMinResendInterval != defaults.RttMinResendInterval || configured.MaxResendInterval != defaults.MaxResendInterval ||
 			configured.AckTimeout != defaults.AckTimeout || configured.DeliverySizedWindowScale <= 0 {

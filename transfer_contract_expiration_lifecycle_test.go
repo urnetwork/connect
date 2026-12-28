@@ -184,7 +184,6 @@ func newExpirationLifecycleFixture(t *testing.T, announceAhead bool, configure .
 		value.EncryptionSettings.Mode = EncryptionModeOff
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.ContractManagerSettings.InitialContractTransferByteCount = kib(64)
 		value.ContractManagerSettings.StandardContractTransferByteCount = kib(256)
 		value.ContractManagerSettings.ContractQueueExpireTimeout = time.Hour

@@ -142,7 +142,6 @@ func newClockSkewFixture(t *testing.T, platformAhead time.Duration) *clockSkewFi
 		value.EncryptionSettings.Mode = EncryptionModeOff
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.ContractManagerSettings.ContractQueueExpireTimeout = time.Hour
 		value.SendBufferSettings.ContractAheadScale = 0
 		value.SendBufferSettings.ContractPrefetchLeadTime = 0

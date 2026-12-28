@@ -129,8 +129,9 @@ type TransferMemoryBudget struct {
 	// the admissionLock.
 	inTurnWaiterCount int
 	// Closed when work of the tree is refused memory or has to wait for it, for
-	// the holders that give their own back then (tryReserveSpare). Nil without
-	// one. Only the admission root keeps it, under its admissionLock.
+	// the holders that give their own back then (tryReserveSpare, holdSpare).
+	// Nil without one. Only the admission root keeps it, under its
+	// admissionLock.
 	spareRefused chan struct{}
 	// The shares carved out of the budget for work that takes turns of its own
 	// (newTransferMemoryBudgetTurnShareWithParent): their reservations do not
@@ -141,6 +142,11 @@ type TransferMemoryBudget struct {
 	// The budget is an even share (newTransferMemoryBudgetEvenShareWithParent).
 	// Immutable.
 	evenShare bool
+	// The part of what the budget holds that has to stay free when it is given
+	// more, and how much at least (newTransferMemoryBudgetLeavingWithParent). 0
+	// for a budget that may take its parents' last room. Immutable.
+	leaveDivisor      ByteCount
+	leaveMinByteCount ByteCount
 	// Until roomEndTime this even share is given no more than it holds while
 	// roomShare holds nothing (leaveRoomFor), and then roomTimer asks for its
 	// waiters again. Nil for a share that never left room. Guarded by the
@@ -151,6 +157,9 @@ type TransferMemoryBudget struct {
 	// The shares of the dials that reserve from this budget, by what carries
 	// them (transport_dial_memory.go). Nil before the first dial.
 	dialShares atomic.Pointer[dialMemoryShares]
+	// The part of this budget for what arrives without a promise
+	// (ReceiveBufferSettings.unpromisedReceiveBudget). Nil before the first.
+	unpromisedReceive atomic.Pointer[TransferMemoryBudget]
 
 	// Admission waiters are intrusive and own reusable one-item channels.
 	// Releasing one receive-window reservation wakes only the number of
@@ -290,6 +299,18 @@ func newTransferMemoryBudgetTurnShareWithParent(totalByteCount ByteCount, parent
 func newTransferMemoryBudgetEvenShareWithParent(parent *TransferMemoryBudget) *TransferMemoryBudget {
 	budget := NewTransferMemoryBudgetWithParent(math.MaxInt64, parent)
 	budget.evenShare = true
+	return budget
+}
+
+// An exact-admission child, as NewTransferMemoryBudgetWithParent makes, for one of
+// many owners of the same memory, such as the downloads of one of a nat's clients.
+// It is given more only while 1/divisor of what it holds, and at least
+// minByteCount, stays free after it in each parent. It never has to leave more than
+// it holds itself, so one that holds nothing takes the last room. It has no total of
+// its own, and sets no memory aside.
+func newTransferMemoryBudgetLeavingWithParent(divisor ByteCount, minByteCount ByteCount, parent *TransferMemoryBudget) *TransferMemoryBudget {
+	budget := NewTransferMemoryBudgetWithParent(math.MaxInt64, parent)
+	budget.leaveDivisor, budget.leaveMinByteCount = divisor, minByteCount
 	return budget
 }
 
@@ -612,10 +633,14 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 }
 
 // Whether tryReserveUnderWithLock would reserve byteCount. Where the memory does
-// not reach, the holders of tryReserveSpare are asked for theirs.
+// not reach, the holders of tryReserveSpare and holdSpare are asked for theirs.
 func (self *TransferMemoryBudget) fitsUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
 	if byteCount < 0 {
 		return false
+	}
+	if 0 < self.leaveDivisor {
+		held := self.UsedByteCount()
+		leaveByteCount = max(leaveByteCount, min(held, max(self.leaveMinByteCount, held/self.leaveDivisor)))
 	}
 	if self.roomByteCount(headRecovery)-leaveByteCount < byteCount {
 		self.admissionRoot().endSparesWithLock()
@@ -837,14 +862,33 @@ func (self *TransferMemoryBudget) tryReserveSpare(byteCount ByteCount) (refused 
 	if !reserved {
 		return nil, false
 	}
-	if root.spareRefused == nil {
-		root.spareRefused = make(chan struct{})
-	}
-	return root.spareRefused, true
+	return root.spareRefusedWithLock(), true
 }
 
-// Asks the holders of tryReserveSpare for their memory. Called on the admission
-// root with its admissionLock held.
+// As tryReserveSpare, for bytes that the caller holds already and keeps while
+// leaveByteCount is free beside them: false when less is, and the caller asks
+// again when refused closes.
+func (self *TransferMemoryBudget) holdSpare(leaveByteCount ByteCount) (refused <-chan struct{}, spare bool) {
+	root := self.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	if self.roomByteCount(false) < leaveByteCount {
+		return nil, false
+	}
+	return root.spareRefusedWithLock(), true
+}
+
+// What closes when the holders of spare memory are asked for it. Called on the
+// admission root with its admissionLock held.
+func (self *TransferMemoryBudget) spareRefusedWithLock() <-chan struct{} {
+	if self.spareRefused == nil {
+		self.spareRefused = make(chan struct{})
+	}
+	return self.spareRefused
+}
+
+// Asks the holders of tryReserveSpare and holdSpare for their memory. Called on
+// the admission root with its admissionLock held.
 func (self *TransferMemoryBudget) endSparesWithLock() {
 	if self.spareRefused != nil {
 		close(self.spareRefused)

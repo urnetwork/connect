@@ -306,7 +306,7 @@ func TestPlatformMobileLiveH3DnsPumpBidirectionalAndTeardown(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			if cap(route) != 4 {
+			if cap(route) != 1+settings.smallSendPlaceCount() {
 				t.Fatalf("live H3 route depth=%d", cap(route))
 			}
 			want := settings.H3BudgetByteCount

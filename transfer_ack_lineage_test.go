@@ -342,7 +342,7 @@ func TestTransferAckLineageCumulativeBatchPreservesEveryOwner(t *testing.T) {
 		second, secondTerminal := ackLineageSend(t, fixture, trace, 1)
 		third, thirdTerminal := ackLineageSend(t, fixture, trace, 2)
 		selective := fixture.receive(third)
-		if !selective.ack.Selective {
+		if !ackHolds(t, selective.ack, third.pack) {
 			t.Fatal("out-of-order third message did not enter the receive hold")
 		}
 		fixture.drop(selective)

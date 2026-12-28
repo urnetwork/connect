@@ -428,7 +428,6 @@ func newNoAckAdvanceFixture(t *testing.T, configure ...func(*ClientSettings)) *n
 		value.EncryptionSettings.Mode = EncryptionModeOff
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.ContractManagerSettings.InitialContractTransferByteCount = kib(64)
 		value.ContractManagerSettings.StandardContractTransferByteCount = kib(256)
 		value.ContractManagerSettings.ContractQueueExpireTimeout = time.Hour

@@ -216,12 +216,15 @@ func TestABoundedLineLeavesTheRestOfADownloadOutside(t *testing.T) {
 
 // A fixture whose downloads have the bound under way, more than it allows from then
 // on, and wait with more. Nothing is left on the wire.
-func newUsedUpLineFixture(t *testing.T) *connectionTurnsFixture {
+func newUsedUpLineFixture(t *testing.T, configure ...func(*SendBufferSettings)) *connectionTurnsFixture {
 	t.Helper()
 	const downloadCount, groupCount, packetCount = 3, 18, 16
 	const bound, begins = 256 * 1024, 288 * 1024
 	f := newConnectionTurnsFixture(t, func(s *SendBufferSettings) {
 		s.ResendQueueMinByteCount = bound
+		for _, change := range configure {
+			change(s)
+		}
 	})
 	f.sender.boundWindowsByLine()
 	sequence := f.sequence()
@@ -351,6 +354,60 @@ func TestMessagesKeepTheirOrderAtTheLinesBound(t *testing.T) {
 		if !slices.Equal(arrived, want) {
 			t.Errorf("the page's last packets arrived as %d, want %d", arrived, want)
 		}
+	})
+}
+
+// A message that may go past the bound needs memory too. While others have it, the
+// message waits, and the send loop rests. It goes out when there is room again.
+func TestAMessagePastTheLinesBoundWaitsForMemory(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const page, packetCount, payloadByteCount = 42000, 2, 1200
+		budget := NewTransferMemoryBudget(8 * 1024 * 1024)
+		f := newUsedUpLineFixture(t, func(s *SendBufferSettings) {
+			s.ResendQueueBudget, s.ResendQueueRetainedByteAccounting = budget, true
+		})
+		sequence := f.sequence()
+		others, turns := ByteCount(0), 0
+		f.loop.stop(t, func() bool { return true }, func() {
+			f.offerGroupOf(page, packetCount, payloadByteCount)
+		}, func() {
+			// room for the smallest message, and not for this one
+			needs := func(byteCount ByteCount, frameCount int) ByteCount {
+				return (&sendItem{}).retainedMemoryByteCount(sequence.retainedSendFrameByteCount(byteCount, frameCount),
+					frameCount, sequence.sendBufferSettings.ProtocolVersion < 2)
+			}
+			room := needs(packetCount*payloadByteCount, packetCount) - 1
+			if room < needs(0, 0) {
+				t.Fatal("premise: this message needs no more memory than the smallest")
+			}
+			others = budget.Available() - room
+			if !budget.TryReserve(others) {
+				t.Fatal("premise: the memory was not filled")
+			}
+			// Without a rest the loop never gives the time a chance to go on.
+			when := func() bool {
+				if turns += 1; turns == 1000 {
+					budget.Release(others)
+					others = 0
+				}
+				return false
+			}
+			f.loop.when.Store(&when)
+		})
+		f.loop.when.Store(nil)
+		if 1000 <= turns {
+			t.Error("the send loop doesn't rest while a message past the bound waits for memory")
+		} else if written := len(f.senderOut); written != 0 {
+			t.Errorf("%d messages were written without memory for them", written)
+		}
+		time.Sleep(100 * time.Millisecond)
+		budget.Release(others)
+		synctest.Wait()
+		if written := f.receivePackets(page, f.next[page]-packetCount*payloadByteCount, payloadByteCount); written != packetCount {
+			t.Errorf("%d packets went past the bound when there was memory again, want %d", written, packetCount)
+		}
+		f.receiveAll()
 	})
 }
 
@@ -1023,6 +1080,31 @@ func TestWindowLineFollowsASlowerLineAtOnce(t *testing.T) {
 			t.Fatalf("a message written %.1f s after the change took %.2f s", (writtenAt - slower).Seconds(), line.took.Seconds())
 		}
 	})
+}
+
+// A line that was slow for a while and then fast gets slow again. Its messages are in
+// time as soon as on a line that was never slow before.
+func TestALineThatGetsSlowAgainIsBoundedAsSoon(t *testing.T) {
+	for _, fast := range []float64{20e6, 50e6} {
+		slowest := map[bool]time.Duration{}
+		for _, slowBefore := range []bool{false, true} {
+			line := &countedLine{bitRate: func(at time.Duration) float64 {
+				if at < 20*time.Second && slowBefore || 40*time.Second <= at {
+					return 1e6
+				}
+				return fast
+			}}
+			line.run(100*time.Second, func(at time.Duration) {
+				// What was under way when the line got slow has arrived by then.
+				if 60*time.Second <= at {
+					slowest[slowBefore] = max(slowest[slowBefore], line.took)
+				}
+			})
+		}
+		if slowest[false] == 0 || slowest[false]+500*time.Millisecond < slowest[true] {
+			t.Errorf("from %.0f to 1 Mbit/s: messages take up to %s when the line was slow before, and up to %s when it wasn't", fast/1e6, slowest[true], slowest[false])
+		}
+	}
 }
 
 // The line swings between two rates. The queue of the slow stretches is the

@@ -56,7 +56,6 @@ func runNoAckContractContinuity(t *testing.T, group bool, flags byte, closeAfter
 			settings.Log = log
 			settings.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 			settings.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-			settings.ContractManagerSettings.LegacyCreateContract = false
 		}
 		f := newReliableTcpIngressFixture(t, 4, nil, contractsAtFakeTime)
 		f.establishForControl()

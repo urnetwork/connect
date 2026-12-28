@@ -160,7 +160,6 @@ func exerciseRolloverRelayLoss(t *testing.T, loss rolloverRelayLoss, messageCoun
 			value.EncryptionSettings.Mode = EncryptionModeOff
 			value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 			value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-			value.ContractManagerSettings.LegacyCreateContract = false
 			// a small opening contract and a capped successor, so the
 			// rollover lands inside the flow
 			value.ContractManagerSettings.InitialContractTransferByteCount = kib(256)

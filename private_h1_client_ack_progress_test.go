@@ -72,7 +72,6 @@ func privateH1ClientAckProgress(t *testing.T, plus, cancelCarrier bool) {
 			settings.ProtocolVersion = 2
 			settings.SequenceBufferSize = 1
 			settings.H1SequenceBufferSize = 1
-			settings.H1SequenceBufferAdaptiveMaxSize = 0
 			settings.PackQueueBudget = packBudget
 			settings.PackQueueRetainedByteAccounting = true
 			settings.ReceiveQueueBudget = rxBudget

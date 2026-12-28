@@ -66,8 +66,7 @@ package connect
 // closed: every otherwise public destination is a drop with the reason
 // provider-local-unknown. Every refusal of the guard is a drop and not an
 // incident: neither this host's own addresses nor a failed read of them is
-// the consumer's doing, and an incident reports its source for abuse
-// (Client.ReportAbuse, sent when ClientSettings.SendPeerAudits is set).
+// the consumer's doing, and an incident counts as abuse by its source.
 // Because a guard reads synchronously, a provider is in that state only while
 // the platform refuses the read, which the refresh loop retries every
 // interval and after every network change. A failed later read keeps the last

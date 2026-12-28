@@ -19,6 +19,17 @@ package connect
 //   - a waiting attempt takes the dial's own reservation as soon as the
 //     attempt holding it ends, giving up its place in the ledger's line.
 //
+// An attempt that can take its memory at its tls handshake
+// (clientDialer.takesMemoryAtHandshake) does so, unless another attempt has the dial's
+// own reservation. It needs none before its tcp connection stands, and where no tcp dial
+// is answered it would hold what the dials of h3 and of an extender can use. So an h1
+// dial starts without its reservation (newLateDialAttemptMemory), and the first attempt
+// that needs memory reserves it as the dial's own. An attempt does not wait at its
+// handshake, where the wait would count against the timeouts of the attempt and of the
+// platform. The attempt fails when the ledger has no room for it, and when the dial has no
+// reservation at all the dial ends (isRefused): the next one has its reservation before it
+// starts, as every other dial.
+//
 // An attempt that makes a second tls handshake (net_ech.go dialTls: the edge
 // rejected its ECH config) reserves the second handshake's extra
 // (H1DialRetryMemoryByteCount) before it starts, through the attempt's hold
@@ -59,10 +70,15 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// The ledger had no room for an attempt's memory at its handshake, which says nothing
+// about the network.
+var errDialMemoryBudget = errors.New("dial memory budget is full")
 
 type dialAttemptMemoryKey struct{}
 
@@ -100,6 +116,10 @@ type dialAttemptMemory struct {
 	// the own reservation went back to the ledger: at the dial's end, or
 	// given back by an attempt that waits for its second handshake
 	ownReleased bool
+	// the dial has not reserved its own yet: the first attempt that needs memory does
+	late bool
+	// the ledger had no room for that
+	refused bool
 	// closed and replaced when the own reservation becomes free; nil once the
 	// dial has ended
 	ownFree chan struct{}
@@ -120,6 +140,98 @@ func newDialAttemptMemory(budget *TransferMemoryBudget, byteCount ByteCount, ret
 	}
 	memory.heldByteCount.Store(int64(byteCount))
 	return memory
+}
+
+// The attempt memory of a dial that has reserved nothing: its first attempt that needs
+// memory reserves the dial's own.
+func newLateDialAttemptMemory(budget *TransferMemoryBudget, byteCount ByteCount, retryByteCount ByteCount) *dialAttemptMemory {
+	memory := newDialAttemptMemory(budget, byteCount, retryByteCount)
+	if memory != nil {
+		memory.late, memory.ownReleased = true, true
+		memory.heldByteCount.Store(0)
+	}
+	return memory
+}
+
+// Whether the dial is over because the ledger had no room for its reservation. The
+// next one waits for it before it starts.
+func (self *dialAttemptMemory) isRefused() bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.refused
+}
+
+// Runs an attempt of the dialer, which takes its memory before it starts, or at its tls
+// handshake (startDialHandshake) while no other attempt has the dial's own.
+func (self *dialAttemptMemory) eval(ctx context.Context, dialer *clientDialer, eval func(ctx context.Context, dialer *clientDialer) *evalResult) *evalResult {
+	if self == nil {
+		return eval(ctx, dialer)
+	}
+	takesNow := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return self.late || dialer.takesMemoryAtHandshake && !self.ownHeld && !self.ownReleased && !self.spare
+	}()
+	hold := &dialAttemptHold{memory: self}
+	attemptCtx, release := context.WithValue(ctx, dialAttemptHoldKey{}, hold), hold.release
+	if !takesNow {
+		var ok bool
+		if attemptCtx, release, ok = self.acquire(ctx); !ok {
+			return nil
+		}
+	} else if !dialer.takesMemoryAtHandshake && !hold.takeNow() {
+		return &evalResult{err: errDialMemoryBudget, terminal: self.isRefused()}
+	}
+	defer release()
+	return eval(attemptCtx, dialer)
+}
+
+// Whether the memory that an attempt just reserved is the dial's own from now: it is for
+// the first attempt of a late dial.
+func (self *dialAttemptMemory) takesAsOwn() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.late || self.dialEnded {
+		return false
+	}
+	self.late, self.ownReleased, self.ownHeld = false, false, true
+	return true
+}
+
+// Reserves one attempt's memory if there is room now: the dial's own, or one more.
+func (self *dialAttemptMemory) reserveNow() (own bool, reserved bool) {
+	tookOwn := func() bool {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.ownHeld || self.ownReleased || self.dialEnded {
+			return false
+		}
+		self.ownHeld = true
+		return true
+	}()
+	if tookOwn {
+		return true, true
+	}
+	if self.backstop.Over() {
+		// one dial at a time
+		reserved = self.budget.tryReserveAlone(self.byteCount)
+	} else {
+		var waiter *transferMemoryReserveWaiter
+		if reserved, waiter = self.budget.tryReserveOrQueue(self.byteCount); waiter != nil {
+			waiter.abandon()
+		}
+	}
+	if !reserved {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.refused = self.late
+		return false, false
+	}
+	self.heldByteCount.Add(int64(self.byteCount))
+	return self.takesAsOwn(), true
 }
 
 // What the dial holds in the ledger (heldByteCount).
@@ -283,6 +395,31 @@ func (self *dialAttemptHold) release() {
 	if 0 < byteCount {
 		self.memory.giveBack(byteCount)
 	}
+}
+
+// The tcp connection of an attempt stands: the attempt takes its memory before the tls
+// handshake, unless it has it. Fails when the ledger has no room for it now.
+func startDialHandshake(ctx context.Context) error {
+	if hold := dialAttemptHoldFrom(ctx); hold != nil && !hold.takeNow() {
+		return errDialMemoryBudget
+	}
+	return nil
+}
+
+// Takes the attempt's memory if there is room now, unless the attempt has it or has
+// ended.
+func (self *dialAttemptHold) takeNow() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.released || self.own || 0 < self.byteCount {
+		return true
+	}
+	own, reserved := self.memory.reserveNow()
+	if reserved && !own {
+		self.byteCount = self.memory.byteCount
+	}
+	self.own = own
+	return reserved
 }
 
 // Reserves the extra of the attempt's second handshake (retryByteCount)
