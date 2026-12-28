@@ -5129,6 +5129,9 @@ func (self *PlatformTransport) runH3(
 				// path, unlike the cancel of a dial that was superseded
 				attemptCanceled = false
 				err = cause
+				// the mode it ended for has the gate first, and this one is
+				// back by the time that mode's dial can stall
+				reconnect = NewReconnect(self.settings.H3DnsRaceStallTimeout)
 			}
 			cancelDial()
 			releaseAttempt()
