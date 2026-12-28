@@ -102,6 +102,21 @@ func natReturnChunkByteCount(mtu int) ByteCount {
 		ByteCount(tcpReturnChunkFirstRowCount)*ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
 }
 
+// A client's returns leave the other clients of the nat this part of what they hold
+// (newNatClientReturnBudget).
+const natClientReturnLeaveDivisor = 8
+
+// The part of a nat's ledger for what is returned to one client, by all its TCP
+// flows together. It leaves the others at least one packet of the mtu, as a provider
+// takes it (providerReliablePacket.takeNatMemory). Nil without a ledger.
+func newNatClientReturnBudget(settings *TcpBufferSettings) *TransferMemoryBudget {
+	if settings.MemoryBudget == nil {
+		return nil
+	}
+	uploadByteCount := 320 + natTcpReturnPacketChargeByteCount(settings) + natPacketMemoryByteCount(nil)
+	return newTransferMemoryBudgetLeavingWithParent(natClientReturnLeaveDivisor, uploadByteCount, settings.MemoryBudget)
+}
+
 // The bytes of one flow's uploads charged to its nat's ledger, from their
 // admission until the flow's upstream or socket takes them (owner 2026-12-21:
 // keep a return chunk free, a flow's first upload exempt). A flow that has
@@ -590,7 +605,6 @@ func natTcpFundedFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 // independently regenerable controls retain their original ownership.
 type tcpReturnBatchWorkspace struct {
 	ctx            context.Context
-	budget         *TransferMemoryBudget
 	incrementBytes ByteCount
 	maximumBatch   int
 	funded         atomic.Bool
@@ -616,7 +630,7 @@ func newTcpReturnBatchWorkspace(ctx context.Context, settings *TcpBufferSettings
 		return nil
 	}
 	// the packets of a larger batch are charged each, as they are built
-	return &tcpReturnBatchWorkspace{ctx: ctx, budget: settings.MemoryBudget, maximumBatch: settings.WriteBatchSize,
+	return &tcpReturnBatchWorkspace{ctx: ctx, maximumBatch: settings.WriteBatchSize,
 		incrementBytes: natTcpReturnBatchWorkspaceByteCount(settings)}
 }
 

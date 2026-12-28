@@ -161,3 +161,86 @@ func testPhoneServesEveryoneBesideUploads(t *testing.T, uploadCount int, lost bo
 		requirePage("at the end")
 	})
 }
+
+// Two clients download, and one of them uploads as well. After the app that does both
+// was busy for a moment, all three go on each second.
+func TestPhoneThatSharesItsConnectionServesEveryoneWhileTheyAreAllBusy(t *testing.T) {
+	// start the message pool's worker outside the isolated clock
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		// as on a phone
+		const bufferSize = 21
+		fixture := newExitPageFixture(t, 250000, func(settings *ClientSettings) {
+			settings.ReceiveBufferSettings.SequenceBufferSize = bufferSize
+		})
+		download, upload := fixture.open(40001), fixture.open(40002)
+		otherDownload := fixture.openThroughAnotherClient(40003)
+		defer fixture.leaveFree(kib(80))()
+		fixture.keepSilent(download)
+		fixture.download(download)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		fixture.download(otherDownload)
+
+		site := &natGapUpstream{}
+		go site.read(upload.origin)
+		moved := func() [3]int {
+			return [3]int{int(fixture.receivedByteCount(40001)), len(site.bytes()), int(fixture.receivedByteCount(40003))}
+		}
+		for second := range 20 {
+			last, next := moved(), time.Now().Add(time.Second)
+			fixture.upload(upload, site, 2*(bufferSize+receiveImmediateRangeCapacity))
+			if second == 0 {
+				fixture.acknowledge(download)
+			}
+			time.Sleep(time.Until(next))
+			for i, now := range moved() {
+				if now == last[i] {
+					t.Errorf("%s stood still in second %d", []string{"the download", "the upload", "the other client's download"}[i], second+1)
+				}
+			}
+		}
+	})
+}
+
+// Beside a download that waits, what another client does goes on each second, a
+// download and an upload.
+func TestPhoneThatSharesItsConnectionServesTheOthersBesideAWaitingDownload(t *testing.T) {
+	for _, what := range []string{"a download", "an upload"} {
+		t.Run(what, func(t *testing.T) {
+			// start the message pool's worker outside the isolated clock
+			GetMessagePoolAggregateStats()
+			synctest.Test(t, func(t *testing.T) {
+				assertMessagePoolOwnership(t)
+				const otherPort = 40002
+				fixture := newExitPageFixture(t, 250000)
+				waiting, other := fixture.open(40001), fixture.openThroughAnotherClient(otherPort)
+				defer fixture.leaveFree(kib(80))()
+				fixture.keepSilent(waiting)
+				fixture.download(waiting)
+				time.Sleep(time.Second)
+				synctest.Wait()
+
+				moved := func() int { return int(fixture.receivedByteCount(otherPort)) }
+				site := &natGapUpstream{}
+				if what == "a download" {
+					fixture.download(other)
+				} else {
+					go site.read(other.origin)
+					moved = func() int { return len(site.bytes()) }
+				}
+				for second := range 20 {
+					last := moved()
+					if what == "an upload" {
+						fixture.upload(other, site, 1)
+					}
+					time.Sleep(time.Second)
+					if moved() == last {
+						t.Fatalf("%s stood still in second %d", what, second+1)
+					}
+				}
+			})
+		})
+	}
+}

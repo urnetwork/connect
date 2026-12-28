@@ -44,6 +44,8 @@ type natScriptedTcpFlow struct {
 	receiveNext uint32
 	synAcked    bool
 	received    []byte
+	// it acknowledges nothing
+	silent bool
 }
 
 func newNatScriptedTcpSource(t *testing.T, ctx context.Context, budget *TransferMemoryBudget) *natScriptedTcpSource {
