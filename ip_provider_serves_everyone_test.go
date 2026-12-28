@@ -5,6 +5,7 @@ package connect
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"testing"
 	"testing/synctest"
@@ -160,6 +161,69 @@ func testPhoneServesEveryoneBesideUploads(t *testing.T, uploadCount int, lost bo
 		}
 		requirePage("at the end")
 	})
+}
+
+// The others keep the phone busy, and a connection that was quiet goes on: its next
+// message arrives with the first copy.
+func TestAPhoneThatSharesItsConnectionTakesTheNextMessageOfAQuietConnection(t *testing.T) {
+	for _, packetCount := range []int{1, 3, 8} {
+		t.Run(fmt.Sprintf("%d packets", packetCount), func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				f := openMissingRoomFixture(t, packetCount, NewTransferMemoryBudget(mib(4)))
+				f.withHeadRecovery()
+				f.loseAlone(packetCount)
+				shared := f.receiver.settings.ReceiveBufferSettings.ReceiveQueueBudget
+				others := shared.Available()
+				if !shared.TryReserve(others) {
+					t.Fatal("the others could not keep the phone busy")
+				}
+				defer shared.Release(others)
+				f.again(f.front)
+				if !f.arrived() {
+					t.Fatal("the message was refused")
+				}
+				f.answer()
+				if f.ackedCount != f.sentCount {
+					t.Fatalf("%d of %d messages were acknowledged", f.ackedCount, f.sentCount)
+				}
+			})
+		})
+	}
+}
+
+// A phone that shares its connection comes near its own limit while it is busy. It keeps
+// to that limit, and a quiet connection goes on once there is room for it.
+func TestAPhoneThatSharesItsConnectionKeepsToItsLimitBesideAQuietConnection(t *testing.T) {
+	for _, some := range []bool{false, true} {
+		t.Run(fmt.Sprintf("some room %t", some), func(t *testing.T) {
+			assertMessagePoolOwnership(t)
+			synctest.Test(t, func(t *testing.T) {
+				f := openMissingRoomFixture(t, 1, NewTransferMemoryBudget(mib(4)))
+				f.withHeadRecovery()
+				f.loseAlone(1)
+				shared := f.receiver.settings.ReceiveBufferSettings.ReceiveQueueBudget
+				others := shared.Available()
+				if !shared.TryReserve(others) {
+					t.Fatal("the others could not keep the phone busy")
+				}
+				defer shared.Release(others)
+				room := ByteCount(0)
+				if some {
+					room = f.frontRoom - 1
+				}
+				f.lower(room)
+				if !f.refusedTwice() {
+					t.Fatal("the phone went past its limit")
+				}
+				f.lower(f.frontRoom)
+				f.again(f.front)
+				if !f.arrived() {
+					t.Fatal("the message was refused with room for all of it")
+				}
+			})
+		})
+	}
 }
 
 // Two clients download, and one of them uploads as well. After the app that does both
