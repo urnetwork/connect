@@ -702,20 +702,36 @@ func TestUpgradeMuxDnsLocalFallback(t *testing.T) {
 func testUpgradeMuxDnsLocalFallback(t *testing.T, ipVersion int) {
 	// The tunnel DoH accepts the request but never answers. Once the local
 	// fallback wins, its request context must be canceled immediately instead
-	// of occupying a resolver/semaphore slot until ResolveTimeout.
+	// of occupying a resolver/semaphore slot until ResolveTimeout. The cold
+	// tunnel's warm probe asks the same server and goes on, so only the
+	// query's own request counts.
 	tunnelStarted := make(chan struct{})
 	tunnelCanceled := make(chan struct{})
 	var tunnelStartedOnce sync.Once
 	var tunnelCanceledOnce sync.Once
 	tunnelServer := newFamilyHttptestTlsServer(t, ipVersion, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name, _ := dnsQuestionName(testingDohRequestQuery(t, r))
+		if name != "fallback.example.test" {
+			<-r.Context().Done()
+			return
+		}
 		tunnelStartedOnce.Do(func() { close(tunnelStarted) })
 		<-r.Context().Done()
 		tunnelCanceledOnce.Do(func() { close(tunnelCanceled) })
 	}))
 	defer tunnelServer.Close()
 
-	// the local fallback resolves to a fixed IP
-	fallbackServer, fallbackResolver := newDohWireServerOnFamily(t, ipVersion, testDocAddr(ipVersion, 77))
+	// The local fallback resolves to a fixed IP, once the tunnel's server has
+	// the request: on a busy host its answer could otherwise cancel the tunnel
+	// request before that one arrived.
+	fallbackServer := newFamilyHttptestTlsServer(t, ipVersion, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-tunnelStarted:
+		case <-r.Context().Done():
+			return
+		}
+		writeDohWire(w, r, []netip.Addr{testDocAddr(ipVersion, 77)}, 60, false)
+	}))
 	defer fallbackServer.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -724,7 +740,7 @@ func testUpgradeMuxDnsLocalFallback(t *testing.T, ipVersion int) {
 	rec := &ipMuxRecorder{}
 	settings := DefaultUpgradeMuxSettings()
 	settings.Dns.Resolver = localDohTlsResolverSettings(ipVersion, tunnelServer)
-	settings.Dns.Fallback = fallbackResolver
+	settings.Dns.Fallback = localDohTlsResolverSettings(ipVersion, fallbackServer)
 	settings.Dns.LocalFallbackTimeout = 200 * time.Millisecond
 	settings.Dns.ResolveTimeout = 5 * time.Second
 	mux, err := NewUpgradeMux(ctx, TransferPath{}, protocol.ProvideMode_Network, 0, rec.receive, settings, nil)
