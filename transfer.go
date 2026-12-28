@@ -10260,7 +10260,7 @@ func (self *SendSequence) coalesceReceivedAck(
 		}, nil)
 	}
 	self.observeContractAheadCapability(ack)
-	newest := ackWindow.newestHeld(ack)
+	newest, follows := ackWindow.newestHeld(ack)
 	sequenceNumber, ok := self.retainedAckSequenceNumber(ack.messageId)
 	if !ok {
 		sequenceNumber, ok = self.resolveImmediateAckSequenceNumber(ack)
@@ -10306,11 +10306,11 @@ func (self *SendSequence) coalesceReceivedAck(
 		return
 	}
 	if ok {
-		one, receiverTiming := ack.of(ack.messageId, sequenceNumber, ack.selective)
+		one, receiverTiming := ack.of(ack.messageId, sequenceNumber, ack.selective, sequenceTag{})
 		self.acceptDeliveryAck(ackWindow, one, sequenceNumber, receiverTiming)
 	}
 	if newest {
-		self.acceptHeld(ackWindow, ack)
+		self.acceptHeld(ackWindow, ack, follows)
 		self.observeEvictions(ack, ackWindow)
 		ackWindow.Wake()
 	} else {

@@ -900,7 +900,7 @@ func TestGroupedAckTakesNoMemory(t *testing.T) {
 				panic("the acknowledgement is not read")
 			}
 			ack, err := receiveAckMessageFromProtocol(decoded.frame.Ack)
-			if newest := sender.newestHeld(ack); err != nil || !newest {
+			if newest, _ := sender.newestHeld(ack); err != nil || !newest {
 				panic("the acknowledgement does not count")
 			}
 			names = 0
@@ -1421,24 +1421,86 @@ func TestGroupedAckRepeatsTheMissingMessageAsSingleAcksDo(t *testing.T) {
 	}
 }
 
-// Only the message whose tag comes back has a round trip.
-func TestGroupedAckOneRoundTrip(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newGroupedAckSender(t, 6, 1)
-		f.eachKept(func(item *sendItem) {
-			item.rttState = sendItemRttWriteConfirmed
-			item.pacingSentAtNanos = item.sendTime.UnixNano()
-		})
-		time.Sleep(50 * time.Millisecond)
-		ack := f.ack(0, 2, 3, 4, 5)
-		arrival, delay := uint64(4), uint32(1000)
-		ack.Held.Arrival, ack.ReceiverAckDelayMicros, ack.Tag = &arrival, &delay, f.packs[arrival].pack.Tag
-		f.tell(ack)
-		f.eachKept(func(item *sendItem) {
-			if observed := item.rttState == sendItemRttObserved; observed != (item.sequenceNumber == arrival) {
-				t.Errorf("message %d: a round trip is measured: %v", item.sequenceNumber, observed)
+// A message that is named for the first time has a round trip of its own, like the one whose tag
+// comes back. It has none if it was written again, or if an acknowledgement is missing before
+// this one, because it can have arrived long ago then.
+func TestGroupedAckRoundTrips(t *testing.T) {
+	for _, before := range []string{"none is missing", "one is missing", "another receiver"} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newGroupedAckSender(t, 6, 1)
+			f.tell(f.ack(0))
+			f.confirmWrites()
+			f.eachKept(func(item *sendItem) {
+				if item.sequenceNumber == 2 {
+					item.rttState = sendItemRttUnavailable
+				}
+			})
+			time.Sleep(50 * time.Millisecond)
+			want := []uint64{4}
+			switch before {
+			case "none is missing":
+				want = []uint64{3, 4, 5}
+			case "one is missing":
+				f.order++
+			case "another receiver":
+				f.receiver++
+			}
+			ack := f.ack(0, 2, 3, 4, 5)
+			arrival, delay := uint64(4), uint32(1000)
+			ack.Held.Arrival, ack.ReceiverAckDelayMicros, ack.Tag = &arrival, &delay, f.packs[arrival].pack.Tag
+			f.tell(ack)
+			var measured []uint64
+			f.eachKept(func(item *sendItem) {
+				if item.rttState == sendItemRttObserved {
+					measured = append(measured, item.sequenceNumber)
+				}
+			})
+			if !slices.Equal(measured, want) {
+				t.Errorf("before this one %s: round trips are measured of %d, not of %d", before, measured, want)
 			}
 		})
+	}
+}
+
+// A new head can have waited long for the gap below it. That time is its own, and is not taken
+// off the round trip of a message that is named beside it.
+func TestGroupedAckRoundTripBesideAHeadThatWaited(t *testing.T) {
+	const way, waited = 50 * time.Millisecond, 40 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		f := newGroupedAckSender(t, 5, 1)
+		f.tell(f.ack(0))
+		f.confirmWrites()
+		f.eachKept(func(item *sendItem) {
+			if item.sequenceNumber == 2 {
+				item.pacingSentAtNanos -= waited.Nanoseconds()
+			}
+		})
+		time.Sleep(way)
+		ack := f.ack(2, 4)
+		delay := uint32(waited.Microseconds())
+		ack.ReceiverAckDelayMicros, ack.Tag = &delay, f.packs[2].pack.Tag
+		f.tell(ack)
+		window, measured := f.sequence().rttWindow, 0
+		for _, sample := range window.window[:window.windowCount] {
+			if sample.receiveUnixNano != time.Now().UnixNano() {
+				continue
+			}
+			measured++
+			if trip := time.Duration(sample.receiverAdjustedNanos - 1); trip < way {
+				t.Errorf("a round trip of %v is taken for one of %v", way, trip)
+			}
+		}
+		if measured != 2 {
+			t.Errorf("%d round trips are measured, not those of the head and of message 4", measured)
+		}
+	})
+}
+
+// The messages on the way count as written over a connection whose round trips are measured.
+func (self *groupedAckSender) confirmWrites() {
+	self.eachKept(func(item *sendItem) {
+		item.rttState = sendItemRttWriteConfirmed
+		item.pacingSentAtNanos = item.sendTime.UnixNano()
 	})
 }
 
@@ -2365,7 +2427,7 @@ func TestGroupedAckFindsAMessageThatIsBeingChosen(t *testing.T) {
 				for one, ok := sequence.holdNext(window, news); ok; one, ok = sequence.holdNext(window, news) {
 					news.first = one.sequenceNumber + 1
 					numbers = append(numbers, one.sequenceNumber)
-					if one.messageId != Id(f.packs[one.sequenceNumber].pack.MessageId) {
+					if one.messageId != Id(f.packs[one.sequenceNumber].pack.MessageId) || one.tag.set == (one.sequenceNumber == 5) {
 						t.Errorf("%d is %+v", one.sequenceNumber, one)
 					}
 				}

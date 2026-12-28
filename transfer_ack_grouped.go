@@ -491,19 +491,20 @@ func (self *sequenceAckWindow) dropThroughWithLock(sequenceNumber uint64) {
 // Whether an acknowledgement is the newest of its receiver, so that its held part counts. An
 // older one can name a message that the receiver let go of since. The first of another
 // receiver is new, and one that comes late from the receiver before it is corrected by the
-// next.
-func (self *sequenceAckWindow) newestHeld(ack receiveAckMessage) bool {
+// next. follows: none is missing between this one and the last.
+func (self *sequenceAckWindow) newestHeld(ack receiveAckMessage) (newest bool, follows bool) {
 	if !ack.grouped() {
-		return false
+		return false, false
 	}
 	self.ackLock.Lock()
 	defer self.ackLock.Unlock()
 	group := &self.group
 	if ack.held.Receiver == group.receiver && ack.held.Order <= group.order {
-		return false
+		return false, false
 	}
+	follows = ack.held.Receiver == group.receiver && ack.held.Order == group.order+1
 	group.receiver, group.order = ack.held.Receiver, ack.held.Order
-	return true
+	return true, follows
 }
 
 // The next numbers that an acknowledgement names, and that are not marked. What the head
@@ -572,26 +573,34 @@ func (self *receiveAckMessage) grouped() bool {
 	return self.held != nil
 }
 
-// The acknowledgement as that of one message. The tag of a grouped one belongs to the message
-// that it answers. For another one receiverTiming is set: nothing may take it for a round trip.
-func (self receiveAckMessage) of(messageId Id, sequenceNumber uint64, selective bool) (ack receiveAckMessage, receiverTiming bool) {
+// The acknowledgement as that of one message. The tag and the delay of a grouped one belong to
+// the message that it answers. Another one has its own tag, if any, and an unknown delay: none
+// is taken off its round trip, which can be too long by a turn but never too short. Without a
+// tag nothing is said about its time.
+func (self receiveAckMessage) of(messageId Id, sequenceNumber uint64, selective bool, own sequenceTag) (ack receiveAckMessage, receiverTiming bool) {
 	ack = self
 	ack.messageId, ack.selective = messageId, selective
 	if !self.grouped() || heldAnswers(self.held, sequenceNumber, selective) {
 		return ack, ack.receiverAckDelaySet
 	}
-	ack.tag, ack.receiverAckDelaySet = sequenceTag{}, false
+	ack.tag, ack.receiverAckDelayMicros = own, 0
+	ack.receiverAckDelaySet = ack.receiverAckDelaySet && own.set
 	return ack, true
 }
 
 // Applies what the receiver holds. Each message that it names and that is not marked becomes an
-// ordinary acknowledgement of that message. Naming it again does nothing.
-func (self *SendSequence) acceptHeld(ackWindow *sequenceAckWindow, ack receiveAckMessage) {
+// ordinary acknowledgement of that message, with a round trip of its own if it follows the
+// last one: after one that is missing, it can have arrived long ago. Naming it again does
+// nothing.
+func (self *SendSequence) acceptHeld(ackWindow *sequenceAckWindow, ack receiveAckMessage, follows bool) {
 	named := readHeldRanges(ack.held.Ranges)
 	for news, ok := ackWindow.nextNews(&named); ok; news, ok = ackWindow.nextNews(&named) {
 		for one, ok := self.holdNext(ackWindow, news); ok; one, ok = self.holdNext(ackWindow, news) {
 			news.first = one.sequenceNumber + 1
-			oneAck, receiverTiming := ack.of(one.messageId, one.sequenceNumber, true)
+			if !follows {
+				one.tag = sequenceTag{}
+			}
+			oneAck, receiverTiming := ack.of(one.messageId, one.sequenceNumber, true, one.tag)
 			oneAck.connectedRaceReset, oneAck.details, oneAck.held = 0, nil, nil
 			self.acceptDeliveryAck(ackWindow, oneAck, one.sequenceNumber, receiverTiming)
 		}
@@ -616,9 +625,16 @@ func (self *SendSequence) reopen(item *sendItem) {
 	}
 }
 
+// A message kept here, with the tag of its last writing.
+type heldAnswer struct {
+	messageId      Id
+	sequenceNumber uint64
+	tag            sequenceTag
+}
+
 // Marks the first message kept here with one of these numbers. However long the range is, it
 // looks only at what is kept.
-func (self *SendSequence) holdNext(ackWindow *sequenceAckWindow, numbers sequenceRange) (one sendAckIdentity, ok bool) {
+func (self *SendSequence) holdNext(ackWindow *sequenceAckWindow, numbers sequenceRange) (one heldAnswer, ok bool) {
 	queue := self.resendQueue
 	queue.stateLock.Lock()
 	defer queue.stateLock.Unlock()
@@ -628,10 +644,10 @@ func (self *SendSequence) holdNext(ackWindow *sequenceAckWindow, numbers sequenc
 	for ; index < len(self.sendItems) && self.sendItems[index].sequenceNumber <= numbers.last; index++ {
 		number := self.sendItems[index].sequenceNumber
 		if item := queue.sequenceNumberItems[number]; item != nil {
-			one = sendAckIdentity{messageId: item.messageId, sequenceNumber: number}
+			one = heldAnswer{item.messageId, number, sequenceTag{sendTime: uint64(item.sendTime.UnixMilli()), set: true}}
 		} else if self.detachedAck.active && self.detachedAck.sequenceNumber == number {
 			// it is out of the queue for a moment, while Run chooses it
-			one = sendAckIdentity{messageId: self.detachedAck.messageId, sequenceNumber: number}
+			one = heldAnswer{messageId: self.detachedAck.messageId, sequenceNumber: number}
 		} else {
 			// it is about to come, or to go
 			continue
@@ -639,7 +655,7 @@ func (self *SendSequence) holdNext(ackWindow *sequenceAckWindow, numbers sequenc
 		ackWindow.hold(number)
 		return one, true
 	}
-	return sendAckIdentity{}, false
+	return heldAnswer{}, false
 }
 
 // Takes the messages through this number out of the list of what is kept.
