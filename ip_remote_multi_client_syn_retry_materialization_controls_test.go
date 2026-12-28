@@ -32,7 +32,7 @@ func synCacheMaterializationSnapshot(disposition sendGroupDisposition, source *S
 	update.stateLock.Lock()
 	defer update.stateLock.Unlock()
 	return synCacheMaterializationEvent{group: group, sourceId: source.sequenceId, start: disposition.start, end: disposition.end,
-		order: group.collapseOrder(), receiptOrder: update.synRetryMaterializedOrder, receiptIndex: update.synRetryMaterializedIndex}
+		order: group.collapseOrder(), receiptOrder: update.synRetryMaterializedOrder, receiptIndex: int(update.synRetryMaterializedIndex)}
 }
 
 func testSynCacheMixedControlRanges(t *testing.T, flags byte) {

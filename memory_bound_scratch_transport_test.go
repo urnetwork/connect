@@ -854,7 +854,7 @@ func TestMemoryBoundScratchTransportH1ConnectedCarrierRetained(t *testing.T) {
 
 // Connected h3 carriers, 1, 4 and 9 (the windows' carriers): each holds its
 // QUIC connection with quic-go's buffers, queues and run loop, the hybrid
-// lanes, its routes and their goroutines. Charged: its claim (923,532 bytes).
+// lanes, its routes and their goroutines. Charged: its claim.
 func TestMemoryBoundScratchTransportH3ConnectedCarrierRetained(t *testing.T) {
 	if allocationsInFreshProcess(t) {
 		return

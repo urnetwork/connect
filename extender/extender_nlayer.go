@@ -138,7 +138,11 @@ func (self *ExtenderServer) newNLayerConnectSettings() *connect.ConnectSettings 
 	connectSettings.DialContextSettings = &connect.DialContextSettings{
 		// resolved per dial, exactly as the forward resolves it
 		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
-			return self.dialContext()(ctx, network, address)
+			conn, err := self.dialContext()(ctx, network, address)
+			if err == nil {
+				self.settings.TcpSocketBuffer.Apply(conn)
+			}
+			return conn, err
 		},
 	}
 	if dialTimeout := self.settings.NLayerDialTimeout; 0 < dialTimeout {

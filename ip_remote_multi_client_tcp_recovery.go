@@ -12,6 +12,7 @@ type tcpCollapseRecovery struct {
 	seen               bool
 	reserved           bool
 	used               bool
+	peerWindowScale    uint8
 	peerSynSequence    uint32
 	peerSequence       uint32
 	peerWindow         uint32
@@ -65,6 +66,7 @@ func (self *multiClientChannelUpdate) observeTcpRecoveryAckWithLock(client *mult
 				recovery.peerWindow = uint32(self.sequenceAdmissionWindow)
 			}
 			recovery.windowScaleEnabled = recovery.windowScaleOffered && control.windowScaleEnabled
+			recovery.peerWindowScale = min(14, control.windowScale)
 		}
 	} else if !self.tcpRecoveryControlInWindowWithLock(control) {
 		return
