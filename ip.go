@@ -8724,22 +8724,22 @@ type RemoteUserNatProviderSettings struct {
 	// a destination that is not silent itself, one with room in its window
 	// and none in the pool (ClientSendRecoveryStatsSnapshot
 	// .ResendBudgetRefusalCount counts those waits). Then a source with
-	// socket-owned returns outstanding whose acknowledgements have been
-	// silent this long is released and readmitted as above, parked or not,
+	// socket-owned returns outstanding that has left what was written to it
+	// unanswered this long is released and readmitted as above, parked or not,
 	// since a client that vanished holds its share of the budget until it is
-	// released. The clock is the same per source evidence, so any
-	// acknowledgement restarts it and a slow client that acknowledges is never
-	// released. A source contending only with itself or with other silent
-	// sources, as when the provider's own path stalls, and every source while
-	// nothing contends, keeps ReturnSendAbandonTimeout. Time without a
-	// transport is not counted, and nothing is released while the backend is
-	// degraded. The client's notice wakes the check and, while contention
-	// lasts, so does the time the next silent source reaches this bound, so a
-	// release lands this long after a source's last acknowledgement or when
-	// contention starts, whichever is later. Ten seconds is far beyond a live
-	// client's acknowledgement gaps and far below the two minutes the other
-	// clients would otherwise get one message per round trip for. A
-	// non-positive value disables it.
+	// released. Any acknowledgement restarts the clock, so a slow client that
+	// acknowledges is never released, and nor is one whose returns all still
+	// wait for the budget. A source contending only with itself or with other silent
+	// sources, and every source while nothing contends, keeps
+	// ReturnSendAbandonTimeout. Time without a transport is not counted, and
+	// nothing is released while the backend is degraded. The client's notice
+	// wakes the check and, while contention lasts, so does the time the next
+	// silent source reaches this bound, so a release lands this long after a
+	// source's last acknowledgement or when contention starts, whichever is later.
+	// Ten seconds is just above SendBufferSettings.MaxResendInterval (8 s): after
+	// a few seconds without a connection a live client may have to wait that long
+	// for the copy it can answer. It is far below the two minutes the other
+	// clients would otherwise wait. A non-positive value disables it.
 	ReturnSendContendedAbandonTimeout time.Duration
 
 	// ReturnSendWorkerCount is the number of datagram sender shards used after
@@ -10173,15 +10173,16 @@ func (self *RemoteUserNatProvider) runContendedSourceRelease() {
 // acknowledgements have been silent for ReturnSendContendedAbandonTimeout,
 // while the shared resend budget alone holds a destination that is not silent
 // itself, under abandonSilentSource's guards. A silent source is one with
-// returns outstanding and no acknowledgement for the bound; a held destination
-// with nothing outstanding is starved, not silent. When every held destination
-// is silent, as when the provider's own path stalls, releasing one frees the
-// budget for no one, so ReturnSendAbandonTimeout governs. A source with no
-// live generation, whose returns were all admitted and none is parked, gets
-// one to release, so its flows and sequences retire as a parked source's do.
-// Returns when to check next, when the next outstanding source would reach
-// the bound or one bound from now, and whether a silent source is waiting only
-// for a live contender, which the next notice may bring.
+// returns outstanding that has left what was written to it unanswered for the
+// bound; one whose returns all still wait for room is starved, not silent, and
+// silence starts anew with the next write to it. When every held destination
+// is silent, releasing one frees the budget for no one, so
+// ReturnSendAbandonTimeout governs. A source with no live generation, whose
+// returns were all admitted and none is parked, gets one to release, so its
+// flows and sequences retire as a parked source's do. Returns when to check
+// next, when the next outstanding source would reach the bound or one bound from
+// now, and whether a silent source is waiting only for a live contender, which
+// the next notice may bring.
 func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64) (nextCheckNanos int64, checkOnNotice bool) {
 	abandonTimeout := self.settings.ReturnSendContendedAbandonTimeout
 	nextCheckNanos = nowNanos + int64(abandonTimeout)
@@ -10198,16 +10199,20 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		return
 	}
 	boundDestinationIds := self.client.resendBudgetBoundDestinationIds()
+	unanswered := self.client.sendBuffer.unansweredDurations()
 	var releaseSourceIds []Id
 	var releaseLifecycles []*providerSourceLifecycle
 	self.stateLock.Lock()
-	silent := func(evidence *sourceAckEvidence) bool {
-		return evidence != nil && 0 < evidence.outstanding.Load() &&
-			abandonTimeout <= evidence.silence(nowNanos)
+	silence := func(sourceId Id) time.Duration {
+		evidence := self.sourceAckEvidences[sourceId]
+		if evidence == nil || evidence.outstanding.Load() <= 0 {
+			return 0
+		}
+		return min(evidence.silence(nowNanos), unanswered[sourceId])
 	}
 	liveContender := false
 	for _, destinationId := range boundDestinationIds {
-		if !silent(self.sourceAckEvidences[destinationId]) {
+		if silence(destinationId) < abandonTimeout {
 			liveContender = true
 			break
 		}
@@ -10216,8 +10221,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		if evidence.outstanding.Load() <= 0 || self.unreachableSourceReleases[sourceId] {
 			continue
 		}
-		silence := evidence.silence(nowNanos)
-		if silence < abandonTimeout {
+		if silence := silence(sourceId); silence < abandonTimeout {
 			nextCheckNanos = min(nextCheckNanos, nowNanos+int64(abandonTimeout-silence))
 			continue
 		}

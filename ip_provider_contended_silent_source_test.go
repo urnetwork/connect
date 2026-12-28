@@ -15,8 +15,8 @@
 // routes whose Transfer acknowledgements return to the provider. Each
 // source's TCP endpoint is emulated at the provider's receive callback, with
 // its packets on the source's logical lane. Everything runs in a synctest
-// bubble whose clock does not move: rounds are quiescence barriers, and only
-// the provider's evidence clock (returnSendNowForTest) is advanced.
+// bubble: rounds are quiescence barriers, and the clock moves only where a test
+// sleeps.
 package connect
 
 import (
@@ -46,17 +46,18 @@ const (
 const contendedTcpWindowScale = 7
 
 type contendedProviderFixture struct {
-	t           *testing.T
-	ctx         context.Context
-	cancel      context.CancelFunc
-	client      *Client
-	budget      *TransferMemoryBudget
-	nat         *LocalUserNat
-	provider    *RemoteUserNatProvider
-	clockOffset atomic.Int64
+	t        *testing.T
+	ctx      context.Context
+	cancel   context.CancelFunc
+	client   *Client
+	budget   *TransferMemoryBudget
+	nat      *LocalUserNat
+	provider *RemoteUserNatProvider
 
 	originLock sync.Mutex
 	origins    map[int]*contendedOrigin
+	// what an origin waits after each 16 KiB, zero for none
+	originPause time.Duration
 
 	// the sources' TCP packets, in order, for the ingress worker
 	ingress     chan contendedIngress
@@ -117,6 +118,7 @@ func newContendedProviderFixture(
 	t *testing.T,
 	budgetByteCount ByteCount,
 	configureProvider func(*RemoteUserNatProviderSettings),
+	configureMemory ...func(*ClientSettings, *LocalUserNatSettings),
 ) *contendedProviderFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -145,10 +147,13 @@ func newContendedProviderFixture(
 		defer self.capacityWaitLock.Unlock()
 		self.capacityWaitIds[id] += 1
 	}
-	self.client = NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
-
 	natSettings := DefaultLocalUserNatSettings()
 	natSettings.Log = NewNoopLogger()
+	for _, configure := range configureMemory {
+		configure(settings, natSettings)
+	}
+	self.client = NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
+
 	natSettings.TcpBufferSettings.AckCompressTimeout = 0
 	natSettings.TcpBufferSettings.DialContextSettings = &DialContextSettings{
 		DialContext: self.dial,
@@ -160,11 +165,10 @@ func newContendedProviderFixture(
 		configureProvider(providerSettings)
 	}
 	self.provider = NewRemoteUserNatProvider(self.client, self.nat, providerSettings)
-	// the bubble's clock stands still; only the provider's evidence clock moves
-	// (runInSilentSourceBubble)
-	self.provider.returnSendNowForTest = func() time.Time {
-		return silentSourceEvidenceNow().Add(time.Duration(self.clockOffset.Load()))
-	}
+	// A provider measures silence from the start of its process, and the clock of
+	// a bubble reads the year 2000. Without this, no source is ever silent and
+	// nothing is ever released.
+	self.provider.returnSendNowForTest = silentSourceEvidenceNow
 	// the backend state is process-wide, and the fixture's routes are not a
 	// platform transport; both are decided here
 	self.provider.hasActiveTransportForTest = func() bool { return true }
@@ -254,6 +258,9 @@ func (self *contendedProviderFixture) addOrigin(port int, byteCount int) *conten
 				return
 			}
 			remaining -= n
+			if 0 < self.originPause {
+				time.Sleep(self.originPause)
+			}
 		}
 	}()
 	return origin
@@ -378,11 +385,14 @@ func (self *contendedSource) receive(_ TransferPath, frames []*protocol.Frame, _
 				continue
 			}
 			flow := self.flows[tcp.destinationPort]
-			if flow == nil || len(tcp.payload) == 0 || tcp.seq != flow.next {
+			if flow == nil || len(tcp.payload) == 0 || 0 < int32(tcp.seq-flow.next) {
 				continue
 			}
-			flow.next += uint32(len(tcp.payload))
-			flow.receivedByteCount += len(tcp.payload)
+			// a repeat is acknowledged again
+			if tcp.seq == flow.next {
+				flow.next += uint32(len(tcp.payload))
+				flow.receivedByteCount += len(tcp.payload)
+			}
 			acknowledged := false
 			for _, other := range acknowledge {
 				acknowledged = acknowledged || other == flow
@@ -408,8 +418,7 @@ func (self *contendedSource) receivedByteCount(flow *contendedFlow) int {
 
 // Hands every frame the route holds to the source, one at a time with a
 // quiescence barrier after each, so the source's receive queue takes each one
-// as a paced link would deliver it. Nothing retransmits a refused frame while
-// the bubble's clock stands still.
+// as a paced link would deliver it.
 func (self *contendedSource) deliverHeld() int {
 	self.heldLock.Lock()
 	held := self.held
@@ -602,8 +611,8 @@ func (self *contendedProviderFixture) close() {
 // 256 KiB shared resend budget. Source B, a live client of the same provider
 // on another lane, then downloads. The budget refuses B's lane every round
 // although its window admits, so B's lane holds the one item an empty queue
-// admits. The provider's evidence clock moves past the contended timeout and
-// stays below ReturnSendAbandonTimeout.
+// admits. The clock moves past the contended timeout and stays below
+// ReturnSendAbandonTimeout.
 //
 // Before the fix nothing released A: its returns were all admitted, none
 // parked, and the 120 s rule had not run out, so the budget stayed A's and B
@@ -615,7 +624,7 @@ func TestProviderReturnContendedSilentSourceReleasesSharedResendBudget(t *testin
 	runInSilentSourceBubble(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
 		const contendedTimeout = 10 * time.Second
-		const evidenceClockStep = 30 * time.Second
+		const silentTime = 30 * time.Second
 		const downloadByteCount = 512 * 1024
 		// one item per round is at most one 24 KiB return group, so the
 		// download cannot finish in these rounds without a release
@@ -623,7 +632,7 @@ func TestProviderReturnContendedSilentSourceReleasesSharedResendBudget(t *testin
 		f := newContendedProviderFixture(t, kib(256), func(settings *RemoteUserNatProviderSettings) {
 			settings.ReturnSendContendedAbandonTimeout = contendedTimeout
 		})
-		if !(contendedTimeout < evidenceClockStep && evidenceClockStep < DefaultRemoteUserNatProviderSettings().ReturnSendAbandonTimeout) {
+		if !(contendedTimeout < silentTime && silentTime < DefaultRemoteUserNatProviderSettings().ReturnSendAbandonTimeout) {
 			t.Fatal("the clock step must pass the contended timeout and stay below the abandon timeout")
 		}
 
@@ -664,7 +673,7 @@ func TestProviderReturnContendedSilentSourceReleasesSharedResendBudget(t *testin
 			}
 			if round == 2 {
 				// A has acknowledged nothing for this long
-				f.clockOffset.Store(int64(evidenceClockStep))
+				time.Sleep(silentTime)
 			}
 			b.deliverHeld()
 			synctest.Wait()
