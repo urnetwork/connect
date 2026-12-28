@@ -10,9 +10,10 @@
 // tell an app it may send:
 //
 //   - A connection has no more in line than its window.
-//   - All of them together take no more than what one upload alone may have on the way
-//     would, each packet in a message of its own. A message counts what it holds beside
-//     its packets too (uploadMessageByteCount), so many small ones are bounded as well.
+//   - All of them together take no more than the packets that fit in the lane's window,
+//     in the memory and in what the device lets out at once, less a few for others, would
+//     take, each in a message of its own. A message counts what it holds beside its packets
+//     too (uploadMessageByteCount), so many small ones are bounded as well.
 //   - Each needs its room in the memory at that moment. Without it, also after a
 //     limit was lowered, the places are all there is, as for every other packet.
 //     What waits already keeps its place in the line.

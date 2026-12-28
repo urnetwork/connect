@@ -12,10 +12,10 @@ import (
 //
 // An exit takes as much of an upload as its own memory has room for, and says so
 // in the window of its acknowledgements. The device keeps every packet until the
-// exit has confirmed it, and has less room: its lane's window, the memory all lanes
-// share, and the packets it lets the apps have out at once. An app that sends all the
-// exit allows fills the room within its first second. What is refused then the app's
-// tcp sends again, one packet per round trip, and the upload stands almost still.
+// exit has confirmed it, and has less room: the memory all lanes share, and the
+// packets it lets the apps have out at once. An app that sends all the exit allows
+// fills the room within its first second. What is refused then the app's tcp sends
+// again, one packet per round trip, and the upload stands almost still.
 //
 // So an app is told the smaller of the two rooms. The limit is written into the
 // receive window of the packets the exit sends anyway, as limitDownloadStart does
@@ -44,17 +44,14 @@ import (
 // or on a few, would otherwise wait for another round trip in the middle of each, also
 // long after another app has sent something.
 //
-// What waits for a lane takes a place, or memory for each message beside its packets. An
-// app that sends a packet or two at each acknowledgement would hold much more of it than
-// one that sends many at once. So an upload's room is also no more than what its lane has
-// unconfirmed, what waits there, and as many more messages of its size as have a place or
-// fit in the lane's window with all that they hold. This matters where the line is slow.
-//
-// An app hears of a delivery later than the lane does. With no more than the lane's
-// window on the way it would leave a fast lane waiting for data. So where a lane has
-// many places for messages that wait, those beyond uploadReservePacketCount are room
-// too: as much as the upload's messages hold on average, and at most the window
-// again (laneByteCount). A device with little memory has no such places.
+// What waits for a lane goes before all that comes later, also what another app sends. If an
+// upload filled the whole room, a photo behind it would wait on a slow line for as long as
+// all of that takes. So no more may wait for a lane than it has unconfirmed, and
+// uploadWaitPacketCount packets beside, which the uploads of all lanes divide. What a lane
+// has unconfirmed follows its line and not what waits for it. So little waits where the line
+// is slow, and enough where it is fast: an app hears of a delivery later than its lane does,
+// which then sends what waits. Messages don't count here: an app that may send more at once
+// makes larger ones, and what may wait would grow by itself.
 //
 // A connection counts as an upload for one to two seconds after it had more on the
 // way than every connection may have. One that sends small requests or nothing
@@ -81,6 +78,8 @@ const (
 	uploadActiveTime       = time.Second
 	uploadLeavePeriodCount = 64
 	uploadLeaveStepCount   = 8
+	// How many packets of uploads may wait beside as much as their lanes have unconfirmed.
+	uploadWaitPacketCount = 32
 	// The packets per message are an average over this many messages.
 	uploadMessageCount = 8
 	// What a lane counts for a packet beside its own bytes, and what the memory
@@ -193,8 +192,6 @@ type uploadLaneRoom struct {
 	waitingUploadCount atomic.Int64
 	// the window it is set up with, which it may fall below and rise above
 	fullWindowByteCount int64
-	// how many messages may wait for the loop
-	placeCount int64
 	// the memory for unconfirmed messages that the lane shares with the others
 	budget  *TransferMemoryBudget
 	uploads uploadCount
@@ -307,22 +304,16 @@ func uploadPartPacketCount(total int64, packetByteCount int64, uploads int) int6
 	return max(uploadMinPacketCount, (total/packetByteCount-uploadReservePacketCount)/int64(uploads))
 }
 
-// The room of a lane: its window, and what its places hold where there are many.
-func (self *uploadWindow) laneByteCount(lane *uploadLaneRoom, packetByteCount int64) int64 {
-	total := lane.windowByteCount.Load()
-	placeCount := max(0, lane.placeCount-uploadReservePacketCount)
-	return total + min(total, placeCount*int64(self.messagePacketCount)/uploadMessageCount*packetByteCount)
-}
-
 // What the connection may have on the way after ack.
 func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, now time.Time) uint32 {
 	most := int64(math.MaxInt64)
 	// what it has on the way
 	sent := int64(max(0, int32(self.sent-ack))) / int64(self.payloadByteCount)
 	lane := self.room
-	complete := lane.uploads.complete(self.laneCounted, now)
+	laneUploads := lane.uploads.active(now)
+	uploads, complete := laneUploads, lane.uploads.complete(self.laneCounted, now)
 	if parent != nil {
-		complete = parent.uploads.complete(self.allCounted, now)
+		uploads, complete = parent.uploads.active(now), parent.uploads.complete(self.allCounted, now)
 	}
 	// One room of total bytes with free of them unused, which the packets of
 	// uploads connections take.
@@ -336,18 +327,12 @@ func (self *uploadWindow) allowed(parent *RemoteUserNatMultiClient, ack uint32, 
 		most = min(most, part, sent+min(ahead, free))
 	}
 	packetByteCount := int64(self.packetByteCount) + uploadPacketLaneByteCount
-	total := self.laneByteCount(lane, packetByteCount)
-	fit(total, total-lane.usedByteCount.Load()-lane.waitingByteCount.Load(), packetByteCount, lane.uploads.active(now))
+	used, waiting := lane.usedByteCount.Load(), lane.waitingByteCount.Load()
+	free := max(0, uploadWaitPacketCount*packetByteCount*int64(min(laneUploads, uploads))/int64(uploads)+used-waiting)
+	// what others send has places of its own in the lane, so nothing is left for it here
+	free += uploadReservePacketCount * packetByteCount
+	fit(used+waiting+free, free, packetByteCount, laneUploads)
 	if parent != nil {
-		laneUploads, uploads := lane.uploads.active(now), parent.uploads.active(now)
-		// how many more packets may wait in messages of their size, in the lane's places
-		// and in its part of the line that all lanes share
-		packets := int64(self.messagePacketCount) * packetByteCount / uploadMessageCount
-		message := packets + uploadMessageByteCount
-		free := lane.placeCount*message + total*int64(min(laneUploads, uploads))/int64(uploads) -
-			lane.waitingByteCount.Load() - lane.waitingUploadCount.Load()*uploadMessageByteCount
-		free = max(0, free) * packets / message
-		fit(lane.usedByteCount.Load()+lane.waitingByteCount.Load()+free, free, packetByteCount, laneUploads)
 		if total := parent.settings.EgressMaxOutstandingByteCount; 0 < total {
 			fit(total, total-MessagePoolDeviceTunEgressOutstandingByteCount(), packetPoolSize, uploads)
 		}

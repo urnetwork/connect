@@ -9216,7 +9216,6 @@ func newSendSequenceWithLogicalLane(
 	}
 
 	uploadRoom := newUploadLaneRoom(sendBufferSettings.ResendQueueMaxByteCount, resendQueueBudget)
-	uploadRoom.placeCount = int64(sequenceBufferSize)
 	packAdmission := newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget)
 	packScheduler := newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget)
 	if packAdmission != nil {

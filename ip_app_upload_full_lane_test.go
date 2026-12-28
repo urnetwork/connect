@@ -473,7 +473,8 @@ func TestAppsUploadIsNotToldTheRoomOfWhatWaits(t *testing.T) {
 				upload.room, upload.messagePacketCount = room, uploadMessageCount
 				room.uploads.add(&upload.laneCounted, time.Now())
 				lane.parent.uploads.add(&upload.allCounted, time.Now())
-				room.usedByteCount.Store(int64(c.written) * (1040 + uploadPacketLaneByteCount))
+				// the lane has so much under way that only the memory limits the app
+				room.usedByteCount.Store(mib(64))
 				if !budget.TryReserve(ByteCount(c.written) * held) {
 					t.Fatal("premise: the memory has no room for what the lane has written")
 				}

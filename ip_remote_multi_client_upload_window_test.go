@@ -233,6 +233,8 @@ type uploadTestResult struct {
 	slowest []time.Duration
 	// how often the window of the first upload's lane fell by a quarter or more
 	falls int
+	// the most that waited for that lane in each uploadTestWaitTime
+	waited []int64
 	// how many packets an app sent again because the device had no room, and how often
 	// it waited for an answer in vain
 	again    int
@@ -245,6 +247,8 @@ type uploadTestResult struct {
 	stoppedDatagrams int
 	// the packets of the apps' connections that a lane had no room for
 	uploadRefused int
+	// the same for each app
+	refusedOf []int
 	// the other app's datagrams, those the device had no room for, and of these the
 	// ones after the first second
 	datagrams   int
@@ -266,6 +270,7 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 	if options.pieces == nil {
 		options.pieces = func(int) []uploadTestPiece { return []uploadTestPiece{{byteCount: options.byteCount}} }
 	}
+	result.refusedOf = make([]int, options.uploads)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var workers sync.WaitGroup
@@ -560,6 +565,9 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 					} else if port == 0 {
 						if !accepted[index] {
 							result.uploadRefused++
+							if path, err := ParseIpPath(within[index]); err == nil {
+								result.refusedOf[path.SourcePort-44000]++
+							}
 						}
 					} else {
 						result.datagrams++
@@ -633,7 +641,9 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 				if 0 < options.latencyBudget {
 					path = phone.pathLatency(exit.ClientId())
 				}
-				workers.Go(func() { result.falls = uploadTestWindowFalls(ctx, update, path, ByteCount(options.bitRate/8)) })
+				workers.Go(func() {
+					result.falls, result.waited = uploadTestWindowFalls(ctx, update, path, ByteCount(options.bitRate/8))
+				})
 			}
 			send(syn)
 			workers.Go(func() {
@@ -707,12 +717,15 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 	return
 }
 
+const uploadTestWaitTime = 10 * time.Second
+
 // Counts how often the window of the lane that carries the connection falls by a
-// quarter or more at once, until ctx ends. With a path, the lane has to measure it again
-// every pathRoundTripProbeInterval, as after that time without a sample near the
-// minimum: how full the line is doesn't decide it.
-func uploadTestWindowFalls(ctx context.Context, update *multiClientChannelUpdate, path *pathLatencyState, byteRate ByteCount) (falls int) {
-	last, due := int64(0), time.Now().Add(pathRoundTripProbeInterval)
+// quarter or more at once, until ctx ends, and takes the most that waits for that lane.
+// With a path, the lane has to measure it again every pathRoundTripProbeInterval, as
+// after that time without a sample near the minimum: how full the line is doesn't
+// decide it.
+func uploadTestWindowFalls(ctx context.Context, update *multiClientChannelUpdate, path *pathLatencyState, byteRate ByteCount) (falls int, waited []int64) {
+	begin, last, due := time.Now(), int64(0), time.Now().Add(pathRoundTripProbeInterval)
 	for {
 		select {
 		case <-ctx.Done():
@@ -725,6 +738,10 @@ func uploadTestWindowFalls(ctx context.Context, update *multiClientChannelUpdate
 		if upload == nil || upload.room == nil {
 			continue
 		}
+		for len(waited) <= int(time.Since(begin)/uploadTestWaitTime) {
+			waited = append(waited, 0)
+		}
+		waited[len(waited)-1] = max(waited[len(waited)-1], upload.room.waitingByteCount.Load())
 		window := upload.room.windowByteCount.Load()
 		if window < last*3/4 {
 			falls++
@@ -848,8 +865,12 @@ func (self *uploadUnitFlow) hear(acked uint32, window uint16, payload ...byte) u
 
 const uploadUnitPacketByteCount = uploadTestSegmentByteCount + 52 + uploadPacketLaneByteCount
 
-func newUploadUnitRoom(packetCount int64) *uploadLaneRoom {
-	return newUploadLaneRoom(packetCount*uploadUnitPacketByteCount, nil)
+// A lane that has so many packets unconfirmed, while so many wait for it.
+func newUploadUnitRoom(usedPacketCount int64, waitingPacketCount int64) *uploadLaneRoom {
+	room := newUploadLaneRoom(mib(64), nil)
+	room.usedByteCount.Store(usedPacketCount * uploadUnitPacketByteCount)
+	room.waitingByteCount.Store(waitingPacketCount * uploadUnitPacketByteCount)
+	return room
 }
 
 // The window that lets an app have count packets on the way.
@@ -864,13 +885,13 @@ func TestUploadWindowOnlyEverLowersTheExitsWindow(t *testing.T) {
 	random := rand.New(rand.NewPCG(5, 6))
 	for run := range 20 {
 		flow := newUploadUnitFlow(t, nil, 4+2*(run%2), random.Uint32())
-		room := newUploadUnitRoom(500)
+		room := newUploadUnitRoom(0, 0)
 		flow.send(room, 0, 16)
 		acked, edge, sent := int64(0), int64(uploadStartWindowByteCount), int64(16*uploadTestSegmentByteCount)
 		exitEdge := int64(0)
 		for step := range 200 {
-			room.windowByteCount.Store(random.Int64N(2000 * uploadUnitPacketByteCount))
 			room.usedByteCount.Store(random.Int64N(1000 * uploadUnitPacketByteCount))
+			room.waitingByteCount.Store(random.Int64N(2000 * uploadUnitPacketByteCount))
 			// what the last window allowed, in whole packets
 			for sent+uploadTestSegmentByteCount <= edge && random.UintN(8) != 0 {
 				count := min(32, (edge-sent)/uploadTestSegmentByteCount)
@@ -891,7 +912,7 @@ func TestUploadWindowOnlyEverLowersTheExitsWindow(t *testing.T) {
 			case before < acked && read != said && int64(read)<<uploadTestScale < uploadMinPacketCount*uploadTestSegmentByteCount:
 				t.Fatalf("run %d step %d: %d bytes allowed", run, step, int64(read)<<uploadTestScale)
 			}
-			room.usedByteCount.Store(0)
+			room.waitingByteCount.Store(0)
 			if again := flow.hear(uint32(acked), said); again != read {
 				t.Fatalf("run %d step %d: a repeat says %d after %d", run, step, again, read)
 			}
@@ -916,11 +937,10 @@ func TestUploadWindowOnlyEverLowersTheExitsWindow(t *testing.T) {
 // no two in a row look the same.
 func TestUploadWindowStaysWhereItIsWithoutNewRoom(t *testing.T) {
 	for _, scale := range []uint8{0, uploadTestScale, 9, 10, 14} {
-		room := newUploadUnitRoom(1032)
+		room := newUploadUnitRoom(1000, 2000)
 		flow := newUploadUnitFlow(t, nil, 4, 1)
 		flow.update.sequenceRecovery.peerWindowScale = scale
 		flow.send(room, 0, 1000)
-		room.usedByteCount.Store(1032 * uploadUnitPacketByteCount)
 		const end = 1000 * uploadTestSegmentByteCount
 		// down to the few packets that an upload may always send
 		acked := uint32(0)
@@ -951,35 +971,36 @@ func TestUploadWindowStaysWhereItIsWithoutNewRoom(t *testing.T) {
 	}
 }
 
-// Uploads share a lane's room evenly, and one that stopped takes none of it.
+// Uploads share evenly what may wait for their lane beside what it has unconfirmed, and
+// one that stopped takes none of it.
 func TestUploadsShareTheRoomOfTheirLane(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		room := newUploadUnitRoom(500)
+		room := newUploadUnitRoom(400, 0)
 		flows := []*uploadUnitFlow{}
 		for index := range 3 {
 			flows = append(flows, newUploadUnitFlow(t, nil, 4, uint32(1000*index)))
 		}
 		sent := make([]uint32, len(flows))
-		// each sends 500 packets and hears of 100, so 400 are on the way
+		// each sends 1000 packets and hears of 100, so 900 are on the way
 		turn := func(want int64, indexes ...int) {
 			t.Helper()
 			for _, index := range indexes {
-				flows[index].send(room, sent[index], 500)
-				sent[index] += 500 * uploadTestSegmentByteCount
+				flows[index].send(room, sent[index], 1000)
+				sent[index] += 1000 * uploadTestSegmentByteCount
 			}
 			for _, index := range indexes {
-				if read := flows[index].hear(sent[index]-400*uploadTestSegmentByteCount, 0xffff); read != uploadUnitWindow(want) {
+				if read := flows[index].hear(sent[index]-900*uploadTestSegmentByteCount, 0xffff); read != uploadUnitWindow(want) {
 					t.Fatalf("upload %d of %d may have a window of %d, want %d for %d packets", index, len(indexes), read, uploadUnitWindow(want), want)
 				}
 			}
 		}
-		turn(468, 0)
+		turn(832, 0)
 		time.Sleep(2 * uploadActiveTime)
-		turn(234, 0, 1)
+		turn(416, 0, 1)
 		time.Sleep(2 * uploadActiveTime)
-		turn(156, 0, 1, 2)
+		turn(277, 0, 1, 2)
 		time.Sleep(2 * uploadActiveTime)
-		turn(468, 2)
+		turn(832, 2)
 	})
 }
 
@@ -998,8 +1019,8 @@ func TestUploadThatPausesIsPromisedLittleWhenOthersHaveStopped(t *testing.T) {
 		// window tells exactly, until all have arrived. Then it may send want more.
 		uploads := func(index int, count int, want int64) {
 			t.Helper()
-			room := newUploadUnitRoom(500)
-			room.placeCount = 32
+			// it has more unconfirmed than the device lets out
+			room := newUploadUnitRoom(1000, 0)
 			for range count / 16 {
 				flows[index].send(room, sent[index], 16)
 				sent[index] += 16 * uploadTestSegmentByteCount
@@ -1082,94 +1103,32 @@ func TestUploadsCountTheSameWhenTheClockIsSet(t *testing.T) {
 	}
 }
 
-// An upload is promised what its lane has room for now: a packet the exit has not
-// confirmed yet still takes room, though the app was told that it arrived. Where
-// nothing is free, what it has on the way is all.
-func TestUploadWindowCountsWhatTheLaneStillHolds(t *testing.T) {
-	flow := newUploadUnitFlow(t, nil, 4, 1)
-	acked := uint32(0)
-	for _, c := range []struct{ used, waiting, want int64 }{
-		// the upload may use all of its part, where there is room
-		{0, 0, 468}, {400, 0, 268}, {380, 40, 248}, {400, 40, 228}, {500, 32, 200}, {0, 0, 468},
-	} {
-		// 200 packets are on the way, and nothing of the last promise is left
-		acked += 700 * uploadTestSegmentByteCount
-		room := newUploadLaneRoom(500*uploadUnitPacketByteCount, nil)
-		flow.send(room, acked+199*uploadTestSegmentByteCount, 1)
-		room.usedByteCount.Store(c.used * uploadUnitPacketByteCount)
-		room.waitingByteCount.Store(c.waiting * uploadUnitPacketByteCount)
-		if read := flow.hear(acked, 0xffff); read != uploadUnitWindow(c.want) {
-			t.Fatalf("with %d packets in the lane and %d before it: window %d, want %d for %d packets", c.used, c.waiting, read, uploadUnitWindow(c.want), c.want)
-		}
-	}
-}
-
-// The places of a lane that has many are room too: as many packets as the upload's
-// messages hold on average, and at most the window again. The memory still bounds
-// both, and a lane with few places has its window alone.
-func TestUploadWindowCountsThePlacesOfALaneWithMany(t *testing.T) {
-	// in messages of 20 packets
-	retained := uploadTestSegmentByteCount + 52 + uploadPacketRetainedByteCount + uploadMessageByteCount/20
-	for _, c := range []struct{ places, messagePackets, memoryPackets, want int64 }{
-		{3, 20, 0, 468}, {32, 20, 0, 468}, {64, 4, 0, 596}, {256, 20, 0, 968}, {256, 20, 832, 800},
-	} {
-		var budget *TransferMemoryBudget
-		if 0 < c.memoryPackets {
-			budget = NewTransferMemoryBudget(ByteCount(c.memoryPackets * retained))
-		}
-		room := newUploadLaneRoom(500*uploadUnitPacketByteCount, budget)
-		room.placeCount = c.places
-		room.usedByteCount.Store(500 * uploadUnitPacketByteCount)
-		flow := newUploadUnitFlow(t, &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}, 4, 1)
-		// it has more on the way than any room lets it
-		sent := uint32(0)
-		for sent < 2000*uploadTestSegmentByteCount {
-			flow.send(room, sent, int(c.messagePackets))
-			sent += uint32(c.messagePackets) * uploadTestSegmentByteCount
-		}
-		if read := flow.hear(500*uploadTestSegmentByteCount, 0xffff); read != uploadUnitWindow(c.want) {
-			t.Errorf("%d places, %d packets per message, memory for %d: window %d, want %d for %d packets", c.places, c.messagePackets, c.memoryPackets, read, uploadUnitWindow(c.want), c.want)
-		}
-	}
-}
-
-// Each message that waits takes a place, or holds memory beside its packets. So an app that
-// sends a packet or two at a time is promised no more than its lane has unconfirmed, and as
-// many of its packets in such messages as may wait, in the lane's places and in its part of
-// the line.
-func TestUploadWindowCountsTheMessagesThatMayWait(t *testing.T) {
-	const places, packet = 32, uploadUnitPacketByteCount
-	// how many more packets may wait in messages of so many, in the lane's places and in a
-	// part of its window, beside waiting messages of one packet
-	free := func(messagePackets int64, part int64, waiting int64) int64 {
-		message := messagePackets*packet + uploadMessageByteCount
-		return max(0, places*message+500*packet/part-waiting*(packet+uploadMessageByteCount)) * messagePackets / message
-	}
+// No more may wait for a lane than it has unconfirmed, and a few packets beside, which the
+// uploads of all lanes divide, whether they come one by one or many in a message. Where more
+// waits already, what the app has on the way is all.
+func TestUploadWindowCountsWhatMayWait(t *testing.T) {
 	for _, c := range []struct {
 		messagePackets, used, waiting int64
-		// on the way, and whether an upload on another lane shares the line
+		// on the way, and whether an upload on another lane shares the packets beside
 		sent    int64
 		beside  bool
 		want    int64
 		comment string
 	}{
-		{1, 0, 0, 1000, false, free(1, 1, 0) - 32, "one packet per message"},
-		{2, 0, 0, 1000, false, free(2, 1, 0) - 32, "two packets per message"},
-		{1, 100, 0, 1000, false, 100 + free(1, 1, 0) - 32, "100 packets unconfirmed"},
-		{20, 0, 0, 1000, false, 468, "large messages, so the lane's window counts"},
-		{2, 0, 0, 1000, true, free(2, 2, 0) - 32, "half of the line"},
-		{1, 100, 100, 100, false, 100 + free(1, 1, 100) - 32, "places and the line partly taken"},
-		{1, 50, 300, 100, false, 100, "small messages have taken all, so what is on the way"},
+		{1, 0, 0, 1000, false, 32, "one packet per message"},
+		{20, 0, 0, 1000, false, 32, "large messages"},
+		{1, 100, 0, 1000, false, 232, "100 packets unconfirmed"},
+		{20, 100, 0, 1000, false, 232, "100 packets unconfirmed, large messages"},
+		{2, 0, 0, 1000, true, 16, "half of the packets beside"},
+		{2, 100, 0, 1000, true, 216, "half of them, and 100 packets unconfirmed on its own lane"},
+		{1, 100, 50, 100, false, 182, "some wait already"},
+		{1, 50, 300, 100, false, 100, "more waits than may, so what is on the way"},
 	} {
 		parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}
 		if c.beside {
-			newUploadUnitFlow(t, parent, 4, 1).send(newUploadUnitRoom(500), 0, 100)
+			newUploadUnitFlow(t, parent, 4, 1).send(newUploadUnitRoom(0, 0), 0, 100)
 		}
-		room := newUploadUnitRoom(500)
-		room.placeCount = places
-		room.usedByteCount.Store(c.used * packet)
-		room.waitingByteCount.Store(c.waiting * packet)
-		room.waitingUploadCount.Store(c.waiting)
+		room := newUploadUnitRoom(c.used, c.waiting)
 		flow := newUploadUnitFlow(t, parent, 4, 1)
 		for sent := int64(0); sent < 500+c.sent; sent += c.messagePackets {
 			flow.send(room, uint32(sent*uploadTestSegmentByteCount), int(c.messagePackets))
@@ -1198,8 +1157,8 @@ func TestUploadIsToldNoMoreThanTheLineTakes(t *testing.T) {
 		budget.Reserve(ByteCount(c.unconfirmed * retained))
 		parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}
 		room := newUploadLaneRoom(mib(64), budget)
-		room.placeCount = 32
-		room.usedByteCount.Store(c.unconfirmed * uploadUnitPacketByteCount)
+		// the lane has so much under way that only the memory limits the app
+		room.usedByteCount.Store(mib(64))
 		// messages of messagePackets packets come to the line, as many as it takes
 		line := func(packets int64, byteCount int64) (taken int64) {
 			for ; taken < packets; taken += c.messagePackets {
@@ -1232,7 +1191,6 @@ func TestUploadWindowFollowsTheMemoryLimit(t *testing.T) {
 	retained := uploadTestSegmentByteCount + 52 + uploadPacketRetainedByteCount + uploadMessageByteCount/4
 	budget := NewTransferMemoryBudget(1032 * retained)
 	room := newUploadLaneRoom(mib(64), budget)
-	room.placeCount = 32
 	parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{}}
 	flow := newUploadUnitFlow(t, parent, 4, 1)
 	// 900 packets are on the way whenever it hears of a new promise, in messages of
@@ -1261,15 +1219,12 @@ func TestUploadWindowFollowsTheMemoryLimit(t *testing.T) {
 	}
 }
 
-// The uploads of all exits share what the device lets out, each lane has its own
-// room besides, and a connection that goes over to another lane counts there.
+// The uploads of all exits share what the device lets out, no more waits for each lane than
+// it may have besides, and a connection that goes over to another lane counts there.
 func TestUploadsOfSeveralLanesShareWhatTheDeviceLetsOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent := &RemoteUserNatMultiClient{settings: &MultiClientSettings{EgressMaxOutstandingByteCount: 512 * packetPoolSize}}
-		lanes := []*uploadLaneRoom{newUploadUnitRoom(400), newUploadUnitRoom(400)}
-		for _, lane := range lanes {
-			lane.placeCount = 32
-		}
+		lanes := []*uploadLaneRoom{newUploadUnitRoom(200, 0), newUploadUnitRoom(200, 0)}
 		flows := []*uploadUnitFlow{newUploadUnitFlow(t, parent, 4, 1), newUploadUnitFlow(t, parent, 6, 1)}
 		sent := make([]uint32, len(flows))
 		turn := func(lane []int, want int64) {
@@ -1286,7 +1241,7 @@ func TestUploadsOfSeveralLanesShareWhatTheDeviceLetsOut(t *testing.T) {
 			time.Sleep(2 * uploadActiveTime)
 		}
 		turn([]int{0, 1}, 240)
-		turn([]int{0, 0}, 184)
+		turn([]int{0, 0}, 216)
 		turn([]int{1, 0}, 240)
 	})
 }
@@ -1295,7 +1250,8 @@ func TestUploadsOfSeveralLanesShareWhatTheDeviceLetsOut(t *testing.T) {
 // one that has little on the way takes no part from an upload.
 func TestUploadWindowOfAConnectionWithSmallPackets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		room := newUploadUnitRoom(40)
+		// nothing more may wait for it
+		room := newUploadUnitRoom(0, 1000)
 		small, upload := newUploadUnitFlow(t, nil, 4, 1), newUploadUnitFlow(t, nil, 4, 1)
 		small.sendPackets(room, 0, 2000, 50)
 		if read := small.hear(2000*50, 0xffff); read != uploadStateByteCount>>uploadTestScale {
@@ -1319,7 +1275,7 @@ func TestUploadWindowOfAConnectionWithSmallPackets(t *testing.T) {
 func TestUploadCountsAsMemoryOfItsFlow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const flowByteCount = 1000
-		budget, room, flow := NewTransferMemoryBudget(mib(1)), newUploadUnitRoom(400), newUploadUnitFlow(t, nil, 4, 1)
+		budget, room, flow := NewTransferMemoryBudget(mib(1)), newUploadUnitRoom(0, 0), newUploadUnitFlow(t, nil, 4, 1)
 		budget.Count(flowByteCount)
 		flow.update.holdFlowMemory(budget, flowByteCount)
 		for _, c := range []struct {
@@ -1391,7 +1347,7 @@ func TestUploadWindowLeavesOtherPacketsAsTheyAre(t *testing.T) {
 		unchanged("an acknowledgement "+name, append([]byte(nil), ack...))
 		flow.update.sequenceRecovery = recovery
 	}
-	flow.send(newUploadUnitRoom(500), 0, 64)
+	flow.send(newUploadUnitRoom(0, 0), 0, 64)
 	path, err := ParseIpPath(ack)
 	if err != nil {
 		t.Fatal(err)
@@ -1430,8 +1386,8 @@ func TestUploadsThatStartTogetherOnASlowLineKeepGoing(t *testing.T) {
 	}
 }
 
-// Many messages may wait for a lane, as on a computer. A lane whose window is full
-// takes none of them, so an app is promised the window alone.
+// Many messages may wait for a lane, as on a computer. An app is promised no more of them than
+// on a phone, and its lane still has something to send on a fast line.
 func TestUploadKeepsGoingAtALaneWithManyPlaces(t *testing.T) {
 	runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 24 << 20, bitRate: 300e6, oneWay: 25 * time.Millisecond,
 		windowByte: mib(2), places: 256, limit: 5 * time.Minute}).check(t, 3*time.Second)
@@ -1694,9 +1650,61 @@ func TestUploadsThatSendPacketByPacketOnASlowLineAreNotRefused(t *testing.T) {
 	}
 }
 
+// An upload has gone on for a while on a slow line, so its app's tcp sends all that it is told
+// it may. Another app sends a photo then. No more of the upload stands before it than goes out
+// in a moment, and the device refuses none of its packets, whether the device lets out only so
+// much at once, as a phone does, or not. On one lane it refuses none of the uploads' either. On
+// one of several, an upload's tcp may wait in vain for its answer when the photo comes before
+// it, and send again what still waits, which is refused as it would wait twice.
+func TestPhotoWaitsLittleBehindAnUploadOnASlowLine(t *testing.T) {
+	const after, photoByteCount = 20 * time.Second, 100 << 10
+	for _, c := range []struct {
+		uploads   int
+		laneCount int
+		gate      ByteCount
+	}{{1, 0, 512 * packetPoolSize}, {1, 0, 0}, {4, 0, 512 * packetPoolSize}, {4, 0, 0}, {1, 8, 512 * packetPoolSize}, {4, 8, 512 * packetPoolSize}, {4, 8, 0}} {
+		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: c.uploads + 1, batches: true, bitRate: 1e6, oneWay: 50 * time.Millisecond,
+			windowByte: mib(5) / 2, memory: mib(4), gate: c.gate, laneCount: c.laneCount, limit: 5 * time.Minute,
+			pieces: func(index int) []uploadTestPiece {
+				if index < c.uploads {
+					return []uploadTestPiece{{byteCount: (4 << 20) / c.uploads}}
+				}
+				return []uploadTestPiece{{byteCount: 1000}, {after: after, byteCount: photoByteCount}}
+			}})
+		took, refused := result.took[c.uploads]-after, result.refusedOf[c.uploads]+result.stopped
+		if c.laneCount == 0 {
+			refused = result.uploadRefused + result.stopped
+		}
+		t.Logf("%+v: the photo took %v, no room for %d packets, %d of them the photo's", c, took, result.uploadRefused+result.stopped, result.refusedOf[c.uploads])
+		// alone it takes 0.9 s, and with its part of the line as many times longer as apps send
+		if limit := time.Duration(c.uploads+1)*time.Second + 2*time.Second; limit < took {
+			t.Errorf("%+v: the photo took %v, want at most %v", c, took, limit)
+		}
+		if refused != 0 {
+			t.Errorf("%+v: the device had no room for %d packets", c, refused)
+		}
+	}
+}
+
+// An app that always sends all that it is told it may makes larger messages when it may send
+// more at once. What waits for its lane doesn't grow with them.
+func TestWhatWaitsForASlowLaneStaysTheSame(t *testing.T) {
+	for _, laneCount := range []int{0, 8} {
+		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 8 << 20, bitRate: 1e6, oneWay: 50 * time.Millisecond,
+			windowByte: mib(5) / 2, memory: mib(4), gate: 512 * packetPoolSize, laneCount: laneCount, limit: 5 * time.Minute})
+		t.Logf("%d lanes: at most %d bytes waited in each %v", laneCount, result.waited, uploadTestWaitTime)
+		// a second of the line
+		if waited := slices.Max(result.waited); 125_000 < waited {
+			t.Errorf("%d lanes: %d bytes waited, want at most what the line takes in a second", laneCount, waited)
+		}
+	}
+}
+
 // An app sends one piece after the other, on its one connection or on four at once. When
 // their tcps have grown, each piece leaves at once, without a wait for the first answer,
-// over h1 and over h3, and also when another app has sent a picture in between.
+// over h1 and over h3, and also when another app has sent a picture in between. Of a piece
+// larger than what may wait for the lane, on a line as fast as this, the end waits for the
+// first answer.
 func TestUploadInPiecesWaitsForNoAnswerWithinAPiece(t *testing.T) {
 	const oneWay, last = 50 * time.Millisecond, 9 * 500 * time.Millisecond
 	for _, c := range []struct {
@@ -1717,7 +1725,11 @@ func TestUploadInPiecesWaitsForNoAnswerWithinAPiece(t *testing.T) {
 				}
 				return
 			}})
-		result.check(t, last+2*oneWay)
+		limit := last + 2*oneWay
+		if 400<<10 <= c.byteCount {
+			limit += 2 * oneWay
+		}
+		result.check(t, limit)
 		t.Logf("the last pieces of %d bytes took %v", c.byteCount, slices.Max(result.took)-last)
 	}
 }
