@@ -2,6 +2,7 @@ package connect
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -86,6 +87,21 @@ func newStarvedSourceFixture(t *testing.T) (f *contendedProviderFixture, a *cont
 	b = f.addSource(contendedRouteDeliver)
 	bFlow = b.open(40002, 8002, starvedDownloadByteCount)
 	synctest.Wait()
+	// B's sequence begins only when it has the first packet, so that one is always
+	// taken in. The other way round it would still wait outside.
+	inside := make(chan struct{})
+	f.client.sendBuffer.beforeRunSendSequenceForTest = func(id sendSequenceId) {
+		if id.Destination == b.id {
+			<-inside
+		}
+	}
+	accept := sync.OnceFunc(func() { close(inside) })
+	f.provider.afterReturnSendAttemptForTest = func(result providerReturnSendResult) {
+		if result.sent {
+			accept()
+		}
+	}
+	t.Cleanup(accept)
 	bFlow.start()
 	time.Sleep(time.Second)
 	synctest.Wait()
