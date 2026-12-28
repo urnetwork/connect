@@ -29,13 +29,13 @@ import (
 // leaves a size to the system. The sizes are requests: a system that adjusts or
 // refuses one keeps the connection.
 type TcpSocketBufferSettings struct {
-	// How much a socket holds of what it has not sent yet: with as much
-	// unsent, an h1 writer takes no further message (TcpSocketRoom), and on Linux
-	// and Android any write waits. What is sent and not yet acknowledged does
-	// not count, so it does not bound the speed of a long path, and the
-	// system's automatic send size goes on. A known gap: Windows has no such
-	// option, and there this does nothing until a wait of our own has been
-	// measured on it.
+	// How much a socket holds of what it has not sent yet: with half as much
+	// unsent, an h1 writer takes no further message (TcpSocketRoom), and with
+	// all of it any write waits on Linux and Android. What is sent and not yet
+	// acknowledged does not count, so it does not bound the speed of a long
+	// path, and the system's automatic send size goes on. A known gap: Windows
+	// has no such option, and there this does nothing until a wait of our own
+	// has been measured on it.
 	UnsentByteCount ByteCount
 	// The socket's send buffer: what it holds unsent and unacknowledged
 	// together. Turns the system's automatic size off, and so bounds a

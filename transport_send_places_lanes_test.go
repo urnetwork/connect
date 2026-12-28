@@ -34,7 +34,7 @@ type sendPlacesTestLane struct {
 // The lanes of one client on one connection of 1 Mbit/s, for a minute. Each always has
 // another message of its size, and its peer confirms each one 50ms after the line has
 // carried it. The writer takes what is ready up to its batch. With unsent it waits until
-// its socket holds less than that (TcpSocketRoom), and has written the batch at once.
+// its socket holds less than half of that (TcpSocketRoom), and has written the batch at once.
 // Without, a write lasts as long as the line needs, as on a socket that is full, or a quic
 // stream.
 func runSendPlacesTestLanes(t *testing.T, settings *ClientSettings, smallCount int, transportType TransportType, unsent int64, byteCounts ...int) []sendPlacesTestLane {
@@ -104,11 +104,9 @@ func runSendPlacesTestLanes(t *testing.T, settings *ClientSettings, smallCount i
 		line.Go(func() {
 			defer close(socket)
 			for {
-				if 0 < unsent && unsent <= unsentByteCount.Load() {
-					// the system tells of the room at half of it
-					for unsent/2 < unsentByteCount.Load() {
-						<-carried
-					}
+				// every system tells of room below half of it
+				for 0 < unsent && unsent/2 <= unsentByteCount.Load() {
+					<-carried
 				}
 				var batch [][]byte
 				select {
