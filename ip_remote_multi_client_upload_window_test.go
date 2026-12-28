@@ -208,8 +208,6 @@ type uploadTestOptions struct {
 	isolation bool
 	// how many messages wait for a lane; zero is as few as on a phone
 	places int
-	// SendBufferSettings.WindowLatencyBudget of the phone
-	latencyBudget time.Duration
 	// nil is byteCount at once
 	pieces func(index int) []uploadTestPiece
 	// what each connection downloads while it uploads
@@ -282,7 +280,6 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 			settings.SendBufferSettings.ResendQueueMaxByteCount = inFlight
 			settings.SendBufferSettings.LogicalDataLaneCount = options.laneCount
-			settings.SendBufferSettings.WindowLatencyBudget = options.latencyBudget
 			return NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 		}
 		if options.places == 0 {
@@ -642,12 +639,8 @@ func runUploadTest(t *testing.T, options uploadTestOptions) (result uploadTestRe
 			update.client.Store(selected)
 			parent.bindClientFlow(update, selected)
 			if index == 0 {
-				var path *pathLatencyState
-				if 0 < options.latencyBudget {
-					path = phone.pathLatency(exit.ClientId())
-				}
 				workers.Go(func() {
-					result.falls, result.waited = uploadTestWindowFalls(ctx, phone, update, path, ByteCount(options.bitRate/8))
+					result.falls, result.waited = uploadTestWindowFalls(ctx, phone, update)
 				})
 			}
 			send(syn)
@@ -738,11 +731,8 @@ const uploadTestWaitTime = 10 * time.Second
 
 // Counts how often the window of the lane that carries the connection falls by a
 // quarter or more at once, until ctx ends, and takes the most that waits for that lane.
-// With a path, the lane has to measure it again every pathRoundTripProbeInterval, as
-// after that time without a sample near the minimum: how full the line is doesn't
-// decide it.
-func uploadTestWindowFalls(ctx context.Context, phone *Client, update *multiClientChannelUpdate, path *pathLatencyState, byteRate ByteCount) (falls int, waited []int64) {
-	begin, last, due := time.Now(), int64(0), time.Now().Add(pathRoundTripProbeInterval)
+func uploadTestWindowFalls(ctx context.Context, phone *Client, update *multiClientChannelUpdate) (falls int, waited []int64) {
+	begin, last := time.Now(), int64(0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -762,16 +752,8 @@ func uploadTestWindowFalls(ctx context.Context, phone *Client, update *multiClie
 		window := uploadTestLaneWindow(phone, upload.room)
 		if window < last*3/4 {
 			falls++
-			due = time.Now().Add(pathRoundTripProbeInterval)
 		}
 		last = window
-		if now := time.Now(); path != nil && !now.Before(due) {
-			// what the lane sets when it measures its path (boundWindowByLatency)
-			path.stateLock.Lock()
-			path.deliveryByteRate, path.deliveryObservedAt = byteRate, now
-			path.probeUntil, path.nearMinimumAt = now.Add(pathRoundTripProbeDuration), now
-			path.stateLock.Unlock()
-		}
 	}
 }
 
@@ -1606,18 +1588,12 @@ func TestUploadKeepsGoingWhenItsLaneOpens(t *testing.T) {
 		windowByte: mib(2) / 3, laneCount: 4, gate: 512 * packetPoolSize, limit: 5 * time.Minute}).check(t, 3*time.Second)
 }
 
-// A long upload, as it is and with a lane that measures its path again every 10 s
-// (WindowLatencyBudget): its window falls each time, and the app has been told more
-// by then.
+// A long upload keeps going.
 func TestLongUploadKeepsGoing(t *testing.T) {
-	for _, latencyBudget := range []time.Duration{0, 50 * time.Millisecond} {
-		result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 80 << 20, bitRate: 20e6, oneWay: 50 * time.Millisecond,
-			windowByte: mib(2) / 3, latencyBudget: latencyBudget, gate: 512 * packetPoolSize, limit: 5 * time.Minute})
-		result.check(t, 38*time.Second)
-		if t.Logf("the window fell %d times", result.falls); 0 < latencyBudget && result.falls < 3 {
-			t.Errorf("premise: the window fell %d times in %v", result.falls, result.took[0])
-		}
-	}
+	result := runUploadTest(t, uploadTestOptions{version: 4, uploads: 1, batches: true, byteCount: 80 << 20, bitRate: 20e6, oneWay: 50 * time.Millisecond,
+		windowByte: mib(2) / 3, gate: 512 * packetPoolSize, limit: 5 * time.Minute})
+	result.check(t, 38*time.Second)
+	t.Logf("the window fell %d times", result.falls)
 }
 
 // Two uploads start at the same moment, and each still counts itself alone. Another
