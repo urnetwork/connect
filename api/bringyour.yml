@@ -3554,6 +3554,10 @@ paths:
         network has no such device (a child client, an inactive or removed
         client, or another network's client).
 
+        For a network with more than 2,000 clients, the first page answered to
+        an app or the website holds only its newest devices, without its
+        providers, and has no next page. `newest_devices_only` is then true.
+
         A request with none of `client_id`, `limit` and `cursor` (an empty
         value is absent) answers the whole list in one answer, with no
         `next_cursor`, for the app versions that page nothing. An app's answer
@@ -19973,6 +19977,11 @@ components:
             one-device answer (`client_id`), from the whole list and from
             `/network/proxies`.
           type: string
+        newest_devices_only:
+          description: |
+            `/network/clients` only: true on a first page that holds only the
+            network's newest devices. Absent otherwise.
+          type: boolean
         plan:
           description: |
             `/network/proxies` only: the network's plan beside its proxies.
