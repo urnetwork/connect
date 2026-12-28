@@ -19,7 +19,7 @@ func (self *Client) unmarshalReceiveMemoryFrame(carrier []byte, decoded *decoded
 		return false, false
 	}
 	decoded.release()
-	*decoded = decodedTransferFrame{}
+	*decoded = decodedTransferFrame{ackHeld: decoded.ackHeld}
 	if decodePath {
 		decoded.pathIds = [3]Id{scan.path.DestinationId, scan.path.SourceId, scan.path.StreamId}
 		decoded.path = protocol.TransferPath{DestinationId: decoded.pathIds[0][:], SourceId: decoded.pathIds[1][:], StreamId: decoded.pathIds[2][:]}

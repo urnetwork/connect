@@ -124,7 +124,7 @@ func testH1ResidenceTailProgress(t *testing.T, feedback string) {
 			synctest.Wait()
 		case "later_sack":
 			reply := fixture.receive(later)
-			if !reply.ack.Selective || RequireIdFromBytes(reply.ack.MessageId) != RequireIdFromBytes(later.pack.MessageId) {
+			if !ackHolds(t, reply.ack, later.pack) {
 				t.Fatal("real receiver did not retain the later out-of-order Pack")
 			}
 			fixture.forward(reply, fixture.senderIn)

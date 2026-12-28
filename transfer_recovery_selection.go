@@ -357,7 +357,7 @@ func (self *SendSequence) selectDueRecovery(
 	if recoveryKind == sendRecoveryNone && item.unreliableFlightTracked {
 		reliableOnlyResend = self.observeUnreliableResendTimeout(item, flightPolicy)
 	}
-	item.selectiveAcked = false
+	self.reopen(item)
 
 	// resend
 	var transferFrameBytes []byte

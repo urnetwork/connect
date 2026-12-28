@@ -111,6 +111,9 @@ type streamForwardingWrite struct {
 	// The connection that took this message last and is silent. Another one of
 	// the same kind is tried before it.
 	silentRoute Route
+	// If set, any route may take the message, those of the preferred kind first, and the
+	// routes of one kind take turns.
+	turn uint64
 }
 
 // The last route of the same kind changes places with the silent one. The order
@@ -129,6 +132,28 @@ func (self *routeSnapshot) silentRouteBehindItsKind(routes []Route, silentRoute 
 		}
 	}
 	return routes
+}
+
+// The routes of one kind move on by turn among their places. The order between different
+// kinds stays.
+func (self *routeSnapshot) inTurn(routes []Route, turn uint64) []Route {
+	if turn == 0 || len(routes) < 2 {
+		return routes
+	}
+	// the order can belong to the published snapshot
+	moved := make([]Route, 0, len(routes))
+	kind := make([]Route, 0, len(routes))
+	for index, route := range routes {
+		kind = kind[:0]
+		for offset := range routes {
+			other := routes[(index+offset)%len(routes)]
+			if self.transportType(other) == self.transportType(route) {
+				kind = append(kind, other)
+			}
+		}
+		moved = append(moved, kind[turn%uint64(len(kind))])
+	}
+	return moved
 }
 
 // A plaintext Pack or native Ack has to belong to the same live association
@@ -152,6 +177,9 @@ func (self streamForwardingWrite) matches(binding *streamForwardingBinding) bool
 // keeps its existing backpressure.
 func (self *routeSnapshot) forwardingWriteRoutes(preferred TransportType, reliableOnly bool, scope streamForwardingWrite, wireByteCount int) ([]Route, bool) {
 	routes := self.writeRoutesFor(preferred, reliableOnly)
+	if scope.turn != 0 {
+		routes = self.inTurn(self.anyWriteRoutes(preferred), scope.turn)
+	}
 	if scope.silentRoute != nil {
 		routes = self.silentRouteBehindItsKind(routes, scope.silentRoute)
 	}

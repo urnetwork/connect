@@ -103,6 +103,7 @@ func BenchmarkRouteSelectorH1AckPriorityProbe(b *testing.B) {
 			if success, _ := selector.tryWriteH1AckPriorityWithCarrierPreference(
 				frame,
 				TransportTypeH1,
+				0,
 			); success {
 				b.Fatal("disabled priority probe accepted a frame")
 			}
@@ -118,6 +119,7 @@ func BenchmarkRouteSelectorH1AckPriorityProbe(b *testing.B) {
 			if success, _ := selector.tryWriteH1AckPriorityWithCarrierPreference(
 				frame,
 				TransportTypeH1,
+				0,
 			); !success {
 				b.Fatal("enabled priority probe rejected a ready frame")
 			}

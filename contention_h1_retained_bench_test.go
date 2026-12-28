@@ -110,7 +110,7 @@ func BenchmarkRouteSelectorH1RetainedPriorityReadySynthetic8(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			message := MessagePoolShareReadOnly(fixture.frame)
-			success, disposition := fixture.selector.tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1)
+			success, disposition := fixture.selector.tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1, 0)
 			if !success {
 				MessagePoolReturn(message)
 				b.Fatal("ready priority route refused behind full ordinary routes")

@@ -28,23 +28,25 @@ type bufferedDeliveryFairnessGate struct {
 // The desired bound is expressed in actual owner turns, independently of host
 // speed, ACK/RTO timers, and how many redundant frames append to the batch.
 func TestReceiveBufferedDataFlushDoesNotDependOnPastDuplicateQuiescence(t *testing.T) {
-	testReceiveBufferedDeliveryFairness(t, "continuous-past-duplicates")
+	testReceiveBufferedDeliveryFairness(t, "continuous-past-duplicates", true)
 }
 
 // With no competing input the ordinary channel-drain path must deliver/ACK.
 func TestReceiveBufferedDataFlushesAfterQuiescentIngress(t *testing.T) {
-	testReceiveBufferedDeliveryFairness(t, "quiescent")
+	testReceiveBufferedDeliveryFairness(t, "quiescent", true)
 }
 
 // A retained future original is also legitimate input that appends no new
 // callback frames while its missing predecessor remains source-owned.
 func TestReceiveBufferedDataFlushDoesNotDependOnHeldFutureDuplicateQuiescence(t *testing.T) {
-	testReceiveBufferedDeliveryFairness(t, "continuous-held-duplicates")
+	withBothAckForms(t, func(t *testing.T, grouped bool) {
+		testReceiveBufferedDeliveryFairness(t, "continuous-held-duplicates", grouped)
+	})
 }
 
 // Cancellation releases the paused worker and every independently paid copy.
 func TestReceiveBufferedDataDuplicateDrainCancellationReturnsOwners(t *testing.T) {
-	testReceiveBufferedDeliveryFairness(t, "cancel")
+	testReceiveBufferedDeliveryFairness(t, "cancel", true)
 }
 
 // The maintained signed fixture supplies actual contracts, public SendMulti,
@@ -53,7 +55,7 @@ func TestReceiveBufferedDataDuplicateDrainCancellationReturnsOwners(t *testing.T
 // RX/Head/Pack 2,181,038, root 21,810,380, H1 85 owners / 174,762 encoded bytes.
 // It deliberately retains that fixture's encryption-off, zero ACK compression,
 // constant sender-window and lane-zero setup; this is no Fast attribution claim.
-func testReceiveBufferedDeliveryFairness(t *testing.T, mode string) {
+func testReceiveBufferedDeliveryFairness(t *testing.T, mode string, grouped bool) {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	var cause string
@@ -99,6 +101,7 @@ func testReceiveBufferedDeliveryFairness(t *testing.T, mode string) {
 					}
 					return
 				}
+				settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 				settings.ReceiveBufferSettings.receiveOwnerStageForTest = func(sequence *ReceiveSequence, owner *decodedPackOwner, stage string) {
 					if !armed.Load() || owner == nil {
 						return
@@ -192,11 +195,13 @@ func testReceiveBufferedDeliveryFairness(t *testing.T, mode string) {
 				if ack.ack == nil || !bytes.Equal(ack.ack.SequenceId, future.frame.pack.SequenceId) {
 					t.Fatal("real held-future feedback lost its exact signed sequence")
 				}
-				if bytes.Equal(ack.ack.MessageId, future.frame.pack.MessageId) {
-					if !ack.ack.Selective || ack.ack.DeliveredImmediately {
-						t.Fatal("future receipt claimed delivery across the actual target/predecessor holes")
-					}
+				if ackHolds(t, ack.ack, future.frame.pack) {
 					futureSelectiveReceipts++
+				} else if bytes.Equal(ack.ack.MessageId, future.frame.pack.MessageId) || !bytes.Equal(ack.ack.MessageId, warm.frame.pack.MessageId) {
+					t.Fatal("future receipt claimed delivery across the actual target/predecessor holes")
+				}
+				if ack.ack.DeliveredImmediately {
+					t.Fatal("future receipt claimed an immediate delivery")
 				}
 				fixture.forward(ack, fixture.senderIn)
 			}

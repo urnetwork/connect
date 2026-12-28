@@ -27,7 +27,7 @@ func TestNonRetainedAckTimeoutPreservesRetainedItems(t *testing.T) {
 					sequence := fixture.sequence()
 					if held {
 						reply := fixture.receive(retained)
-						if !reply.ack.Selective || fixture.deliveredCount != 1 {
+						if !ackHolds(t, reply.ack, retained.pack) || fixture.deliveredCount != 1 {
 							t.Fatal("successor was not held behind the missing control")
 						}
 						fixture.forward(reply, fixture.senderIn)

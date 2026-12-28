@@ -26,7 +26,9 @@ func (self *SendSequence) pendingEvictionPhaseWithLock() uint8 {
 // Publishes the carrier's acceptance before its withdrawal becomes extractable.
 // Released ACK carriers still carry valid state for other retained owners.
 func (self *SendSequence) publishEvictionFeedback(window *sequenceAckWindow, ack receiveAckMessage) {
-	if self.observeEvictions(ack) {
+	// A grouped one wakes also if it changes nothing: it can bring a larger window to a
+	// sender that waits for one.
+	if self.observeEvictions(ack) || ack.grouped() {
 		window.Wake()
 	}
 }
@@ -34,8 +36,14 @@ func (self *SendSequence) publishEvictionFeedback(window *sequenceAckWindow, ack
 // Exact current membership, not the carrier's retained identity, authorizes a
 // marker. The one detached identity is still a live retry owner. Unknown,
 // retired and future numbers retain no state; duplicate marks do not allocate.
-func (self *SendSequence) observeEvictions(ack receiveAckMessage) bool {
-	if ack.details == nil || len(ack.details.sequenceNumbers) == 0 {
+// The newest grouped acknowledgement comes with its window: what is marked there
+// and it does not name is withdrawn as well, in the same cut.
+func (self *SendSequence) observeEvictions(ack receiveAckMessage, windows ...*sequenceAckWindow) bool {
+	var notice []uint64
+	if ack.details != nil {
+		notice = ack.details.sequenceNumbers
+	}
+	if len(notice) == 0 && len(windows) == 0 {
 		return false
 	}
 	changed := func() bool {
@@ -44,7 +52,7 @@ func (self *SendSequence) observeEvictions(ack receiveAckMessage) bool {
 		defer queue.stateLock.Unlock()
 		phase := self.pendingEvictionPhaseWithLock()
 		changed := false
-		for _, number := range ack.details.sequenceNumbers {
+		mark := func(number uint64) {
 			if item := queue.sequenceNumberItems[number]; item != nil {
 				if item.pendingEvictionPhases&phase == 0 {
 					item.pendingEvictionPhases |= phase
@@ -58,6 +66,12 @@ func (self *SendSequence) observeEvictions(ack receiveAckMessage) bool {
 					changed = true
 				}
 			}
+		}
+		for _, number := range notice {
+			mark(number)
+		}
+		for _, window := range windows {
+			window.lackedBy(ack.held, mark)
 		}
 		return changed
 	}()
@@ -143,7 +157,7 @@ func (self *SendSequence) resendEvictedItemWithLock(item *sendItem, now time.Tim
 	if item == nil || !item.selectiveAcked {
 		return
 	}
-	item.selectiveAcked = false
+	self.reopen(item)
 	item.resendTime = now
 	if due := self.earlyResendAnswerDue(item); now.Before(due) {
 		item.resendTime = due

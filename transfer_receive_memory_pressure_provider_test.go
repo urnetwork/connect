@@ -223,7 +223,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 			t.Fatal("small committed original emitted no selective acknowledgement")
 		}
 		for _, ack := range acks {
-			if !ack.ack.Selective || !bytes.Equal(ack.ack.MessageId, self.originals[2].pack.MessageId) || len(ack.ack.EvictedSequenceNumbers) != 0 {
+			if !ackHolds(self.t, ack.ack, self.originals[2].pack) || len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("small committed original changed its selective custody")
 			}
 			self.forward(ack, self.senderIn)
