@@ -66,6 +66,57 @@ func TestPlatformTransportStaysConnectedOnADnsOnlyNetwork(t *testing.T) {
 	})
 }
 
+// The same network, where the dns carrier is the last to run as h1 fails: the
+// direct H3 dial that it ends does not take its place again, and the transport
+// connects a handshake later. The ended dial was made again at once, and the
+// dns carrier waited out a second stall, 2 s, for it.
+func TestPlatformTransportDnsCarrierFollowsTheDialItEnds(t *testing.T) {
+	MessagePoolReturn(MessagePoolGet(1))
+	resetBackendDegraded()
+	defer resetBackendDegraded()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		network := newCarrierTestNetwork(carrierTestLatency)
+		network.setShape(carrierTestOnlyPorts(carrierTestLatency, DefaultDnsPort, DefaultWhodisPort))
+		certificate := newCarrierTestSpaceCertificate(t)
+		front := newCarrierTestFront(t, network, DefaultDnsPort, certificate, carrierTestFrontOptions{whodis: true})
+		strategy := newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{
+			configure: func(settings *ClientStrategySettings) {
+				// h1's own retry holds up no other dial
+				settings.MinNextConnectDelay = 0
+				settings.MaxNextConnectDelay = 0
+			},
+		})
+		settings := newCarrierTestTransportSettings(network, certificate.roots)
+		// one dns carrier, so that it is the one that ends the dial
+		settings.ModePreferences = map[TransportMode]int{TransportModeH1: 1, TransportModeH3: 2, TransportModeH3Dns: 3}
+		transport := newCarrierTestTransport(ctx, strategy, settings, TransportModeAuto)
+		func() {
+			gate := transport.transport.h3Gate
+			gate.mutex.Lock()
+			defer gate.mutex.Unlock()
+			gate.waitingForTest = func(mode TransportMode) {
+				if mode == TransportModeH3Dns {
+					// the clock moves once every other goroutine waits
+					time.Sleep(time.Nanosecond)
+				}
+			}
+		}()
+
+		transport.watch(60 * time.Second)
+		if len(transport.connectedTimes) != 1 || len(transport.disconnectedTimes) != 0 || front.connectCount() != 1 {
+			t.Errorf("connected at %v and lost at %v, over %d connections", transport.connectedTimes, transport.disconnectedTimes, front.connectCount())
+		}
+		if bound := strategy.settings.RequestTimeout + settings.H3DnsRaceStallTimeout; len(transport.connectedTimes) == 0 || bound <= transport.connectedTimes[0] {
+			t.Errorf("first connected at %v, want before %s", transport.connectedTimes, bound)
+		}
+		transport.close(t)
+		carrierTestCancelAndWait(cancel)
+		front.close()
+	})
+}
+
 // The network opens udp 443: the transport moves from the dns carrier to
 // direct H3, whose dial beside it is what ends it, and leaves the dns carrier
 // alone from then on.
