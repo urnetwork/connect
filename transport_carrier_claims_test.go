@@ -241,7 +241,8 @@ func TestAutoPlatformTransportHoldsItsH3LeaseOnlyWhileAModeWouldDial(t *testing.
 	close(constructed)
 	t.Cleanup(transport.Close)
 	leaseByteCount := transport.h3BudgetReservation.byteCount
-	h1ByteCount := transport.h1BudgetReservation.byteCount
+	// h1 has its claim once it is connected, and its dial does not connect here
+	const h1ByteCount = ByteCount(0)
 	waitActiveMode := func(want TransportMode) {
 		t.Helper()
 		timeout := time.After(10 * time.Second)
@@ -321,7 +322,8 @@ func TestAutoPlatformTransportHoldsItsH3LeaseWhenConfigured(t *testing.T) {
 	)
 	t.Cleanup(transport.Close)
 	leaseByteCount := transport.h3BudgetReservation.byteCount
-	h1ByteCount := transport.h1BudgetReservation.byteCount
+	// h1 has its claim once it is connected, and its dial does not connect here
+	const h1ByteCount = ByteCount(0)
 	receiveCarrierClaimSignal(t, started, "the h3 runner's start on its lease")
 
 	transport.setModeAvailable(TransportModeH1, true)

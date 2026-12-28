@@ -352,6 +352,8 @@ type leaseTestDevice struct {
 	dialLedger *TransferMemoryBudget
 	budget     *PlatformTransportBudget
 	transports []*PlatformTransport
+	// makes the next of the transports that the test makes itself
+	addTransport func()
 
 	tcpWorks      atomic.Bool
 	extenderWorks atomic.Bool
@@ -396,6 +398,8 @@ type leaseTestDevice struct {
 
 type leaseTestDeviceOptions struct {
 	transportCount int
+	// how many of them the test makes itself (leaseTestDevice.addTransport), the last ones
+	laterCount int
 	// how many of the transports have the extender that relays, the first ones
 	relayedCount int
 	// how many of the transports may use nothing but their extender, the first ones,
@@ -412,6 +416,9 @@ type leaseTestDeviceOptions struct {
 	noExtender bool
 	// the extenders are reached over tcp and tls in place of quic
 	tcpExtender bool
+	// the extender that relays is not configured but in the strategy's directory, as one
+	// that the app found, and the strategy has every direct dialer
+	foundExtender bool
 	// those of every second transport are, and the others over quic
 	mixedExtenders bool
 	// the claims of so many transports are withheld from the budget
@@ -481,6 +488,14 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 			extender.Serve(extenderSocket)
 		}()
 
+		var directory *ExtenderDirectory
+		if options.foundExtender {
+			directorySettings := DefaultExtenderDirectorySettings()
+			directorySettings.Log = NewNoopLogger()
+			directory = NewExtenderDirectory(ctx, directorySettings)
+			defer directory.Close()
+			directory.AddBootstrap(netip.MustParseAddr(leaseTestExtenderIp.String()), ExtenderSourceManual)
+		}
 		newStrategy := func(extenderIp net.IP, extenderOnly bool, tcpExtender bool) *ClientStrategy {
 			return newCarrierTestStrategy(ctx, network, certificate.roots, carrierTestClientOptions{
 				configure: func(settings *ClientStrategySettings) {
@@ -494,8 +509,12 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 					if tcpExtender {
 						settings.ExtenderConfigs[0].Profile.ConnectMode = ExtenderConnectModeTcpTls
 					}
-					if options.noExtender {
+					if options.noExtender || options.foundExtender {
 						settings.ExtenderConfigs = nil
+					}
+					if options.foundExtender {
+						settings.EnableResilient = true
+						settings.ExtenderDirectory = directory
 					}
 					settings.ConnectSettings.DialContextSettings = &DialContextSettings{
 						DialContext: func(ctx context.Context, _ string, address string) (net.Conn, error) {
@@ -579,7 +598,8 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 		if options.start != nil {
 			options.start(device)
 		}
-		for i := range options.transportCount {
+		device.addTransport = func() {
+			i := len(device.transports)
 			extenderOnly := i < options.extenderOnlyCount
 			if options.extenderOnlyLast {
 				extenderOnly = options.transportCount-options.extenderOnlyCount <= i
@@ -618,6 +638,9 @@ func runLeaseTestDevice(t *testing.T, options leaseTestDeviceOptions, test func(
 				targetMode,
 				&transportSettings,
 			))
+		}
+		for range options.transportCount - options.laterCount {
+			device.addTransport()
 		}
 
 		// also when the test fails

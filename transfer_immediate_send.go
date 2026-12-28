@@ -119,7 +119,7 @@ func (self *SendSequence) receiveImmediateAck(ack sequenceAck) bool {
 	if ack.receivedAtNanos != 0 {
 		deliveryTime = time.Unix(0, ack.receivedAtNanos)
 	}
-	self.retainedSilenceStart = time.Time{}
+	self.unansweredTime.Store(0)
 	if !ack.receiverTiming {
 		self.observeAckRtt(item, ack.tag)
 	}

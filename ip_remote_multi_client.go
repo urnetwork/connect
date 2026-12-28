@@ -9775,6 +9775,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			// cancellation under that lock before acquiring any new owner.
 			switch len(orderedClients) {
 			case 0:
+				sendPacketGroup.noteNativeSynOpeningWithoutExit(self)
 				return
 			case 1:
 				client := orderedClients[0]

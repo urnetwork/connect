@@ -707,6 +707,24 @@ func addDatagramRoom(roomByteCount ByteCount, byteCount ByteCount) ByteCount {
 type sendPackFlowQueue struct {
 	key   sendSchedulingKey
 	packs []*SendPack
+	// what the flow has sent in its turn, zero when that has ended
+	turnByteCount ByteCount
+}
+
+// Whether what the flow can send next doesn't fit in its turn any more.
+func (self *sendPackFlowQueue) turnEnds(held func(*SendPack) bool) bool {
+	next := self.next(held)
+	return next == nil || DefaultMtu < self.turnByteCount+next.unsentByteCount()
+}
+
+// The first Pack that held doesn't report, nil for none.
+func (self *sendPackFlowQueue) next(held func(*SendPack) bool) *SendPack {
+	for _, sendPack := range self.packs {
+		if !held(sendPack) {
+			return sendPack
+		}
+	}
+	return nil
 }
 
 // sendPackScheduler retains FIFO order within each flow and gives the active
@@ -717,10 +735,13 @@ type sendPackFlowQueue struct {
 // A carrier with flow isolation takes the first flow that can be written
 // (TakeEligible). Every other carrier takes the next in turn or waits for it
 // (TakeInTurn): a large message that has no room yet is not passed for smaller
-// ones, and the room reserved for it stays its own. A turn is one wire message.
-// It ends when the message is written, so one that could not be written after
-// all keeps its turn (PutBack), and the rest of a group waits for the flow's
-// next one (EndTurn).
+// ones, and the room reserved for it stays its own.
+//
+// A turn is what fits in one full packet, or one message that is larger. So small
+// packets of a flow, such as the questions for a page's names, don't each wait for a
+// large message of every other flow. A message that could not be written after all
+// keeps its turn (PutBack), and the rest of a group waits for the flow's next one
+// (EndTurn).
 //
 // On a device, the apps' datagrams go before everything else (goesBefore), also on an H1
 // connection that the lane shares with others (h1DatagramQueue). Nobody sends one of
@@ -878,7 +899,7 @@ func (self *sendPackScheduler) removeFlow(activeIndex int) {
 	delete(self.flows, flow.key)
 	self.removeActive(activeIndex)
 	if len(self.spare) < sendPackSpareFlowCount && cap(flow.packs) <= sendPackSpareFlowPackCount {
-		flow.key = sendSchedulingKey{}
+		flow.key, flow.turnByteCount = sendSchedulingKey{}, 0
 		self.spare = append(self.spare, flow)
 	} else {
 		self.queueByteCount -= flow.byteCount()
@@ -910,26 +931,6 @@ func (self *sendPackScheduler) removeOrder(sendPack *SendPack) {
 	}
 }
 
-func (self *sendPackScheduler) takeFromFlow(
-	flow *sendPackFlowQueue,
-	activeIndex int,
-	rotate bool,
-) *SendPack {
-	sendPack := flow.packs[0]
-	copy(flow.packs, flow.packs[1:])
-	flow.packs[len(flow.packs)-1] = nil
-	flow.packs = flow.packs[:len(flow.packs)-1]
-	self.removeOrder(sendPack)
-	self.count -= 1
-	if len(flow.packs) == 0 {
-		self.removeFlow(activeIndex)
-	} else if rotate && activeIndex < len(self.active)-1 {
-		self.removeActive(activeIndex)
-		self.active = append(self.active, flow)
-	}
-	return sendPack
-}
-
 // Whether the Pack is a datagram of an app on this device. Nobody sends it again.
 func (self *SendPack) datagram() bool {
 	_, apps := self.ackTarget.(*parsedPacketGroup)
@@ -956,8 +957,18 @@ func (self *sendPackScheduler) mayBeNext(flow *sendPackFlowQueue) bool {
 	return self.goesBefore(flow) == (0 < self.datagramRoomByteCount)
 }
 
+// What the Pack still has to send. A group that needs another message for it ends its
+// flow's turn anyway (EndTurn), and how much one message takes may not be settled yet.
+func (self *SendPack) unsentByteCount() ByteCount {
+	if !self.logicalGroup {
+		return self.serializedMessageByteCount()
+	}
+	return MessageByteCount(self.Frames[self.groupFrameIndex:])
+}
+
 // The flow sends the next message, with this Pack.
 func (self *sendPackScheduler) noteTurn(flow *sendPackFlowQueue, sendPack *SendPack) {
+	flow.turnByteCount += sendPack.unsentByteCount()
 	if _, apps := sendPack.ackTarget.(*parsedPacketGroup); !apps {
 		return
 	}
@@ -974,6 +985,12 @@ func (self *sendPackScheduler) noteTurn(flow *sendPackFlowQueue, sendPack *SendP
 
 // The Pack that the flow sent was not written after all.
 func (self *sendPackScheduler) returnTurn(sendPack *SendPack) {
+	flow := self.flows[sendPack.schedulingKey]
+	if flow.turnByteCount == 0 {
+		// its turn ended with this message, and will again
+		flow.turnByteCount = DefaultMtu
+	}
+	flow.turnByteCount = max(0, flow.turnByteCount-sendPack.unsentByteCount())
 	if _, apps := sendPack.ackTarget.(*parsedPacketGroup); !apps {
 		return
 	}
@@ -992,17 +1009,12 @@ func (self *sendPackScheduler) nextInTurn(held func(*SendPack) bool) *SendPack {
 	alternates := self.alternates()
 	var first *SendPack
 	for _, flow := range self.active {
-		for _, sendPack := range flow.packs {
-			if held(sendPack) {
-				continue
-			}
-			if !alternates || self.mayBeNext(flow) {
-				return sendPack
-			}
-			if first == nil {
-				first = sendPack
-			}
-			break
+		sendPack := flow.next(held)
+		if sendPack != nil && (!alternates || self.mayBeNext(flow)) {
+			return sendPack
+		}
+		if first == nil {
+			first = sendPack
 		}
 	}
 	return first
@@ -1017,7 +1029,7 @@ func (self *sendPackScheduler) TakeInTurn(
 	if sendPack == nil || !eligible(sendPack) {
 		return nil
 	}
-	return self.take(sendPack)
+	return self.take(held, sendPack)
 }
 
 // Takes the Pack that is next in the first flow where that is eligible. The flows
@@ -1027,14 +1039,8 @@ func (self *sendPackScheduler) TakePastTurn(
 	eligible func(*SendPack) bool,
 ) *SendPack {
 	for _, flow := range self.active {
-		for _, sendPack := range flow.packs {
-			if held(sendPack) {
-				continue
-			}
-			if eligible(sendPack) {
-				return self.take(sendPack)
-			}
-			break
+		if sendPack := flow.next(held); sendPack != nil && eligible(sendPack) {
+			return self.take(held, sendPack)
 		}
 	}
 	return nil
@@ -1065,13 +1071,13 @@ func (self *sendPackScheduler) nextToJoin(
 	return nil
 }
 
-// Takes a Pack in its flow's turn, which ends with it. One thing more belongs to
-// the turn of data: the connect, close or reset right behind it.
-func (self *sendPackScheduler) take(sendPack *SendPack) *SendPack {
+// Takes a Pack in its flow's turn, which ends when what comes next doesn't fit in it. One
+// thing always belongs to the turn of data: the connect, close or reset right behind it.
+func (self *sendPackScheduler) take(held func(*SendPack) bool, sendPack *SendPack) *SendPack {
 	self.noteTurn(self.flows[sendPack.schedulingKey], sendPack)
 	self.takeUnordered(sendPack)
 	flow := self.flows[sendPack.schedulingKey]
-	if flow != nil && (sendPack.tcpOrderBarrier || !flow.packs[0].tcpOrderBarrier) {
+	if flow != nil && flow.turnEnds(held) && (sendPack.tcpOrderBarrier || !flow.packs[0].tcpOrderBarrier) {
 		self.EndTurn(flow.key)
 	}
 	return sendPack
@@ -1083,6 +1089,7 @@ func (self *sendPackScheduler) EndTurn(key sendSchedulingKey) {
 	if index := slices.Index(self.active, flow); 0 <= index {
 		self.removeActive(index)
 		self.active = append(self.active, flow)
+		flow.turnByteCount = 0
 	}
 }
 
@@ -1132,53 +1139,48 @@ func (self *sendPackScheduler) takeUnordered(sendPack *SendPack) *SendPack {
 	return sendPack
 }
 
-// TakeEligible selects the first eligible active flow that may be next (mayBeNext), or
-// the first of all when there is none, then rotates that flow behind every other
-// currently active flow.
+// Takes the next Pack of the first flow that may be next (mayBeNext) and where that is
+// eligible, or of the first eligible one when there is none. As in nextInTurn, a flow's
+// next is what comes behind the Packs that held reports, such as a request behind its
+// connection's own acknowledgement.
 func (self *sendPackScheduler) TakeEligible(
+	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) *SendPack {
-	alternates, first := self.alternates(), -1
-	for activeIndex, flow := range self.active {
-		if !eligible(flow.packs[0]) {
+	alternates := self.alternates()
+	var first *SendPack
+	for _, flow := range self.active {
+		sendPack := flow.next(held)
+		if sendPack == nil || !eligible(sendPack) {
 			continue
 		}
 		if !alternates || self.mayBeNext(flow) {
-			first = activeIndex
-			break
+			return self.take(held, sendPack)
 		}
-		if first < 0 {
-			first = activeIndex
+		if first == nil {
+			first = sendPack
 		}
 	}
-	if first < 0 {
+	if first == nil {
 		return nil
 	}
-	flow := self.active[first]
-	self.noteTurn(flow, flow.packs[0])
-	return self.takeFromFlow(flow, first, true)
+	return self.take(held, first)
 }
 
-// TakeSameFlow supports the existing zero-wait two-frame coalescer without
-// combining unrelated latency and bulk flows into one Transfer item.
-func (self *sendPackScheduler) TakeSameFlow(key sendSchedulingKey) *SendPack {
-	flow := self.flows[key]
-	if flow == nil {
-		return nil
-	}
-	for activeIndex, activeFlow := range self.active {
-		if activeFlow == flow {
-			return self.takeFromFlow(flow, activeIndex, false)
-		}
+// Like nextToJoin where flows are kept apart: only what follows in the same flow.
+func (self *sendPackScheduler) nextInFlow(key sendSchedulingKey) *SendPack {
+	if flow := self.flows[key]; flow != nil {
+		return flow.packs[0]
 	}
 	return nil
 }
 
 func (self *sendPackScheduler) HasEligible(
+	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) bool {
 	for _, flow := range self.active {
-		if eligible(flow.packs[0]) {
+		if sendPack := flow.next(held); sendPack != nil && eligible(sendPack) {
 			return true
 		}
 	}

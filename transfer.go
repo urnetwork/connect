@@ -8132,6 +8132,22 @@ func (self *SendBuffer) AssociateDestination(sendSequence *SendSequence, destina
 	destinations[destinationId] = true
 }
 
+// How long each destination has left unanswered what was written to it. One to
+// which nothing written is unanswered is not listed: what still waits for room
+// here says nothing about it.
+func (self *SendBuffer) unansweredDurations() map[Id]time.Duration {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	now := time.Now()
+	durations := map[Id]time.Duration{}
+	for id, sequence := range self.sendSequences {
+		if since := monotonicTime(sequence.unansweredTime.Load()); !since.IsZero() {
+			durations[id.Destination] = max(durations[id.Destination], now.Sub(since.time()))
+		}
+	}
+	return durations
+}
+
 // Cancels and joins every send sequence that can carry one exact destination.
 // The destination index covers multi-hop associations; the primary id scan
 // also catches a fresh sequence before its first route association.
@@ -8596,9 +8612,10 @@ type SendSequence struct {
 	// published to the client (transfer_send_hole.go). Owned by Run.
 	sendHole sendHoleState
 	// The first successful acknowledged-lane write since the destination last
-	// acknowledged an outstanding item, zero while nothing written is
-	// unanswered. Owned by the send worker; RetainedAckTimeout runs from here.
-	retainedSilenceStart time.Time
+	// acknowledged an outstanding item, a monotonicTime, zero while nothing
+	// written is unanswered. Written by the send worker; RetainedAckTimeout runs
+	// from here, and so does a provider's ReturnSendContendedAbandonTimeout.
+	unansweredTime atomic.Int64
 	// what this sequence has put on the wire: first writes and recovery
 	// rewrites, counted at the write, so a destination's egress can be
 	// split into delivery and retransmission (THROUGHPUTFIX §13)
@@ -11965,7 +11982,7 @@ sendSequenceLoop:
 			return true
 		}
 		sendEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && !held(sendPack) && (sendPack.NoBudget || self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				(resendCapacity || preparedFlightAvailable && self.preparedPackFits(sendPack)) &&
 					self.retainedSendPackFits(sendPack) &&
 					(!flightGates || self.flightController.canSendForKey(sendPack.schedulingKey)))
@@ -11983,7 +12000,7 @@ sendSequenceLoop:
 			if flightPolicy.flowIsolation {
 				ordinaryFlightAvailable := self.flightController.canSend()
 				fifoHead := scheduler.FifoHead()
-				sendPack = scheduler.TakeEligible(sendEligible)
+				sendPack = scheduler.TakeEligible(held, sendEligible)
 				if sendPack != nil {
 					bypassedRecoveryAdmission =
 						self.noAckPackCanBypassRecoveryAdmission(sendPack) &&
@@ -12169,7 +12186,8 @@ sendSequenceLoop:
 					nextQueued := false
 					if flightPolicy.flowIsolation {
 						drainPacks()
-						nextSendPack = scheduler.TakeSameFlow(sendPack.schedulingKey)
+						nextSendPack = scheduler.nextInFlow(sendPack.schedulingKey)
+						nextQueued = nextSendPack != nil
 					} else {
 						if self.packAdmission != nil {
 							drainPacks()
@@ -12234,7 +12252,7 @@ sendSequenceLoop:
 					}
 					if compatible {
 						if nextQueued {
-							scheduler.take(nextSendPack)
+							scheduler.take(held, nextSendPack)
 							processingPacks[sendPackCount] = nextSendPack
 						}
 						sendPacks[sendPackCount] = nextSendPack
@@ -12471,7 +12489,7 @@ sendSequenceLoop:
 
 		flightBlocked := flightGates &&
 			(!self.flightController.canSend() ||
-				0 < scheduler.Len() && !scheduler.HasEligible(flightEligible))
+				0 < scheduler.Len() && !scheduler.HasEligible(held, flightEligible))
 		if flightBlocked {
 			self.client.unreliableFlightWaitCount.Add(1)
 			if provider, ok := self.contractMultiRouteWriter.(transferReliableCapacityProvider); ok &&
@@ -14956,8 +14974,8 @@ func (self *SendSequence) observeCarrierWrite(
 ) {
 	defer self.observeFifoRepairWrite(item, disposition)
 	// A written item awaits an answer; silence runs until any acknowledgement.
-	if self.retainedSilenceStart.IsZero() {
-		self.retainedSilenceStart = time.Now()
+	if self.unansweredTime.Load() == 0 {
+		self.unansweredTime.Store(int64(monotonicTimeOf(time.Now())))
 	}
 	if item.carrierRoute != nil && item.carrierRoute != disposition.route {
 		item.carrierChanged = true
@@ -16121,7 +16139,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		return
 	}
 	// Any acknowledgement of an outstanding item proves the destination live.
-	self.retainedSilenceStart = time.Time{}
+	self.unansweredTime.Store(0)
 
 	// the answer to an extra copy
 	earlyAnswer := !selective && self.takeEarlyResendAnswer(item, tag)
@@ -17708,6 +17726,8 @@ type ReceiveBufferSettings struct {
 	// budget has room for the next messages of the other sequences.
 	// Values past 4 GiB act as 4 GiB. Nonpositive: only the exact head passes a root
 	// cut, and no such message takes recovery memory.
+	// All messages without a promise together, of everyone who has that budget, may
+	// hold half as much of it, and pass no cut (unpromisedReceiveBudget).
 	ReceiveHeadRunMaxByteCount ByteCount
 	// What a sequence with an open gap leaves free of the memory it shares with
 	// the other sequences, the admission root of ReceiveQueueBudget: one part in

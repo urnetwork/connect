@@ -472,9 +472,10 @@ func TestTunnelPacketBeyondThePlacesHoldsBackTheFastWay(t *testing.T) {
 			}
 		})
 		apps := lane.fill()
+		// they don't fit in one turn together
 		questions := [][]byte{
-			lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108)),
-			lane.packet(7108, tcpFlagAck, bytes.Repeat([]byte{0x11}, 108)),
+			lane.packet(7000, tcpFlagAck, bytes.Repeat([]byte{0x11}, 700)),
+			lane.packet(7700, tcpFlagAck, bytes.Repeat([]byte{0x11}, 700)),
 		}
 		for index, question := range questions {
 			if !lane.pump(question) {

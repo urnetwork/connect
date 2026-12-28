@@ -682,7 +682,7 @@ func (self *platformTransportBudgetReservation) pendingH1CapacityLocked(
 	turnRoomCounted := false
 	slotByteCounts := []ByteCount{}
 	for candidate := range budget.reservations {
-		if candidate.closed || candidate.acquired || !candidate.pending ||
+		if candidate.closed || candidate.acquired || !candidate.pending || candidate.deferred ||
 			candidate.class != platformTransportBudgetH1 {
 			continue
 		}
@@ -1060,6 +1060,7 @@ func (self *platformTransportBudgetReservation) Acquire(ctx context.Context) boo
 	if self == nil {
 		return true
 	}
+	self.SetDeferred(false)
 	for {
 		budget := self.budget
 		budget.root.mutex.Lock()
@@ -1447,9 +1448,10 @@ func (self *platformTransportBudgetReservation) PreemptNotify() <-chan struct{} 
 	return self.preempt
 }
 
-// Yield returns an acquired optional H3 lease to pending state without closing
-// the reservation. It can reacquire automatically after higher-precedence
-// demand leaves. The socket owner calls this only after its H3 runners stop.
+// Yield returns an acquired optional H3 lease, or the H1 claim of a transport
+// without an H1 connection, to pending state without closing the reservation. It can
+// reacquire automatically after higher-precedence demand leaves. The socket owner
+// calls this only after its runners of the class stop.
 func (self *platformTransportBudgetReservation) Yield() bool {
 	if self == nil {
 		return false
@@ -1457,7 +1459,7 @@ func (self *platformTransportBudgetReservation) Yield() bool {
 	budget := self.budget
 	budget.root.mutex.Lock()
 	defer budget.root.mutex.Unlock()
-	if self.closed || !self.acquired || self.class != platformTransportBudgetH3Auto {
+	if self.closed || !self.acquired || self.class != platformTransportBudgetH3Auto && self.class != platformTransportBudgetH1 {
 		return false
 	}
 	// Yield can occur while this optional Auto-H3 reservation is either side
@@ -1471,6 +1473,12 @@ func (self *platformTransportBudgetReservation) Yield() bool {
 		claim.budget.releasedByteCount += min(claim.byteCount, math.MaxInt64-claim.budget.releasedByteCount)
 		if claim.usesSlot {
 			claim.budget.usedTransportCount -= 1
+		}
+		if claim.class == platformTransportBudgetH1 {
+			claim.budget.pendingH1ByteCount = claim.budget.pendingH1ByteCount.addByteCount(claim.byteCount)
+			if claim.usesSlot {
+				claim.budget.pendingH1SlotCount += 1
+			}
 		}
 		claim.acquired = false
 		claim.pending = true

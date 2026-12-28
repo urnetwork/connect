@@ -330,6 +330,46 @@ func (self *PlatformTransport) waitH1Claim(ctx context.Context, wait *h1CarrierW
 	}
 }
 
+// Whether h1 dials without its claim and takes it once the connection is up
+// (acquireForConnection): an Auto transport whose strategy knows no extender. On a
+// network that carries no h1 the claim then leaves its memory to the h3 carriers. With
+// an extender it is taken before the dial, for it is waited for with the carrier's
+// memory.
+func (self *PlatformTransport) claimsH1OnceConnected() bool {
+	return self.targetMode == TransportModeAuto && self.clientStrategy != nil &&
+		self.dialsWithoutExtender() && !self.clientStrategy.dialsWithExtender()
+}
+
+// Takes this h1 claim for a connection that is up. Waits only for memory that comes
+// free for it, that of the leases it revoked. False when there is none, or ctx ended
+// first: the claim is waited for as before a dial then (waitH1Claim).
+func (self *platformTransportBudgetReservation) acquireForConnection(ctx context.Context) bool {
+	for {
+		admitted, preempting, notify := self.TryAcquireOrPreempt(false)
+		if admitted {
+			return true
+		}
+		if !preempting {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-notify:
+		}
+	}
+}
+
+// Whether h3 connects the transport of this h1 claim (isCarriedByH3Locked).
+func (self *platformTransportBudgetReservation) isCarriedByH3() bool {
+	if self == nil {
+		return false
+	}
+	self.budget.root.mutex.Lock()
+	defer self.budget.root.mutex.Unlock()
+	return self.isCarriedByH3Locked()
+}
+
 // Whether a websocket dial of this strategy can use a dialer that needs no
 // extender.
 func (self *ClientStrategy) dialsWithoutExtender() bool {

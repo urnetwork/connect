@@ -142,6 +142,11 @@ type TransferMemoryBudget struct {
 	// The budget is an even share (newTransferMemoryBudgetEvenShareWithParent).
 	// Immutable.
 	evenShare bool
+	// The part of what the budget holds that has to stay free when it is given
+	// more, and how much at least (newTransferMemoryBudgetLeavingWithParent). 0
+	// for a budget that may take its parents' last room. Immutable.
+	leaveDivisor      ByteCount
+	leaveMinByteCount ByteCount
 	// Until roomEndTime this even share is given no more than it holds while
 	// roomShare holds nothing (leaveRoomFor), and then roomTimer asks for its
 	// waiters again. Nil for a share that never left room. Guarded by the
@@ -152,6 +157,9 @@ type TransferMemoryBudget struct {
 	// The shares of the dials that reserve from this budget, by what carries
 	// them (transport_dial_memory.go). Nil before the first dial.
 	dialShares atomic.Pointer[dialMemoryShares]
+	// The part of this budget for what arrives without a promise
+	// (ReceiveBufferSettings.unpromisedReceiveBudget). Nil before the first.
+	unpromisedReceive atomic.Pointer[TransferMemoryBudget]
 
 	// Admission waiters are intrusive and own reusable one-item channels.
 	// Releasing one receive-window reservation wakes only the number of
@@ -291,6 +299,18 @@ func newTransferMemoryBudgetTurnShareWithParent(totalByteCount ByteCount, parent
 func newTransferMemoryBudgetEvenShareWithParent(parent *TransferMemoryBudget) *TransferMemoryBudget {
 	budget := NewTransferMemoryBudgetWithParent(math.MaxInt64, parent)
 	budget.evenShare = true
+	return budget
+}
+
+// An exact-admission child, as NewTransferMemoryBudgetWithParent makes, for one of
+// many owners of the same memory, such as the downloads of one of a nat's clients.
+// It is given more only while 1/divisor of what it holds, and at least
+// minByteCount, stays free after it in each parent. It never has to leave more than
+// it holds itself, so one that holds nothing takes the last room. It has no total of
+// its own, and sets no memory aside.
+func newTransferMemoryBudgetLeavingWithParent(divisor ByteCount, minByteCount ByteCount, parent *TransferMemoryBudget) *TransferMemoryBudget {
+	budget := NewTransferMemoryBudgetWithParent(math.MaxInt64, parent)
+	budget.leaveDivisor, budget.leaveMinByteCount = divisor, minByteCount
 	return budget
 }
 
@@ -617,6 +637,10 @@ func (self *TransferMemoryBudget) tryReserveUnderWithLock(byteCount ByteCount, l
 func (self *TransferMemoryBudget) fitsUnderWithLock(byteCount ByteCount, leaveByteCount ByteCount, headRecovery bool) bool {
 	if byteCount < 0 {
 		return false
+	}
+	if 0 < self.leaveDivisor {
+		held := self.UsedByteCount()
+		leaveByteCount = max(leaveByteCount, min(held, max(self.leaveMinByteCount, held/self.leaveDivisor)))
 	}
 	if self.roomByteCount(headRecovery)-leaveByteCount < byteCount {
 		self.admissionRoot().endSparesWithLock()

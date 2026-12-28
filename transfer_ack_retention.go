@@ -44,11 +44,12 @@ func (self *SendSequence) ackLifetimeDisposition(item *sendItem, deadline time.T
 // already bounded by its items' ordinary ACK lifetimes.
 func (self *SendSequence) retainedSilenceDeadline() (time.Time, bool) {
 	timeout := self.sendBufferSettings.RetainedAckTimeout
-	if timeout <= 0 || self.retainedSilenceStart.IsZero() || len(self.sendItems) == 0 ||
+	since := monotonicTime(self.unansweredTime.Load())
+	if timeout <= 0 || since.IsZero() || len(self.sendItems) == 0 ||
 		self.ackTimeoutDisposition.Load() != sendAckTimeoutRetained {
 		return time.Time{}, false
 	}
-	return self.retainedSilenceStart.Add(timeout), true
+	return since.time().Add(timeout), true
 }
 
 // A destination that has acknowledged nothing written to it for
@@ -63,7 +64,7 @@ func (self *SendSequence) retainedDestinationSilent(now time.Time) bool {
 	if len(self.sendItems) == 0 {
 		// Nothing written is unanswered, so no earlier silence carries over
 		// to the next write, including after item-local expiry.
-		self.retainedSilenceStart = time.Time{}
+		self.unansweredTime.Store(0)
 		return false
 	}
 	deadline, ok := self.retainedSilenceDeadline()
