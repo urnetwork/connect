@@ -46,13 +46,13 @@ func (self *tunnelFullLane) upload(from uint32, to uint32) [][]byte {
 // More packets than the line has room for.
 const fullLine = 1000
 
-// Gives the lane the window with which the line has room for about count packets of 1000
-// bytes, each its own message: what so many take, and the 32 that stay for others.
+// Gives the lane, which has nothing unconfirmed, the memory with which the line has room
+// for about count packets of 1000 bytes, each its own message: what so many take beside
+// the four in the places, and no less than so many and the 32 that stay for others.
 func (self *tunnelFullLane) boundLine(count int64) {
 	self.t.Helper()
-	room := self.sequence().uploadRoom
-	room.fullWindowByteCount = (count + uploadReservePacketCount) * (1040 + uploadPacketLaneByteCount)
-	room.windowByteCount.Store(room.fullWindowByteCount)
+	held := int64(1040 + uploadPacketRetainedByteCount)
+	self.sequence().uploadRoom.budget = NewTransferMemoryBudget(max((count+4)*(held+uploadMessageByteCount), (count+uploadReservePacketCount)*held))
 }
 
 // Has the upload take the lane's two places for uploads, and count packets more wait in
@@ -249,7 +249,6 @@ func TestAppsUploadIsTakenByAFullWindow(t *testing.T) {
 		lane := newTunnelFullLane(t, NewTransferMemoryBudgetWithParent(mib(4), root))
 		sent := lane.fill()
 		lane.allowUpload(9000)
-		lane.sequence().uploadRoom.windowByteCount.Store(1000)
 		lane.sequence().resendCapacityUnavailable.Store(true)
 		sent = append(sent, lane.upload(3000, 7000)...)
 		root.SetTotalByteCount(kib(8))
@@ -332,8 +331,8 @@ func TestAppsUploadsInLineAreBoundedAndCounted(t *testing.T) {
 		name  string
 		count int
 	}{
-		{"with a small window", 20},
-		{"with a larger one", 100},
+		{"with little memory", 20},
+		{"with more", 100},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			assertMessagePoolOwnership(t)
@@ -465,7 +464,6 @@ func TestAppsUploadIsNotToldTheRoomOfWhatWaits(t *testing.T) {
 				budget := NewTransferMemoryBudgetWithParent(264*held, NewTransferMemoryBudget(mib(4)))
 				lane := newTunnelFullLane(t, budget)
 				waiting := lane.fill()
-				lane.boundLine(2 * fullLine)
 				room := lane.sequence().uploadRoom
 				lane.allowUpload(1000 + uint32(1000*c.waiting))
 				lane.update.sequenceRecovery.peerWindowScale = uploadTestScale

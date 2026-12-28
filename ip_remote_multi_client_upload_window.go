@@ -183,24 +183,16 @@ func (self *uploadCount) complete(counted int64, now time.Time) bool {
 // The room of one lane that its uploads share. A flow keeps a pointer to it, not
 // to the lane, which it may outlive.
 type uploadLaneRoom struct {
-	// what the lane may hold unconfirmed and what it holds, as its loop read it
-	// last, and what waits for that loop, in a place or in line
-	windowByteCount  atomic.Int64
+	// what the lane holds unconfirmed, as its loop read it last, and what waits for
+	// that loop, in a place or in line
 	usedByteCount    atomic.Int64
 	waitingByteCount atomic.Int64
 	// of what waits, the messages of uploads
 	waitingUploadCount atomic.Int64
-	// the window it is set up with, which it may fall below and rise above
-	fullWindowByteCount int64
-	// the memory for unconfirmed messages that the lane shares with the others
+	// the memory for unconfirmed messages that the lane shares with the others, nil
+	// without a limit
 	budget  *TransferMemoryBudget
 	uploads uploadCount
-}
-
-func newUploadLaneRoom(windowByteCount ByteCount, budget *TransferMemoryBudget) *uploadLaneRoom {
-	room := &uploadLaneRoom{budget: budget, fullWindowByteCount: windowByteCount}
-	room.windowByteCount.Store(windowByteCount)
-	return room
 }
 
 // What a connection that uploads was told, and where it sends. Guarded by its

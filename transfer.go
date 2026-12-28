@@ -9215,7 +9215,7 @@ func newSendSequenceWithLogicalLane(
 		deliveredBytes = make([]deliveredBytesSample, deliveredBytesRingSize)
 	}
 
-	uploadRoom := newUploadLaneRoom(sendBufferSettings.ResendQueueMaxByteCount, resendQueueBudget)
+	uploadRoom := &uploadLaneRoom{budget: resendQueueBudget}
 	packAdmission := newCountedSendPackAdmission(sequenceBufferSize, sendBufferSettings.ResendQueueBudget)
 	packScheduler := newCountedSendPackScheduler(sendBufferSettings.ResendQueueBudget)
 	if packAdmission != nil {
@@ -12349,7 +12349,6 @@ sendSequenceLoop:
 		}
 		windowEstimate := self.sendWindowEstimate(sendTime)
 		if self.uploadRoom != nil {
-			self.uploadRoom.windowByteCount.Store(windowEstimate.Window)
 			_, usedByteCount := self.resendQueue.QueueSize()
 			self.uploadRoom.usedByteCount.Store(usedByteCount)
 		}

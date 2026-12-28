@@ -10,10 +10,16 @@
 // tell an app it may send:
 //
 //   - A connection has no more in line than its window.
-//   - All of them together take no more than the packets that fit in the lane's window,
-//     in the memory and in what the device lets out at once, less a few for others, would
-//     take, each in a message of its own. A message counts what it holds beside its packets
-//     too (uploadMessageByteCount), so many small ones are bounded as well.
+//   - All of them together take no more than the packets that fit in the memory and in
+//     what the device lets out at once, less a few for others, would take, each in a
+//     message of its own. A message counts what it holds beside its packets too
+//     (uploadMessageByteCount), so many small ones are bounded as well. An app is
+//     promised no more than both have room for (uploadWindow.allowed), so what it was
+//     told finds room here, on however many lanes. A lane's window is no bound for the
+//     line, which is for all lanes, and what waits there comes beside a full window.
+//     Without such limits the promises are the bound, for each connection its own. So a
+//     client whose apps may open many connections needs a memory limit (SendBufferSettings.
+//     ResendQueueBudget).
 //   - Each needs its room in the memory at that moment. Without it, also after a
 //     limit was lowered, the places are all there is, as for every other packet.
 //     What waits already keeps its place in the line.
@@ -140,13 +146,12 @@ func (self *uploadLaneRoom) freeByteCount(bound *uploadLineBound, packetByteCoun
 func (self *uploadLaneRoom) lineByteCount(parent *RemoteUserNatMultiClient, packetCount int64, byteCount int64) int64 {
 	bound := &parent.uploadLineBound
 	packetByteCount := (bound.byteCount.Load() + byteCount) / max(1, bound.packetCount.Load()+packetCount)
-	lanePacketByteCount := packetByteCount + uploadPacketLaneByteCount
-	alone := uploadPartPacketCount(max(self.fullWindowByteCount, self.windowByteCount.Load()), lanePacketByteCount, 1)
+	alone := int64(math.MaxInt64)
 	if total := parent.settings.EgressMaxOutstandingByteCount; 0 < total {
 		if total < MessagePoolDeviceTunEgressOutstandingByteCount() {
 			return 0
 		}
-		alone = min(alone, uploadPartPacketCount(total, packetPoolSize, 1))
+		alone = uploadPartPacketCount(total, packetPoolSize, 1)
 	}
 	if self.budget != nil {
 		if self.freeByteCount(bound, packetByteCount, byteCount, 1) < 0 {
@@ -154,7 +159,7 @@ func (self *uploadLaneRoom) lineByteCount(parent *RemoteUserNatMultiClient, pack
 		}
 		alone = min(alone, uploadPartPacketCount(self.budget.TotalByteCount(), packetByteCount+uploadPacketRetainedByteCount, 1))
 	}
-	messageByteCount := lanePacketByteCount + uploadMessageByteCount
+	messageByteCount := packetByteCount + uploadPacketLaneByteCount + uploadMessageByteCount
 	return min(math.MaxInt64/messageByteCount, alone) * messageByteCount
 }
 
