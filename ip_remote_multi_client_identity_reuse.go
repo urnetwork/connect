@@ -255,16 +255,9 @@ func (self *ApiMultiClientGenerator) reuseParkedIdentity(parked *WindowClientIde
 		identity.Location = self.destinationLocations.get(destination)
 	}
 	self.identityState.Record(&identity)
-	return &MultiClientGeneratorClientArgs{
-		ClientId: identity.ClientId,
-		ClientAuth: &ClientAuth{
-			ClientInfo: ClientInfoFromContext(self.ctx), StreamLeaseVersion: 1,
-			ByJwt:      identity.ByJwt,
-			InstanceId: identity.InstanceId,
-			AppVersion: self.appVersion,
-		},
-		clientKeySeed: clientKeySeed,
-	}
+	args := self.identityClientArgs(&identity)
+	args.clientKeySeed = clientKeySeed
+	return args
 }
 
 // Retires a parked discovery identity that no candidate took within the park
@@ -282,8 +275,8 @@ func (self *ApiMultiClientGenerator) retireParkedIdentities() {
 	self.retireIdentities(self.identityState.CloseParking())
 }
 
-// Retires identities taken out of parking, each on the generator's
-// retirement lifecycle.
+// Retires identities taken out of parking, and restored ones left behind, each
+// on the generator's retirement lifecycle.
 func (self *ApiMultiClientGenerator) retireIdentities(identities []*WindowClientIdentity) {
 	for _, identity := range identities {
 		args := &MultiClientGeneratorClientArgs{
