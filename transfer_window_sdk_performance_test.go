@@ -49,12 +49,6 @@ type windowPathEndpointProfile struct {
 	LogicalDataLanes             int
 	H1QueueCount                 int
 	H1QueueBytes                 ByteCount
-	H1QueueAdaptiveCount         int
-	H1QueueAdaptiveStepCount     int
-	H1QueueAdaptiveThreshold     int
-	H1QueueAdaptiveWindowNs      time.Duration
-	H1QueueAdaptiveBytes         ByteCount
-	H1QueueAdaptiveStepBytes     ByteCount
 	H1PackHandoffTimeoutNs       time.Duration
 	ReliablePackHandoffTimeoutNs time.Duration
 	H1AckHandoffTimeoutNs        time.Duration
@@ -88,12 +82,6 @@ func (self *windowPathEndpointProfile) apply(settings *ClientSettings) {
 	receive.AdvertiseReceiveWindow, receive.AckCompressTimeout = self.AdvertiseReceiveWindow, self.AckCompressionNs
 	receive.SequenceBufferSize, receive.SequenceBufferByteCount = self.ReceiveQueueCount, self.ReceiveQueueBytes
 	receive.H1SequenceBufferSize, receive.H1SequenceBufferByteCount = self.H1QueueCount, self.H1QueueBytes
-	receive.H1SequenceBufferAdaptiveMaxSize = self.H1QueueAdaptiveCount
-	receive.H1SequenceBufferAdaptiveStepSize = self.H1QueueAdaptiveStepCount
-	receive.H1SequenceBufferAdaptiveSaturationThreshold = self.H1QueueAdaptiveThreshold
-	receive.H1SequenceBufferAdaptiveSaturationWindow = self.H1QueueAdaptiveWindowNs
-	receive.H1SequenceBufferAdaptiveMaxByteCount = self.H1QueueAdaptiveBytes
-	receive.H1SequenceBufferAdaptiveStepByteCount = self.H1QueueAdaptiveStepBytes
 	receive.H1PackHandoffTimeout, receive.ReliablePackHandoffTimeout = self.H1PackHandoffTimeoutNs, self.ReliablePackHandoffTimeoutNs
 	receive.H1AckHandoffTimeout = self.H1AckHandoffTimeoutNs
 }

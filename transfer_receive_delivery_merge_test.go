@@ -204,7 +204,6 @@ func TestReceiveDeliveryMergeHeadDuplicateReturnsPreflightCredit(t *testing.T) {
 		settings.ReceiveQueueMaxByteCount = kib(64)
 		settings.ReceiveQueueRetainedByteAccounting = true
 		sequence := NewReceiveSequence(f.ctx, f.client, f.source, NewId(), sequenceTlsRoleServer, false, settings)
-		sequence.peerAudit = NewSequencePeerAudit(f.client, f.source, settings.MaxPeerAuditDuration)
 		f.client.ContractManager().AddNoContractPeer(f.source.SourceId)
 		defer func() {
 			sequence.Close()
@@ -215,7 +214,6 @@ func TestReceiveDeliveryMergeHeadDuplicateReturnsPreflightCredit(t *testing.T) {
 				item.messagePoolReturn()
 			}
 			sequence.releaseHoldPromise()
-			sequence.peerAudit.Complete()
 			if budget.UsedByteCount() != 0 {
 				t.Error("duplicate cleanup retained memory without a packet owner")
 			}

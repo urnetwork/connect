@@ -30,9 +30,6 @@ func TestProviderEgressKeepAliveKeepsTheDialCadence(t *testing.T) {
 				DefaultConnectSettings().KeepAliveConfig != original {
 				t.Fatal("the provider default changed the control-plane keepalive")
 			}
-			if stats := f.nat.EgressRealismStats(); stats.KeepAliveApplyErrorCount != 0 {
-				t.Fatalf("keeping the dial keepalive failed: %+v", stats)
-			}
 		}
 	}
 }

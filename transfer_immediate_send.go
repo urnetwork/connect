@@ -142,12 +142,6 @@ func (self *SendSequence) receiveImmediateAck(ack sequenceAck) bool {
 	}
 	self.observeLaneAck(item, now)
 	self.observeReliableLaneAck(item, now)
-	promoteLanes := uint32(0)
-	if item.sendCount > 1 && item.carrierRoute != nil && !item.carrierChanged {
-		if slot := self.laneSlotFor(item.carrierRoute); slot >= 0 {
-			promoteLanes = uint32(1) << uint(slot)
-		}
-	}
 	number := item.sequenceNumber
 	self.ackItem(item)
 	// ackItem returns pooled storage. Only captured scalar values may follow.
@@ -155,9 +149,6 @@ func (self *SendSequence) receiveImmediateAck(ack sequenceAck) bool {
 		self.sendBuffer.afterAckSendItemForTest(self.id(), number)
 	}
 	self.observeAckedBytesForWrite(bytes, serviced, credit, deliveryTime, firstSentAtNanos)
-	if promoteLanes != 0 {
-		self.promoteLaneHeads(promoteLanes, now)
-	}
 	return true
 }
 

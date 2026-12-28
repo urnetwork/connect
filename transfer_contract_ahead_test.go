@@ -553,9 +553,6 @@ func TestAnAnnouncedContractIsStoredWithoutBecomingCurrent(t *testing.T) {
 		DefaultReceiveBufferSettings(),
 	)
 	t.Cleanup(sequence.Close)
-	// Run would create this; these rows drive the sequence directly, and the
-	// contract paths report to it on every outcome.
-	sequence.peerAudit = NewSequencePeerAudit(receiver, SourceId(sourceId), 0)
 
 	current := contractAheadTestContractFrame(t, receiver, sourceId, receiver.ClientId())
 	successor := contractAheadTestContractFrame(t, receiver, sourceId, receiver.ClientId())
@@ -666,7 +663,6 @@ func newContractAheadTestReceiveSequence(
 		DefaultReceiveBufferSettings(),
 	)
 	t.Cleanup(sequence.Close)
-	sequence.peerAudit = NewSequencePeerAudit(receiver, SourceId(sourceId), 0)
 	return receiver, sequence, sourceId
 }
 

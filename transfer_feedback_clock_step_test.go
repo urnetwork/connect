@@ -197,9 +197,8 @@ func TestFeedbackClockStepTimesPacedWriteAgainstItsAck(t *testing.T) {
 	}
 }
 
-// Delivery counts toward a raised peer window from the ACK that raised it, and
-// the delivered bytes of a horizon are those of that horizon.
-func TestFeedbackClockStepDatesPeerWindowAndDelivery(t *testing.T) {
+// Delivery counts toward a raised peer window from the ACK that raised it.
+func TestFeedbackClockStepDatesPeerWindow(t *testing.T) {
 	for _, step := range feedbackClockSteps {
 		fixture := newFeedbackClockStepFixture(t, step, 0)
 		sequence := fixture.sequence
@@ -211,13 +210,6 @@ func TestFeedbackClockStepDatesPeerWindowAndDelivery(t *testing.T) {
 		after := fixture.stamp(time.Now().Add(tolerance)).UnixNano()
 		if got := sequence.receiveWindowSetAtNanos.Load(); got < before || after < got {
 			t.Errorf("step %s: the peer window is dated %s from the ACK clock", step, time.Duration(got-before)-tolerance)
-		}
-		at := time.Now()
-		sequence.observeDeliveredBytes(1000, fixture.stamp(at.Add(-3*time.Second)))
-		sequence.observeDeliveredBytes(200, fixture.stamp(at.Add(-2*time.Second)))
-		sequence.observeDeliveredBytes(30, fixture.stamp(at))
-		if got := sequence.deliveredBytesOver(time.Second, at); got != 30 {
-			t.Errorf("step %s: %d bytes delivered in the last second, want 30", step, got)
 		}
 	}
 }

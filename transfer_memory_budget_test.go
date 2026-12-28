@@ -1385,177 +1385,13 @@ func TestReceiveSequenceH1HandoffUsesCarrierSpecificByteLimit(t *testing.T) {
 	}
 }
 
-func TestReceiveSequenceH1HandoffDeepensAfterContinuousSaturation(t *testing.T) {
+// A full H1 queue refuses at its fixed count however often it fills, and
+// counts one saturation per refused H1 Pack; an H3 refusal counts none.
+func TestReceiveSequenceH1HandoffKeepsItsCount(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	settings := DefaultReceiveBufferSettingsWithBufferSize(2)
 	settings.H1SequenceBufferSize = 2
-	settings.H1SequenceBufferAdaptiveMaxSize = 6
-	settings.H1SequenceBufferAdaptiveStepSize = 2
-	settings.H1SequenceBufferAdaptiveSaturationThreshold = 2
-	settings.H1SequenceBufferAdaptiveSaturationWindow = time.Hour
-	settings.SequenceBufferByteCount = 1024
-	settings.H1SequenceBufferByteCount = 1024
-	settings.H1SequenceBufferAdaptiveMaxByteCount = 2048
-	settings.H1SequenceBufferAdaptiveStepByteCount = 512
-	client := &Client{}
-	sequence := newReceiveSequence(
-		ctx,
-		client,
-		SourceId(NewId()),
-		NewId(),
-		TransferKey{},
-		settings,
-	)
-	defer sequence.Close()
-	if got := cap(sequence.packs); got != 6 {
-		t.Fatalf("adaptive channel hard capacity = %d, want 6", got)
-	}
-	if got := sequence.packQueueH1Limit; got != 2 {
-		t.Fatalf("adaptive initial depth = %d, want 2", got)
-	}
-
-	newPack := func() *ReceivePack {
-		return &ReceivePack{
-			MessageByteCount:   40,
-			TransferFrameBytes: MessagePoolGet(40),
-			TransportType:      TransportTypeH1,
-		}
-	}
-	queued := make([]*ReceivePack, 0, 6)
-	admit := func() *ReceivePack {
-		pack := newPack()
-		accepted, err := sequence.Pack(pack, 0)
-		if !accepted || err != nil {
-			pack.messagePoolReturn()
-			t.Fatalf("adaptive admission: accepted=%t err=%v", accepted, err)
-		}
-		queued = append(queued, pack)
-		return pack
-	}
-	reject := func() {
-		pack := newPack()
-		accepted, err := sequence.Pack(pack, 0)
-		pack.messagePoolReturn()
-		if accepted || err != nil {
-			t.Fatalf("adaptive saturation: accepted=%t err=%v", accepted, err)
-		}
-	}
-	drainOne := func() {
-		pack := <-sequence.packs
-		sequence.releasePackQueue(pack)
-		pack.messagePoolReturn()
-		queued = queued[1:]
-	}
-
-	admit()
-	admit()
-	reject() // first full episode: retain depth 2
-	if got := sequence.packQueueH1Limit; got != 2 {
-		t.Fatalf("depth after first saturation = %d, want 2", got)
-	}
-	drainOne()
-	admit() // the next full episode remains inside the continuity window
-	admit() // second full episode grants 2 -> 4 and admits this Pack
-	if got := sequence.packQueueH1Limit; got != 4 {
-		t.Fatalf("depth after second saturation = %d, want 4", got)
-	}
-	admit()
-	reject()
-	drainOne()
-	admit()
-	admit() // second sustained episode at four grants 4 -> 6
-	if got := sequence.packQueueH1Limit; got != 6 {
-		t.Fatalf("depth after fourth saturation = %d, want 6", got)
-	}
-	if got := sequence.packQueueH1ByteLimit; got != 2048 {
-		t.Fatalf("byte depth after fourth saturation = %d, want 2048", got)
-	}
-
-	stats := client.ReceiveStats()
-	if stats.PackHandoffSaturationCount != 4 ||
-		stats.PackHandoffDepthGrowCount != 2 ||
-		stats.PackHandoffDeepenedFlows != 1 ||
-		stats.PackHandoffAdaptiveMaxDepth != 6 ||
-		stats.PackHandoffAdaptiveMaxByteCount != 2048 {
-		t.Fatalf("adaptive handoff stats = %+v", stats)
-	}
-	assertH1PackRefusalCounts(t, client, 2, 0)
-	for len(queued) > 0 {
-		drainOne()
-	}
-}
-
-func TestReceiveSequenceH1HandoffDeepensWhenLogicalBytesSaturateFirst(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	settings := DefaultReceiveBufferSettingsWithBufferSize(4)
-	settings.H1SequenceBufferSize = 4
-	settings.H1SequenceBufferAdaptiveMaxSize = 5
-	settings.H1SequenceBufferAdaptiveStepSize = 1
-	settings.H1SequenceBufferAdaptiveSaturationThreshold = 1
-	settings.H1SequenceBufferAdaptiveSaturationWindow = time.Hour
-	settings.SequenceBufferByteCount = 80
-	settings.H1SequenceBufferByteCount = 80
-	settings.H1SequenceBufferAdaptiveMaxByteCount = 160
-	settings.H1SequenceBufferAdaptiveStepByteCount = 40
-	client := &Client{}
-	sequence := newReceiveSequence(
-		ctx,
-		client,
-		SourceId(NewId()),
-		NewId(),
-		TransferKey{},
-		settings,
-	)
-	defer sequence.Close()
-	newPack := func() *ReceivePack {
-		return &ReceivePack{
-			MessageByteCount:   40,
-			TransferFrameBytes: MessagePoolGet(40),
-			TransportType:      TransportTypeH1,
-		}
-	}
-	for range 4 {
-		pack := newPack()
-		if accepted, err := sequence.Pack(pack, 0); !accepted || err != nil {
-			pack.messagePoolReturn()
-			t.Fatalf("byte-saturated adaptive admission: accepted=%t err=%v", accepted, err)
-		}
-	}
-	if sequence.packQueueH1Limit != 5 || sequence.packQueueH1ByteLimit != 160 {
-		t.Fatalf(
-			"byte-saturated adaptive limits = %d/%d, want 5/160",
-			sequence.packQueueH1Limit,
-			sequence.packQueueH1ByteLimit,
-		)
-	}
-	stats := client.ReceiveStats()
-	if stats.PackHandoffSaturationCount != 2 ||
-		stats.PackHandoffDepthGrowCount != 2 ||
-		stats.PackHandoffAdaptiveMaxDepth != 5 ||
-		stats.PackHandoffAdaptiveMaxByteCount != 160 {
-		t.Fatalf("byte-saturated adaptive stats = %+v", stats)
-	}
-	assertH1PackRefusalCounts(t, client, 0, 0)
-	for range 4 {
-		pack := <-sequence.packs
-		sequence.releasePackQueue(pack)
-		pack.messagePoolReturn()
-	}
-}
-
-func TestReceiveSequenceH1HandoffDeepeningExpiresAndExcludesH3(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	settings := DefaultReceiveBufferSettingsWithBufferSize(2)
-	settings.H1SequenceBufferSize = 2
-	settings.H1SequenceBufferAdaptiveMaxSize = 4
-	settings.H1SequenceBufferAdaptiveStepSize = 2
-	settings.H1SequenceBufferAdaptiveSaturationThreshold = 2
-	settings.H1SequenceBufferAdaptiveSaturationWindow = 100 * time.Millisecond
-	now := time.Unix(1, 0)
-	settings.h1SaturationNowForTest = func() time.Time { return now }
 	settings.SequenceBufferByteCount = 1024
 	settings.H1SequenceBufferByteCount = 1024
 	client := &Client{}
@@ -1568,6 +1404,9 @@ func TestReceiveSequenceH1HandoffDeepeningExpiresAndExcludesH3(t *testing.T) {
 		settings,
 	)
 	defer sequence.Close()
+	if got := cap(sequence.packs); got != 2 {
+		t.Fatalf("handoff channel capacity = %d, want 2", got)
+	}
 	newPack := func(transportType TransportType) *ReceivePack {
 		return &ReceivePack{
 			MessageByteCount:   40,
@@ -1598,97 +1437,23 @@ func TestReceiveSequenceH1HandoffDeepeningExpiresAndExcludesH3(t *testing.T) {
 		}
 	}
 
-	admit(TransportTypeH1)
-	admit(TransportTypeH1)
-	reject(TransportTypeH1) // one saturation toward the threshold
-	drain(2)
-	now = now.Add(200 * time.Millisecond) // outside the continuity window
-	admit(TransportTypeH1)
-	admit(TransportTypeH1)
-	reject(TransportTypeH1)
-	if got := sequence.packQueueH1Limit; got != 2 {
-		t.Fatalf("depth grew across expired saturation episodes: %d", got)
+	for range 3 {
+		admit(TransportTypeH1)
+		admit(TransportTypeH1)
+		reject(TransportTypeH1)
+		drain(2)
 	}
-	drain(2)
-
 	admit(TransportTypeH3)
 	admit(TransportTypeH3)
 	reject(TransportTypeH3)
-	if got := sequence.packQueueH1Limit; got != 2 {
-		t.Fatalf("H3 saturation changed H1 adaptive depth to %d", got)
-	}
-	stats := client.ReceiveStats()
-	if stats.PackHandoffSaturationCount != 2 ||
-		stats.PackHandoffDepthGrowCount != 0 {
-		t.Fatalf("drain/H3 adaptive stats = %+v", stats)
-	}
 	drain(2)
-}
-
-func TestReceiveSequenceH1HandoffDeepeningRequiresCountAndMemoryHeadroom(t *testing.T) {
-	for _, test := range []struct {
-		name      string
-		byteLimit ByteCount
-		budget    *TransferMemoryBudget
-	}{
-		{name: "per-flow-byte-limit", byteLimit: 80},
-		{name: "shared-budget", byteLimit: 1024, budget: NewTransferMemoryBudget(80)},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			settings := DefaultReceiveBufferSettingsWithBufferSize(2)
-			settings.H1SequenceBufferSize = 2
-			settings.H1SequenceBufferAdaptiveMaxSize = 4
-			settings.H1SequenceBufferAdaptiveStepSize = 2
-			settings.H1SequenceBufferAdaptiveSaturationThreshold = 1
-			settings.H1SequenceBufferAdaptiveSaturationWindow = time.Hour
-			settings.SequenceBufferByteCount = test.byteLimit
-			settings.H1SequenceBufferByteCount = test.byteLimit
-			settings.PackQueueBudget = test.budget
-			client := &Client{}
-			sequence := newReceiveSequence(
-				ctx,
-				client,
-				SourceId(NewId()),
-				NewId(),
-				TransferKey{},
-				settings,
-			)
-			defer sequence.Close()
-			newPack := func() *ReceivePack {
-				return &ReceivePack{
-					MessageByteCount:   40,
-					TransferFrameBytes: MessagePoolGet(40),
-					TransportType:      TransportTypeH1,
-				}
-			}
-			for range 2 {
-				pack := newPack()
-				if accepted, err := sequence.Pack(pack, 0); !accepted || err != nil {
-					t.Fatalf("fill bounded queue: accepted=%t err=%v", accepted, err)
-				}
-			}
-			overflow := newPack()
-			accepted, err := sequence.Pack(overflow, 0)
-			overflow.messagePoolReturn()
-			if accepted || err != nil {
-				t.Fatalf("memory-bound adaptive overflow: accepted=%t err=%v", accepted, err)
-			}
-			if got := sequence.packQueueH1Limit; got != 2 {
-				t.Fatalf("memory-bound adaptive depth = %d, want 2", got)
-			}
-			if stats := client.ReceiveStats(); stats.PackHandoffSaturationCount != 1 ||
-				stats.PackHandoffDepthGrowCount != 0 {
-				t.Fatalf("memory-bound adaptive stats = %+v", stats)
-			}
-			for range 2 {
-				pack := <-sequence.packs
-				sequence.releasePackQueue(pack)
-				pack.messagePoolReturn()
-			}
-		})
+	if got := sequence.packQueueH1Limit; got != 2 {
+		t.Fatalf("H1 handoff count = %d, want 2", got)
 	}
+	if got := client.ReceiveStats().PackHandoffSaturationCount; got != 3 {
+		t.Fatalf("saturations = %d, want 3", got)
+	}
+	assertH1PackRefusalCounts(t, client, 3, 0)
 }
 
 func TestReceiveSequencePackBudgetCanChargeRetainedAllocation(t *testing.T) {
@@ -1739,50 +1504,36 @@ func TestReceiveSequencePackBudgetCanChargeRetainedAllocation(t *testing.T) {
 	}
 }
 
-func BenchmarkReceiveSequenceH1AdaptiveHandoffUncontended(b *testing.B) {
-	for _, adaptive := range []bool{false, true} {
-		name := "fixed"
-		if adaptive {
-			name = "adaptive"
+func BenchmarkReceiveSequenceH1HandoffUncontended(b *testing.B) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings := DefaultReceiveBufferSettingsWithBufferSize(64)
+	settings.H1SequenceBufferSize = 64
+	settings.SequenceBufferByteCount = 128 * 1024
+	settings.H1SequenceBufferByteCount = 128 * 1024
+	sequence := newReceiveSequence(
+		ctx,
+		&Client{},
+		SourceId(NewId()),
+		NewId(),
+		TransferKey{},
+		settings,
+	)
+	defer sequence.Close()
+	pack := &ReceivePack{
+		MessageByteCount:   64,
+		TransferFrameBytes: make([]byte, 64),
+		TransportType:      TransportTypeH1,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		accepted, err := sequence.Pack(pack, 0)
+		if !accepted || err != nil {
+			b.Fatalf("uncontended Pack: accepted=%t err=%v", accepted, err)
 		}
-		b.Run(name, func(b *testing.B) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			settings := DefaultReceiveBufferSettingsWithBufferSize(64)
-			settings.H1SequenceBufferSize = 64
-			settings.SequenceBufferByteCount = 128 * 1024
-			settings.H1SequenceBufferByteCount = 128 * 1024
-			if adaptive {
-				settings.H1SequenceBufferAdaptiveMaxSize = 128
-				settings.H1SequenceBufferAdaptiveStepSize = 16
-				settings.H1SequenceBufferAdaptiveSaturationThreshold = 2
-				settings.H1SequenceBufferAdaptiveSaturationWindow = 100 * time.Millisecond
-			}
-			sequence := newReceiveSequence(
-				ctx,
-				&Client{},
-				SourceId(NewId()),
-				NewId(),
-				TransferKey{},
-				settings,
-			)
-			defer sequence.Close()
-			pack := &ReceivePack{
-				MessageByteCount:   64,
-				TransferFrameBytes: make([]byte, 64),
-				TransportType:      TransportTypeH1,
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				accepted, err := sequence.Pack(pack, 0)
-				if !accepted || err != nil {
-					b.Fatalf("uncontended Pack: accepted=%t err=%v", accepted, err)
-				}
-				dequeued := <-sequence.packs
-				sequence.releasePackQueue(dequeued)
-			}
-		})
+		dequeued := <-sequence.packs
+		sequence.releasePackQueue(dequeued)
 	}
 }
 

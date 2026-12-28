@@ -640,7 +640,6 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DownloadStartWindowByteCount: kib(256),
 
 		TcpCollapsePrevention:   true,
-		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
 		EnableIcmp:              false,
 		IcmpEchoLimit:           DefaultIcmpEchoLimitSettings(),
@@ -1837,7 +1836,6 @@ type MultiClientSettings struct {
 	DownloadStartWindowByteCount ByteCount
 
 	TcpCollapsePrevention bool
-	UdpCollapsePrevention bool
 	// UdpTransferNoAck defaults to true and keeps an established UDP flow off
 	// Transfer's reliable resend path, including direct-capable routes. Set the
 	// provider's matching UdpTransferNoAck field to the same value for a symmetric
@@ -2370,6 +2368,9 @@ type MultiClientSettings struct {
 	SecurityPolicyStatsSettings SecurityPolicyStatsSettings
 
 	RemoteUserNatMultiClientMonitorSettings
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	UdpCollapsePrevention bool
 }
 
 type WindowSizeSettings struct {
@@ -3057,7 +3058,8 @@ type MultiClientMemorySnapshot struct {
 
 	// Aggregate existing per-Client Transfer counters without installing a
 	// packet observer. These distinguish a full receive/ACK handoff from
-	// upstream route variance in physical low-memory measurements.
+	// upstream route variance in physical low-memory measurements. DepthGrow,
+	// Deepened and AdaptiveMax are always 0 (ClientReceiveStatsSnapshot).
 	PackHandoffDropCount            uint64
 	PackHandoffDropByteCount        uint64
 	PackHandoffWaitCount            uint64
@@ -3120,16 +3122,6 @@ func addMultiClientTransferMemorySnapshot(
 			receive.PackHandoffMaxByteCount,
 		)
 		snapshot.PackHandoffSaturationCount += receive.PackHandoffSaturationCount
-		snapshot.PackHandoffDepthGrowCount += receive.PackHandoffDepthGrowCount
-		snapshot.PackHandoffDeepenedFlows += receive.PackHandoffDeepenedFlows
-		snapshot.PackHandoffAdaptiveMaxDepth = max(
-			snapshot.PackHandoffAdaptiveMaxDepth,
-			receive.PackHandoffAdaptiveMaxDepth,
-		)
-		snapshot.PackHandoffAdaptiveMaxByteCount = max(
-			snapshot.PackHandoffAdaptiveMaxByteCount,
-			receive.PackHandoffAdaptiveMaxByteCount,
-		)
 		snapshot.AckHandoffDropCount += receive.AckHandoffDropCount
 		snapshot.AckHandoffQueueFullCount += receive.AckHandoffQueueFullCount
 		snapshot.AckHandoffMissCount += receive.AckHandoffMissCount
@@ -23048,7 +23040,6 @@ func (self *multiClientChannel) ipPacketTransferAckRequired(ipPath *IpPath) bool
 	return ipPacketTransferAckRequired(
 		ipPath,
 		allowDirect,
-		self.settings.UdpCollapsePrevention,
 		self.settings.UdpTransferNoAck,
 	)
 }
@@ -23056,29 +23047,20 @@ func (self *multiClientChannel) ipPacketTransferAckRequired(ipPath *IpPath) bool
 // TCP always retains end-to-end Transfer acknowledgement. A reliable carrier
 // only guarantees delivery for its own lifetime, not across route replacement.
 // A bound UDP flow defaults to datagram semantics; initial provider races
-// explicitly override this policy with ACK-required sends. ICMP retains its
-// existing direct/collapse setting.
+// explicitly override this policy with ACK-required sends. ICMP is
+// acknowledged except on a direct-capable client.
 func ipPacketTransferAckRequired(
 	ipPath *IpPath,
 	allowDirect bool,
-	udpCollapsePrevention bool,
 	udpTransferNoAck bool,
 ) bool {
 	if ipPacketTransferAckForRequest(ipPath, false) {
 		return true
 	}
 	if ipPath.Protocol == IpProtocolUdp {
-		return !udpTransferNoAck && !udpCollapsePrevention
+		return !udpTransferNoAck
 	}
-	if allowDirect {
-		return false
-	}
-	switch ipPath.Protocol {
-	case IpProtocolIcmp:
-		return !udpCollapsePrevention
-	default:
-		return true
-	}
+	return !allowDirect
 }
 
 // Applies the non-negotiable part of IP recovery policy at the final

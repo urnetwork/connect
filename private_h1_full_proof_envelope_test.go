@@ -136,7 +136,7 @@ func privateH1SkipUnusedKeyPublication(t *testing.T, settings *ClientSettings) {
 	t.Helper()
 	if settings.EncryptionSettings.Mode != EncryptionModeOff || settings.ClientKeyRegistrationRequired ||
 		settings.ContractManagerSettings.CloseReportDomainHash != ([32]byte{}) ||
-		settings.ControlPingTimeout != 0 || settings.ContractManagerSettings.ProvidePingTimeout != 0 || settings.SendPeerAudits {
+		settings.ControlPingTimeout != 0 {
 		t.Fatal("proof fixture cannot skip a required key or model an enabled periodic control")
 	}
 	settings.SkipClientKeyPublication = true
@@ -288,7 +288,6 @@ func privateH1NewFixture(t *testing.T, version int, budgetBytes ByteCount, first
 		privateH1SkipUnusedKeyPublication(t, value)
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.ProtocolVersion = version
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
 		value.SendBufferSettings.ApplyWindowSizing()

@@ -49,12 +49,9 @@ func testProviderPrefixSevenMissingOriginals(t *testing.T, protocolHead bool) {
 		fixture, _, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil,
 			func(_ bool, settings *ClientSettings) {
 				// Only observations are enabled. Recovery intervals, ACK lifetime,
-				// FIFO proof bounds and the default disabled lane rule are intact.
+				// FIFO proof bounds are intact.
 				settings.SendBufferSettings.LiveDiagnostics = true
 			})
-		if fixture.sender.settings.SendBufferSettings.ReliableLaneProvenRecovery {
-			t.Fatal("provider prefix test must use the actual disabled lane rule")
-		}
 
 		path := reliableDeliveryTestPath(4)
 		socket, upstream := net.Pipe()

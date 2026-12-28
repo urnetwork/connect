@@ -156,7 +156,6 @@ func TestRemoteUserNatProviderClientReceiveUsesNonblockingNatHandoff(t *testing.
 		sendPackets: make(chan *SendPacket),
 	}
 	settings := DefaultRemoteUserNatProviderSettings()
-	settings.IngressDispatchTimeout = time.Hour
 	provider := &RemoteUserNatProvider{
 		ctx:                      ctx,
 		client:                   client,

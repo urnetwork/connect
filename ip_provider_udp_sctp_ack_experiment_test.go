@@ -299,7 +299,7 @@ func runProviderUdpSctpQueueExperiment(t *testing.T, roundTrip time.Duration, im
 		config := func(conn net.Conn) sctp.Config {
 			configuration := sctp.Config{NetConn: conn, BlockWrite: true, MTU: 1191,
 				MaxReceiveBufferSize: uint32(settings.ReceiveBufferSize), MaxMessageSize: uint32(settings.MaxMessageSize),
-				MinCwnd: settings.SctpMinCwnd, FastRtxWnd: settings.SctpFastRtxWnd, CwndCAStep: settings.SctpCwndCAStep}
+				CwndCAStep: settings.SctpCwndCAStep}
 			if conn == left && len(production) > 0 && production[0].traceWindow {
 				configuration.LoggerFactory = windowTrace
 			}

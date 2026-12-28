@@ -66,7 +66,6 @@ func exerciseLanePacingIsolation(t *testing.T, windowSizing WindowSizingPolicyKi
 			value.EncryptionSettings.Mode = EncryptionModeOff
 			value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 			value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-			value.ContractManagerSettings.LegacyCreateContract = false
 			value.ContractManagerSettings.InitialContractTransferByteCount = mib(256)
 			value.ContractManagerSettings.InitialNetworkPeerContractTransferByteCount = mib(256)
 			value.ContractManagerSettings.StandardContractTransferByteCount = mib(256)

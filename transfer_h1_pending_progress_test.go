@@ -66,8 +66,6 @@ func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool) 
 		defaults := DefaultSendBufferSettings()
 		if !senderSettings.SendBufferSettings.DeferTimeoutResendWhileCumulativeProgress ||
 			!senderSettings.SendBufferSettings.DeferTimeoutResendBackoff ||
-			senderSettings.SendBufferSettings.ReliableTimerUsesDeviation ||
-			senderSettings.SendBufferSettings.ReliableLaneProvenRecovery ||
 			senderSettings.SendBufferSettings.MinResendInterval != defaults.MinResendInterval ||
 			senderSettings.SendBufferSettings.RttMinResendInterval != defaults.RttMinResendInterval ||
 			senderSettings.SendBufferSettings.AckTimeout != defaults.AckTimeout {
@@ -128,7 +126,6 @@ func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool) 
 			if item.recoveryKind != sendRecoveryNone || item.sendCount != 1 ||
 				!item.reliableCarrierObserved || item.unreliableCarrierObserved || item.carrierChanged ||
 				!sequence.transferFlightPolicy().h1Only ||
-				sequence.laneTimerVerdictFor(item) != laneTimerNotApplicable ||
 				sequence.shouldDeferTimeoutResend(item, sequence.rttWindow.ScaledRtt()) ||
 				!now.Before(item.sendTime.Add(item.ackTimeout)) {
 				duePrecondition = fmt.Sprintf("not an unprotected ordinary H1 tail: kind=%d count=%d reliable=%t unreliable=%t changed=%t",

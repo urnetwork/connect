@@ -148,8 +148,8 @@ func memoryBoundContractWorkerCount(manager *ContractManager) int {
 }
 
 // 1,000 queued contracts for 1,000 keys and 1,000 contract stats listeners
-// leave the manager with its singleton workers: the provide ping, one contract
-// expiry and one contract stats epoch.
+// leave the manager with its singleton workers: one contract expiry and one
+// contract stats epoch.
 func TestMemoryBoundContractManagerWorkersAreSingletons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

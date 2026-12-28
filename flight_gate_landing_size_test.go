@@ -15,15 +15,6 @@ const (
 	mergedReceiveAckMessageByteCount = 72
 	// §13.5's timeoutDeferCount and timeoutDeferAckTime
 	deferStateByteCount = 32
-	// §34.3's laneAckedAtLastFiring: where this item's own lane had got to
-	// when it last looked. §34.5 expected the rule to need no new bytes,
-	// because the per-route slots already hold the sequence numbers its
-	// rules read. They do not hold this one: rule 2 asks what moved on the
-	// lane since this item last looked, which is per item and per position,
-	// and a slot holds one number for the whole lane. The field is placed
-	// against the struct's 8-byte tail, so it costs its own 8 bytes and no
-	// padding.
-	lanePositionStateByteCount = 8
 	// THROUGHPUTFIX §37.3's receive advertisement: what the receiver said it
 	// can still hold out of order, and whether it said anything at all. It is
 	// a mechanism the landing keeps rather than a field left behind, and it
@@ -57,7 +48,7 @@ const (
 	// storage adds8; the fixed256 wrapper cache retains the same pool count.
 	immediateDecodeWrapperStateByteCount = 16
 	// The two per-item Immediate flags extend the existing eight-byte flag
-	// run across one aligned word. The retained item is 592 bytes without first-DATA reservations.
+	// run across one aligned word. The retained item is 584 bytes without first-DATA reservations.
 	immediateSendItemPolicyStateByteCount = 8
 	// The item's places in the queue's two heaps share one word.
 	queuePositionSavedByteCount = 8
@@ -79,14 +70,14 @@ func TestLandingStructsMatchMergedLessTheDeferState(t *testing.T) {
 		)
 	}
 	want := uintptr(
-		mergedSendItemByteCount + deferStateByteCount + lanePositionStateByteCount + pacingWireStateByteCount + pacingBurstStateByteCount + retainedBudgetOwnerByteCount + immediateSendItemPolicyStateByteCount - queuePositionSavedByteCount)
+		mergedSendItemByteCount + deferStateByteCount + pacingWireStateByteCount + pacingBurstStateByteCount + retainedBudgetOwnerByteCount + immediateSendItemPolicyStateByteCount - queuePositionSavedByteCount)
 	if got := unsafe.Sizeof(sendItem{}); got != want {
 		t.Errorf(
 			"sendItem is %d bytes, want merged's %d plus %d for the deferred retransmit's own state "+
-				"and %d for the lane position it last looked at, plus %d for paced wire bytes and actual write time "+
+				"plus %d for paced wire bytes and actual write time "+
 				"and %d for the actual burst epoch plus %d for the lifetime budget owner plus %d for aligned Immediate flags, less %d for the shorter queue positions; "+
 				"anything else means a removed mechanism left a field behind",
-			got, mergedSendItemByteCount, deferStateByteCount, lanePositionStateByteCount, pacingWireStateByteCount, pacingBurstStateByteCount, retainedBudgetOwnerByteCount, immediateSendItemPolicyStateByteCount, queuePositionSavedByteCount,
+			got, mergedSendItemByteCount, deferStateByteCount, pacingWireStateByteCount, pacingBurstStateByteCount, retainedBudgetOwnerByteCount, immediateSendItemPolicyStateByteCount, queuePositionSavedByteCount,
 		)
 	}
 }

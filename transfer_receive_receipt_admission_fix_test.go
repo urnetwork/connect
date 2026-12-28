@@ -76,7 +76,7 @@ func newReceiptAdmissionFixtureWithClientParent(
 	// The receipt gateway carries only this peer's evidence. Keep the fixture key local.
 	settings.SkipClientKeyPublication = true
 	receive := DefaultReceiveBufferSettingsWithBufferSize(count)
-	receive.IdleTimeout, receive.GapTimeout, receive.MaxPeerAuditDuration = time.Hour, time.Hour, time.Hour
+	receive.IdleTimeout, receive.GapTimeout = time.Hour, time.Hour
 	receive.AckCompressTimeout, receive.WriteTimeout = 0, 0
 	receive.ReliablePackHandoffTimeout, receive.H1PackHandoffTimeout = 0, 0
 	receive.ReceiveQueueBudget, receive.ReceiveQueueMinByteCount = f.receiveBudget, 0

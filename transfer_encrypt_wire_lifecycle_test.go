@@ -60,7 +60,6 @@ func (self *tlsWirePair) start(side int) {
 	settings.SendBufferSettings.MinResendInterval = 100 * time.Millisecond
 	settings.SendBufferSettings.IdleTimeout = time.Minute
 	settings.ReceiveBufferSettings.IdleTimeout = time.Minute
-	settings.ContractManagerSettings.LegacyCreateContract = false
 	oob := self.oob[side]
 	if oob == nil {
 		oob = NewNoContractClientOob()

@@ -68,7 +68,7 @@ type SecurityPolicy interface {
 |--------------------------------|-------|---------|
 | `SecurityPolicyResultDrop`     | 0     | Silently drop the packet. |
 | `SecurityPolicyResultAllow`    | 1     | Forward the packet. |
-| `SecurityPolicyResultIncident` | 2     | Drop **and** report abuse (ReportAbuse). |
+| `SecurityPolicyResultIncident` | 2     | Drop, and count it as abuse by its source.   |
 
 `payload` is the L4 payload (may be nil for header-only inspection) and is valid
 only for the duration of the call — detectors copy out anything they retain and
@@ -252,9 +252,8 @@ rule is still refused when it is this host or on one of its links:
 
 A refused destination is a **Drop** with the reason `provider-local`, not an
 incident (since rules generation 6): a consumer cannot know a provider's
-addresses, links or the network in front of it, and an incident reports its
-source for abuse (`Client.ReportAbuse`, sent when `ClientSettings.SendPeerAudits`
-is set). The reason is still counted in the policy's statistics. The client role
+addresses, links or the network in front of it, and an incident counts as abuse
+by its source. The reason is still counted in the policy's statistics. The client role
 has no guard, and `ProvideMode_Network` bypasses it with the rest of the public
 rules.
 
@@ -869,7 +868,7 @@ Internal verdicts and their mapping (default settings):
 | Internal verdict | Meaning | Maps to |
 |------------------|---------|---------|
 | `inspecting`     | Not yet decided | Allow (packet passes) |
-| `bittorrent`     | Positive plaintext BitTorrent signature | **Incident** (ReportAbuse) |
+| `bittorrent`     | Positive plaintext BitTorrent signature | **Incident** |
 | `dropEncrypted`  | Looks fully encrypted and is not a sanctioned standard/endpoint | **Drop** |
 | `allow`          | Sanctioned standard/endpoint, plaintext-unknown, or budget exhausted | Allow |
 
@@ -1301,9 +1300,9 @@ discovery by leaving discovery v4 enabled, which is admitted (§4.4.2).
   relationship but a same-network one, through each provider entry. The real
   entry point (`ip_provider_local_test.go`): `RemoteUserNatProvider.ClientReceive`
   never hands a frame to the provider's own addresses or an observed address to
-  the exit NAT, and still egresses a public destination; with audits on, its
-  provider-local and anycast drops send no abuse audit while a not-public
-  incident sends one; a neighbor and the gateway on a shared `/24`, the address
+  the exit NAT, and still egresses a public destination; its provider-local and
+  anycast destinations are drops while a not-public one is an incident; a
+  neighbor and the gateway on a shared `/24`, the address
   past a `/28` block and a host outside the `/56` in a `/40` interface prefix
   reach the exit and are dialed. Service anycast
   (`ip_security_provider_anycast_test.go`): each service's request (PCP MAP,

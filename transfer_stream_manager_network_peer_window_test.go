@@ -207,7 +207,6 @@ func TestStreamManagerRegisterContractsAuthenticatesOnlyNetworkMode(t *testing.T
 			source:                TransferPath{SourceId: sourceId},
 			receiveBufferSettings: client.settings.ReceiveBufferSettings,
 			openReceiveContracts:  map[Id]*sequenceContract{},
-			peerAudit:             NewSequencePeerAudit(client, TransferPath{SourceId: sourceId}, 0),
 		}
 		return receiveSequence.registerContracts(&receiveItem{contractFrame: contractFrame})
 	}

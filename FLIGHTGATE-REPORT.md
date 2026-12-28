@@ -437,8 +437,10 @@ mechanism could cost a campaign at all.
 | `ReliableTimerUsesDeviation`, the deviation timer | in process | a stall yields no samples, so an ack-sampled estimator tightens into the stall: 411 and 425 writes against the scaled mean's 347 |
 | `ReliableAdmissionBoundedByDelivery` | in process | holds the resend queue below its budget as designed, but costs about twice the transfer time in every arm and is inert on the arm its own design calls the target case |
 
-Each of those has a test that asserts it stays off and records why, so the
-next person does not re-propose it silently:
+The four settings were removed from the code in December 2026, and their tests
+with them; `TestRemovedSettingsStayRemoved` lists the names. Until then each of
+those had a test that asserted it stays off and recorded why, so the next person
+does not re-propose it silently:
 `TestLaneProvenRecoveryIsOffByDefault`, `TestDeviationTimerIsOffByDefault`
 with `TestDeviationTimerDoesNotCoverAnUnsampledStall`,
 `TestReliableAdmissionBoundIsOffByDefault` with

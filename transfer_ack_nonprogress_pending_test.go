@@ -120,7 +120,7 @@ func testH1NonprogressCannotStarveDueRecovery(t *testing.T, selective bool) {
 		}, nil, TransportTypeH1)
 		settings := fixture.sender.settings.SendBufferSettings
 		defaults := DefaultSendBufferSettings()
-		if settings.ReliableLaneProvenRecovery || settings.MinResendInterval != defaults.MinResendInterval ||
+		if settings.MinResendInterval != defaults.MinResendInterval ||
 			settings.RttMinResendInterval != defaults.RttMinResendInterval || settings.AckTimeout != defaults.AckTimeout ||
 			!settings.DeferTimeoutResendWhileCumulativeProgress {
 			t.Fatal("nonprogress regression changed production recovery timers/policy")
@@ -258,7 +258,7 @@ func testH1ApplyingPrefixNonprogress(t *testing.T, selective bool) {
 			}
 		}, nil, TransportTypeH1)
 		settings, defaults := fixture.sender.settings.SendBufferSettings, DefaultSendBufferSettings()
-		if settings.ReliableLaneProvenRecovery || settings.MinResendInterval != defaults.MinResendInterval ||
+		if settings.MinResendInterval != defaults.MinResendInterval ||
 			settings.RttMinResendInterval != defaults.RttMinResendInterval || settings.AckTimeout != defaults.AckTimeout ||
 			!settings.DeferTimeoutResendWhileCumulativeProgress {
 			t.Fatal("applying-prefix regression changed production recovery timers/policy")

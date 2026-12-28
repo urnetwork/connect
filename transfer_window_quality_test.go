@@ -278,9 +278,9 @@ func TestWindowQualityFirstNewPathReplyUsesColdRecoveryFloor(t *testing.T) {
 	due := change.Add(301 * time.Millisecond)
 	interval := sequence.sharedRawRecoveryInterval(item, due)
 	if interval != 2*time.Second || sequence.rttWindow.probeRtt(due) != 2*time.Second ||
-		sequence.rttWindow.scaledRtt(due) != 2*time.Second || sequence.rttWindow.deviationRtt(due) != 2*time.Second {
-		t.Fatalf("old RTO invalidated fresh evidence before arrival: physical=%s probe=%s scaled=%s deviation=%s", interval,
-			sequence.rttWindow.probeRtt(due), sequence.rttWindow.scaledRtt(due), sequence.rttWindow.deviationRtt(due))
+		sequence.rttWindow.scaledRtt(due) != 2*time.Second {
+		t.Fatalf("old RTO invalidated fresh evidence before arrival: physical=%s probe=%s scaled=%s", interval,
+			sequence.rttWindow.probeRtt(due), sequence.rttWindow.scaledRtt(due))
 	}
 	// A repeated notification cannot move this item's absolute recovery edge.
 	sequence.networkQualityChanged(change.Add(time.Second))

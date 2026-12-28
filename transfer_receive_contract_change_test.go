@@ -78,7 +78,6 @@ func (self *announcedContractFixture) runNext() {
 	last := self.sequence
 	self.sequence = NewReceiveSequence(self.t.Context(), self.client, SourceId(self.source), last.sequenceId,
 		sequenceTlsRoleClient, false, last.receiveBufferSettings)
-	self.sequence.peerAudit = NewSequencePeerAudit(self.client, SourceId(self.source), 0)
 	self.sequence.log, self.sequence.contractHolders = self.log, last.contractHolders
 	if history := last.immediateHistory; history != nil {
 		self.sequence.immediateHistory = history
