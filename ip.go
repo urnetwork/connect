@@ -601,6 +601,24 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 	return tcpBufferSettings
 }
 
+// The least and most a flow's source may be offered: the settings', or with
+// WindowFitsQueue what the queue holds. The largest is halved until it fits,
+// which keeps it a power of 2 multiple of the smallest, or below it. Only the
+// offer is held to the queue: the upstream's socket and the returned data keep
+// the settings' sizes.
+func (self *TcpBufferSettings) offeredWindowSizes() (minWindowSize uint32, maxWindowSize uint32) {
+	minWindowSize, maxWindowSize = self.MinWindowSize, self.MaxWindowSize
+	if self.WindowFitsQueue {
+		payloadByteCount := max(1, self.Mtu-Ipv6HeaderSize-TcpHeaderSizeWithoutExtensions)
+		queueByteCount := uint64(max(1, self.SequenceBufferSize)) * uint64(payloadByteCount)
+		for queueByteCount < uint64(maxWindowSize) {
+			maxWindowSize /= 2
+		}
+		minWindowSize = min(minWindowSize, maxWindowSize)
+	}
+	return
+}
+
 // scaledPow2WindowSize scales `maxWindowSize` by the memory budget with a
 // floor of `floorWindowSize`, rounded down to a power of 2 multiple of
 // `minWindowSize` to preserve the `MaxWindowSize` contract (the window
@@ -4960,6 +4978,12 @@ type TcpBufferSettings struct {
 	InitialWindowSize uint32
 	// `MaxWindowSize` should be a power of 2 multiple of `MinWindowSize`
 	MaxWindowSize uint32
+	// Offers the source no more than the flow's queue holds in full segments,
+	// whatever the window sizes ask for. For a nat on its source's own host,
+	// whose packets arrive at once: a larger window would only have the source
+	// send what the queue then drops while the upstream is slower. Default off,
+	// for sources that are far away and need the window for their round trip.
+	WindowFitsQueue bool
 	// the number of open sockets per user
 	// uses an lru cleanup where new sockets over the limit close old sockets
 	UserLimit int
@@ -5707,13 +5731,17 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return false, ErrNatMemoryBudget
 	}
 
-	// held until the upstream takes it: a flow's first upload may take the
-	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
+	// held until the upstream takes it: an upload leaves the ledger a return
+	// chunk, but the flow's next may take the last room (natFlowUploads)
 	if !tcp.syn && credit == nil && !protocolOnly {
+		budget, packetByteCount := self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket)
 		var admitted bool
-		memory, admitted = sequence.uploads.reserve(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket), self.tcpBufferSettings.Mtu)
+		memory, admitted = sequence.uploads.reserve(budget, packetByteCount, natReturnChunkByteCount(self.tcpBufferSettings.Mtu))
+		if !admitted && sequence.isNextUpload(tcp) {
+			memory, admitted = sequence.uploads.reserve(budget, packetByteCount, 0)
+		}
 		if !admitted {
-			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
+			self.flowCounters.packetLedgerRefused(budget, packetByteCount)
 			return false, nil
 		}
 		flowUploads = &sequence.uploads
@@ -6185,13 +6213,14 @@ func newTcpSequenceWithTransferKey(
 	source = source.LocalMask()
 	cancelCtx, cancel := context.WithCancel(ctx)
 
+	minWindowSize, maxWindowSize := tcpBufferSettings.offeredWindowSizes()
 	initialWindowSize := tcpBufferSettings.InitialWindowSize
 	if initialWindowSize == 0 {
-		initialWindowSize = tcpBufferSettings.MinWindowSize
+		initialWindowSize = minWindowSize
 	}
 	initialWindowSize = min(
-		max(initialWindowSize, tcpBufferSettings.MinWindowSize),
-		tcpBufferSettings.MaxWindowSize,
+		max(initialWindowSize, minWindowSize),
+		maxWindowSize,
 	)
 	timestampOffset := newTcpTimestampOffset()
 
@@ -6241,6 +6270,19 @@ func newTcpSequenceWithTransferKey(
 	}
 	sequence.UpdateLastActivityTime()
 	return sequence
+}
+
+// Whether tcp is the segment the upstream needs next, with none of the flow's
+// uploads on its way there: what the flow holds waits behind this segment and
+// gives its room back only once it has come. A flow whose SYN is not taken yet
+// has no gap.
+func (self *TcpSequence) isNextUpload(tcp *parsedTcp) bool {
+	if self.uploads.gapByteCount.Load() < self.uploads.byteCount.Load() {
+		return false
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return !self.established || int32(tcp.seq-self.sendSeq) <= 0
 }
 
 func (self *TcpSequence) send(sendItem *TcpSendItem, timeout time.Duration) (bool, error) {
@@ -6440,7 +6482,8 @@ func (self *TcpSequence) initializeSynWithLock(tcp *parsedTcp) {
 	self.returnAckWindow = 0
 	self.established = true
 	if self.enableWindowScale {
-		bits := math.Log2(float64(self.tcpBufferSettings.MaxWindowSize) / float64(math.MaxUint16))
+		_, maxWindowSize := self.tcpBufferSettings.offeredWindowSizes()
+		bits := math.Log2(float64(maxWindowSize) / float64(math.MaxUint16))
 		if 0 <= bits {
 			self.windowScale = uint32(math.Ceil(bits))
 		} else {
@@ -7410,6 +7453,7 @@ func (self *TcpSequence) Run() {
 	removeReorderItem := func(itemIndex int) *TcpSendItem {
 		sendItem := reorderItems[itemIndex]
 		reorderPacketByteCount -= len(sendItem.ipPacket)
+		sendItem.flowUploads.addBehindGap(-sendItem.memory.bytes)
 		copy(reorderItems[itemIndex:], reorderItems[itemIndex+1:])
 		reorderItems[len(reorderItems)-1] = nil
 		reorderItems = reorderItems[:len(reorderItems)-1]
@@ -7455,6 +7499,7 @@ func (self *TcpSequence) Run() {
 		}
 		reorderItems = append(reorderItems, sendItem)
 		reorderPacketByteCount += len(sendItem.ipPacket)
+		sendItem.flowUploads.addBehindGap(sendItem.memory.bytes)
 		return true
 	}
 	takeReadyReorderItem := func(nextSeq uint32) *TcpSendItem {
@@ -7541,6 +7586,7 @@ func (self *TcpSequence) Run() {
 		}
 	}
 
+	minWindowSize, maxWindowSize := self.tcpBufferSettings.offeredWindowSizes()
 	// window scaling depends on `nonBlockingByteCount` and `blockingByteCount` per `self.windowSize`
 	nonBlockingByteCount := uint32(0)
 	blockingByteCount := uint32(0)
@@ -7711,7 +7757,7 @@ func (self *TcpSequence) Run() {
 				// self.log.Infof("[r%d]eval window size (%d, %d, %d)\n", sendIter, self.windowSize, nonBlockingByteCount, blockingByteCount)
 				if 0 < len(payload) && self.windowSize <= blockingByteCount+nonBlockingByteCount {
 					if self.windowSize <= nonBlockingByteCount {
-						nextWindowSize := min(self.windowSize*2, self.tcpBufferSettings.MaxWindowSize)
+						nextWindowSize := min(self.windowSize*2, maxWindowSize)
 						if self.windowSize != nextWindowSize {
 							if self.log.V(1).Enabled() {
 								self.log.Infof("[r%d]increase window size %d -> %d\n", sendIter, self.windowSize, nextWindowSize)
@@ -7719,7 +7765,7 @@ func (self *TcpSequence) Run() {
 							self.windowSize = nextWindowSize
 						}
 					} else if self.windowSize/2 <= blockingByteCount {
-						nextWindowSize := max(self.windowSize/2, self.tcpBufferSettings.MinWindowSize)
+						nextWindowSize := max(self.windowSize/2, minWindowSize)
 						if self.windowSize != nextWindowSize {
 							if self.log.V(1).Enabled() {
 								self.log.Infof("[r%d]decrease window size %d -> %d\n", sendIter, self.windowSize, nextWindowSize)
@@ -7790,12 +7836,9 @@ func (self *TcpSequence) Run() {
 				close(writePayloads)
 				writePayloadsClosed = true
 				// whatever the reorder buffer still holds lies past the FIN
-				for _, reorderItem := range reorderItems {
-					returnSendItem(reorderItem)
+				for 0 < len(reorderItems) {
+					returnSendItem(removeReorderItem(len(reorderItems) - 1))
 				}
-				clear(reorderItems)
-				reorderItems = reorderItems[:0]
-				reorderPacketByteCount = 0
 				return true
 			}
 

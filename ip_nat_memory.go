@@ -104,10 +104,14 @@ func natReturnChunkByteCount(mtu int) ByteCount {
 
 // The bytes of one flow's uploads charged to its nat's ledger, from their
 // admission until the flow's upstream or socket takes them (owner 2026-12-21:
-// keep a return chunk free, a flow's first upload exempt). A flow that holds
-// none may take the ledger's last room with its next upload, so a request at
-// the ledger's edge goes through (TestNatProviderMemoryTcpRequestProgressWithIngressHeadroom,
-// 7,000 bytes free). A flow that holds some takes more only when the ledger
+// keep a return chunk free, a flow's first upload exempt). A flow that has
+// none on its way to the upstream may take the ledger's last room with its
+// next upload, so a request at the ledger's edge goes through
+// (TestNatProviderMemoryTcpRequestProgressWithIngressHeadroom, 7,000 bytes
+// free). What a TCP flow holds behind a missing segment is not on its way: it
+// waits for that segment, which is therefore the flow's next upload and may
+// take the last room, while a segment behind the gap never may
+// (TcpSequence.isNextUpload). Any other upload is taken only when the ledger
 // keeps a reader's whole return chunk free after it (natReturnChunkByteCount);
 // else the upload is refused, dropped for its sender to resend or, on provider
 // reliable ingress, waiting for the ledger holding none of it, as a TCP sender
@@ -122,19 +126,17 @@ func natReturnChunkByteCount(mtu int) ByteCount {
 // to their flows, and are not counted here.
 type natFlowUploads struct {
 	byteCount atomic.Int64
+	// those of them that wait behind a missing segment
+	gapByteCount atomic.Int64
 }
 
-// Reserves an upload's bytes on budget and counts them in the flow's uploads:
-// as reserveNatMemory when the flow holds none, else only when the ledger keeps
-// a return chunk at mtu free after them.
-func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCount, mtu int) (natMemoryReservation, bool) {
+// Reserves an upload's bytes on budget and counts them in the flow's uploads,
+// only when the ledger keeps leaveByteCount free after them.
+func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCount, leaveByteCount ByteCount) (natMemoryReservation, bool) {
 	if budget == nil {
 		return natMemoryReservation{}, true
 	}
-	leaveByteCount := ByteCount(0)
-	if 0 < self.byteCount.Add(bytes)-bytes {
-		leaveByteCount = natReturnChunkByteCount(mtu)
-	}
+	self.byteCount.Add(bytes)
 	if !budget.tryReserveLeaving(bytes, leaveByteCount) {
 		self.byteCount.Add(-bytes)
 		return natMemoryReservation{}, false
@@ -144,8 +146,8 @@ func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCoun
 
 // Counts an upload the ledger already charged in the flow's uploads: a
 // charge taken before the flow was known, such as a SYN's or a datagram's, or
-// a provider's packet credit. As reserve, false, counting nothing, when the
-// flow holds uploads and the ledger has no return chunk at mtu free beside it.
+// a provider's packet credit. False, counting nothing, when the flow holds
+// uploads and the ledger has no return chunk at mtu free beside it.
 func (self *natFlowUploads) hold(memory natMemoryReservation, mtu int) bool {
 	if memory.budget == nil || memory.bytes <= 0 {
 		return true
@@ -155,6 +157,14 @@ func (self *natFlowUploads) hold(memory natMemoryReservation, mtu int) bool {
 		return false
 	}
 	return true
+}
+
+// Counts bytes of the flow's uploads that now wait behind a missing segment,
+// or, negative, that no longer do. Nil counts nothing.
+func (self *natFlowUploads) addBehindGap(bytes ByteCount) {
+	if self != nil {
+		self.gapByteCount.Add(bytes)
+	}
 }
 
 // Uncounts bytes of the flow's uploads whose charge is released. Nil counts
