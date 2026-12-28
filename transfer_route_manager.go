@@ -1845,7 +1845,9 @@ type routeSnapshot struct {
 	// sets materialized as slices at publication time, so multiple transports
 	// can share affinity without allocating on the write path.
 	affinityWriteRoutesByTransport map[TransportType][]Route
-	routeCarrierProperties         map[Route]TransferCarrierProperties
+	// All routes, those that a reply of that type prefers first.
+	anyWriteRoutesByTransport map[TransportType][]Route
+	routeCarrierProperties    map[Route]TransferCarrierProperties
 	// the queues behind queue routes (RouteQueue); nil when no route has one
 	routeQueues map[Route]RouteQueue
 	// reliableRoutes is the subset of routes whose carrier is not potentially
@@ -2174,6 +2176,13 @@ func (self *routeSnapshot) writeRoutesForTransport(
 		}
 	}
 	return self.writeRoutes()
+}
+
+func (self *routeSnapshot) anyWriteRoutes(preferredTransportType TransportType) []Route {
+	if routes := self.anyWriteRoutesByTransport[preferredTransportType]; 0 < len(routes) {
+		return routes
+	}
+	return self.routes
 }
 
 func (self *routeSnapshot) transportType(route Route) TransportType {
@@ -2578,6 +2587,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 	// matching transport, then add routes that outrank at least one affinity
 	// member. Same- and lower-priority non-affinity routes remain filtered.
 	affinityWriteRoutesByTransport := map[TransportType][]Route{}
+	anyWriteRoutesByTransport := map[TransportType][]Route{}
 	for transportType, affinityRoutes := range activeRoutesByTransport {
 		if len(affinityRoutes) == 0 {
 			continue
@@ -2608,6 +2618,22 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 		eligible = append(eligible, higherPriorityRoutes...)
 		eligible = append(eligible, affinityRoutes...)
 		affinityWriteRoutesByTransport[transportType] = eligible
+
+		// a reply prefers a carrier that repeats what it lost
+		preferred := eligible
+		if 0 < len(reliableRoutes) && !slices.ContainsFunc(affinityRoutes, func(route Route) bool {
+			return !routeCarrierProperties[route].Unreliable
+		}) {
+			preferred = reliableRoutes
+		}
+		anyRoutes := make([]Route, 0, len(activeRoutes))
+		anyRoutes = append(anyRoutes, preferred...)
+		for _, route := range activeRoutes {
+			if !slices.Contains(preferred, route) {
+				anyRoutes = append(anyRoutes, route)
+			}
+		}
+		anyWriteRoutesByTransport[transportType] = anyRoutes
 	}
 
 	var weight map[Route]float32
@@ -2626,6 +2652,7 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 		routes:                         activeRoutes,
 		routeTransportTypes:            routeTransportTypes,
 		affinityWriteRoutesByTransport: affinityWriteRoutesByTransport,
+		anyWriteRoutesByTransport:      anyWriteRoutesByTransport,
 		routeCarrierProperties:         routeCarrierProperties,
 		routeQueues:                    routeQueues,
 		reliableRoutes:                 reliableRoutes,

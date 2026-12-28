@@ -36,7 +36,7 @@ type receiveWindowRootFixture struct {
 }
 
 // The warm round teaches the sender the full window before any change.
-func newReceiveWindowRootFixture(t *testing.T) *receiveWindowRootFixture {
+func newReceiveWindowRootFixture(t *testing.T, configure ...func(*ReceiveBufferSettings)) *receiveWindowRootFixture {
 	t.Helper()
 	self := &receiveWindowRootFixture{
 		root: NewTransferMemoryBudget(receiveWindowRootByteCount),
@@ -66,6 +66,9 @@ func newReceiveWindowRootFixture(t *testing.T) *receiveWindowRootFixture {
 			receive.AdvertiseReceiveWindow = true
 			receive.H1PackHandoffTimeout, receive.ReliablePackHandoffTimeout = 0, 0
 			setReceiveWindowBackingScaleForTest(t, receive, 2, 7)
+			for _, change := range configure {
+				change(receive)
+			}
 		})
 	t.Cleanup(func() {
 		self.cancel()
@@ -239,10 +242,16 @@ func TestReceiveWindowFollowsRootLimit(t *testing.T) {
 // as no round-trip evidence, and the sender writes new Packs before the head
 // arrives. Nothing is retransmitted for it.
 func TestReceiveWindowGrowsBackWithRootLimit(t *testing.T) {
+	withBothAckForms(t, testReceiveWindowGrowsBackWithRootLimit)
+}
+
+func testReceiveWindowGrowsBackWithRootLimit(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		f := newReceiveWindowRootFixture(t)
+		f := newReceiveWindowRootFixture(t, func(settings *ReceiveBufferSettings) {
+			settings.SuppressGroupedAck = !grouped
+		})
 		f.root.SetTotalByteCount(receiveWindowRootByteCount / 2)
 		if !f.send(1, time.Second) {
 			t.Fatal("the sender refused a Pack inside its window")

@@ -5,7 +5,6 @@
 package connect
 
 import (
-	"bytes"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -143,6 +142,7 @@ func (self *immediateFullFixture) forwardCopy(wire *windowRoundFrame) {
 	self.t.Helper()
 	again := &windowRoundFrame{bytes: MessagePoolCopy(wire.bytes)}
 	self.heldFrames = append(self.heldFrames, again)
+	self.noteForwarded(wire.pack)
 	self.forward(again, self.receiverIn)
 }
 
@@ -364,7 +364,7 @@ func TestImmediateHistoryFullAcknowledgesDataBehindAHeldControl(t *testing.T) {
 		}
 		acknowledged := false
 		for _, ack := range fixture.takeAcknowledgements() {
-			acknowledged = acknowledged || ack.ack.Selective && bytes.Equal(ack.ack.MessageId, data.pack.MessageId)
+			acknowledged = acknowledged || ackHolds(t, ack.ack, data.pack)
 			fixture.forward(ack, fixture.senderIn)
 		}
 		if !acknowledged {

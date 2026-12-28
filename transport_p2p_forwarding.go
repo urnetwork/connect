@@ -111,6 +111,8 @@ type streamForwardingWrite struct {
 	// The connection that took this message last and is silent. Another one of
 	// the same kind is tried before it.
 	silentRoute Route
+	// Any route may take the message, those of the preferred kind first.
+	anyRoute bool
 }
 
 // The last route of the same kind changes places with the silent one. The order
@@ -152,6 +154,9 @@ func (self streamForwardingWrite) matches(binding *streamForwardingBinding) bool
 // keeps its existing backpressure.
 func (self *routeSnapshot) forwardingWriteRoutes(preferred TransportType, reliableOnly bool, scope streamForwardingWrite, wireByteCount int) ([]Route, bool) {
 	routes := self.writeRoutesFor(preferred, reliableOnly)
+	if scope.anyRoute {
+		routes = self.anyWriteRoutes(preferred)
+	}
 	if scope.silentRoute != nil {
 		routes = self.silentRouteBehindItsKind(routes, scope.silentRoute)
 	}

@@ -260,7 +260,7 @@ func TestProviderFlowLaneCollisionKeepsMissingDataOrderAndReceipts(t *testing.T)
 		delivered := fixture.deliveredCount
 		fixture.forward(control, fixture.receiverIn)
 		for _, ack := range fixture.takeAcknowledgements() {
-			if !ack.ack.Selective || !bytes.Equal(ack.ack.MessageId, control.pack.MessageId) || !bytes.Equal(ack.ack.SequenceId, control.pack.SequenceId) || len(ack.ack.EvictedSequenceNumbers) != 0 {
+			if !ackHolds(t, ack.ack, control.pack) || !bytes.Equal(ack.ack.SequenceId, control.pack.SequenceId) || len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("future colliding protocol emitted false cumulative, DATA or unrelated receipt")
 			}
 			fixture.forward(ack, fixture.senderIn)

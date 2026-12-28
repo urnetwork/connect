@@ -15,10 +15,14 @@ import (
 // genuine withdrawal. This is a defensive accepted-format control, not a claim
 // that this fixture's receiver emitted both fields in this same physical ACK.
 func TestEvictionFeedbackSameCarrierCannotPublishWithdrawalAheadOfSack(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackSameCarrierCannotPublishWithdrawalAheadOfSack)
+}
+
+func testEvictionFeedbackSameCarrierCannotPublishWithdrawalAheadOfSack(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		publication := newEvictionFeedbackGate()
-		f := newEvictionFeedbackFixture(t, true, func(settings *SendBufferSettings) {
+		f := newEvictionFeedbackFixture(t, grouped, true, func(settings *SendBufferSettings) {
 			settings.afterEvictionMetadataForTest = func(sendSequenceId) {
 				publication.park()
 			}

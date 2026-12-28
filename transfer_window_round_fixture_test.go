@@ -5,6 +5,7 @@ package connect
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -38,6 +39,13 @@ type windowRoundFixture struct {
 	deliveredCount int
 	ackedCount     int
 	frameFactory   func(int) *protocol.Frame
+	// What each receiving sequence named last as held, and the answers without a promise that
+	// forward took off the wire, unless the test wants to see every answer.
+	newestHeld  map[uint32]*readHeldMessages
+	promiseless []*protocol.Ack
+	everyAnswer bool
+	// The numbers of each sending sequence that went to the receiver.
+	forwarded map[string]sequenceRanges
 }
 
 // Configures every policy before workers start. Background key publication is
@@ -106,6 +114,7 @@ func newWindowRoundFixtureWithIdFuncs(
 	}
 	senderSettings := newSettings()
 	receiverSettings := newSettings()
+	senderSettings.SendBufferSettings.SuppressGroupedAck = senderIsOlder(t)
 	if configureSend != nil {
 		configureSend(senderSettings.SendBufferSettings)
 	}
@@ -169,36 +178,43 @@ func (self *windowRoundFixture) take(route Route) *windowRoundFrame {
 	synctest.Wait()
 	select {
 	case frameBytes := <-route:
-		frame := &windowRoundFrame{bytes: frameBytes}
+		frame := self.decode(frameBytes)
 		self.heldFrames = append(self.heldFrames, frame)
-		var transferFrame protocol.TransferFrame
-		if err := ProtoUnmarshal(frameBytes, &transferFrame); err != nil {
-			self.t.Fatalf("decode controlled wire frame: %v", err)
-		}
-		frame.pack = transferFrame.Pack
-		frame.ack = transferFrame.Ack
-		if legacy := transferFrame.Frame; legacy != nil {
-			switch legacy.MessageType {
-			case protocol.MessageType_TransferPack:
-				frame.pack = &protocol.Pack{}
-				if err := ProtoUnmarshal(legacy.MessageBytes, frame.pack); err != nil {
-					self.t.Fatalf("decode controlled legacy Pack: %v", err)
-				}
-			case protocol.MessageType_TransferAck:
-				frame.ack = &protocol.Ack{}
-				if err := ProtoUnmarshal(legacy.MessageBytes, frame.ack); err != nil {
-					self.t.Fatalf("decode controlled legacy Ack: %v", err)
-				}
-			}
-		}
 		if frame.pack == nil && frame.ack == nil {
 			self.t.Fatalf("controlled wire frame contains neither Pack nor Ack")
 		}
+		self.seeHeld(frame.ack)
 		return frame
 	default:
 		self.t.Fatal("controlled transition published no wire frame")
 		return nil
 	}
+}
+
+func (self *windowRoundFixture) decode(frameBytes []byte) *windowRoundFrame {
+	self.t.Helper()
+	frame := &windowRoundFrame{bytes: frameBytes}
+	var transferFrame protocol.TransferFrame
+	if err := ProtoUnmarshal(frameBytes, &transferFrame); err != nil {
+		self.t.Fatalf("decode controlled wire frame: %v", err)
+	}
+	frame.pack = transferFrame.Pack
+	frame.ack = transferFrame.Ack
+	if legacy := transferFrame.Frame; legacy != nil {
+		switch legacy.MessageType {
+		case protocol.MessageType_TransferPack:
+			frame.pack = &protocol.Pack{}
+			if err := ProtoUnmarshal(legacy.MessageBytes, frame.pack); err != nil {
+				self.t.Fatalf("decode controlled legacy Pack: %v", err)
+			}
+		case protocol.MessageType_TransferAck:
+			frame.ack = &protocol.Ack{}
+			if err := ProtoUnmarshal(legacy.MessageBytes, frame.ack); err != nil {
+				self.t.Fatalf("decode controlled legacy Ack: %v", err)
+			}
+		}
+	}
+	return frame
 }
 
 // Transfers an owned wire share, then waits until the client has processed it.
@@ -207,9 +223,80 @@ func (self *windowRoundFixture) forward(frame *windowRoundFrame, route Route) {
 	if frame.bytes == nil {
 		self.t.Fatal("controlled wire share was already transferred")
 	}
+	if frame.pack != nil && route == self.receiverIn {
+		self.noteForwarded(frame.pack)
+	}
 	route <- frame.bytes
 	frame.bytes = nil
 	synctest.Wait()
+	if frame.pack != nil {
+		self.takePromiseless(frame.pack)
+	}
+}
+
+// A receiver that names all that it holds also answers a message that it keeps without a
+// promise, or refuses. Takes that one answer off the wire if it promises nothing: it has no
+// tag and no notice, is not that message's, and names what the last one named. All else
+// stays, a second one too, for a test that wants the wire silent. So does a full connection,
+// where another answer may wait for the place of the first that is taken. A test that needs
+// this calls wantNoPromise, or TestReceiverKeepsItsRulesForAnOlderSender names it.
+func (self *windowRoundFixture) takePromiseless(pack *protocol.Pack) {
+	self.t.Helper()
+	if self.everyAnswer || senderIsOlder(self.t) || len(self.receiverOut) == cap(self.receiverOut) {
+		return
+	}
+	taken := false
+	for range len(self.receiverOut) {
+		answer := self.decode(<-self.receiverOut)
+		if !taken && self.promisesNothing(answer.ack, pack) {
+			taken = true
+			self.promiseless = append(self.promiseless, answer.ack)
+			MessagePoolReturn(answer.bytes)
+		} else {
+			self.receiverOut <- answer.bytes
+		}
+		self.seeHeld(answer.ack)
+	}
+}
+
+func (self *windowRoundFixture) promisesNothing(ack *protocol.Ack, pack *protocol.Pack) bool {
+	return ack != nil && ack.Held != nil && ack.Held.Arrival != nil && *ack.Held.Arrival == pack.SequenceNumber &&
+		slices.Equal(ack.SequenceId, pack.SequenceId) && !ack.Selective && ack.MissingContractId == nil &&
+		ack.Tag == nil && len(ack.EvictedSequenceNumbers) == 0 && !slices.Equal(ack.MessageId, pack.MessageId) && self.namesTheSame(ack)
+}
+
+func (self *windowRoundFixture) namesTheSame(ack *protocol.Ack) bool {
+	held := heldMessagesOf(self.t, ack)
+	var before sequenceRanges
+	if newest := self.newestHeld[held.receiver]; newest != nil {
+		before = newest.ranges
+	}
+	return len(held.ranges.without(before)) == 0 && (held.more || len(before.without(held.ranges)) == 0)
+}
+
+// A message goes to the receiver. A test that writes one past forward calls it too.
+func (self *windowRoundFixture) noteForwarded(pack *protocol.Pack) {
+	if self.forwarded == nil {
+		self.forwarded = map[string]sequenceRanges{}
+	}
+	id := string(pack.SequenceId)
+	self.forwarded[id] = self.forwarded[id].add(pack.SequenceNumber)
+}
+
+func (self *windowRoundFixture) seeHeld(ack *protocol.Ack) {
+	if ack == nil || ack.Held == nil {
+		return
+	}
+	held := heldMessagesOf(self.t, ack)
+	if never := held.ranges.without(self.forwarded[string(ack.SequenceId)]); len(never) != 0 {
+		self.t.Errorf("%v never went to the receiver, and are named as held: %+v", never, ack)
+	}
+	if newest := self.newestHeld[held.receiver]; newest == nil || newest.order < held.order {
+		if self.newestHeld == nil {
+			self.newestHeld = map[uint32]*readHeldMessages{}
+		}
+		self.newestHeld[held.receiver] = held
+	}
 }
 
 // Captures the requested Pack, retaining any earlier recovery writes. Holding

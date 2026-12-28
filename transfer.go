@@ -5215,6 +5215,7 @@ func (self *Client) run() {
 	fallbackRecoveryBudget := newRouteRecoveryBudget(self.settings.RouteRecoverySettings)
 	var h1ReceiveCredit platformH1ReceiveCredit
 	defer h1ReceiveCredit.release()
+	var ackHeld decodedHeldMessages
 	for {
 		// The preceding root was returned or handed to Pack. One value receipt
 		// spans all continue/error paths, with one defer for abnormal run exit.
@@ -5358,6 +5359,7 @@ func (self *Client) run() {
 			// the transports have typically not parsed the full `TransferFrame`
 			// on error, discard the message and report the peer
 			decodedFrame := inboundDecodedTransferFrames.take()
+			decodedFrame.ackHeld = &ackHeld
 			transferFrame := &decodedFrame.frame
 			// hand-rolled copy-safe decode (no reflection); skips the outer
 			// transfer_path (routing already parsed it via FilteredTransferPath)
@@ -5455,6 +5457,7 @@ func (self *Client) run() {
 				// inner frame: decode the path too — it is tamper-checked against
 				// the routing path below.
 				innerDecodedFrame := inboundDecodedTransferFrames.take()
+				innerDecodedFrame.ackHeld = &ackHeld
 				if decoded, pressure := self.unmarshalReceiveMemoryFrame(unwrappedTransferFrameBytes, innerDecodedFrame, true, path, true, decryptRole, decryptCompanion); !decoded {
 					if !pressure {
 						updatePeerAudit(source, func(a *PeerAudit) {
@@ -5573,7 +5576,7 @@ func (self *Client) run() {
 			// the peer is there and its path delivers, an acknowledgement or a
 			// resend included, but not a report that it cannot open what it
 			// received (transfer_peer_progress.go)
-			if !unknownWrapReport(pack) {
+			if !unknownWrapReport(pack) && !namesNoArrival(ack) {
 				self.notePeerArrival(source.SourceId)
 			}
 
@@ -5793,9 +5796,11 @@ func (self *Client) run() {
 						packProgress = beginTransferProgress(progressObserver, packProgress, nil)
 					}
 					// An unrelated callback may hold this sequence indefinitely.
-					// Refuse without ACK and return this decoded owner so the
-					// shared reader can reach ACKs; reliable originals retain
-					// their sender retry owner. Dedicated Pack callers may wait.
+					// Refuse and return this decoded owner so the shared reader
+					// can reach ACKs; reliable originals retain their sender
+					// retry owner. The message is not acknowledged, but a sender
+					// that reads grouped ACKs is told the head and that it came.
+					// Dedicated Pack callers may wait.
 					success, err := self.receiveBuffer.Pack(receivePack, 0)
 					endTransferProgress(progressObserver, packProgress, "receive_pack_end", success && err == nil, err)
 					if !success {
@@ -6434,6 +6439,9 @@ type SendBufferSettings struct {
 	MaxSequenceCount int
 
 	SelectiveAckTimeout time.Duration
+	// SuppressGroupedAck leaves out Pack.grouped_ack, so each held message is
+	// acknowledged on its own, as to a sender that predates it.
+	SuppressGroupedAck bool
 	// Bounds how long a Pack carrying a SYN-ACK may still ask its receiver
 	// for immediate delivery ahead of a gap. The gap's age is that of the
 	// oldest outstanding Pack without a selective ACK, from its first write.
@@ -8875,6 +8883,8 @@ type SendSequence struct {
 	immediateWaitStart time.Time
 	detachedAck        sendAckIdentity
 	ackLifetimes       sendAckLifetimes
+	// In the order of their numbers. Only Run changes it, under resendQueue.stateLock, because
+	// an acknowledgement finds what is kept in it.
 	sendItems          []*sendItem
 	nextSequenceNumber uint64
 	flightController   *sendFlightController
@@ -10007,6 +10017,9 @@ type receiveAckMessage struct {
 	// Optional feedback shares the existing pointer so ordinary ACKs keep
 	// the same comparable, fixed-width handoff and allocate no extra owner.
 	details *ackFeedbackDetails
+	// All that the receiver has, in a grouped acknowledgement. It is the reader's, and good
+	// until the handoff returns.
+	held *protocol.HeldMessages
 }
 
 type ackFeedbackDetails struct {
@@ -10082,6 +10095,10 @@ func receiveAckMessageFromProtocol(ack *protocol.Ack) (receiveAckMessage, error)
 		predecessors = nativeConnectedRaceResetPredecessorsFromWire(ack.ConnectedRaceReset, ack.ConnectedRaceResetPredecessors)
 		queuedCancellation = queuedOpeningCancellationFromProtocol(ack.QueuedOpeningCancellation)
 	}
+	if !validHeldRanges(ack.Held.GetRanges()) {
+		return receiveAckMessage{}, errors.New("Invalid held ranges")
+	}
+	receiveAck.held = ack.Held
 	if len(ack.EvictedSequenceNumbers) != 0 || predecessors != nil || queuedCancellation != nil {
 		receiveAck.details = &ackFeedbackDetails{
 			sequenceNumbers:                ack.EvictedSequenceNumbers,
@@ -10243,11 +10260,16 @@ func (self *SendSequence) coalesceReceivedAck(
 		}, nil)
 	}
 	self.observeContractAheadCapability(ack)
+	newest := ackWindow.newestHeld(ack)
 	sequenceNumber, ok := self.retainedAckSequenceNumber(ack.messageId)
 	if !ok {
 		sequenceNumber, ok = self.resolveImmediateAckSequenceNumber(ack)
 	}
-	if !ok {
+	if ack.grouped() && ack.selective {
+		// there is no head yet, and what is held is in the group
+		ok = false
+	}
+	if !ok && !newest {
 		self.acceptStreamForwardingAck(ack, sequenceNumber, false, forwarding)
 		self.publishEvictionFeedback(ackWindow, ack)
 		if ackLineageTraceEnabled && progressObserver != nil {
@@ -10256,10 +10278,10 @@ func (self *SendSequence) coalesceReceivedAck(
 		}
 		return
 	}
-	if ack.immediateSequenceNumberSet && ack.immediateSequenceNumber != sequenceNumber {
+	if ok && ack.immediateSequenceNumberSet && ack.immediateSequenceNumber != sequenceNumber {
 		return
 	}
-	self.acceptStreamForwardingAck(ack, sequenceNumber, true, forwarding)
+	self.acceptStreamForwardingAck(ack, sequenceNumber, ok, forwarding)
 	if ackLineageTraceEnabled && progressObserver != nil {
 		progress.SequenceNumber = sequenceNumber
 	}
@@ -10274,27 +10296,8 @@ func (self *SendSequence) coalesceReceivedAck(
 	if ack.compactContractRecoverySupported && self.client != nil {
 		self.client.compactRecoveryAckCount.Add(1)
 	}
-	sequenceAck := sequenceAck{
-		receivedAtNanos:                  ack.receivedAtNanos,
-		messageId:                        ack.messageId,
-		sequenceNumber:                   sequenceNumber,
-		selective:                        ack.selective,
-		deliveredImmediately:             ack.deliveredImmediately,
-		immediateSequenceNumber:          ack.immediateSequenceNumber,
-		immediateSequenceNumberSet:       ack.immediateSequenceNumberSet,
-		tag:                              ack.tag,
-		compactContractRecoverySupported: ack.compactContractRecoverySupported,
-		receiverTiming:                   ack.receiverAckDelaySet,
-		connectedRaceReset:               ack.connectedRaceReset,
-	}
-	if ack.details != nil {
-		sequenceAck.connectedRaceResetPredecessors = ack.details.connectedRaceResetPredecessors
-		sequenceAck.setQueuedOpeningCancellation(ack.details.queuedOpeningCancellation)
-	}
 	if ack.contractMissing {
-		sequenceAck.contractMissing = true
-		sequenceAck.missingContractId = ack.missingContractId
-		ackWindow.UpdateContractMissing(sequenceAck)
+		ackWindow.UpdateContractMissing(self.sequenceAckOf(ack, sequenceNumber, ack.receiverAckDelaySet))
 		self.publishEvictionFeedback(ackWindow, ack)
 		if ackLineageTraceEnabled && progressObserver != nil {
 			progress.Outcome = "contract_request"
@@ -10302,18 +10305,17 @@ func (self *SendSequence) coalesceReceivedAck(
 		}
 		return
 	}
-	receiverTiming := self.observeReceiverAckRtt(ack)
-	if service := self.windowPacer.service; service != nil {
-		at := self.client.feedbackTime(time.Now())
-		if ack.receivedAtNanos != 0 {
-			at = time.Unix(0, ack.receivedAtNanos)
-		}
-		service.acknowledgeWrite(self.sequenceId, ack.messageId, sequenceNumber, ack.selective, self.ackCompressionResidence(), at)
-		self.observeReceiverHold(ack, at)
-		self.publishAckServiceCreditWithTiming(ack.messageId, ack.selective, at, receiverTiming)
+	if ok {
+		one, receiverTiming := ack.of(ack.messageId, sequenceNumber, ack.selective)
+		self.acceptDeliveryAck(ackWindow, one, sequenceNumber, receiverTiming)
 	}
-	ackWindow.Update(sequenceAck)
-	self.publishEvictionFeedback(ackWindow, ack)
+	if newest {
+		self.acceptHeld(ackWindow, ack)
+		self.observeEvictions(ack, ackWindow)
+		ackWindow.Wake()
+	} else {
+		self.publishEvictionFeedback(ackWindow, ack)
+	}
 	if ackLineageTraceEnabled && progressObserver != nil {
 		progress.Outcome = "cumulative"
 		if ack.selective {
@@ -10324,6 +10326,47 @@ func (self *SendSequence) coalesceReceivedAck(
 	if self.sendBuffer != nil && self.sendBuffer.afterAckCoalescedForTest != nil {
 		self.sendBuffer.afterAckCoalescedForTest(self.id(), sequenceNumber)
 	}
+}
+
+func (self *SendSequence) sequenceAckOf(ack receiveAckMessage, sequenceNumber uint64, receiverTiming bool) sequenceAck {
+	sequenceAck := sequenceAck{
+		receivedAtNanos:                  ack.receivedAtNanos,
+		messageId:                        ack.messageId,
+		sequenceNumber:                   sequenceNumber,
+		selective:                        ack.selective,
+		deliveredImmediately:             ack.deliveredImmediately,
+		immediateSequenceNumber:          ack.immediateSequenceNumber,
+		immediateSequenceNumberSet:       ack.immediateSequenceNumberSet,
+		tag:                              ack.tag,
+		compactContractRecoverySupported: ack.compactContractRecoverySupported,
+		receiverTiming:                   receiverTiming,
+		connectedRaceReset:               ack.connectedRaceReset,
+	}
+	if ack.details != nil {
+		sequenceAck.connectedRaceResetPredecessors = ack.details.connectedRaceResetPredecessors
+		sequenceAck.setQueuedOpeningCancellation(ack.details.queuedOpeningCancellation)
+	}
+	if ack.contractMissing {
+		sequenceAck.contractMissing = true
+		sequenceAck.missingContractId = ack.missingContractId
+	}
+	return sequenceAck
+}
+
+// Publishes the delivery of one message kept here, or with a cumulative ack of all
+// through it. receiverTiming: the ack must not be taken as a round trip of its own.
+func (self *SendSequence) acceptDeliveryAck(ackWindow *sequenceAckWindow, ack receiveAckMessage, sequenceNumber uint64, receiverTiming bool) {
+	timing := self.observeReceiverAckRtt(ack)
+	if service := self.windowPacer.service; service != nil {
+		at := self.client.feedbackTime(time.Now())
+		if ack.receivedAtNanos != 0 {
+			at = time.Unix(0, ack.receivedAtNanos)
+		}
+		service.acknowledgeWrite(self.sequenceId, ack.messageId, sequenceNumber, ack.selective, self.ackCompressionResidence(), at)
+		self.observeReceiverHold(ack, at)
+		self.publishAckServiceCreditWithTiming(ack.messageId, ack.selective, at, timing)
+	}
+	ackWindow.Update(self.sequenceAckOf(ack, sequenceNumber, receiverTiming))
 }
 
 // processLogicalGroupChunk materializes at most one transport-safe wire Pack.
@@ -10783,7 +10826,7 @@ func (self *SendSequence) scheduleRetiredReliableCarrierRecovery(
 		if item.selectiveAcked {
 			// the lease is void: the route that earned the acknowledgement is
 			// gone, and the hold may have dropped the item to make room
-			item.selectiveAcked = false
+			self.reopen(item)
 			if self.client != nil {
 				self.client.carrierChangeSelectiveAckVoidCount.Add(1)
 			}
@@ -14861,6 +14904,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			frames:                sendFrames,
 			contractFrame:         contractFrame,
 			tagSendTime:           uint64(sendTime.UnixMilli()),
+			groupedAck:            ack && !self.sendBufferSettings.SuppressGroupedAck,
 		}
 		if contractId != nil && (!ack || compactContractHead || item.deliverImmediately) {
 			spf.contractId = contractId
@@ -14903,6 +14947,7 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			DeliverImmediately:    ack && item.deliverImmediately,
 			ConnectRace:           connectRace,
 			QueuedOpeningFeedback: queuedOpeningFeedback,
+			GroupedAck:            ack && !self.sendBufferSettings.SuppressGroupedAck,
 		}
 		if contractId != nil && (!ack || compactContractHead || item.deliverImmediately) {
 			pack.ContractId = contractId.Bytes()
@@ -14983,7 +15028,9 @@ func (self *SendSequence) sendPreparedWithSetContractDisposition(
 			self.immediateSendCount++
 			item.immediateCounted = true
 		}
+		self.resendQueue.stateLock.Lock()
 		self.sendItems = append(self.sendItems, item)
+		self.resendQueue.stateLock.Unlock()
 		self.lastMessageTime = sendTime
 		self.addResendItem(item)
 	}
@@ -15701,6 +15748,15 @@ func (self *SendSequence) receivedWindowAdvertisement() (ByteCount, bool) {
 // Records an eviction for the next acknowledgement to carry, and wakes the ACK
 // worker so that acknowledgement is not left to the next unrelated arrival.
 func (self *ReceiveSequence) noteEviction(sequenceNumber uint64) {
+	if self.ackWindow != nil {
+		self.ackWindow.letGo(sequenceNumber)
+	}
+	self.keepEviction(sequenceNumber)
+}
+
+// An eviction that its acknowledgement could not carry waits for the next. The
+// message may be held again by now.
+func (self *ReceiveSequence) keepEviction(sequenceNumber uint64) {
 	func() {
 		self.evictedMutex.Lock()
 		defer self.evictedMutex.Unlock()
@@ -16656,7 +16712,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		// refresh sendTime so the ack-timeout deadline includes the selective-ack window
 		item.sendTime = time.Now()
 		item.resendTime = item.sendTime.Add(self.sendBufferSettings.SelectiveAckTimeout)
-		item.selectiveAcked = true
+		self.mark(item)
 		self.forgetFifoRepairItem(item)
 		self.addResendItem(item)
 		if laneHeadAcked && !item.carrierChanged && 1 < item.sendCount {
@@ -16731,16 +16787,9 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	}
 	// acks are cumulative
 	// implicitly ack all earlier items in the sequence
-	i := 0
-	for ; i < len(self.sendItems); i += 1 {
-		implicitItem := self.sendItems[i]
+	covered := self.takeCoveredSendItems(ackSequenceNumber)
+	for i, implicitItem := range covered {
 		implicitSequenceNumber := implicitItem.sequenceNumber
-		if ackSequenceNumber < implicitSequenceNumber {
-			if self.log.V(2).Enabled() {
-				self.log.Infof("[s]ack %d <> %d/%d (stop) %s->%s...%s s(%s)\n", ackSequenceNumber, implicitSequenceNumber, self.nextSequenceNumber-1, self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
-			}
-			break
-		}
 
 		var a int
 		var b ByteCount
@@ -16804,16 +16853,15 @@ func (self *SendSequence) receiveAckFeedbackAt(
 		if self.sendBuffer != nil && self.sendBuffer.afterAckSendItemForTest != nil {
 			self.sendBuffer.afterAckSendItemForTest(self.id(), implicitSequenceNumber)
 		}
-		self.sendItems[i] = nil
+		covered[i] = nil
 
 		if self.log.V(2).Enabled() {
 			c, d := self.resendQueue.QueueSize()
 			self.log.Infof("[s]ack %d <> %d/%d (pass %d->%d %dB->%dB) %s->%s...%s s(%s)\n", ackSequenceNumber, implicitSequenceNumber, self.nextSequenceNumber-1, a, c, b, d, self.client.ClientTag(), self.contractIntermediaryIds(), self.destination, self.contractMultiRouteWriterAlias.StreamId)
 		}
 	}
-	self.sendItems = self.sendItems[i:]
-	self.observeLiveCumulativeAck(ackSequenceNumber, i, receivedAtNanos)
-	if retiredBoundary && i == 0 {
+	self.observeLiveCumulativeAck(ackSequenceNumber, len(covered), receivedAtNanos)
+	if retiredBoundary && len(covered) == 0 {
 		self.observeImmediateCumulativeBoundary(ackSequenceNumber, receivedAtNanos)
 	}
 	self.retireImmediateTerminalsThrough(ackSequenceNumber)
@@ -16827,7 +16875,7 @@ func (self *SendSequence) receiveAckFeedbackAt(
 	if promoteLanes != 0 {
 		self.promoteLaneHeads(promoteLanes, ackTime)
 	}
-	if i > 0 && len(self.sendItems) > 0 && !earlyAnswer && !self.sendBufferSettings.ReliableLaneProvenRecovery {
+	if len(covered) > 0 && len(self.sendItems) > 0 && !earlyAnswer && !self.sendBufferSettings.ReliableLaneProvenRecovery {
 		head := self.sendItems[0]
 		if head.sequenceNumber == ackSequenceNumber+1 && !head.selectiveAcked &&
 			(head.deferralOutstanding || head.sendCount > 1) && head.recoveryKind == sendRecoveryNone &&
@@ -18193,6 +18241,9 @@ type ReceiveBufferSettings struct {
 	// provider predating paced-transfer feedback; local compression remains
 	// unchanged.
 	SuppressAckTimingAdvertisement bool
+	// SuppressGroupedAck acknowledges each held message on its own, as a
+	// receiver does that predates Pack.grouped_ack.
+	SuppressGroupedAck bool
 	// AcceptContractAhead advertises on every acknowledgement that this
 	// receiver registers a successor contract announced ahead of its data
 	// (THROUGHPUTFIX §39.1). On by default, because the receive side of the
@@ -18894,6 +18945,9 @@ func (self *ReceiveBuffer) Pack(receivePack *ReceivePack, timeout time.Duration)
 			return true, nil
 		}
 		if success, err = receiveSequence.Pack(receivePack, timeout); err == nil {
+			if !success {
+				receiveSequence.ackWindow.turnedAway(receivePack.Pack.SequenceNumber, receivePack.Unwrapped, receivePack.TransportType)
+			}
 			return success, nil
 		}
 		// sequence closed
@@ -20249,6 +20303,16 @@ func (self *ReceiveSequence) Run() {
 		writtenWindowByteCount := uint64(0)
 		writtenWindowSet := false
 		writeAck := func(sendAck sequenceAck, evictedSequenceNumbers []uint64) error {
+			var held *heldMessages
+			// it has room of its own beside the other fields
+			heldByteCount := 0
+			maxByteCount := ackResponseEntryMaxByteCount + 10*len(evictedSequenceNumbers)
+			if sendAck.grouped {
+				all := self.ackWindow.heldMessages(sendAck)
+				held = &all
+				heldByteCount = held.fieldByteCount()
+				maxByteCount += ackResponseHeldMaxByteCount
+			}
 			forwardingAcceptance := self.streamForwardingDeliveryAcceptance(sendAck)
 			path := sendTransferPath(self.client.ClientId(), ackDestination)
 			ackCompressMicros := uint32(min(max(0, self.receiveBufferSettings.AckCompressTimeout.Microseconds()), math.MaxUint32))
@@ -20306,6 +20370,7 @@ func (self *ReceiveSequence) Run() {
 					evictedSequenceNumbers:     evictedSequenceNumbers,
 					streamForwardingAcceptance: forwardingAcceptance,
 					connectedRaceReset:         connectedRaceReset,
+					held:                       held,
 				}
 				saf.connectedRaceResetPredecessors = resetPredecessors
 				if sendAck.contractMissing {
@@ -20313,11 +20378,11 @@ func (self *ReceiveSequence) Run() {
 				}
 				if queuedCancellation != nil {
 					saf.queuedOpeningCancellation, _ = proto.Marshal(queuedCancellation)
-					if !nativeConnectedRaceAckFits(path, saf.size(), len(evictedSequenceNumbers)) {
+					if !nativeConnectedRaceAckFits(path, saf.size()-heldByteCount, len(evictedSequenceNumbers)) {
 						saf.queuedOpeningCancellation = nil
 					}
 				}
-				for saf.connectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, saf.size(), len(evictedSequenceNumbers)) {
+				for saf.connectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, saf.size()-heldByteCount, len(evictedSequenceNumbers)) {
 					if n := len(saf.connectedRaceResetPredecessors); n != 0 {
 						saf.connectedRaceResetPredecessors = saf.connectedRaceResetPredecessors[:n-4]
 					} else {
@@ -20340,6 +20405,9 @@ func (self *ReceiveSequence) Run() {
 				}
 				ack.ConnectedRaceResetPredecessors = resetPredecessors
 				ack.QueuedOpeningCancellation = queuedCancellation
+				if held != nil {
+					ack.Held = held.protocol()
+				}
 				if sendAck.immediateSequenceNumberSet {
 					ordinal := sendAck.immediateSequenceNumber
 					ack.ImmediateSequenceNumber = &ordinal
@@ -20365,13 +20433,13 @@ func (self *ReceiveSequence) Run() {
 						MessageBytes: ackBytes,
 					},
 				}
-				if ack.QueuedOpeningCancellation != nil && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame), len(evictedSequenceNumbers)) {
+				if ack.QueuedOpeningCancellation != nil && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame)-heldByteCount, len(evictedSequenceNumbers)) {
 					MessagePoolReturn(ackBytes)
 					ack.QueuedOpeningCancellation = nil
 					ackBytes, _ = ProtoMarshal(ack)
 					transferFrame.Frame.MessageBytes = ackBytes
 				}
-				for ack.ConnectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame), len(evictedSequenceNumbers)) {
+				for ack.ConnectedRaceReset != 0 && !nativeConnectedRaceAckFits(path, proto.Size(transferFrame)-heldByteCount, len(evictedSequenceNumbers)) {
 					MessagePoolReturn(ackBytes)
 					if n := len(ack.ConnectedRaceResetPredecessors); n != 0 {
 						ack.ConnectedRaceResetPredecessors = ack.ConnectedRaceResetPredecessors[:n-4]
@@ -20386,7 +20454,7 @@ func (self *ReceiveSequence) Run() {
 			}
 			defer MessagePoolReturn(transferFrameBytes)
 			writeFrame := func(frameBytes []byte) error {
-				if ackResponseEntryMaxByteCount+10*len(evictedSequenceNumbers) < len(frameBytes) {
+				if maxByteCount < len(frameBytes) {
 					self.cancel()
 					return fmt.Errorf("acknowledgement exceeds reserved response size: %d", len(frameBytes))
 				}
@@ -20418,7 +20486,13 @@ func (self *ReceiveSequence) Run() {
 						writtenTransportType = TransportTypeH1
 					} else {
 						var success bool
-						if sendAck.transportType == TransportTypeUnknown {
+						if sendAck.grouped {
+							// It says all of it, so it need not wait for one connection.
+							success, disposition, writeErr = selector.writeDetailedWithRoutePolicyGeneration(
+								ackWriteCtx, shared, self.receiveBufferSettings.WriteTimeout, sendAck.transportType,
+								false, 0, false, nil, streamForwardingWrite{inner: transferFrameBytes, anyRoute: true},
+							)
+						} else if sendAck.transportType == TransportTypeUnknown {
 							// The same generic policy as Write, retaining its disposition.
 							success, disposition, writeErr = selector.writeDetailedWithRoutePolicyGeneration(
 								ackWriteCtx, shared, self.receiveBufferSettings.WriteTimeout, TransportTypeUnknown,
@@ -20569,7 +20643,7 @@ func (self *ReceiveSequence) Run() {
 			// progress absorbs it without replaying stale heads or payload.
 			self.ackWindow.Restore(acks)
 			for _, sequenceNumber := range evicted {
-				self.noteEviction(sequenceNumber)
+				self.keepEviction(sequenceNumber)
 			}
 			// A configured zero-wait writer must not spin on a full route.
 			// Reuse the worker's timer; there is no new queue or payload owner.
@@ -20675,7 +20749,8 @@ func (self *ReceiveSequence) Run() {
 		// the acknowledged message reads the window, such as one stalled at a
 		// small window behind selectively acknowledged items; a sender that
 		// retired it ignores the repeat, and its next acknowledgement carries
-		// the window instead. A contract request is not repeated.
+		// the window instead. A grouped one is read in either case. A contract
+		// request is not repeated.
 		windowUpdateAck := func() (sequenceAck, bool) {
 			if hasLastAck && !lastAck.contractMissing {
 				return lastAck, true
@@ -20685,6 +20760,7 @@ func (self *ReceiveSequence) Run() {
 		writeWindowUpdate := func(update sequenceAck) {
 			update.tag = sequenceTag{}
 			update.receivedAtNanos = 0
+			update.arrivalSet = false
 			update.connectedRaceReset = 0
 			update.connectedRaceResetPredecessors = nil
 			// A failure is not retried here: the window is recorded as
@@ -21094,6 +21170,9 @@ func (self *ReceiveSequence) Run() {
 
 				// note messages of `size < MinMessageByteCount` get counted as `MinMessageByteCount` against the contract
 			} else {
+				if receivePack.Pack.GroupedAck && !self.receiveBufferSettings.SuppressGroupedAck {
+					self.ackWindow.groupAcks()
+				}
 				received, err := self.receive(receivePack)
 				if err != nil {
 					// bad message
@@ -21373,6 +21452,13 @@ func receivePackContractId(pack *protocol.Pack) (*Id, error) {
 	return &contractId, nil
 }
 
+// Counts and answers a message that finds no room.
+func (self *ReceiveSequence) refuse(item *receiveItem) {
+	self.client.receiveQueueDropCount.Add(1)
+	self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+	self.ackWindow.turnedAway(item.sequenceNumber, item.unwrapped, item.transportType)
+}
+
 func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	receiveTime := time.Now()
 
@@ -21491,8 +21577,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	}
 	// A past ordinal only repeats a receipt; it cannot need new downstream DATA custody.
 	if sequenceNumber >= self.nextSequenceNumber && !self.prepareReceiveDeliveryCredit(admissionItem) {
-		self.client.receiveQueueDropCount.Add(1)
-		self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+		self.refuse(item)
 		return false, nil
 	}
 
@@ -21502,8 +21587,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 	if (self.receiveQueue.lifetimeBudget && sequenceNumber == self.nextSequenceNumber ||
 		item.head && self.nextSequenceNumber < sequenceNumber) &&
 		!self.prepareReceiveDelivery(admissionItem) {
-		self.client.receiveQueueDropCount.Add(1)
-		self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+		self.refuse(item)
 		return false, nil
 	}
 
@@ -21561,6 +21645,8 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 		if held.committed && held.ack {
 			self.sendAck(held.sequenceNumber, held.messageId, true,
 				held.receiveTag(), held.unwrapped, held.transportType)
+		} else {
+			self.ackWindow.turnedAway(sequenceNumber, item.unwrapped, item.transportType)
 		}
 		item.releaseMemory()
 		return false, nil
@@ -21641,14 +21727,12 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			receivePack.receiveMemoryOwned && receivePack.receiveConsumerData &&
 			receivePack.ingressSequence == self &&
 			item.memoryBudget != nil && item.memoryBudget == self.receiveBufferSettings.receiveHeadRecoveryBudget() {
-			self.client.receiveQueueDropCount.Add(1)
-			self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+			self.refuse(item)
 			self.noteRefusedItem(item)
 			return false, nil
 		}
 		if !self.receiveDeliveryFits(item) {
-			self.client.receiveQueueDropCount.Add(1)
-			self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+			self.refuse(item)
 			return false, nil
 		}
 		// store only up to a max size in the receive queue.
@@ -21768,7 +21852,12 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			self.workerItem = nil
 			self.adoptReceiveMemoryOwner(item)
 			if self.receiveBufferSettings.ReceiveHoldPolicy == ReceiveHoldCommittedPrefix {
+				unwrapped, transportType := item.unwrapped, item.transportType
 				self.commitHeldPrefix()
+				if self.receiveQueue.GetByMessageId(messageId) != item || !item.committed {
+					// it gave way to those before it, or is kept without a promise
+					self.ackWindow.turnedAway(sequenceNumber, unwrapped, transportType)
+				}
 				if self.receiveQueue.GetByMessageId(messageId) == item && !item.committed && !self.heldStaysTentative(item) && !self.heldLeavesRoom(item) {
 					self.receiveQueue.RemoveByMessageId(messageId)
 					self.client.receiveQueueTentativeEvictionCount.Add(1)
@@ -21794,8 +21883,7 @@ func (self *ReceiveSequence) receive(receivePack *ReceivePack) (bool, error) {
 			// Repair admission can refuse after acquiring legacy hold credit.
 			// Physical decoded owners keep their claim until actual root return.
 			item.releaseMemory()
-			self.client.receiveQueueDropCount.Add(1)
-			self.client.receiveQueueDropByteCount.Add(uint64(max(item.MessageByteCount(), 0)))
+			self.refuse(item)
 			if self.log.V(1).Enabled() {
 				self.log.Infof("[r]drop ack cannot queue %s<-%s s(%s)\n", self.client.ClientTag(), self.source.SourceId, self.source.StreamId)
 			}
@@ -22930,6 +23018,11 @@ type sequenceAck struct {
 	// Sender-only: metadata was handled at physical confirmation/coalescing,
 	// including rejected timing that must not fall back to legacy sampling.
 	receiverTiming bool
+	// Receiver-only: it goes out with all that is held (transfer_ack_grouped.go).
+	grouped bool
+	// Receiver-only: the message that a grouped one answers, whose tag it returns.
+	arrivalSet bool
+	arrival    uint64
 }
 
 type sequenceContract struct {

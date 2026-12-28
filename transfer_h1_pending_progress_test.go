@@ -16,22 +16,22 @@ import (
 )
 
 func TestH1DueTimeoutPendingLowerCumulativeProgressPreemptsWrite(t *testing.T) {
-	runH1DueLowerPrefix(t, "cumulative", false)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { runH1DueLowerPrefix(t, "cumulative", false, grouped) })
 }
 
 func TestH1DueTimeoutNoPendingProgressStillRecovers(t *testing.T) {
-	runH1DueLowerPrefix(t, "none", false)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { runH1DueLowerPrefix(t, "none", false, grouped) })
 }
 
 func TestH1DueTimeoutLowerSelectiveFeedbackStillRecovers(t *testing.T) {
-	runH1DueLowerPrefix(t, "selective", false)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { runH1DueLowerPrefix(t, "selective", false, grouped) })
 }
 
 func TestH1DueTimeoutPendingProgressPreservesRetainedTailLifetime(t *testing.T) {
-	runH1DueLowerPrefix(t, "cumulative", true)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { runH1DueLowerPrefix(t, "cumulative", true, grouped) })
 }
 
-func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool) {
+func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool, grouped bool) {
 	t.Helper()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -139,6 +139,7 @@ func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool) 
 		}
 		sender = NewClient(ctx, senderID, NewNoContractClientOob(), senderSettings)
 		receiverSettings := newSettings()
+		receiverSettings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		// The receiver's ACK worker drains concurrently and may run at any
 		// update edge. Park the hole fill's first edge until every other
 		// goroutine is durably blocked, so it writes what that edge exposes.
@@ -224,7 +225,9 @@ func runH1DueLowerPrefix(t *testing.T, pendingFeedback string, retainTail bool) 
 				t.Fatalf("decode receiver ACK: %v", err)
 			}
 			ack := envelope.Ack
-			if ack == nil || Id(ack.MessageId) != Id(pack.MessageId) || ack.Selective != selective {
+			// a held message is acknowledged by its own id, or named beside the head
+			if ack == nil || selective && !ackHolds(t, ack, pack) ||
+				!selective && (ack.Selective || Id(ack.MessageId) != Id(pack.MessageId)) {
 				MessagePoolReturn(wire)
 				t.Fatalf("unexpected receiver feedback, want number=%d selective=%t", pack.SequenceNumber, selective)
 			}

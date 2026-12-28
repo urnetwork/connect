@@ -30,6 +30,7 @@ func newProviderGrowthContractFixture(t *testing.T, rx *TransferMemoryBudget, re
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
 		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
+		value.SendBufferSettings.SuppressGroupedAck = senderIsOlder(t)
 		value.SendBufferSettings.ApplyWindowSizing()
 		value.SendBufferSettings.SequenceBufferSize = 0
 		value.SendBufferSettings.ProtocolVersion = 2

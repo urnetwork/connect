@@ -166,7 +166,7 @@ type consumerEstablishedWireHeadResult struct {
 // for its previous application ACK before another public Send. A promotion
 // root emits two applications, ACKs only their real prefix and waits for the
 // actual resend selector to promote the still-owned oldest successor.
-func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bool) consumerEstablishedWireHeadResult {
+func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown, grouped bool) consumerEstablishedWireHeadResult {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	var result consumerEstablishedWireHeadResult
@@ -204,6 +204,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 				packBudget.UsedByteCount() == 0 && packBudget.Stats().QuotaByteCount == 0
 		}
 		fixture, log, _, _ := newConsumerEstablishedWireHeadFixture(t, compact, rx, recovery, packBudget, time.Now().Add(time.Hour), stage)
+		fixture.receiver.settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		last := map[uint32]uint64{}
 		warm := consumerEstablishedWireHeadWrite(t, fixture, last)
 		fixture.forward(warm, fixture.receiverIn)
@@ -239,6 +240,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		foreignTail := consumerForeignHeadWrite(t, fixture, last, 1)
 		foreign := consumerForeignHeadSequence(t, fixture, foreignHead)
 		fixture.forward(foreignTail, fixture.receiverIn)
+		fixture.wantNoPromise(grouped, foreignTail)
 		foreignId := RequireIdFromBytes(foreignTail.pack.MessageId)
 		foreignOwner := foreign.receiveQueue.GetByMessageId(foreignId)
 		if foreignOwner == nil || foreignOwner.committed || foreignOwner.memoryBudget != rx || foreignOwner.QueueByteCount() != foreignBytes ||
@@ -435,7 +437,11 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 }
 
 func TestReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, true, false, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, true, false, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -446,7 +452,11 @@ func TestReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx(t *testing.T) 
 }
 
 func TestReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, false, false, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, false, false, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -457,7 +467,11 @@ func TestReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx(t *testing.T
 }
 
 func TestReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, true, true, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, true, true, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -468,7 +482,11 @@ func TestReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx(t *testing.
 }
 
 func TestReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, false, true, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, false, true, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -479,7 +497,11 @@ func TestReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx(t *testin
 }
 
 func TestReceiveConsumerEstablishedCompactUnknownIdUsesOrdinaryWorker(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, true, false, true)
+	withBothAckForms(t, testReceiveConsumerEstablishedCompactUnknownIdUsesOrdinaryWorker)
+}
+
+func testReceiveConsumerEstablishedCompactUnknownIdUsesOrdinaryWorker(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, true, false, true, grouped)
 	if t.Failed() {
 		return
 	}
