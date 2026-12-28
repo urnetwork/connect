@@ -616,13 +616,16 @@ var logBech32Hrps = []logBech32Hrp{
 // The prefixes of the Stripe objects that a payment or a customer has. The
 // catalog's objects (price_, prod_, coupon_, promo_) name no one and are left
 // as written.
-var logStripeIdPrefixes = map[string]bool{
-	"acct": true, "ba": true, "card": true, "ch": true, "cn": true, "cs": true,
-	"cus": true, "dp": true, "evt": true, "ii": true, "il": true, "in": true,
-	"li": true, "pi": true, "pm": true, "po": true, "py": true, "pyr": true,
-	"re": true, "req": true, "seti": true, "si": true, "src": true, "sub": true,
-	"tr": true, "txn": true,
-}
+// Made on first use, not at init, which has a budget in the phones' network extension. Read-only once returned.
+var logStripeIdPrefixes = sync.OnceValue(func() map[string]bool {
+	return map[string]bool{
+		"acct": true, "ba": true, "card": true, "ch": true, "cn": true, "cs": true,
+		"cus": true, "dp": true, "evt": true, "ii": true, "il": true, "in": true,
+		"li": true, "pi": true, "pm": true, "po": true, "py": true, "pyr": true,
+		"re": true, "req": true, "seti": true, "si": true, "src": true, "sub": true,
+		"tr": true, "txn": true,
+	}
+})
 
 func isLogAlnumByte(b byte) bool {
 	return isLogAsciiLetter(b) || '0' <= b && b <= '9'
@@ -783,7 +786,7 @@ func logStripeIdSpans(text []byte) ([]logIdSpan, int) {
 		if start == underscore || 0 < start && (isLogAlnumByte(text[start-1]) || text[start-1] == '_') {
 			continue
 		}
-		if !logStripeIdPrefixes[string(text[start:underscore])] {
+		if !logStripeIdPrefixes()[string(text[start:underscore])] {
 			continue
 		}
 		idStart := underscore + 1

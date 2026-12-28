@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -152,17 +153,20 @@ const ExtenderGatedReleaseFailed = "failed"
 // The non-ok outcomes of contract R (ExtenderReleaseOutcome*,
 // net_extender_directory_release.go), and the fallback each leads to when it
 // leaves no usable gated record.
-var extenderGatedReleaseFallbackReasons = map[string]string{
-	ExtenderReleaseOutcomeEmpty:           ExtenderGatedFallbackReleaseEmpty,
-	ExtenderReleaseOutcomeEpochSpent:      ExtenderGatedFallbackReleaseEpochSpent,
-	ExtenderReleaseOutcomeProbation:       ExtenderGatedFallbackReleaseProbation,
-	ExtenderReleaseOutcomeCountryCapacity: ExtenderGatedFallbackReleaseCountryCapacity,
-	ExtenderReleaseOutcomeRateLimited:     ExtenderGatedFallbackReleaseRateLimited,
-	ExtenderReleaseOutcomeIncompatible:    ExtenderGatedFallbackReleaseIncompatible,
-	ExtenderReleaseOutcomeUnavailable:     ExtenderGatedFallbackReleaseUnavailable,
-	ExtenderReleaseOutcomeUpdateRequired:  ExtenderGatedFallbackReleaseUpdateRequired,
-	ExtenderGatedReleaseFailed:            ExtenderGatedFallbackReleaseFailed,
-}
+// Made on first use, not at init, which has a budget in the phones' network extension. Read-only once returned.
+var extenderGatedReleaseFallbackReasons = sync.OnceValue(func() map[string]string {
+	return map[string]string{
+		ExtenderReleaseOutcomeEmpty:           ExtenderGatedFallbackReleaseEmpty,
+		ExtenderReleaseOutcomeEpochSpent:      ExtenderGatedFallbackReleaseEpochSpent,
+		ExtenderReleaseOutcomeProbation:       ExtenderGatedFallbackReleaseProbation,
+		ExtenderReleaseOutcomeCountryCapacity: ExtenderGatedFallbackReleaseCountryCapacity,
+		ExtenderReleaseOutcomeRateLimited:     ExtenderGatedFallbackReleaseRateLimited,
+		ExtenderReleaseOutcomeIncompatible:    ExtenderGatedFallbackReleaseIncompatible,
+		ExtenderReleaseOutcomeUnavailable:     ExtenderGatedFallbackReleaseUnavailable,
+		ExtenderReleaseOutcomeUpdateRequired:  ExtenderGatedFallbackReleaseUpdateRequired,
+		ExtenderGatedReleaseFailed:            ExtenderGatedFallbackReleaseFailed,
+	}
+})
 
 // Normalizes a release outcome: `ok`, `failed` and the non-ok outcomes of
 // contract R stand, case and space aside; anything else, an outcome a newer
@@ -173,7 +177,7 @@ func NormalizeExtenderGatedReleaseOutcome(outcome string) string {
 	if outcome == ExtenderReleaseOutcomeOk {
 		return outcome
 	}
-	if _, ok := extenderGatedReleaseFallbackReasons[outcome]; ok {
+	if _, ok := extenderGatedReleaseFallbackReasons()[outcome]; ok {
 		return outcome
 	}
 	return ExtenderReleaseOutcomeEmpty
@@ -182,7 +186,7 @@ func NormalizeExtenderGatedReleaseOutcome(outcome string) string {
 // Every release outcome the counts name, the complete label set.
 func ExtenderGatedReleaseOutcomes() []string {
 	outcomes := []string{ExtenderReleaseOutcomeOk}
-	for outcome := range extenderGatedReleaseFallbackReasons {
+	for outcome := range extenderGatedReleaseFallbackReasons() {
 		outcomes = append(outcomes, outcome)
 	}
 	slices.Sort(outcomes[1:])
@@ -792,7 +796,7 @@ func (self *ExtenderDirectory) gatedUnusableReasonWithLock() string {
 	if 0 < self.gated.gatedRecordCount {
 		return ExtenderGatedFallbackGatedFailed
 	}
-	if reason, ok := extenderGatedReleaseFallbackReasons[self.gated.releaseOutcome]; ok {
+	if reason, ok := extenderGatedReleaseFallbackReasons()[self.gated.releaseOutcome]; ok {
 		return reason
 	}
 	return ExtenderGatedFallbackNoRecord

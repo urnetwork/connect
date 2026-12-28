@@ -6218,43 +6218,46 @@ func (self *RemoteUserNatMultiClient) bookGroupLedger(placed bool, followWinner 
 //
 // Values must be canonical (never themselves keys); the anchor test walks the
 // table.
-var domainAffinityAliases = map[string]string{
-	// youtube: manifest on the site domain, media on googlevideo, thumbs on
-	// ytimg/ggpht -- the constellation whose split motivated this table
-	"googlevideo.com": "youtube.com",
-	"ytimg.com":       "youtube.com",
-	"ggpht.com":       "youtube.com",
-	"youtu.be":        "youtube.com",
-	// twitter/x
-	"twimg.com":   "x.com",
-	"twitter.com": "x.com",
-	// meta
-	"fbcdn.net":        "facebook.com",
-	"cdninstagram.com": "instagram.com",
-	// tiktok
-	"tiktokcdn.com":    "tiktok.com",
-	"tiktokcdn-us.com": "tiktok.com",
-	"tiktokv.com":      "tiktok.com",
-	// netflix
-	"nflxvideo.net": "netflix.com",
-	"nflximg.net":   "netflix.com",
-	"nflxso.net":    "netflix.com",
-	// bloomberg: player assets and manifests are served across the publisher
-	// domain and its bwbx media/static constellation. Share bounded performance
-	// evidence and young healthy provider selections across the group.
-	"bwbx.io": "bloomberg.com",
-	// twitch
-	"ttvnw.net": "twitch.tv",
-	"jtvnw.net": "twitch.tv",
-	// reddit
-	"redd.it":          "reddit.com",
-	"redditmedia.com":  "reddit.com",
-	"redditstatic.com": "reddit.com",
-	// doordash: the app's api session and its image cdn -- split egress ips
-	// were observed as images failing to load in the app
-	"cdn4dd.com":      "doordash.com",
-	"doordash.com.au": "doordash.com",
-}
+// Made on first use, not at init, which has a budget in the phones' network extension. Read-only once returned.
+var domainAffinityAliases = sync.OnceValue(func() map[string]string {
+	return map[string]string{
+		// youtube: manifest on the site domain, media on googlevideo, thumbs on
+		// ytimg/ggpht -- the constellation whose split motivated this table
+		"googlevideo.com": "youtube.com",
+		"ytimg.com":       "youtube.com",
+		"ggpht.com":       "youtube.com",
+		"youtu.be":        "youtube.com",
+		// twitter/x
+		"twimg.com":   "x.com",
+		"twitter.com": "x.com",
+		// meta
+		"fbcdn.net":        "facebook.com",
+		"cdninstagram.com": "instagram.com",
+		// tiktok
+		"tiktokcdn.com":    "tiktok.com",
+		"tiktokcdn-us.com": "tiktok.com",
+		"tiktokv.com":      "tiktok.com",
+		// netflix
+		"nflxvideo.net": "netflix.com",
+		"nflximg.net":   "netflix.com",
+		"nflxso.net":    "netflix.com",
+		// bloomberg: player assets and manifests are served across the publisher
+		// domain and its bwbx media/static constellation. Share bounded performance
+		// evidence and young healthy provider selections across the group.
+		"bwbx.io": "bloomberg.com",
+		// twitch
+		"ttvnw.net": "twitch.tv",
+		"jtvnw.net": "twitch.tv",
+		// reddit
+		"redd.it":          "reddit.com",
+		"redditmedia.com":  "reddit.com",
+		"redditstatic.com": "reddit.com",
+		// doordash: the app's api session and its image cdn -- split egress ips
+		// were observed as images failing to load in the app
+		"cdn4dd.com":      "doordash.com",
+		"doordash.com.au": "doordash.com",
+	}
+})
 
 // affinityNameForServerName is the one place a server name becomes an affinity
 // group name: base domain (a.foo.com, b.c.foo.com and foo.com all collapse to
@@ -6265,7 +6268,7 @@ func affinityNameForServerName(serverName string) string {
 	if rootDomain, err := publicsuffix.EffectiveTLDPlusOne(serverName); err == nil {
 		affinityName = rootDomain
 	}
-	if alias, ok := domainAffinityAliases[affinityName]; ok {
+	if alias, ok := domainAffinityAliases()[affinityName]; ok {
 		affinityName = alias
 	}
 	return affinityName

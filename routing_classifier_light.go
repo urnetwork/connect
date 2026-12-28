@@ -3,6 +3,7 @@ package connect
 import (
 	"net/netip"
 	"strings"
+	"sync"
 )
 
 // ServerNameResolver resolves a destination IP to the hostname the mux has
@@ -94,7 +95,7 @@ func classifyByApp(appId string) (TrafficClass, bool) {
 	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
 		base = base[i+1:]
 	}
-	class, ok := appClassTable[strings.ToLower(base)]
+	class, ok := appClassTable()[strings.ToLower(base)]
 	return class, ok
 }
 
@@ -118,39 +119,42 @@ func classifyByServerName(name string) (TrafficClass, bool) {
 // port alone (not protocol): the ports below carry the same meaning over TCP
 // or UDP (e.g. 443 is HTTPS whether QUIC or TLS-over-TCP).
 func classifyByPort(port int) (TrafficClass, bool) {
-	class, ok := portClassTable[port]
+	class, ok := portClassTable()[port]
 	return class, ok
 }
 
 // appClassTable maps a known owning executable (base name, lowercased) to its
 // traffic class. A starter set; extend as real telemetry identifies more.
-var appClassTable = map[string]TrafficClass{
-	// bulk / download-heavy apps
-	"steam.exe":             ClassBulk,
-	"steamwebhelper.exe":    ClassBulk,
-	"steamservice.exe":      ClassBulk,
-	"epicgameslauncher.exe": ClassBulk,
-	"battle.net.exe":        ClassBulk,
-	"bittorrent.exe":        ClassBulk,
-	"qbittorrent.exe":       ClassBulk,
-	"utorrent.exe":          ClassBulk,
-	"transmission.exe":      ClassBulk,
+// Made on first use, not at init, which has a budget in the phones' network extension. Read-only once returned.
+var appClassTable = sync.OnceValue(func() map[string]TrafficClass {
+	return map[string]TrafficClass{
+		// bulk / download-heavy apps
+		"steam.exe":             ClassBulk,
+		"steamwebhelper.exe":    ClassBulk,
+		"steamservice.exe":      ClassBulk,
+		"epicgameslauncher.exe": ClassBulk,
+		"battle.net.exe":        ClassBulk,
+		"bittorrent.exe":        ClassBulk,
+		"qbittorrent.exe":       ClassBulk,
+		"utorrent.exe":          ClassBulk,
+		"transmission.exe":      ClassBulk,
 
-	// latency-sensitive: realtime voice/video/gaming apps
-	"discord.exe": ClassLatency,
-	"zoom.exe":    ClassLatency,
-	"teams.exe":   ClassLatency,
-	"skype.exe":   ClassLatency,
+		// latency-sensitive: realtime voice/video/gaming apps
+		"discord.exe": ClassLatency,
+		"zoom.exe":    ClassLatency,
+		"teams.exe":   ClassLatency,
+		"skype.exe":   ClassLatency,
 
-	// streaming apps
-	"spotify.exe": ClassStreaming,
-	"vlc.exe":     ClassStreaming,
+		// streaming apps
+		"spotify.exe": ClassStreaming,
+		"vlc.exe":     ClassStreaming,
 
-	// background: sync / update agents
-	"onedrive.exe":               ClassBackground,
-	"dropbox.exe":                ClassBackground,
-	"backgroundtransferhost.exe": ClassBackground,
-}
+		// background: sync / update agents
+		"onedrive.exe":               ClassBackground,
+		"dropbox.exe":                ClassBackground,
+		"backgroundtransferhost.exe": ClassBackground,
+	}
+})
 
 // serverNameSuffixEntry is one entry of serverNameSuffixTable.
 type serverNameSuffixEntry struct {
@@ -192,35 +196,38 @@ var serverNameSuffixTable = []serverNameSuffixEntry{
 
 // portClassTable maps a destination port to its traffic class. A starter
 // set; extend as real telemetry identifies more.
-var portClassTable = map[int]TrafficClass{
-	// latency-sensitive: realtime signaling / NAT traversal / VoIP
-	3478:  ClassLatency, // STUN/TURN
-	3479:  ClassLatency, // STUN/TURN (alt)
-	19302: ClassLatency, // Google STUN
-	5060:  ClassLatency, // SIP
-	5061:  ClassLatency, // SIP/TLS
+// Made on first use, not at init, which has a budget in the phones' network extension. Read-only once returned.
+var portClassTable = sync.OnceValue(func() map[int]TrafficClass {
+	return map[int]TrafficClass{
+		// latency-sensitive: realtime signaling / NAT traversal / VoIP
+		3478:  ClassLatency, // STUN/TURN
+		3479:  ClassLatency, // STUN/TURN (alt)
+		19302: ClassLatency, // Google STUN
+		5060:  ClassLatency, // SIP
+		5061:  ClassLatency, // SIP/TLS
 
-	// bulk: large-transfer / file-sharing protocols
-	51413: ClassBulk, // BitTorrent (common default)
-	6881:  ClassBulk, // BitTorrent range
-	6882:  ClassBulk,
-	6883:  ClassBulk,
-	6884:  ClassBulk,
-	6885:  ClassBulk,
-	6886:  ClassBulk,
-	6887:  ClassBulk,
-	6888:  ClassBulk,
-	6889:  ClassBulk,
-	989:   ClassBulk, // FTPS data
-	990:   ClassBulk, // FTPS control
+		// bulk: large-transfer / file-sharing protocols
+		51413: ClassBulk, // BitTorrent (common default)
+		6881:  ClassBulk, // BitTorrent range
+		6882:  ClassBulk,
+		6883:  ClassBulk,
+		6884:  ClassBulk,
+		6885:  ClassBulk,
+		6886:  ClassBulk,
+		6887:  ClassBulk,
+		6888:  ClassBulk,
+		6889:  ClassBulk,
+		989:   ClassBulk, // FTPS data
+		990:   ClassBulk, // FTPS control
 
-	// browsing: default web ports, absent a more specific signal
-	80:   ClassBrowsing,
-	443:  ClassBrowsing,
-	8080: ClassBrowsing,
-	8443: ClassBrowsing,
+		// browsing: default web ports, absent a more specific signal
+		80:   ClassBrowsing,
+		443:  ClassBrowsing,
+		8080: ClassBrowsing,
+		8443: ClassBrowsing,
 
-	// background: system chatter
-	53:  ClassBackground, // DNS
-	123: ClassBackground, // NTP
-}
+		// background: system chatter
+		53:  ClassBackground, // DNS
+		123: ClassBackground, // NTP
+	}
+})

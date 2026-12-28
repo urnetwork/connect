@@ -919,11 +919,11 @@ func TestAffinityNameCollapsesCdnConstellations(t *testing.T) {
 	}
 	// values are canonical: an alias chain would put flows one hop apart in
 	// different groups, which is the exact split the table exists to prevent
-	for from, to := range domainAffinityAliases {
+	for from, to := range domainAffinityAliases() {
 		if from == to {
 			t.Errorf("alias %q maps to itself", from)
 		}
-		if _, ok := domainAffinityAliases[to]; ok {
+		if _, ok := domainAffinityAliases()[to]; ok {
 			t.Errorf("alias %q -> %q chains: %q is itself aliased", from, to, to)
 		}
 	}
