@@ -58,6 +58,11 @@ type connectionTurnsFixture struct {
 
 func newConnectionTurnsFixture(t *testing.T, configure func(*SendBufferSettings)) *connectionTurnsFixture {
 	t.Helper()
+	return newConnectionTurnsFixtureOn(t, TransportTypeH1, configure)
+}
+
+func newConnectionTurnsFixtureOn(t *testing.T, carrier TransportType, configure func(*SendBufferSettings)) *connectionTurnsFixture {
+	t.Helper()
 	self := &connectionTurnsFixture{loop: sendLoopStop{release: make(chan struct{})}, next: map[int]uint32{}}
 	self.windowRoundFixture = newWindowRoundFixture(t, func(s *SendBufferSettings) {
 		s.SequenceBufferSize = 256
@@ -67,7 +72,11 @@ func newConnectionTurnsFixture(t *testing.T, configure func(*SendBufferSettings)
 		if configure != nil {
 			configure(s)
 		}
-	}, nil, TransportTypeH1)
+	}, nil, carrier)
+	if carrier == TransportTypeH3 {
+		self.sender.RouteManager().UpdateTransportWithProperties(self.sendTransport, []Route{self.senderOut},
+			TransferCarrierProperties{Unreliable: true, UnreliableFlowIsolation: true, UnreliableFlowReserve: true})
+	}
 	// the sequence, its writer and the receiver's
 	self.offerGroup(40999, 1)
 	self.forward(self.take(self.senderOut), self.receiverIn)
@@ -245,6 +254,64 @@ func (self *connectionTurnsFixture) receiveAll() (messages [][]connectionTurnsMe
 		}
 		messages = append(messages, self.receive())
 	}
+}
+
+// Root cause: a turn was one message, however small. The questions for a page's names
+// come one by one on one connection, and each waited for a large message of every upload
+// that always has one ready, so the last ones came too late for the page. The questions
+// that fit in one full packet leave in one turn, and no upload waits for more than that
+// and what joins the last message. Every packet of a message counts, also one that joined.
+func TestSmallPacketsOfAConnectionShareATurnBesideUploads(t *testing.T) {
+	groups := func(f *connectionTurnsFixture, port int, byteCount int) { f.offerGroupOf(port, 1, byteCount) }
+	joining := func(f *connectionTurnsFixture, port int, byteCount int) { f.offerPacket(port, byteCount) }
+	t.Run("H1", func(t *testing.T) { testSmallPacketsShareATurn(t, TransportTypeH1, groups, 130) })
+	t.Run("H3", func(t *testing.T) { testSmallPacketsShareATurn(t, TransportTypeH3, groups, 130) })
+	t.Run("H3, two in a message", func(t *testing.T) { testSmallPacketsShareATurn(t, TransportTypeH3, joining, 20, 560) })
+}
+
+func testSmallPacketsShareATurn(t *testing.T, carrier TransportType, offer func(f *connectionTurnsFixture, port int, byteCount int), sizes ...int) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const uploadCount, groupCount, questionCount = 4, 40, 64
+		const upload, question = 41000, 42000
+		f := newConnectionTurnsFixtureOn(t, carrier, nil)
+		if apart := f.sequence().flowIsolation.Load(); apart != (carrier == TransportTypeH3) {
+			t.Fatalf("premise: the connections are kept apart: %t", apart)
+		}
+		f.loop.stop(t, func() bool { return true }, func() { f.offerGroup(upload, 3) }, func() {
+			for index := 1; index < uploadCount*groupCount; index += 1 {
+				f.offerGroup(upload+index%uploadCount, 3)
+			}
+			for index := range questionCount {
+				offer(f, question, sizes[index%len(sizes)])
+			}
+		})
+		// with 40 bytes of headers
+		most := slices.Max(sizes) + 40
+		questions, uploads, between := 0, 0, 0
+		for _, runs := range f.receiveAll() {
+			for _, run := range runs {
+				if run.port != question {
+					uploads, between = uploads+run.count, 0
+					continue
+				}
+				for range run.count {
+					between += sizes[questions%len(sizes)] + 40
+					questions += 1
+				}
+				if DefaultMtu+most <= between && uploads < uploadCount*groupCount*3 {
+					t.Fatalf("an upload waited for %d bytes of the questions, want less than a full packet and one more", between)
+				}
+				// the message that was already next, and a round for each turn
+				if turns := 1 + uploadCount*(1+(questions-1)/(DefaultMtu/most)); 3*turns < uploads {
+					t.Fatalf("question %d left after %d packets of the uploads, want %d at most", questions, uploads, 3*turns)
+				}
+			}
+		}
+		if questions != questionCount || uploads != uploadCount*groupCount*3 {
+			t.Errorf("%d questions and %d packets of the uploads left, want %d and %d", questions, uploads, questionCount, uploadCount*groupCount*3)
+		}
+	})
 }
 
 // Every connection keeps its own order and gets its turns, also beside one that
@@ -628,8 +695,8 @@ func TestRoomIsReservedForTheMessageWhoseTurnItIs(t *testing.T) {
 	})
 }
 
-// A page's answer leaves after at most one message of each connection before it,
-// also when such a message is a close.
+// A page's answer leaves after at most one turn of each connection before it, also
+// when that has many closes waiting: as many as fit in one full packet.
 func TestPageStartsBesideAConnectionThatCloses(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -644,21 +711,27 @@ func TestPageStartsBesideAConnectionThatCloses(t *testing.T) {
 			}
 			f.offerGroup(page, 1)
 		})
-		before, closes := -1, 0
-		for index, runs := range f.receiveAll() {
+		answered, downloads, closes, closesBefore := false, 0, 0, 0
+		for _, runs := range f.receiveAll() {
 			for _, run := range runs {
-				if run.port == page {
-					before = index
-				} else if run.port == closing {
+				switch run.port {
+				case page:
+					answered, closesBefore = true, closes
+				case closing:
 					closes += run.count
+				case download:
+					if !answered {
+						downloads += 1
+					}
 				}
 			}
 		}
 		if closes != closeCount {
 			t.Errorf("%d closes left, want %d", closes, closeCount)
 		}
-		if before < 0 || 2 < before {
-			t.Errorf("the page's answer left after %d messages, want at most one of each of the two other connections", before)
+		if !answered || 1 < downloads || DefaultMtu/40 < closesBefore {
+			t.Errorf("the page's answer left: %t, after %d messages of the download and %d closes, want at most one and what fits in a full packet",
+				answered, downloads, closesBefore)
 		}
 	})
 }
@@ -779,6 +852,78 @@ func TestMessageWithoutRoomKeepsItsOrderAndItsTurn(t *testing.T) {
 					t.Errorf("messages left as %v, want %v", messages, test.want)
 				}
 			})
+		})
+	}
+}
+
+// A request may pass its connection's acknowledgements that wait for room, on every kind
+// of carrier. The exit then hears the newest of them first, with the request. Each older
+// one after it changes nothing: the exit keeps what is unconfirmed and no more, and the
+// greatest window, and sends nothing again.
+func TestAcknowledgementsPassedByARequestChangeNothingAtTheExit(t *testing.T) {
+	const base, request = uint32(101), 3
+	type state struct {
+		confirmed, windowEnd uint32
+		unconfirmed          ByteCount
+	}
+	// The exit's states from the request on, for packets in this order.
+	run := func(t *testing.T, order []int) (states []state) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newTcpReturnFlightFixture(t, 1, base, []byte("abcdefghijklmnop"), 128, nil)
+			defer f.close()
+			for _, index := range order {
+				f.sequence.mutex.Lock()
+				f.sequence.applySendAckWithLock(&[]parsedTcp{
+					{ack: true, ackNumber: base + 4, windowSize: 124},
+					{ack: true, ackNumber: base + 8, windowSize: 60},
+					{ack: true, ackNumber: base + 12, windowSize: 116},
+					{ack: true, ackNumber: base + 12, windowSize: 116, payload: []byte("request")},
+				}[index])
+				f.sequence.mutex.Unlock()
+				synctest.Wait()
+				f.sequence.mutex.Lock()
+				if 0 < len(states) || index == request {
+					states = append(states, state{f.sequence.receiveSeqAck, f.sequence.receiveWindowEnd, f.sequence.returnByteCount})
+				}
+				if 1 < f.sequence.returnDuplicateAcks || 0 < f.sequence.returnAttempts || 0 < len(f.snapshot()) {
+					t.Errorf("after packet %d of %v there are %d repeated acknowledgements, %d attempts and %d packets sent again",
+						index, order, f.sequence.returnDuplicateAcks, f.sequence.returnAttempts, len(f.snapshot()))
+				}
+				f.sequence.mutex.Unlock()
+			}
+		})
+		return states
+	}
+	want := run(t, []int{0, 1, 2, request})[0]
+	if want.confirmed != base+12 || want.windowEnd != base+128 || want.unconfirmed <= 0 {
+		t.Fatalf("premise: in order the exit has %+v", want)
+	}
+	every := func(*SendPack) bool { return true }
+	for name, next := range map[string]func(*sendPackScheduler, func(*SendPack) bool) *SendPack{
+		"in turn":         func(s *sendPackScheduler, held func(*SendPack) bool) *SendPack { return s.TakeInTurn(held, every) },
+		"flow by flow":    func(s *sendPackScheduler, held func(*SendPack) bool) *SendPack { return s.TakeEligible(held, every) },
+		"past the window": func(s *sendPackScheduler, held func(*SendPack) bool) *SendPack { return s.TakePastTurn(held, every) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheduler, packs, order := newSendPackScheduler(), []*SendPack{}, []int{}
+			for index := range request + 1 {
+				packs = append(packs, testScheduledPackOf(testSendSchedulingKey(1000), 40))
+				packs[index].pureTcpAck = index < request
+				scheduler.Push(packs[index])
+			}
+			room := false
+			held := func(sendPack *SendPack) bool { return sendPack.pureTcpAck && !room }
+			for sendPack := next(scheduler, held); sendPack != nil; sendPack = next(scheduler, held) {
+				order, room = append(order, slices.Index(packs, sendPack)), true
+			}
+			if !slices.Equal(order, []int{request, 0, 1, 2}) {
+				t.Fatalf("premise: the packets leave in the order %v", order)
+			}
+			for index, got := range run(t, order) {
+				if got != want {
+					t.Errorf("after packet %d of %v the exit has %+v, want %+v as in order", order[index], order, got, want)
+				}
+			}
 		})
 	}
 }

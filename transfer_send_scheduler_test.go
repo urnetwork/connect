@@ -20,8 +20,15 @@ func testSendSchedulingKey(port uint16) sendSchedulingKey {
 	}
 }
 
+func nothingHeld(*SendPack) bool { return false }
+
+// A Pack with one full packet, which is a whole turn.
 func testScheduledPack(key sendSchedulingKey) *SendPack {
-	return &SendPack{schedulingKey: key}
+	return testScheduledPackOf(key, DefaultMtu)
+}
+
+func testScheduledPackOf(key sendSchedulingKey, byteCount int) *SendPack {
+	return &SendPack{schedulingKey: key, Frames: []*protocol.Frame{{MessageBytes: make([]byte, byteCount)}}}
 }
 
 func TestSendPackSchedulerRoundRobinsActiveFlows(t *testing.T) {
@@ -42,7 +49,7 @@ func TestSendPackSchedulerRoundRobinsActiveFlows(t *testing.T) {
 
 	want := []*SendPack{bulk1, interactive1, bulk2, interactive2, bulk3}
 	for index, wantPack := range want {
-		got := scheduler.TakeEligible(func(*SendPack) bool { return true })
+		got := scheduler.TakeEligible(nothingHeld, func(*SendPack) bool { return true })
 		if got != wantPack {
 			t.Fatalf("scheduled pack %d = %p, want %p", index, got, wantPack)
 		}
@@ -79,6 +86,154 @@ func TestSendPackSchedulerTakesInTurn(t *testing.T) {
 	}
 	if scheduler.Len() != 0 || scheduler.FifoHead() != nil || scheduler.nextInTurn(held) != nil {
 		t.Fatalf("scheduler retained %d packs after complete drain", scheduler.Len())
+	}
+}
+
+// On every kind of carrier the small Packs of a flow share a turn as long as they fit in
+// one full packet, also when one that was taken could not be written and came back.
+func TestSmallPacksShareATurnThatFitsInAFullPacket(t *testing.T) {
+	const small = DefaultMtu / 4
+	held := func(*SendPack) bool { return false }
+	eligible := func(*SendPack) bool { return true }
+	for _, c := range []struct {
+		name string
+		take func(scheduler *sendPackScheduler) *SendPack
+	}{
+		{"in turn", func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeInTurn(held, eligible) }},
+		{"in turn after it came back", func(scheduler *sendPackScheduler) *SendPack {
+			scheduler.PutBack(scheduler.TakeInTurn(held, eligible))
+			return scheduler.TakeInTurn(held, eligible)
+		}},
+		{"eligible", func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeEligible(held, eligible) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			scheduler := newSendPackScheduler()
+			for range 10 {
+				scheduler.Push(testScheduledPackOf(testSendSchedulingKey(1000), small))
+			}
+			for range 3 {
+				scheduler.Push(testScheduledPackOf(testSendSchedulingKey(2000), 3*DefaultMtu))
+				scheduler.Push(testScheduledPack(testSendSchedulingKey(3000)))
+			}
+			ports := []uint16{}
+			for 0 < scheduler.Len() {
+				ports = append(ports, c.take(scheduler).schedulingKey.ipFlow.sourcePort)
+			}
+			if want := []uint16{1000, 1000, 1000, 1000, 2000, 3000, 1000, 1000, 1000, 1000, 2000, 3000, 1000, 1000, 2000, 3000}; !slices.Equal(ports, want) {
+				t.Errorf("the flows' Packs left as %v, want %v", ports, want)
+			}
+		})
+	}
+}
+
+// No flow has more in its turn than what fits in one full packet, or one larger message,
+// and a close right behind that, whatever else it has waiting that can't be sent yet, and
+// whatever was put back before.
+func TestTurnHoldsNoMoreThanFitsInAFullPacket(t *testing.T) {
+	data := func(byteCount int) func() *SendPack {
+		return func() *SendPack { return testScheduledPackOf(testSendSchedulingKey(1000), byteCount) }
+	}
+	ack := func() *SendPack {
+		sendPack := data(40)()
+		sendPack.pureTcpAck = true
+		return sendPack
+	}
+	end := func() *SendPack {
+		sendPack := data(40)()
+		sendPack.tcpOrderBarrier = true
+		return sendPack
+	}
+	// one message takes them all, which is settled only when it is written
+	group := func() *SendPack {
+		sendPack := data(40)()
+		sendPack.logicalGroup = true
+		for len(sendPack.Frames) < 8 {
+			sendPack.Frames = append(sendPack.Frames, sendPack.Frames[0])
+		}
+		return sendPack
+	}
+	held := func(sendPack *SendPack) bool { return sendPack.pureTcpAck }
+	eligible := func(*SendPack) bool { return true }
+	for name, c := range map[string]struct{ first, then []func() *SendPack }{
+		"small":                               {nil, []func() *SendPack{data(200)}},
+		"small behind a held acknowledgement": {[]func() *SendPack{ack}, []func() *SendPack{data(200)}},
+		"half a packet behind a held acknowledgement":   {[]func() *SendPack{ack}, []func() *SendPack{data(700)}},
+		"almost a packet behind a held acknowledgement": {[]func() *SendPack{ack}, []func() *SendPack{data(1200)}},
+		"held acknowledgements between data":            {nil, []func() *SendPack{data(500), ack, data(300)}},
+		"small and half a packet by turns":              {nil, []func() *SendPack{data(60), data(600)}},
+		"small packets and large messages by turns":     {nil, []func() *SendPack{data(60), data(8 * DefaultMtu)}},
+		"data and closes by turns":                      {nil, []func() *SendPack{data(1250), end, data(1230), end}},
+		"groups of acknowledgements":                    {nil, []func() *SendPack{group}},
+	} {
+		for carrier, take := range map[string]func(*sendPackScheduler) *SendPack{
+			"in turn":  func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeInTurn(held, eligible) },
+			"eligible": func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeEligible(held, eligible) },
+			"in turn after it came back": func(scheduler *sendPackScheduler) *SendPack {
+				if sendPack := scheduler.TakeInTurn(held, eligible); sendPack != nil {
+					scheduler.PutBack(sendPack)
+				}
+				return scheduler.TakeInTurn(held, eligible)
+			},
+		} {
+			t.Run(name+", "+carrier, func(t *testing.T) {
+				scheduler, other := newSendPackScheduler(), testSendSchedulingKey(2000)
+				for _, sendPack := range c.first {
+					scheduler.Push(sendPack())
+				}
+				for index := range 48 {
+					scheduler.Push(c.then[index%len(c.then)]())
+					scheduler.Push(testScheduledPack(other))
+				}
+				turnByteCount, taken := ByteCount(0), 0
+				for sendPack := take(scheduler); sendPack != nil; sendPack = take(scheduler) {
+					taken += 1
+					if sendPack.schedulingKey == other {
+						turnByteCount = 0
+						continue
+					}
+					byteCount := MessageByteCount(sendPack.Frames)
+					if 0 < turnByteCount && DefaultMtu < turnByteCount+byteCount && !sendPack.tcpOrderBarrier && scheduler.flows[other] != nil {
+						t.Fatalf("the flow sends %d bytes after %d while another one waits", byteCount, turnByteCount)
+					}
+					turnByteCount += byteCount
+				}
+				if taken < 48 {
+					t.Errorf("premise: %d Packs left", taken)
+				}
+			})
+		}
+	}
+}
+
+// A flow that can send nothing more ends its turn, although it still holds what waits for
+// room. Otherwise it would go before the others each time that it gets something to send.
+func TestTurnEndsWhenTheRestIsHeld(t *testing.T) {
+	first, second := testSendSchedulingKey(1000), testSendSchedulingKey(2000)
+	held := func(sendPack *SendPack) bool { return sendPack.pureTcpAck }
+	eligible := func(*SendPack) bool { return true }
+	for name, take := range map[string]func(*sendPackScheduler) *SendPack{
+		"in turn":  func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeInTurn(held, eligible) },
+		"eligible": func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeEligible(held, eligible) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheduler := newSendPackScheduler()
+			ack := testScheduledPackOf(first, 40)
+			ack.pureTcpAck = true
+			scheduler.Push(ack)
+			for range 4 {
+				scheduler.Push(testScheduledPack(second))
+			}
+			ports := []uint16{}
+			for range 8 {
+				if len(scheduler.flows[first].packs) == 1 {
+					scheduler.Push(testScheduledPackOf(first, 200))
+				}
+				ports = append(ports, take(scheduler).schedulingKey.ipFlow.sourcePort)
+			}
+			if want := []uint16{1000, 2000, 1000, 2000, 1000, 2000, 1000, 2000}; !slices.Equal(ports, want) {
+				t.Errorf("the flows' Packs left as %v, want %v", ports, want)
+			}
+		})
 	}
 }
 
@@ -145,7 +300,7 @@ func testSharedLane(t *testing.T, test func(t *testing.T, lane *sharedLane)) {
 			}
 			return sendPack
 		},
-		"eligible": func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeEligible(eligible) },
+		"eligible": func(scheduler *sendPackScheduler) *SendPack { return scheduler.TakeEligible(held, eligible) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -267,7 +422,7 @@ func TestSendPackSchedulerPutBackKeepsTheTurn(t *testing.T) {
 	// one message of the first connection's two packs and the second's one
 	message := []*SendPack{scheduler.TakeInTurn(held, eligible)}
 	for scheduler.Len() != 1 {
-		message = append(message, scheduler.take(scheduler.nextToJoin(first, held)))
+		message = append(message, scheduler.take(held, scheduler.nextToJoin(first, held)))
 	}
 	if !slices.Equal(message, []*SendPack{first1, first2, second1}) {
 		t.Fatal("the message did not join its own connection's next pack and then the next in turn")
@@ -296,13 +451,14 @@ func TestSendPackSchedulerCoalescesOnlySameFlow(t *testing.T) {
 	scheduler.Push(bulk1)
 	scheduler.Push(interactive)
 	scheduler.Push(bulk2)
-	if got := scheduler.TakeEligible(func(*SendPack) bool { return true }); got != bulk1 {
+	if got := scheduler.TakeEligible(nothingHeld, func(*SendPack) bool { return true }); got != bulk1 {
 		t.Fatalf("first scheduled pack = %p, want first bulk %p", got, bulk1)
 	}
-	if got := scheduler.TakeSameFlow(bulkKey); got != bulk2 {
+	if got := scheduler.nextInFlow(bulkKey); got != bulk2 {
 		t.Fatalf("same-flow coalescer = %p, want second bulk %p", got, bulk2)
 	}
-	if got := scheduler.TakeEligible(func(*SendPack) bool { return true }); got != interactive {
+	scheduler.take(nothingHeld, bulk2)
+	if got := scheduler.TakeEligible(nothingHeld, func(*SendPack) bool { return true }); got != interactive {
 		t.Fatalf("remaining scheduled pack = %p, want interactive %p", got, interactive)
 	}
 }
@@ -319,10 +475,10 @@ func TestSendPackSchedulerEligibilityObservesFlowHeadPack(t *testing.T) {
 	scheduler.Push(interactive)
 
 	noAckEligible := func(sendPack *SendPack) bool { return !sendPack.Ack }
-	if !scheduler.HasEligible(noAckEligible) {
+	if !scheduler.HasEligible(nothingHeld, noAckEligible) {
 		t.Fatal("NoAck flow head was not eligible behind an Ack-required flow")
 	}
-	if got := scheduler.TakeEligible(noAckEligible); got != interactive {
+	if got := scheduler.TakeEligible(nothingHeld, noAckEligible); got != interactive {
 		t.Fatalf("eligible Pack = %p, want NoAck interactive %p", got, interactive)
 	}
 	if head := scheduler.FifoHead(); head != bulk {
@@ -559,8 +715,8 @@ func TestSendPackSchedulerAllocatesNothingForSmallPackets(t *testing.T) {
 }
 
 // A connect, close or reset leaves right behind the data before it and costs
-// its connection no turn. Alone it has a turn as data has, and a repeat waits
-// for the next one.
+// its connection no turn. Alone it has a turn as data has, and repeats share that
+// as other small packets do.
 func TestSendPackSchedulerClosesInTheTurnOfTheDataBefore(t *testing.T) {
 	const data, barrier = false, true
 	for _, c := range []struct {
@@ -575,7 +731,7 @@ func TestSendPackSchedulerClosesInTheTurnOfTheDataBefore(t *testing.T) {
 		{"two data and a close", []bool{data, data, barrier}, []int{0, 1, 1}},
 		{"a connect and data", []bool{barrier, data}, []int{0, 1}},
 		{"a connect, data and a close", []bool{barrier, data, barrier}, []int{0, 1, 1}},
-		{"repeated closes", []bool{barrier, barrier, barrier, barrier}, []int{0, 1, 2, 3}},
+		{"repeated closes", []bool{barrier, barrier, barrier, barrier}, []int{0, 0, 0, 0}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			scheduler := newSendPackScheduler()
@@ -586,11 +742,16 @@ func TestSendPackSchedulerClosesInTheTurnOfTheDataBefore(t *testing.T) {
 			}
 			own := []*SendPack{}
 			for _, tcpOrderBarrier := range c.waiting {
-				own = append(own, &SendPack{schedulingKey: key(1000), tcpOrderBarrier: tcpOrderBarrier})
+				byteCount := DefaultMtu
+				if tcpOrderBarrier {
+					byteCount = 40
+				}
+				own = append(own, testScheduledPackOf(key(1000), byteCount))
+				own[len(own)-1].tcpOrderBarrier = tcpOrderBarrier
 				scheduler.Push(own[len(own)-1])
 			}
 			for range len(c.waiting) + 1 {
-				scheduler.Push(&SendPack{schedulingKey: key(2000)})
+				scheduler.Push(testScheduledPack(key(2000)))
 			}
 			others, before := 0, []int{}
 			for 0 < scheduler.Len() {
@@ -611,8 +772,9 @@ func TestSendPackSchedulerClosesInTheTurnOfTheDataBefore(t *testing.T) {
 	}
 }
 
-// What cannot be sent yet is passed, and what comes after it has the turn: of
-// its own connection first, then of the next one. The same for what may join.
+// What cannot be sent yet is passed on every kind of carrier, and what comes after it has
+// the turn: of its own connection first, then of the next one. The same for what may join.
+// So a request doesn't wait until its connection's acknowledgement before it finds room.
 func TestSendPackSchedulerPassesWhatIsHeld(t *testing.T) {
 	first, second := testSendSchedulingKey(1000), testSendSchedulingKey(2000)
 	for _, test := range []struct {
@@ -641,6 +803,13 @@ func TestSendPackSchedulerPassesWhatIsHeld(t *testing.T) {
 			}
 			if next := slices.Index(packs, scheduler.nextToJoin(testSendSchedulingKey(3000), held)); next != test.other {
 				t.Errorf("Pack %d is next to join, want %d", next, test.other)
+			}
+			every := func(*SendPack) bool { return true }
+			if eligible := scheduler.HasEligible(held, every); eligible != (0 <= test.next) {
+				t.Errorf("a Pack may be taken: %t", eligible)
+			}
+			if next := slices.Index(packs, scheduler.TakeEligible(held, every)); next != test.next {
+				t.Errorf("Pack %d is taken where flows are kept apart, want %d", next, test.next)
 			}
 		})
 	}
@@ -739,9 +908,11 @@ func TestSendPackSchedulerTakesCanceledPacks(t *testing.T) {
 			}
 		}},
 		{"after another prepared Pack left", func(t *testing.T, scheduler *sendPackScheduler) {
-			if scheduler.TakeSameFlow(second) == nil {
+			sendPack := scheduler.nextInFlow(second)
+			if sendPack == nil {
 				t.Fatal("premise: no other prepared Pack waits")
 			}
+			scheduler.take(none, sendPack)
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -821,7 +992,7 @@ func TestSendPackSchedulerCountsWhatItHolds(t *testing.T) {
 			check("while Packs wait", ByteCount(16*test.packCount))
 			for _, scheduler := range schedulers {
 				for range sendPacks {
-					scheduler.TakeEligible(func(*SendPack) bool { return true })
+					scheduler.TakeEligible(nothingHeld, func(*SendPack) bool { return true })
 				}
 			}
 			check("when nothing waits", ByteCount(8*test.packCount))

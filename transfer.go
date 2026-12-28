@@ -12497,7 +12497,7 @@ sendSequenceLoop:
 			return true
 		}
 		sendEligible := func(sendPack *SendPack) bool {
-			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && !held(sendPack) && (sendPack.NoBudget || self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
+			return self.immediateSendAvailable(sendPack, sendTime) && scheduler.canPassTcpLifecycle(sendPack) && (sendPack.NoBudget || self.noAckPackCanBypassRecoveryAdmission(sendPack) ||
 				(resendCapacity || preparedFlightAvailable && self.preparedPackFits(sendPack)) &&
 					self.retainedSendPackFits(sendPack) &&
 					(!flightGates || self.flightController.canSendForKey(sendPack.schedulingKey)))
@@ -12515,7 +12515,7 @@ sendSequenceLoop:
 			if flightPolicy.flowIsolation {
 				ordinaryFlightAvailable := self.flightController.canSend()
 				fifoHead := scheduler.FifoHead()
-				sendPack = scheduler.TakeEligible(sendEligible)
+				sendPack = scheduler.TakeEligible(held, sendEligible)
 				if sendPack != nil {
 					bypassedRecoveryAdmission =
 						self.noAckPackCanBypassRecoveryAdmission(sendPack) &&
@@ -12701,7 +12701,8 @@ sendSequenceLoop:
 					nextQueued := false
 					if flightPolicy.flowIsolation {
 						drainPacks()
-						nextSendPack = scheduler.TakeSameFlow(sendPack.schedulingKey)
+						nextSendPack = scheduler.nextInFlow(sendPack.schedulingKey)
+						nextQueued = nextSendPack != nil
 					} else {
 						if self.packAdmission != nil {
 							drainPacks()
@@ -12766,7 +12767,7 @@ sendSequenceLoop:
 					}
 					if compatible {
 						if nextQueued {
-							scheduler.take(nextSendPack)
+							scheduler.take(held, nextSendPack)
 							processingPacks[sendPackCount] = nextSendPack
 						}
 						sendPacks[sendPackCount] = nextSendPack
@@ -13003,7 +13004,7 @@ sendSequenceLoop:
 
 		flightBlocked := flightGates &&
 			(!self.flightController.canSend() ||
-				0 < scheduler.Len() && !scheduler.HasEligible(flightEligible))
+				0 < scheduler.Len() && !scheduler.HasEligible(held, flightEligible))
 		if flightBlocked {
 			self.client.unreliableFlightWaitCount.Add(1)
 			if provider, ok := self.contractMultiRouteWriter.(transferReliableCapacityProvider); ok &&
