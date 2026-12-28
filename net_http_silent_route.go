@@ -29,11 +29,15 @@ package connect
 // for the round's hello race, which finds a fresh socket as fast.) A copy
 // never goes to a last-resort route (alt whodis), which only a race starts.
 //
-// A POST without a key is never copied, since a copy could run it twice: it
-// goes out as before, as does a keyed POST to a server that does not say it
-// runs each key once, such as an operator's that ignores the key. A
-// deduplicating server answers a copy of a keyed POST that arrives while
-// another copy of its key runs with 409 idempotency_in_progress
+// A contract request that carries its request id is safe to send again to such
+// a server too, and is watched on every route (net_http_contract_copy.go).
+//
+// Any other POST without a key is never copied, since a copy could run it
+// twice: it goes out as before, as does a POST with a key, or a contract
+// request with its id, to a server that does not say it runs each key once,
+// such as an operator's that ignores the key. A deduplicating server answers a
+// copy of a keyed POST that arrives while another copy of its key runs with 409
+// idempotency_in_progress
 // (httpIdempotencyInProgress) once it stops waiting for that copy. While the
 // other attempt is out, that answer is no answer: the server holds the key
 // for the other attempt, and answers it. From a copy, no further copy goes
@@ -134,14 +138,16 @@ const idempotencyInProgressCode = "idempotency_in_progress"
 // written, so the silent-route hedge may copy it: a GET or HEAD, which the api
 // serves without side effects, or, where the server runs each key once
 // (`runsKeysOnce`, idempotentApiServers), a POST that carries an idempotency
-// key. Any other request, such as a POST without a key, is applied as often as
-// it arrives.
+// key or a contract request that carries its request id
+// (net_http_contract_copy.go). Any other request, such as a POST without a key,
+// is applied as often as it arrives.
 func httpRequestHedgeable(request *http.Request, runsKeysOnce bool) bool {
 	switch request.Method {
 	case "", http.MethodGet, http.MethodHead:
 		return true
 	case http.MethodPost:
-		return runsKeysOnce && (request.Header.Get(urIdempotencyKeyHeader) != "" ||
+		return runsKeysOnce && (isIdentifiedControlPost(request.Context()) ||
+			request.Header.Get(urIdempotencyKeyHeader) != "" ||
 			request.Header.Get(standardIdempotencyKeyHeader) != "")
 	default:
 		return false
@@ -173,6 +179,11 @@ type silentRouteWatch struct {
 	// attempt's request (trace), nil until it gives one
 	silentConnStamps []clientHttpPoolConnStamp
 	conn             atomic.Pointer[clientHttpPoolConn]
+	// Of an identified control POST, whose route is watched whatever it
+	// received before (watchControlRoute): the stamps of the socket that
+	// net/http gave the request, read as it was given, nil until then.
+	anySocket bool
+	connStamp atomic.Pointer[clientHttpPoolConnStamp]
 	// an alt route: its transport, and the packets each of its live
 	// connections had received as the attempt started
 	altTransport    *altQuicBoundedTransport
@@ -213,6 +224,31 @@ func (self *ClientStrategy) watchSilentRoute(dialer *clientDialer) *silentRouteW
 	return &silentRouteWatch{silentConnStamps: silentConnStamps}
 }
 
+// The watch of an attempt of an identified control POST about to start on
+// dialer (net_http_contract_copy.go), nil when the dialer is held off after its
+// copies lost, or is an alt route that has no client yet. The route counts as
+// silent until the socket that the request is given receives something: what it
+// received before says nothing about this request, and a socket still being
+// dialed has none.
+func (self *ClientStrategy) watchControlRoute(dialer *clientDialer) *silentRouteWatch {
+	httpClient, copyHold := func() (*http.Client, silentRouteCopyHold) {
+		dialer.mutex.Lock()
+		defer dialer.mutex.Unlock()
+		return dialer.httpClient, dialer.silentCopyHold
+	}()
+	if httpClient == nil && dialer.httpClientFactory != nil || copyHold.heldAt(httpPoolClock()) {
+		return nil
+	}
+	watch := &silentRouteWatch{anySocket: true}
+	if httpClient != nil {
+		if altTransport, ok := httpClient.Transport.(*altQuicBoundedTransport); ok {
+			watch.altTransport = altTransport
+			watch.altPacketCounts = altTransport.packetCounts()
+		}
+	}
+	return watch
+}
+
 // The attempt's context, traced so that the watch learns the pooled socket
 // net/http gives the request, below its tls layer, as
 // verifiedHttpOperation.begin reads it. A later socket, such as an HTTP/2
@@ -224,7 +260,12 @@ func (self *silentRouteWatch) trace(ctx context.Context) context.Context {
 	}
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			self.conn.Store(clientHttpPoolConnOf(info.Conn))
+			conn := clientHttpPoolConnOf(info.Conn)
+			if self.anySocket && conn != nil {
+				stamp := conn.stamp()
+				self.connStamp.Store(&stamp)
+			}
+			self.conn.Store(conn)
 		},
 	})
 }
@@ -237,6 +278,10 @@ func (self *silentRouteWatch) trace(ctx context.Context) context.Context {
 // transport held then has processed a packet since, and none has connected
 // since.
 func (self *silentRouteWatch) silent() bool {
+	if self.anySocket && self.altTransport == nil {
+		connStamp := self.connStamp.Load()
+		return connStamp == nil || !connStamp.receivedSince()
+	}
 	if self.altTransport == nil {
 		conn := self.conn.Load()
 		for _, stamp := range self.silentConnStamps {
