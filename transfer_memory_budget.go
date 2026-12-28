@@ -157,6 +157,9 @@ type TransferMemoryBudget struct {
 	// The shares of the dials that reserve from this budget, by what carries
 	// them (transport_dial_memory.go). Nil before the first dial.
 	dialShares atomic.Pointer[dialMemoryShares]
+	// The part of this budget for what arrives without a promise
+	// (ReceiveBufferSettings.unpromisedReceiveBudget). Nil before the first.
+	unpromisedReceive atomic.Pointer[TransferMemoryBudget]
 
 	// Admission waiters are intrusive and own reusable one-item channels.
 	// Releasing one receive-window reservation wakes only the number of

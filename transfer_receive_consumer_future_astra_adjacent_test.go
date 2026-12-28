@@ -3,6 +3,8 @@
 package connect
 
 import (
+	"maps"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -142,6 +144,77 @@ func TestReceiveConsumerFutureAdjacentInvalidMacUsesOrdinaryVerifier(t *testing.
 	})
 }
 
+// A copy without a promise names the original, but takes none of its rights. Decoding must
+// pay its whole C from the part for such messages alone, bind it to the sequence without a
+// claim, and give C back exactly. Nothing that the original or its sequence holds may change.
+func requireConsumerAdjacentUnpromisedPhysical(t *testing.T, f *consumerFutureAdjacentFixture, wire []byte, label string) {
+	t.Helper()
+	path := TransferPath{SourceId: f.fixture.sender.ClientId(), DestinationId: f.fixture.receiver.ClientId()}
+	scan, status := scanReceiveMemoryPack(wire, path)
+	if status != receiveMemoryPackScanReady || !scan.pathMatches || !scan.nack || scan.retainedByteCount <= 0 ||
+		scan.messageId != f.original.messageId || scan.sequenceId != f.sequence.sequenceId {
+		t.Fatalf("%s is not a payable copy of the original", label)
+	}
+	buffer := f.fixture.receiver.receiveBuffer
+	part := buffer.receiveBufferSettings.unpromisedReceiveBudget()
+	type claims struct {
+		promise  receiveHoldPromise
+		repair   receiveHeldHeadRepair
+		pressure receiveMemoryPressure
+		// How many of its messages in flight have the original's number.
+		ingress int
+	}
+	read := func() ([]TransferMemoryBudgetStats, map[receiveSequenceId]*ReceiveSequence, map[*ReceiveSequence]claims) {
+		stats := f.root.StatsWithDescendants(f.rx, f.child, part)
+		buffer.mutex.Lock()
+		sequences := maps.Clone(buffer.receiveSequences)
+		buffer.mutex.Unlock()
+		held := map[*ReceiveSequence]claims{}
+		f.root.admissionLock.Lock()
+		defer f.root.admissionLock.Unlock()
+		for _, sequence := range sequences {
+			ingress := 0
+			for range sequence.receiveIngressWithNumberWithLock(f.original.sequenceNumber) {
+				ingress++
+			}
+			held[sequence] = claims{sequence.holdPromise, sequence.heldHeadRepair, sequence.memoryPressure, ingress}
+		}
+		return stats, sequences, held
+	}
+	stats, sequences, held := read()
+	original := f.original.transferItem
+	requireOnly := func(stage string, reserved, released ByteCount) {
+		t.Helper()
+		want := slices.Clone(stats)
+		for _, index := range []int{0, 2, 3} {
+			want[index].UsedByteCount += reserved - released
+			want[index].ReservedByteCount += reserved
+			want[index].ReleasedByteCount += released
+		}
+		afterStats, afterSequences, afterHeld := read()
+		if !slices.Equal(afterStats, want) || !maps.Equal(afterSequences, sequences) || !maps.Equal(afterHeld, held) ||
+			f.original.transferItem != original {
+			t.Fatalf("%s %s changed more than its own C=%d in the part for messages without a promise", label, stage, scan.retainedByteCount)
+		}
+	}
+	decoded := &decodedTransferFrame{}
+	defer decoded.release()
+	ok, pressure := f.fixture.receiver.unmarshalReceiveMemoryFrame(wire, decoded, true, path, false, sequenceTlsRoleServer, false)
+	owner := decoded.packOwner
+	if !ok || pressure || owner == nil || owner.receiveItem.memoryBudget != part || owner.receiveItem.receiveFreshOpening ||
+		owner.receiveItem.QueueByteCount() != scan.retainedByteCount || !owner.receivePack.receiveMemoryOwned {
+		t.Fatalf("%s did not obtain only its exact independent physical owner", label)
+	}
+	requireOnly("decode", scan.retainedByteCount, 0)
+	if !f.sequence.bindReceiveMemoryOwner(&owner.receivePack) || owner.receivePack.ingressSequence != nil || owner.receivePack.ingressLoanByteCount != 0 {
+		t.Fatalf("%s took a claim of the original's sequence", label)
+	}
+	requireOnly("bind", scan.retainedByteCount, 0)
+	decoded.release()
+	synctest.Wait()
+	requireOnly("refund", scan.retainedByteCount, scan.retainedByteCount)
+}
+
 // An exact retained identity is required before copying its proof. An absent
 // valid context may instead prepay a whole, unbound full-proof data head; it
 // must leave the original and its actual retry/escrow authority untouched.
@@ -173,7 +246,6 @@ func TestReceiveConsumerFutureAdjacentIdentityAndRoleExclusions(t *testing.T) {
 			{name: "unsupported role", change: func(v *protocol.TransferFrame) { role := protocol.SequenceRole(99); v.SessionRole = &role }},
 			{name: "session companion", freshContext: true, change: func(v *protocol.TransferFrame) { value := true; v.SessionCompanion = &value }},
 			{name: "non-head", change: func(v *protocol.TransferFrame) { v.Pack.Head = false }},
-			{name: "no ack", change: func(v *protocol.TransferFrame) { v.Pack.Nack = true }},
 			{name: "ahead", change: func(v *protocol.TransferFrame) { v.Pack.ContractAhead = true }},
 			{name: "missing proof", change: func(v *protocol.TransferFrame) { v.Pack.ContractFrame = nil; v.Pack.ContractId = nil }},
 			{name: "unknown compact proof", change: func(v *protocol.TransferFrame) { v.Pack.ContractFrame = nil; v.Pack.ContractId = NewId().Bytes() }},
@@ -207,10 +279,33 @@ func TestReceiveConsumerFutureAdjacentIdentityAndRoleExclusions(t *testing.T) {
 				}
 			}()
 		}
+		unpromised := proto.Clone(&original).(*protocol.TransferFrame)
+		unpromised.Pack.Nack = true
+		wire, err := ProtoMarshal(unpromised)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer MessagePoolReturn(wire)
+		requireConsumerAdjacentUnpromisedPhysical(t, f, wire, "no ack")
 		if f.sequence.receiveQueue.GetByMessageId(f.original.messageId) != f.original || f.original.committed ||
 			f.sequence.nextSequenceNumber != 0 || f.sequence.receiveContract != nil || f.sequence.heldHeadRepair.owner != nil ||
 			f.fixture.deliveredCount != 1 || f.fixture.ackedCount != 1 || len(f.fixture.receiverOut) != 0 {
 			t.Fatal("future proof exclusions changed original custody or authority")
+		}
+		// The worker hands the copy on by itself, under its own proof. The original stays held
+		// and unacknowledged at its number, until its actual retry.
+		copied := &windowRoundFrame{bytes: MessagePoolCopy(wire), pack: unpromised.Pack}
+		f.fixture.forward(copied, f.fixture.receiverIn)
+		if f.sequence.receiveQueue.GetByMessageId(f.original.messageId) != f.original || f.original.committed ||
+			f.sequence.nextSequenceNumber != 0 || f.sequence.heldHeadRepair.owner != nil || f.sequence.holdPromise.set ||
+			f.rx.UsedByteCount() != 22784 || f.root.UsedByteCount() != 22784 || f.child.UsedByteCount() != 0 ||
+			f.fixture.deliveredCount != 2 || f.fixture.ackedCount != 1 || len(f.fixture.receiverOut) != 0 {
+			t.Fatal("a copy without a promise delivered, acknowledged or moved the original")
+		}
+		f.fixture.forward(f.retry, f.fixture.receiverIn)
+		f.fixture.acknowledge()
+		if f.sequence.nextSequenceNumber != f.scan.sequenceNumber+1 || f.fixture.deliveredCount != 3 || f.fixture.ackedCount != 2 {
+			t.Fatal("the original did not arrive with its actual retry")
 		}
 	})
 }

@@ -28,6 +28,42 @@ func (self *ReceiveBufferSettings) receiveHeadRecoveryBudget() *TransferMemoryBu
 	return recovery
 }
 
+// The part of the recovery budget for messages without a promise, one for everyone who
+// has that budget, such as all clients of a device. It is given more only while at least
+// what it holds stays free, for the next messages of the sequences, however many such
+// messages arrive at once. Nil without that budget.
+func (self *ReceiveBufferSettings) unpromisedReceiveBudget() *TransferMemoryBudget {
+	recovery := self.receiveHeadRecoveryBudget()
+	if recovery == nil {
+		return nil
+	}
+	if recovery.unpromisedReceive.Load() == nil {
+		budget := newTransferMemoryBudgetLeavingWithParent(1, 0, recovery)
+		budget.SetTotalByteCount(max(0, self.ReceiveHeadRunMaxByteCount))
+		recovery.unpromisedReceive.CompareAndSwap(nil, budget)
+	}
+	return recovery.unpromisedReceive.Load()
+}
+
+// Pays for a message without a promise that found no room, such as a packet of a
+// call. It is always the next one: it is handed on as it arrives, and never waits
+// behind another. Nobody sends it again, so without this a call stood still for as
+// long as messages that wait for a slow connection kept all the room.
+func (self *ReceiveBuffer) takeUnpromisedReceiveOwner(scan receiveMemoryPackScan) *decodedPackOwner {
+	if !scan.nack {
+		return nil
+	}
+	budget := self.receiveBufferSettings.unpromisedReceiveBudget()
+	if budget == nil || !budget.TryReserve(scan.retainedByteCount) {
+		return nil
+	}
+	owner := inboundDecodedPackOwners.take()
+	owner.receiveItem.transferItem = transferItem{messageId: scan.messageId, sequenceNumber: scan.sequenceNumber,
+		memoryBudget: budget, queueByteCount: scan.retainedByteCount}
+	owner.receivePack.decodedOwner, owner.receivePack.receiveMemoryOwned = owner, true
+	return owner
+}
+
 // This fallback is fresh physical allocation, never proof authority or a
 // prefix/pressure loan. The ordinary worker still verifies contracts before
 // delivery; invalid proof keeps its existing error and close behavior.
