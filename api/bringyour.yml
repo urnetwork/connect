@@ -921,6 +921,16 @@ paths:
         team takes only its own identity provider's sign-ins, a new session is
         refused with 403 `team_sso_required`, the code left unused. A `repair`
         in the refusal spends the code.
+
+        The code of a sign-up by email or phone number keeps the password of
+        the sign-up where it is entered on the client network the sign-up came
+        from, or with that `password` sent again, from anywhere. Entered
+        without either, the account is handed to the verifier: the password is
+        retired (`password_retired`), and they set a new one with
+        `POST /auth/password-reset`. A wrong password is answered as none is.
+        One sent from another network counts as a password sign-in in the
+        attempt limits, and past them the request is refused with 429, the code
+        left unused.
       operationId: authVerify
       # optional auth: anonymous callers sign in, a signed-in caller's own session is renewed
       security:
@@ -21956,6 +21966,12 @@ components:
           type: string
         verify_code:
           type: string
+        password:
+          description: |
+            Optional. The password chosen at the sign-up this code completes,
+            for an app that still holds it. Leave it out for an email or phone
+            added to an existing account, where it decides nothing.
+          type: string
         time_zone:
           description: |
             Optional. The device's or browser's IANA time zone (e.g.
@@ -21993,6 +22009,12 @@ components:
           properties:
             message:
               type: string
+        password_retired:
+          description: |
+            True when the verification ended the password the account was
+            signed up with. A new one has to be set with
+            `POST /auth/password-reset` before the next password sign-in.
+          type: boolean
 
     AuthVerifySendArgs:
       type: object
