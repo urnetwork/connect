@@ -17726,6 +17726,8 @@ type ReceiveBufferSettings struct {
 	// budget has room for the next messages of the other sequences.
 	// Values past 4 GiB act as 4 GiB. Nonpositive: only the exact head passes a root
 	// cut, and no such message takes recovery memory.
+	// All messages without a promise together, of everyone who has that budget, may
+	// hold half as much of it, and pass no cut (unpromisedReceiveBudget).
 	ReceiveHeadRunMaxByteCount ByteCount
 	// What a sequence with an open gap leaves free of the memory it shares with
 	// the other sequences, the admission root of ReceiveQueueBudget: one part in

@@ -5604,6 +5604,14 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			sourceSequences = map[BufferId]*TcpSequence{}
 			self.sourceSequences[source] = sourceSequences
 		}
+		// the flows of a client share one part of the ledger
+		for _, other := range sourceSequences {
+			sequence.clientReturnBudget = other.clientReturnBudget
+			break
+		}
+		if sequence.clientReturnBudget == nil {
+			sequence.clientReturnBudget = newNatClientReturnBudget(self.tcpBufferSettings)
+		}
 		sourceSequences[bufferId] = sequence
 		self.sequenceWaitGroup.Add(1)
 		go HandleError(func() {
@@ -6048,9 +6056,12 @@ type TcpSequence struct {
 	memory natMemoryReservation
 	// the packets its upstream has yet to take
 	uploads natFlowUploads
-	ctx     context.Context
-	cancel  context.CancelFunc
-	log     Logger
+	// what all TCP flows of its client returned (newNatClientReturnBudget),
+	// set before Run. Nil without a ledger.
+	clientReturnBudget *TransferMemoryBudget
+	ctx                context.Context
+	cancel             context.CancelFunc
+	log                Logger
 	// Closed by the owning buffer only after Run has joined child workers and
 	// drained every queued packet.
 	retirementDone chan struct{}
@@ -7029,6 +7040,7 @@ func (self *TcpSequence) Run() {
 	// Configured cold queueing remains available without optional credit.
 	// A full queue with another ready packet may fund larger ready-only drains.
 	readPackets = newTcpReturnReadQueue(self.ctx, self.tcpBufferSettings, self.ipPath.tcpReturnBatchWorkspace)
+	readPackets.chunkBudget = self.returnMemoryBudget()
 	// Set by the socket reader before it closes `readPackets`, once the source
 	// has acknowledged the upstream's FIN and every byte before it.
 	var downloadClosed atomic.Bool
