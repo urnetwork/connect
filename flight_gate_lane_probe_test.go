@@ -232,8 +232,9 @@ func TestEndpointDropOnAReliableLaneIsRecovered(t *testing.T) {
 	}
 }
 
-// A relay that goes silent for longer than the resend cap holds everything up
-// for that long, and the transfer completes once it carries again.
+// A relay that goes silent under way for longer than the resend cap holds
+// everything up for that long, and the transfer completes once it carries
+// again.
 func TestSilentLaneLongerThanTheResendCapStillDrains(t *testing.T) {
 	if testing.Short() {
 		t.Skip("relay stall")
@@ -247,7 +248,7 @@ func TestSilentLaneLongerThanTheResendCapStillDrains(t *testing.T) {
 			slowQueueFrames:    1024,
 			directLaneDisabled: true,
 			deferTimeoutResend: true,
-			slowStallAfter:     1500 * time.Millisecond,
+			slowStallAfter:     700 * time.Millisecond,
 			slowStallFor:       stall,
 		})
 		start := time.Now()
