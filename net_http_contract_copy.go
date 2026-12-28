@@ -36,7 +36,8 @@ package connect
 // contract result with neither a contract nor an error says that the platform
 // is still creating the contract for the other attempt. A 429 refuses one copy,
 // and would hold every contract request of the client although the other attempt
-// may be answered.
+// may be answered. No other copy goes out after either, so if the first answer is
+// lost as well, the request waits for its RequestTimeout.
 
 import (
 	"context"
