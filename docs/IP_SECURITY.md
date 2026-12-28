@@ -706,12 +706,26 @@ section). Both are validated before either is written. For the block tables:
    remain visibly unavailable in diagnostic output.
 4. **Merge** into a minimal sorted, pairwise-disjoint range set (overlapping and
    adjacent ranges coalesced).
-5. **Subtract reserved space** — non-global IPv4 (RFC 6890: `0/8, 10/8, 100.64/10,
-   127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16,
-   198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4`) and non-global IPv6
+5. **Subtract reserved space and the exempt addresses** — non-global IPv4
+   (RFC 6890: `0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24,
+   192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24,
+   224/4, 240/4`) and non-global IPv6
    (`::/8, 64:ff9b::/96, 100::/64, 2001:db8::/32, 2002::/16, fc00::/7, fe80::/10,
    ff00::/8`). The egress path already refuses these before the table; clipping also
    strips the large reserved blocks feeds (e.g. FireHOL fullbogons) sometimes include.
+   The same step subtracts what the table must never hold, because the check runs
+   before the port policy and the endpoint exceptions and sees only an address:
+   - `CfaaReputationExemptAddrs`, single addresses: Telegram's published call
+     endpoints and the resolvers;
+   - `CfaaReputationExemptPrefixes`, whole ranges: the front addresses of delivery
+     networks that share one address among many unrelated sites, as the network
+     publishes them (Cloudflare, https://www.cloudflare.com/ips/). A feed lists such
+     an address for one site behind it; an entry would refuse all of them.
+
+   A listed block that crosses an exempt range keeps what lies outside it. Exempt
+   addresses still get the port policy (§3.1) and payload inspection (§4). These two
+   sets only shape the generated table, so a change to them comes with a regenerated
+   table, which `security_policy_hash` identifies, and no new generation (§2.4.2).
 6. **Aggregate sanity** — fail under `-min-ranges` (default 10k IPv4 ranges),
    under `-min-ranges6` (default 100 IPv6 ranges), or over `-max-coverage`
    (default 64M IPv4 addresses; poison guard).

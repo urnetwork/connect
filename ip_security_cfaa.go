@@ -22,8 +22,10 @@ package connect
 // ip_security_cfaa_block.go and security/main.go. cfaaBlockedIp4/cfaaBlockedIp6,
 // below, binary-search the packed tables via the shared zero-allocation
 // searches in ip_util.go. The generator subtracts the addresses of
-// CfaaReputationExemptAddrs from every feed, so the reputation check that runs
-// first can never turn off an exact endpoint exception or a resolver.
+// CfaaReputationExemptAddrs and the ranges of CfaaReputationExemptPrefixes
+// from every feed, so the reputation check that runs first can never turn off
+// an exact endpoint exception, a resolver or the shared front addresses of a
+// delivery network.
 
 import (
 	"encoding/binary"
@@ -190,8 +192,9 @@ func (self *cfaaDetector) inspectReason(ip net.IP, port int, protocol IpProtocol
 //     dohOperatorTlsNames): resolution infrastructure, which the blocker
 //     generator excludes from its table for the same reason.
 //
-// Feeds list such addresses from honeypot reports. The reputation check stays
-// authoritative for every other address.
+// Feeds list such addresses from honeypot reports. Whole ranges are exempt in
+// CfaaReputationExemptPrefixes. The reputation check stays authoritative for
+// every other address.
 func CfaaReputationExemptAddrs() []netip.Addr {
 	addrs := map[netip.Addr]bool{}
 	addIpv4 := func(v uint32) {
@@ -219,6 +222,51 @@ func CfaaReputationExemptAddrs() []netip.Addr {
 		return a.Compare(b)
 	})
 	return exemptAddrs
+}
+
+// The published address ranges of delivery networks whose front addresses are
+// shared: one address answers for many unrelated sites, and only the server
+// name tells them apart. Canonical prefixes, IPv4 then IPv6, each copied from
+// the list the network publishes.
+//
+// The table only shapes the feed-generated reputation table, so a change here
+// comes with a regenerated table and no new SecurityPolicyRulesGeneration.
+var sharedFrontNetworkPrefixes = [...]netip.Prefix{
+	// Cloudflare IPv4 (https://www.cloudflare.com/ips/, read 2026-12-27; the
+	// list is dated 2023-09-28).
+	netip.MustParsePrefix("173.245.48.0/20"),
+	netip.MustParsePrefix("103.21.244.0/22"),
+	netip.MustParsePrefix("103.22.200.0/22"),
+	netip.MustParsePrefix("103.31.4.0/22"),
+	netip.MustParsePrefix("141.101.64.0/18"),
+	netip.MustParsePrefix("108.162.192.0/18"),
+	netip.MustParsePrefix("190.93.240.0/20"),
+	netip.MustParsePrefix("188.114.96.0/20"),
+	netip.MustParsePrefix("197.234.240.0/22"),
+	netip.MustParsePrefix("198.41.128.0/17"),
+	netip.MustParsePrefix("162.158.0.0/15"),
+	netip.MustParsePrefix("104.16.0.0/13"),
+	netip.MustParsePrefix("104.24.0.0/14"),
+	netip.MustParsePrefix("172.64.0.0/13"),
+	netip.MustParsePrefix("131.0.72.0/22"),
+
+	// Cloudflare IPv6 (the same page).
+	netip.MustParsePrefix("2400:cb00::/32"),
+	netip.MustParsePrefix("2606:4700::/32"),
+	netip.MustParsePrefix("2803:f800::/32"),
+	netip.MustParsePrefix("2405:b500::/32"),
+	netip.MustParsePrefix("2405:8100::/32"),
+	netip.MustParsePrefix("2a06:98c0::/29"),
+	netip.MustParsePrefix("2c0f:f248::/32"),
+}
+
+// The address ranges the blocked-ip reputation table must never hold, for the
+// table generator (security/main.go), which subtracts them from every feed as
+// it does CfaaReputationExemptAddrs. A feed lists a shared front address for
+// one of the sites behind it, and an entry would refuse all of them. Without
+// one the address still gets the port policy and payload inspection.
+func CfaaReputationExemptPrefixes() []netip.Prefix {
+	return slices.Clone(sharedFrontNetworkPrefixes[:])
 }
 
 // cfaaBlockedIp4 reports whether the IPv4 address ip — a network-order
