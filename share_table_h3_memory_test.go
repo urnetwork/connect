@@ -11,8 +11,9 @@ import (
 // R20 the rows are what the phone sizes bound: 48 KiB of sockets, 96 KiB of
 // STREAM roots and 28,864 bytes of send state, 91,648 of DATAGRAM queues,
 // 36 KiB of reassembly, 192 KiB of unprocessed packets and connection state,
-// and 159,948 bytes of application routes and queues.
-const shareTableH3FixedByteCount ByteCount = 661388
+// and 110,712 bytes of application routes and queues, beside a place of 4,108
+// for each small message to send.
+const shareTableH3FixedByteCount ByteCount = 612152 + testPhoneSmallSendPlaceCount*4108
 
 type shareTableH3Ledger struct {
 	reservation, stream, connection, fixed ByteCount
@@ -49,15 +50,15 @@ func TestTheShareTableH3RetainedPolicyBoundaries(t *testing.T) {
 	}{
 		// every retained target through 32 MiB takes the phone sizes: the
 		// old 24-MiB step and its draw boundary are gone
-		{mib(8), kib(256) + 661388, kib(256), kib(192), true},
-		{kib(11776) - 8, kib(256) + 661388, kib(256), kib(192), true},
-		{kib(11776), kib(256) + 661388, kib(256), kib(192), true},
-		{mib(16), kib(256) + 661388, kib(256), kib(192), true},
-		{mib(20), kib(256) + 661388, kib(256), kib(192), true},
-		{mib(24), kib(256) + 661388, kib(256), kib(192), true},
-		{mib(24) + 8, kib(256) + 661388, kib(256), kib(192), true},
-		{mib(28), kib(256) + 661388, kib(256), kib(192), true},
-		{mib(32), kib(256) + 661388, kib(256), kib(192), true},
+		{mib(8), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{kib(11776) - 8, kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{kib(11776), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{mib(16), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{mib(20), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{mib(24), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{mib(24) + 8, kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{mib(28), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
+		{mib(32), kib(256) + shareTableH3FixedByteCount, kib(256), kib(192), true},
 		{mib(32) + 8, kib(4096) + 1, kib(4096) + 1, kib(3072), false},
 		{mib(48), kib(6144), kib(6144), kib(4608), false},
 		{mib(128), kib(16384), kib(16384), kib(12288), false},

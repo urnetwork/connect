@@ -375,8 +375,10 @@ func (self *SendSequence) writeSelectedRecovery(item *sendItem, selection sendRe
 		switch recoveryKind {
 		case sendRecoveryNone, sendRecoverySelectiveGap, sendRecoveryCarrierChange:
 			// the receiver did not get a Pack, and the flows behind it on
-			// lane zero wait for this write: what data lanes are for
-			if self.logicalLane == 0 {
+			// lane zero wait for this write: what data lanes are for. Until a
+			// flow has met the hold there is none that a lane would have spared
+			// the wait, as when the pair's first Pack is written again.
+			if hold := self.logicalLaneOpeningHold; self.logicalLane == 0 && (hold == nil || 0 < hold.admittedByteCount.Load()) {
 				self.releaseLogicalLaneOpeningHold()
 			}
 		}
