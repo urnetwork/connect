@@ -1022,6 +1022,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newNormalDialTlsContext(settings, clientWebSocketNextProtos),
 				httpDialTlsContext: newNormalDialTlsContext(settings, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			dialers[dialer] = true
 		}
@@ -1038,6 +1040,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			// fragment
 			// this is the highest priority because it has no performance impact and additional security benefits
@@ -1049,6 +1053,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			// reorder
 			dialer3 := &clientDialer{
@@ -1059,6 +1065,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			// fragment+segment: the combined mode (tls-record AND tcp-segment
 			// fragmentation). It is the one desync that beats a reassembling
@@ -1076,6 +1084,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 
 			dialers[dialer1] = true
@@ -2478,12 +2488,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		// a platform transport's dial: the attempt holds its memory in the
 		// dial's ledger while it dials, waiting its turn while the ledger is
 		// full (net_http_dial_attempt_memory.go)
-		attemptCtx, releaseMemory, ok := dialAttemptMemoryFrom(evalCtx).acquire(evalCtx)
-		if !ok {
-			return nil
-		}
-		defer releaseMemory()
-		return eval(attemptCtx, dialer)
+		return dialAttemptMemoryFrom(evalCtx).eval(evalCtx, dialer, eval)
 	}
 
 	// The last resort's attempts. Each is this goroutine's once its result
@@ -2585,12 +2590,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					// its copy slot goes back as it ends, whoever hears of it
 					defer bounds.releaseCopySlot()
 				}
-				attemptCtx, releaseMemory, ok := dialAttemptMemoryFrom(attempt.ctx).acquire(attempt.ctx)
-				if !ok {
-					return nil
-				}
-				defer releaseMemory()
-				return eval(attemptCtx, dialer)
+				return dialAttemptMemoryFrom(attempt.ctx).eval(attempt.ctx, dialer, eval)
 			}()
 			if result == nil {
 				result = &evalResult{err: errLastResortNoResult}
@@ -4249,7 +4249,8 @@ func (self *ClientStrategy) WsDialContextWithDialer(ctx context.Context, url str
 		info := self.dialerInfo(dialer)
 		wsDialer := dialer.WsDialer(self.settings)
 		wsConn, response, err := wsDialer.DialContext(handleCtx, url, requestHeader)
-		refused := response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
+		refused := response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) ||
+			dialAttemptMemoryFrom(handleCtx).isRefused()
 		if self.log.V(2).Enabled() {
 			if err != nil {
 				self.log.Infof("[net]ws dial %s = %s\n", logRequestUrlText(url), logRequestErr(err))
@@ -4336,7 +4337,7 @@ func (self *ClientStrategy) H1DialContextWithDialer(ctx context.Context, address
 			info.observeRead(handleCtx, 0, err, false)
 			observeDialAttempt(handleCtx, err)
 		}
-		return causes.track(&evalResult{h1Conn: conn, dialerInfo: info, err: err, terminal: terminal})
+		return causes.track(&evalResult{h1Conn: conn, dialerInfo: info, err: err, terminal: terminal || dialAttemptMemoryFrom(handleCtx).isRefused()})
 	}
 	result := self.parallelEval(ctx, true, eval)
 	if result == nil {
@@ -4917,6 +4918,9 @@ type clientDialer struct {
 	// speak.
 	dialTlsContext     DialTlsContextFunction
 	httpDialTlsContext DialTlsContextFunction
+	// its dials report their tcp connection (startDialHandshake), so that an h1
+	// dial's attempt takes its memory there
+	takesMemoryAtHandshake bool
 	// dialContext, when set, is this dialer's PLAIN dial, for the schemes that
 	// have no tls dialer to reach a strategy through: http:// and ws://.
 	// Without it those schemes fall back to the shared ConnectSettings dial,
@@ -5264,6 +5268,10 @@ func (self *clientDialer) WsDialer(settings *ClientStrategySettings) *websocket.
 			if err != nil {
 				return nil, err
 			}
+			if err := startDialHandshake(ctx); err != nil {
+				conn.Close()
+				return nil, err
+			}
 			return NewWebSocketWriteBatchConn(conn), nil
 		}
 	}
@@ -5298,7 +5306,7 @@ func (self *clientDialer) Update(handleCtx context.Context, err error) {
 		admissionOnly, limited := len(causes) != 0, false
 		var retryAfter time.Duration
 		for _, cause := range causes {
-			if cause.err == errExtenderMemoryBudget {
+			if cause.err == errExtenderMemoryBudget || cause.err == errDialMemoryBudget {
 				continue
 			}
 			if limit, ok := cause.err.(*ExtenderLimitedError); ok && limit != nil && self.extenderConfig != nil {
