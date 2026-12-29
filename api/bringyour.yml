@@ -36712,6 +36712,7 @@ components:
       type: object
       required:
         - subscriptions
+        - pro
         - has_stripe_customer
         - update_time
       properties:
@@ -36783,6 +36784,12 @@ components:
                   - tao
                   - btc
                   - eth
+        pro:
+          type: boolean
+          description: >-
+            Whether the network has Pro now. The entries don't tell it. A payment that
+            came back takes Pro away while its subscription goes on, and a compute
+            plan brings Pro without an entry here.
         has_stripe_customer:
           type: boolean
           description: A Stripe customer exists for the network; gate for /stripe/customer-portal.
