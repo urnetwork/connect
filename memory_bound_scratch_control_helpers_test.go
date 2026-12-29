@@ -855,6 +855,10 @@ type memoryBoundScratchControlInFlightOperations struct {
 	// ready closes and stays until measured closes
 	// (memoryBoundScratchControlCall)
 	start func(i int, ready <-chan struct{}, measured <-chan struct{})
+	// the goroutines an operation the device lets run holds besides its caller.
+	// Given, not measured: a goroutine of an earlier operation that ends while one
+	// is measured would lower the bound of the many
+	goroutineCount int
 	// the goroutines of its own an operation waits in admission with, 0 for one
 	// that waits on its caller
 	waitingGoroutineCount int
@@ -994,23 +998,24 @@ func (self *memoryBoundScratchControlRemote) checkInFlight(
 	// a new API connection can land in either measure: a route's dial the
 	// warm operation left in flight, or one the strategy makes past the
 	// share on its route's handshake turn. One operation is measured twice
-	// and the measure with fewer goroutines is the operation's own
+	// and the measure with fewer goroutines is logged
 	one = self.measureInFlight(operations, 1)
 	if again := self.measureInFlight(operations, 1); again.goroutineCount < one.goroutineCount {
 		one = again
 	}
 	many = self.measureInFlight(operations, count)
-	memoryBoundScratchControlCheckInFlight(self.t, operations.name, operations.admittedCount, operations.waitingGoroutineCount, one, many)
+	memoryBoundScratchControlCheckInFlight(self.t, operations.name, operations.admittedCount, operations.goroutineCount, operations.waitingGoroutineCount, one, many)
 	return
 }
 
 // Logs one operation in flight and many, and checks the many against what
 // their ledger holds and against the budget-derived bound, scaled by the
-// goroutines one holds, with the goroutines of those that wait.
+// goroutines of one operation, with the goroutines of those that wait.
 func memoryBoundScratchControlCheckInFlight(
 	t *testing.T,
 	name string,
 	bound int,
+	goroutineCount int,
 	waitingGoroutineCount int,
 	one memoryBoundScratchControlInFlight,
 	many memoryBoundScratchControlInFlight,
@@ -1022,7 +1027,7 @@ func memoryBoundScratchControlCheckInFlight(
 		one.heapByteCount, one.stackByteCount, one.goroutineCount, one.chargedByteCount,
 		many.count, many.admittedCount, many.heapByteCount, many.stackByteCount, many.byteCount()/int64(max(1, many.admittedCount)), many.goroutineCount, many.chargedByteCount,
 		max(one.noiseByteCount, many.noiseByteCount),
-		bound, bound*max(1, one.goroutineCount),
+		bound, bound*goroutineCount,
 	)
 	if limit := many.chargedByteCount + memoryBoundScratchControlAllowanceByteCount; limit < many.byteCount() {
 		t.Errorf(
@@ -1032,10 +1037,10 @@ func memoryBoundScratchControlCheckInFlight(
 		)
 	}
 	waitingCount := waitingGoroutineCount * (many.count - many.admittedCount)
-	if limit := bound*max(1, one.goroutineCount) + waitingCount + 2 + memoryBoundScratchControlDialGoroutineCount; limit < many.goroutineCount {
+	if limit := bound*goroutineCount + waitingCount + 2 + memoryBoundScratchControlDialGoroutineCount; limit < many.goroutineCount {
 		t.Errorf(
 			"%d %s in flight hold %d goroutines, past the %d of the %d operations the device lets run at once (%d each), the %d of those that wait and one connection's dial",
-			many.count, name, many.goroutineCount, bound*max(1, one.goroutineCount), bound, one.goroutineCount, waitingCount,
+			many.count, name, many.goroutineCount, bound*goroutineCount, bound, goroutineCount, waitingCount,
 		)
 	}
 }

@@ -126,6 +126,7 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlDiscoveryBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
+		goroutineCount:   1,
 		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
@@ -176,6 +177,7 @@ func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
+		goroutineCount:   1,
 		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
@@ -228,6 +230,7 @@ func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlExitSetupBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
+		goroutineCount:   11,
 		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			args := exits.mint()
 			waitGroup.Add(1)
@@ -291,6 +294,7 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
+		goroutineCount:   2,
 		// the caller hands its request to the api's goroutine, which waits
 		// in admission in its place
 		waitingGoroutineCount: 1,
@@ -426,6 +430,7 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
+		goroutineCount:   1,
 		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
@@ -670,5 +675,5 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 		})
 		return
 	}
-	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), 0, measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
+	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), 2, 0, measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
 }
