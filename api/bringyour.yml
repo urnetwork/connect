@@ -4615,9 +4615,13 @@ paths:
         which are active and in good health.
         This allows random iteration by using the exclude input to mark
         visited providers.
-        A city or region the platform holds no admitted provider for is
+        A city or region the platform holds no admitted provider for, or
+        whose every provider the request's `exclude_client_ids` rules out, is
         answered from its region, then its country, unless `strict` is set;
-        each provider found that way carries `match`.
+        each provider found that way carries `match`. To walk through the
+        providers of one place with the exclude input, set `strict`: the
+        walk then ends where the place does, and doesn't go on into its
+        region and country.
         A request with `select` is in selector mode: providers are classified
         by capability (ip `dualstack` or `ipv4`, protocol `dualproto` or
         `tcp`) instead of excluded, every provider carries its
@@ -18090,6 +18094,14 @@ components:
                     "Invalid location" (see the endpoint) unless
                     `country_code` names a country.
                   type: string
+                strict_location:
+                  description: |
+                    Optional. True keeps the proxy in its `location`. Without
+                    it, when a city or a region has no provider available for
+                    the proxy, the proxy connects through one in the same
+                    region, then the same country, and never in another
+                    country.
+                  type: boolean
                 location:
                   description: |
                     Optional. Use one of `country_code` or `location`. A
@@ -20849,14 +20861,17 @@ components:
           type: boolean
         strict:
           description: |
-            Answer the requested targets only. Unset, as a client before the
-            field sends it, a `location_id` target that is a city or a region
-            the platform holds no admitted provider for is answered from its
-            region, then from its country if the region has none either, and
-            never from another country. Every other filter of the request
-            applies there, and each provider found that way carries `match`.
-            A target whose admitted providers the request's own exclusions
-            removed is not widened.
+            Answer the requested targets only: the one opt-out of nearby
+            locations. Unset, as a client before the field sends it, a
+            `location_id` target that is a city or a region is answered from
+            its region, then from its country if the region has none either,
+            and never from another country, in two cases: the platform holds
+            no admitted provider for it, or the request's
+            `exclude_client_ids` rules out every one it holds. Every filter
+            of the request applies there, `exclude_client_ids` included, and
+            each provider found that way carries `match`. A target with a
+            provider that `exclude_destinations` removed is not widened,
+            since the client may be using that provider.
           type: boolean
         exit_class:
           description: |

@@ -548,10 +548,12 @@ type FindProviders2Args struct {
 	// An older server ignores it, and the window clients still refuse unlisted
 	// peers.
 	RequirePostQuantumIdentity bool `json:"require_post_quantum_identity,omitempty"`
-	// Asks for the requested targets only. Unset, as before the field, a city
-	// or region target the platform holds no admitted provider for is
-	// answered from its region, then its country, and each provider found
-	// there carries its `Match`. An older server answers exactly either way.
+	// Asks for the requested targets only: the client's opt-out of nearby
+	// locations. Unset, as before the field, a city or region target the
+	// platform holds no admitted provider for, or whose every provider
+	// `ExcludeClientIds` rules out, is answered from its region, then its
+	// country, and each provider found there carries its `Match`. An older
+	// server widens only the first, and one before the field neither.
 	Strict bool `json:"strict,omitempty"`
 	// Puts the request in selector mode (server FP2-PROTOCOL.md §5): the
 	// server classifies providers by capability instead of excluding them,
