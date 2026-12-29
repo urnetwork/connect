@@ -409,6 +409,10 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 		return self.ctx.Err() != nil || flowCtx != nil && flowCtx.Err() != nil
 	}
 	if reserved, waiter := self.tcpReturnMemory.tryReserveOrQueue(natProviderTcpReturnSlotBytes); !reserved {
+		// while the returns before it wait for room, its source does too
+		if sourceId != (Id{}) {
+			self.client.returnTurnWaitChanged(sourceId, true)
+		}
 		select {
 		case <-self.ctx.Done():
 		case <-flowDone:
@@ -416,6 +420,9 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 			if self.afterReturnMemoryGrantForTest != nil {
 				self.afterReturnMemoryGrantForTest()
 			}
+		}
+		if sourceId != (Id{}) {
+			self.client.returnTurnWaitChanged(sourceId, false)
 		}
 		// A closed ready channel owns real bytes, even if cancellation won
 		// the select. Abandon returns a grant or removes the queued waiter.
