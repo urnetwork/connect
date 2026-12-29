@@ -117,7 +117,7 @@ func (self *callBesideDownloadsFixture) sendsDatagrams(flow *callTestFlow, paylo
 			// each fragment of it ends with its number
 			payload := binary.BigEndian.AppendUint32(nil, first+uint32(index))
 			payload = bytes.Repeat(payload, payloadByteCount/len(payload))
-			lease, err := flow.awaitReturnRead(nil, payload)
+			lease, err := flow.awaitReturnCredit(len(payload))
 			if err != nil {
 				return
 			}

@@ -472,7 +472,7 @@ func TestUdpReturnReadPortablePauseCancelsWithoutReading(t *testing.T) {
 	socket := newUdpReturnReadTestSocket(t, []byte("cancel-retains-kernel-owner"))
 	done := make(chan error, 1)
 	go func() {
-		lease, err := sequence.awaitReturnRead(socket, make([]byte, udpReadScratchByteCount(2048)))
+		_, lease, err := sequence.readReturn(socket, make([]byte, udpReadScratchByteCount(2048)))
 		if lease != nil {
 			lease.abort()
 		}

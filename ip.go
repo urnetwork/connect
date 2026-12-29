@@ -4451,14 +4451,7 @@ func (self *UdpSequence) runSocket(opened net.Conn) {
 				// a deadline installed before this read began waits again, and
 				// so does one that finds the source sending: a flow on which
 				// only the source sends keeps its socket, and so its port.
-				lease, err = self.awaitReturnRead(socket, buffer)
-				if err != nil {
-					if readDeadline.retry(self.quietStartTime(readStart), err) {
-						continue
-					}
-					return
-				}
-				n, err = socket.Read(buffer)
+				n, lease, err = self.readReturn(socket, buffer)
 				if n == 0 && err != nil && readDeadline.retry(self.quietStartTime(readStart), err) {
 					lease.abort()
 					continue
