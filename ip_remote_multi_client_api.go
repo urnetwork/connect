@@ -1026,6 +1026,10 @@ func (self *ApiMultiClientGenerator) NextDestinationsContext(ctx context.Context
 // answer too. A destination the caller excludes (`excludeDestinations`, the
 // window's own) is only skipped: its restored identity stays pending.
 //
+// The user's opt-out of nearby locations holds the same way for a destination
+// found outside the requested location, restored or answered to a request
+// from before the opt-out (ip_remote_multi_client_strict_location.go).
+//
 // The discovery request names windowDestinations, the exits the asking
 // window holds, as its `WindowDestinations`; the confirmation names none.
 func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context, count int, excludeDestinations []MultiHopId, windowDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter, providerSelect *FindProvidersSelect) (map[MultiHopId]DestinationStats, bool, error) {
@@ -1107,9 +1111,11 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		restoredDestinations = nil
 	}
 	for _, destination := range restoredDestinations {
-		if self.excludesDestination(destination) {
-			// a provider this generator excludes: forgotten, so it never comes
-			// back through the identity it held
+		if self.excludesDestination(destination) ||
+			self.refusesLocationMatch(self.identityState.RestoredLocationMatch(destination)) {
+			// a provider this generator excludes, or one outside the location
+			// the user keeps to: forgotten, so it never comes back through the
+			// identity it held
 			self.identityState.ForgetRestored(destination)
 			continue
 		}
@@ -1215,14 +1221,16 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		// the exclusions as they stand now the requests are back: a provider
 		// excluded while they were out is not handed back by this answer
 		// either. A restored identity is forgotten; a fixed spec has none.
-		if self.excludesDestination(destination) {
+		locationMatch := self.identityState.RestoredLocationMatch(destination)
+		if self.excludesDestination(destination) || self.refusesLocationMatch(locationMatch) {
 			self.identityState.ForgetRestored(destination)
 			continue
 		}
 		if !requireModern {
 			destinations[destination] = DestinationStats{
-				Location:     self.undiscoveredLocation(destination, nil),
-				undiscovered: true,
+				Location:      self.undiscoveredLocation(destination, nil),
+				LocationMatch: locationMatch,
+				undiscovered:  true,
 			}
 			continue
 		}
@@ -1240,8 +1248,9 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		}
 		if modern {
 			destinations[destination] = DestinationStats{
-				Location:     self.undiscoveredLocation(destination, confirmedLocations),
-				undiscovered: true,
+				Location:      self.undiscoveredLocation(destination, confirmedLocations),
+				LocationMatch: locationMatch,
+				undiscovered:  true,
 			}
 		} else {
 			// a destination with no restored identity forgets nothing
@@ -1262,8 +1271,9 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 		discoveredDestinations := map[MultiHopId]DestinationStats{}
 		addProviderDestinations(discoveredDestinations, discoveryResult.Providers, selectorMode)
 		for destination, stats := range discoveredDestinations {
-			// discovery sent the exclusions as they stood before it
-			if self.excludesDestination(destination) {
+			// discovery sent the exclusions, and whether it was strict, as
+			// they stood before it
+			if self.excludesDestination(destination) || self.refusesLocationMatch(stats.LocationMatch) {
 				self.identityState.ForgetRestored(destination)
 				continue
 			}
@@ -1285,7 +1295,8 @@ func (self *ApiMultiClientGenerator) nextDestinationsContext(ctx context.Context
 // requires a modern provider, so a provider that is not modern is answered
 // empty too. An id this generator excludes is answered empty without a
 // request, as discovery would never return it either, and so is one it
-// excluded while the request was out.
+// excluded while the request was out. The answer keeps the level discovery
+// found the provider at (ip_remote_multi_client_strict_location.go).
 func (self *ApiMultiClientGenerator) NextDestinationsForClientId(clientId Id, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
 	destinations, _, err := self.nextDestinationsForClientId(clientId, excludeDestinations, nil, rankMode, nil)
 	return destinations, err
@@ -1345,8 +1356,13 @@ func (self *ApiMultiClientGenerator) nextDestinationsForClientId(clientId Id, ex
 	}
 	selectorMode := self.observeSelectorMode(providerSelect, result)
 	addProviderDestinations(destinations, result.Providers, selectorMode)
-	for destination := range destinations {
-		if self.excludesDestination(destination) {
+	for destination, stats := range destinations {
+		// asked for by name, not in a location
+		if stats.LocationMatch == LocationMatchExact {
+			_, stats.LocationMatch = self.destinationLocations.get(destination)
+			destinations[destination] = stats
+		}
+		if self.excludesDestination(destination) || self.refusesLocationMatch(stats.LocationMatch) {
 			delete(destinations, destination)
 		}
 	}
@@ -1700,12 +1716,14 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 			}
 			return nil, err
 		}
+		location, locationMatch := self.destinationLocations.get(destination)
 		self.identityState.Record(&WindowClientIdentity{
 			ClientId:          args.ClientId,
 			ByJwt:             args.ClientAuth.ByJwt,
 			InstanceId:        args.ClientAuth.InstanceId,
 			Destination:       destination,
-			Location:          self.destinationLocations.get(destination),
+			Location:          location,
+			LocationMatch:     locationMatch,
 			ProvideSecretKeys: args.provideSecretKeys,
 		})
 	}

@@ -17,6 +17,11 @@ package connect
 //     saved one, is the destination's. A fixed destination without one stays
 //     unknown, as before.
 //
+// The level discovery found a destination at (DestinationStats.LocationMatch)
+// goes the same way, by destination and with its identity: a provider outside
+// the requested location still is after it was asked for by name, or resumed
+// after a restart, neither of which says where it was asked for.
+//
 // Each names only the places the platform knows: not a region or city that
 // repeats the country (provider_location_places.go).
 
@@ -24,13 +29,20 @@ import (
 	"sync"
 )
 
+// Where discovery found a destination: its location, nil when the answer had
+// none, and its level.
+type destinationLocation struct {
+	location      *ProviderLocation
+	locationMatch LocationMatch
+}
+
 // The discovered locations by destination, bounded: the oldest go first. Safe
 // for concurrent use.
 type destinationLocations struct {
 	stateLock sync.Mutex
 	// the most kept; non-positive keeps none
 	maxCount  int
-	locations map[MultiHopId]*ProviderLocation
+	locations map[MultiHopId]destinationLocation
 	// the destinations by when their location was first kept
 	order []MultiHopId
 }
@@ -38,11 +50,13 @@ type destinationLocations struct {
 func newDestinationLocations(maxCount int) *destinationLocations {
 	return &destinationLocations{
 		maxCount:  maxCount,
-		locations: map[MultiHopId]*ProviderLocation{},
+		locations: map[MultiHopId]destinationLocation{},
 	}
 }
 
-// Keeps the location of each destination that has one.
+// Keeps the location and the level of each destination that has a location or
+// is outside the requested one. An answer without a location keeps the
+// destination's last one.
 func (self *destinationLocations) putAll(destinations map[MultiHopId]DestinationStats) {
 	if self == nil || self.maxCount <= 0 {
 		return
@@ -50,13 +64,21 @@ func (self *destinationLocations) putAll(destinations map[MultiHopId]Destination
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	for destination, stats := range destinations {
-		if stats.Location == nil {
-			continue
+		found := destinationLocation{
+			location:      stats.Location,
+			locationMatch: stats.LocationMatch,
 		}
-		if _, ok := self.locations[destination]; !ok {
+		previous, ok := self.locations[destination]
+		if !ok {
+			if found == (destinationLocation{}) {
+				continue
+			}
 			self.order = append(self.order, destination)
 		}
-		self.locations[destination] = stats.Location
+		if found.location == nil {
+			found.location = previous.location
+		}
+		self.locations[destination] = found
 	}
 	for self.maxCount < len(self.order) {
 		delete(self.locations, self.order[0])
@@ -64,14 +86,15 @@ func (self *destinationLocations) putAll(destinations map[MultiHopId]Destination
 	}
 }
 
-// The location kept for the destination, nil for none.
-func (self *destinationLocations) get(destination MultiHopId) *ProviderLocation {
+// The location and the level kept for the destination: nil and exact for none.
+func (self *destinationLocations) get(destination MultiHopId) (*ProviderLocation, LocationMatch) {
 	if self == nil {
-		return nil
+		return nil, LocationMatchExact
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	return self.locations[destination]
+	found := self.locations[destination]
+	return found.location, found.locationMatch
 }
 
 // The location of an undiscovered destination (a fixed one, or a restored

@@ -2476,8 +2476,10 @@ type ClientSendRecoveryStatsSnapshot struct {
 	ReliableAdmissionByteLimitMinimum uint64
 	// Waits a send sequence started because the shared resend budget had no
 	// room for what its own window would admit, with no other gate holding
-	// it: one per wait, however long it lasts. A provider releases a silent
-	// source under these (RemoteUserNatProviderSettings
+	// it, one per wait, however long it lasts; and waits of a sender for its
+	// sequence to open with no idle one to make way, one more each time it
+	// looks again and still finds none. A provider releases a silent source
+	// under these (RemoteUserNatProviderSettings
 	// .ReturnSendContendedAbandonTimeout).
 	ResendBudgetRefusalCount uint64
 	// Age of the newest acknowledgement of an item carried by an unreliable
@@ -2659,14 +2661,19 @@ type Client struct {
 	receiveAckRouteWriteWaitNanosByTransport    [ackTransportSlotCount]atomic.Uint64
 	receiveAckRouteWriteTimeoutByTransport      [ackTransportSlotCount]atomic.Uint64
 
-	// The destinations whose send sequences wait on the shared resend budget
-	// alone, how many of their sequences each, and the notice of a sequence
-	// starting such a wait (resendBudgetBoundChanged). A provider reads them
-	// to tell a client the budget starves from one that holds it silently.
+	// The destinations that wait for room no idle sequence can give: how many
+	// of their send sequences wait on the shared resend budget alone and of
+	// their senders for a sequence to open, and the notice of such a wait
+	// starting (resendBudgetBoundChanged). A provider reads them to tell a
+	// client that finds no room from one that holds it silently.
 	resendBudgetContentionLock           sync.Mutex
 	resendBudgetBoundDestinationIdCounts map[Id]int
 	resendBudgetContentionMonitor        *Monitor
 	resendBudgetRefusalCount             atomic.Uint64
+	// The destinations with a return that waits for its turn, and how many
+	// each has (returnTurnWaitChanged). They wait for what the returns before
+	// theirs wait for.
+	returnTurnDestinationIdCounts map[Id]int
 
 	// set once by the provider of an exit (boundWindowsByLine)
 	windowsBoundByLine atomic.Bool
@@ -3157,9 +3164,10 @@ func (self *Client) SendRecoveryStats() ClientSendRecoveryStatsSnapshot {
 	}
 }
 
-// A send sequence of this client started or ended a wait on the shared resend
-// budget alone (SendSequence.setResendBudgetBound). A start is counted and
-// notified in the same locked scope as the change.
+// A wait for room started or ended: a send sequence's on the shared resend
+// budget alone (SendSequence.setResendBudgetBound), or a sender's for its
+// sequence to open, with no idle one to make way (SendBuffer.openSendSequence).
+// A start is counted and notified in the same locked scope as the change.
 func (self *Client) resendBudgetBoundChanged(destinationId Id, bound bool) {
 	self.resendBudgetContentionLock.Lock()
 	defer self.resendBudgetContentionLock.Unlock()
@@ -3172,16 +3180,40 @@ func (self *Client) resendBudgetBoundChanged(destinationId Id, bound bool) {
 		self.resendBudgetContentionMonitorWithLock().NotifyAll()
 		return
 	}
-	if count := self.resendBudgetBoundDestinationIdCounts[destinationId]; count <= 1 {
-		delete(self.resendBudgetBoundDestinationIdCounts, destinationId)
+	endDestinationWait(self.resendBudgetBoundDestinationIdCounts, destinationId)
+}
+
+// A return to the destination started or ended its wait for its turn at the
+// provider (RemoteUserNatProvider.startReturnMemoryOperationForSource). The
+// wait is not one for room of its own, so it is neither counted nor a reason to
+// check; it is notified only while some destination waits for room.
+func (self *Client) returnTurnWaitChanged(destinationId Id, waiting bool) {
+	self.resendBudgetContentionLock.Lock()
+	defer self.resendBudgetContentionLock.Unlock()
+	if waiting {
+		if self.returnTurnDestinationIdCounts == nil {
+			self.returnTurnDestinationIdCounts = map[Id]int{}
+		}
+		self.returnTurnDestinationIdCounts[destinationId] += 1
+		if 0 < len(self.resendBudgetBoundDestinationIdCounts) {
+			self.resendBudgetContentionMonitorWithLock().NotifyAll()
+		}
+		return
+	}
+	endDestinationWait(self.returnTurnDestinationIdCounts, destinationId)
+}
+
+func endDestinationWait(counts map[Id]int, destinationId Id) {
+	if count := counts[destinationId]; count <= 1 {
+		delete(counts, destinationId)
 	} else {
-		self.resendBudgetBoundDestinationIdCounts[destinationId] = count - 1
+		counts[destinationId] = count - 1
 	}
 }
 
-// How many destinations the shared resend budget alone holds now, with a
-// notice armed at the same instant. The notice fires when a sequence next
-// starts such a wait, so one wake covers every start since.
+// How many destinations wait for room now, with a notice armed at the same
+// instant. The notice fires when such a wait next starts, or meanwhile one for
+// a turn, so one wake covers every start since.
 func (self *Client) resendBudgetContention() (notify <-chan struct{}, destinationCount int) {
 	self.resendBudgetContentionLock.Lock()
 	defer self.resendBudgetContentionLock.Unlock()
@@ -3190,15 +3222,15 @@ func (self *Client) resendBudgetContention() (notify <-chan struct{}, destinatio
 	return
 }
 
-// The destinations the shared resend budget alone holds now.
-func (self *Client) resendBudgetBoundDestinationIds() []Id {
+// The destinations that wait now, for room or behind those that do. One that
+// does both is named twice.
+func (self *Client) resendBudgetWaitingDestinationIds() []Id {
 	self.resendBudgetContentionLock.Lock()
 	defer self.resendBudgetContentionLock.Unlock()
-	destinationIds := make([]Id, 0, len(self.resendBudgetBoundDestinationIdCounts))
-	for destinationId := range self.resendBudgetBoundDestinationIdCounts {
-		destinationIds = append(destinationIds, destinationId)
-	}
-	return destinationIds
+	return slices.AppendSeq(
+		slices.Collect(maps.Keys(self.resendBudgetBoundDestinationIdCounts)),
+		maps.Keys(self.returnTurnDestinationIdCounts),
+	)
 }
 
 // Created on first use, so a client a fixture builds without its constructor
@@ -7326,9 +7358,9 @@ func (self *SendBuffer) openSendSequence(
 	// to retire now. The sequence decides on its own loop: it retires only if
 	// it is still idle, as at its idle timeout, and otherwise declines, which
 	// notifies admission waiters so they can ask the next one. A sequence that
-	// declined with no Pack since is not asked again until a Pack opens on it
-	// (its idle condition's modification id moves), so a waiter never asks the
-	// same idle condition held open over and over. A sequence already asked
+	// declined with no Pack since is not asked again while its idle condition is
+	// held open, so a waiter never asks the same one over and over
+	// (SendSequence.reclaimableSince). A sequence already asked
 	// keeps the request and is the one chosen again until it retires or
 	// declines. With none to ask, the caller waits for the next sequence that
 	// goes idle, and reclaimIdle reports true.
@@ -7495,6 +7527,9 @@ func (self *SendBuffer) openSendSequence(
 			deadline = time.After(timeout)
 		}
 		idleWanted := reclaimIdle(notify)
+		if idleWanted {
+			self.client.resendBudgetBoundChanged(id.Destination, true)
+		}
 		var ready <-chan struct{}
 		if waiter != nil {
 			ready = waiter.ready
@@ -7509,6 +7544,7 @@ func (self *SendBuffer) openSendSequence(
 		case <-self.ctx.Done():
 		}
 		if idleWanted {
+			self.client.resendBudgetBoundChanged(id.Destination, false)
 			func() {
 				self.mutex.Lock()
 				defer self.mutex.Unlock()
@@ -12779,7 +12815,8 @@ sendSequenceLoop:
 			// activity and renews idle life as a failed idle close does, so
 			// the next pass offers it as recently active. With no activity,
 			// only an idle condition held open (an open Pack, a pinned lane
-			// zero) declined: not offered again until a Pack opens on it.
+			// zero) declined: not offered again while it is held
+			// (reclaimableSince).
 			if self.idleCondition.Checkpoint() == checkpointId && self.resendQueue.Len() == 0 &&
 				scheduler.Len() == 0 {
 				self.reclaimDeclinedModId.Store(checkpointId + 1)

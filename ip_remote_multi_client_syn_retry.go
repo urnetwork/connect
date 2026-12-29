@@ -63,6 +63,8 @@ type tcpSynRetry struct {
 	retryLineage uint64
 	references   uint32
 	queued       bool
+	// The exit that had the SYN went without an answer, so the next one gets it.
+	exitGone bool
 	// Weak index links are detached before final credit release. Cache or
 	// queued/in-flight references own the struct throughout membership.
 	publicationPrevious, publicationNext *tcpSynRetry

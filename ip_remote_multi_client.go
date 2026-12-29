@@ -7146,6 +7146,8 @@ func (self *RemoteUserNatMultiClient) updateClient(update *multiClientChannelUpd
 // fail-fast rst is correct), unestablished flows (no proven connection to
 // migrate; their own re-race already covers them), and rebindable flows with
 // no live under-cap replacement -- keeps the teardown-with-signal behavior.
+// A tcp connection that the exit has not answered yet has no remote end there:
+// it goes on with the next exit (leaveUnansweredToNextExitWithLock).
 func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 	self.takeFlowsOffClient(client, true)
 }
@@ -7182,6 +7184,7 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 	// or a new one (the app re-dialed).
 	reboundFlows := []reboundFlow{}
 	reboundReplacementCount := 0
+	unansweredCount := 0
 
 	func() {
 		self.stateLock.Lock()
@@ -7277,6 +7280,11 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 
 		for _, update := range teardownUpdates {
 			update.stateLock.Lock()
+			if update.leaveUnansweredToNextExitWithLock() {
+				update.stateLock.Unlock()
+				unansweredCount += 1
+				continue
+			}
 			update.discoveryAttemptStamp.Add(1)
 			update.sourceReset.Store(true)
 			update.invalidateNativeAckRetryWithLock()
@@ -7316,6 +7324,9 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 
 	for _, update := range synRetryReleases {
 		update.releaseSynRetryMemory()
+	}
+	if 0 < unansweredCount {
+		self.wakePublishedSynRetries()
 	}
 
 	// recorded outside stateLock -- the metrics take their own lock, and
@@ -18340,11 +18351,15 @@ func (self *multiClientWindow) expand(
 				// here, under the same lock as the install, either the
 				// removal's cut finds the installed client or this read finds
 				// the removal, whatever the generator excludes
-				// (ip_remote_multi_client_removed_providers.go). A fixed
+				// (ip_remote_multi_client_removed_providers.go). The same for
+				// a provider outside the location the user kept the
+				// connection to meanwhile
+				// (ip_remote_multi_client_strict_location.go). A fixed
 				// generator's deferred destination is never excluded at
 				// runtime.
 				if !args.deferredClientArgs &&
 					(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+						self.strictLocationRefuses(args) ||
 						self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 					excluded = true
 					return
