@@ -49,7 +49,8 @@ const natProviderReturnPlaceLimit = int(natProviderTcpReturnBytes / natProviderT
 // 64 KiB precharged synchronous TCP callback/item workspace (two 32-KiB slots);
 // 32 KiB ingress ACK/RST decoding/grouping workspace (one nonblocking slot);
 // 32 KiB ordinary ingress decoding/grouping workspace (one nonblocking slot);
-// 64 KiB allocator/map growth slack. The per-source row covers lifecycle,
+// 64 KiB allocator/map growth slack, with the evidence that is in use without
+// a lifecycle (sourceAckEvidenceWithLock). The per-source row covers lifecycle,
 // evidence, diagnostics, mode/priority maps and six leaf tombstones, of an
 // active source and of a tombstone beside it (sourcePlacesTakenWithLock). The
 // sources that returns bring with their slots (natProviderReturnPlaceLimit) are
