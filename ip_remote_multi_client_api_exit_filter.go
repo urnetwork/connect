@@ -10,8 +10,10 @@ package connect
 //
 // The filter is live: each request reads it as it stands when the request is
 // built. Exits already in a window stay until their owner replaces them
-// (RemoteUserNatMultiClient.Shuffle), or, for Strict alone, ends those outside
-// the requested location (RemoteUserNatMultiClient.SyncStrictLocation).
+// (RemoteUserNatMultiClient.SyncExitFilter), or, for Strict alone, ends those
+// outside the requested location (RemoteUserNatMultiClient.SyncStrictLocation).
+// Either way the windows then ask at once with the new filter: the user who
+// drops a filter that found nothing doesn't wait out the search it left empty.
 //
 // What the server says about the filter is handed to the observer after each
 // answer, outside every lock: a refusal for UR Pro
@@ -153,6 +155,18 @@ func (self *ApiMultiClientGenerator) SetExitFilter(exitFilter ExitFilter) {
 
 func (self *ApiMultiClientGenerator) ExitFilter() ExitFilter {
 	return self.exitFilter.get()
+}
+
+// Makes the connection follow a change of the generator's exit class or carrier
+// (ApiMultiClientGenerator.SetExitFilter), which the caller has made: the
+// windows replace their exits, as a shuffle does, and ask at once with the new
+// filter. For a change of Strict alone, SyncStrictLocation keeps the exits in
+// the location.
+func (self *RemoteUserNatMultiClient) SyncExitFilter() {
+	self.Shuffle()
+	for _, window := range self.windows {
+		window.askAgain()
+	}
 }
 
 // Sets the function told what each answer to a filtered request said about the

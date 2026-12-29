@@ -71,6 +71,12 @@ func (self *multiClientWindow) syncStrictLocation() {
 		self.forgetRemovedIdentityRestore(client)
 		client.Cancel()
 	}
+	self.askAgain()
+}
+
+// Asks the platform again at once after a change of what the window asks for:
+// whatever backoff its last empty passes left, and in a search in progress too.
+func (self *multiClientWindow) askAgain() {
 	self.clearDiscoveryExpandRetry()
 	self.listAgainInSearch()
 	self.resizeMonitor.NotifyAll()
