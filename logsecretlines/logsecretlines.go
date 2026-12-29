@@ -40,7 +40,7 @@ func quotedJson(text string, depth int) string {
 }
 
 // Each way a source writes a secret, and what stays of the line: everything but the
-// secret.
+// secret. A line has one secret.
 func WithSecret() []SecretLine {
 	return []SecretLine{
 		// a platform's log, in logcat's form
@@ -111,7 +111,7 @@ func WithSecret() []SecretLine {
 		{"redis://:hunter2pass@localhost/0", "hunter2pass", "redis://:", "@localhost/0"},
 		{`{"socks_proxy_url":"socks5h:\/\/alice:hunter2pass@10.0.0.1:1080"}`, "hunter2pass", `socks5h:\/\/alice:`, `@10.0.0.1:1080"}`},
 		{"next=socks5%3A%2F%2Falice%3Ahunter2pass%4010.0.0.1%3A1080", "hunter2pass", "%2F%2Falice%3A", "%4010.0.0.1%3A1080"},
-		{"proxy socks5h://" + SignedProxyId + ":x@proxy.example:1080", SignedProxyId, "socks5h://", ":"},
+		{"proxy socks5h://" + SignedProxyId + ":@proxy.example:1080", SignedProxyId, "socks5h://", ":@proxy.example:1080"},
 		{"proxy http://" + SignedProxyId + "@proxy.example:80", SignedProxyId, "http://", "@proxy.example:80"},
 		{"proxy https://" + strings.ToLower(SignedProxyId) + ".proxy.example:443", strings.ToLower(SignedProxyId), "https://", ".proxy.example:443"},
 		{"open wss://proxy.example/device-rpc?proxy=" + SignedProxyId, SignedProxyId, "?proxy=", ""},

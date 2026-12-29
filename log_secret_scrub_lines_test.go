@@ -2,6 +2,7 @@ package connect_test
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +35,23 @@ func TestScrubLogSecretsReplacesEachSecretAlone(t *testing.T) {
 		if again := scrub(scrubbed); again != scrubbed {
 			t.Errorf("%q\n  scrubbed again %q", scrubbed, again)
 		}
+	}
+}
+
+// A link's login whose name is a hosted proxy's signed id has two secrets, the name
+// and the password, and each is replaced by itself.
+func TestScrubLogSecretsReplacesALoginsNameAndPassword(t *testing.T) {
+	values := []string{}
+	line := "proxy socks5h://" + logsecretlines.SignedProxyId + ":x@proxy.example:1080"
+	scrubbed := string(connect.ScrubLogSecretsFunc([]byte(line), func(value []byte) []byte {
+		values = append(values, string(value))
+		return []byte("<secret:0123456789ab>")
+	}))
+	if want := "proxy socks5h://<secret:0123456789ab>:<secret:0123456789ab>@proxy.example:1080"; scrubbed != want {
+		t.Errorf("%q\n  became %q\n  want   %q", line, scrubbed, want)
+	}
+	if !slices.Equal(values, []string{logsecretlines.SignedProxyId, "x"}) {
+		t.Errorf("the secrets %q", values)
 	}
 }
 
