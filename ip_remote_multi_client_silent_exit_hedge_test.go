@@ -57,6 +57,7 @@ func newSilentExitTestHarness(t *testing.T, providers *silentExitTestProviders, 
 	return newColdHoldTestHarnessOverExits(t, providers.specs, host, nil, func(settings *MultiClientSettings) {
 		settings.SilentExitHedgeBudget = budget
 		settings.ColdStartStats = stats
+		settings.WindowClientStats = NewWindowClientStats()
 	})
 }
 
@@ -122,6 +123,11 @@ func TestColdDeviceConnectsPastASilentFirstExit(t *testing.T) {
 			counts.AddedExitAnswers.CumulativeCounts[3] != 0 || counts.AddedExitAnswers.CumulativeCounts[5] != 1 {
 			t.Fatalf("the device's start counted as %+v", counts)
 		}
+		// the first exit and the added one, until the device ends
+		AssertEqual(t, counts.HeldExits, int64(2))
+		h.multiClient.Close()
+		h.sleep(time.Second)
+		AssertEqual(t, stats.Counts().HeldExits, int64(0))
 	})
 }
 

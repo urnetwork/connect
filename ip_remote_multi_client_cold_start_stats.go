@@ -70,6 +70,7 @@ type ColdStartStats struct {
 	hedgeExits    atomic.Uint64
 	hedgesRefused atomic.Uint64
 	candidates    atomic.Uint64
+	heldExits     atomic.Int64
 	firstExit     coldStartAnswerCounts
 	addedExit     coldStartAnswerCounts
 }
@@ -99,6 +100,8 @@ type ColdStartCounts struct {
 	HedgesRefused uint64
 	// Window clients the devices began to build, admitted or not.
 	Candidates uint64
+	// Window clients the devices hold now.
+	HeldExits int64
 	// Started devices by the time from the first TCP SYN to the first answer,
 	// given by an exit the hold or the full windows built.
 	FirstExitAnswers ColdStartAnswers
@@ -118,6 +121,7 @@ func (self *ColdStartStats) Counts() ColdStartCounts {
 		HedgeExits:       self.hedgeExits.Load(),
 		HedgesRefused:    self.hedgesRefused.Load(),
 		Candidates:       self.candidates.Load(),
+		HeldExits:        self.heldExits.Load(),
 		FirstExitAnswers: self.firstExit.snapshot(),
 		AddedExitAnswers: self.addedExit.snapshot(),
 	}
@@ -171,4 +175,19 @@ func (self *multiClientWindow) noteColdStartCandidate(fixedDestination bool) {
 		return
 	}
 	self.settings.ColdStartStats.candidates.Add(1)
+}
+
+// Replaces what a window's last pass counted of its clients by what this one
+// did, as WindowClientStats.moveClientLabels does. Nil-safe.
+func (self *ColdStartStats) moveHeldExits(from windowClientLabelCounts, to windowClientLabelCounts) {
+	if self == nil || from == to {
+		return
+	}
+	delta := int64(0)
+	for ip := range windowStatsIpCount {
+		for protocol := range windowStatsProtocolCount {
+			delta += to[ip][protocol] - from[ip][protocol]
+		}
+	}
+	self.heldExits.Add(delta)
 }

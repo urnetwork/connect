@@ -16979,6 +16979,7 @@ func (self *multiClientWindow) resize() {
 	defer func() {
 		windowClientStats.moveWindowState(self.windowType, publishedWindowState, windowStateNone)
 		windowClientStats.moveClientLabels(self.windowType, self.publishedClientLabels, windowClientLabelCounts{})
+		self.settings.ColdStartStats.moveHeldExits(self.publishedClientLabels, windowClientLabelCounts{})
 	}()
 	warningTransitions := windowWarningTransitions{}
 	for {
@@ -18059,6 +18060,7 @@ func (self *multiClientWindow) resize() {
 			// replacing what the last pass published
 			clientLabels := self.clientLabelCounts()
 			windowClientStats.moveClientLabels(self.windowType, self.publishedClientLabels, clientLabels)
+			self.settings.ColdStartStats.moveHeldExits(self.publishedClientLabels, clientLabels)
 			self.publishedClientLabels = clientLabels
 		}
 
