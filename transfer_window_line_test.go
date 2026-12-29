@@ -1198,6 +1198,37 @@ func TestWindowLineKeepsTheOwnTimeWhenADownloadEnds(t *testing.T) {
 	}
 }
 
+// Root cause: the answers of a client come late on its path, and a cut shows that.
+// While they came in groups, a later cut took the sequence's own queue for the path.
+// When that showed, what the first one had found was gone as well, and the downloads
+// were held to much less than the path needs.
+func TestWindowLineKeepsWhatThePathNeeds(t *testing.T) {
+	const bitRate, path, together = 1.5e6, 3 * time.Second, 1500 * time.Millisecond
+	line := &countedLine{bitRate: constantly(bitRate), later: func(at time.Duration) time.Duration {
+		switch {
+		case at < 3*time.Second:
+			return 0
+		case 28*time.Second <= at && at < 34*time.Second:
+			return path + together - at%together
+		}
+		return path
+	}}
+	needs := ByteCount(bitRate / 8 * path.Seconds())
+	found, mistaken, showed := false, false, false
+	line.run(70*time.Second, func(at time.Duration) {
+		ownTime := line.line.ownTime
+		found = found || path <= ownTime && ownTime < path+500*time.Millisecond
+		mistaken = mistaken || found && path+time.Second < ownTime
+		showed = showed || mistaken && ownTime < path+500*time.Millisecond
+		if showed && line.bounded && line.limit < needs {
+			t.Fatalf("after %.1f s %d bytes may be under way, the path needs %d", at.Seconds(), line.limit, needs)
+		}
+	})
+	if !showed {
+		t.Errorf("premise: the path was found %t, a queue was taken for it %t, and that showed %t", found, mistaken, showed)
+	}
+}
+
 // The line is weak for a while and fast again, and from then on, or all the time,
 // what the client sends takes long. The bound of the weak line is too low then.
 // It ends, so the transfer gets its speed back: also when all that is under way
