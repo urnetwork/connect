@@ -109,9 +109,12 @@ func (self *extenderDnsForwarder) run() {
 		case <-self.ctx.Done():
 			return
 		case query := <-self.queries:
-			if answerBytes := self.resolveQuery(query); answerBytes != nil {
-				self.writeAnswer(query, answerBytes)
-			}
+			// a query's failure costs its own answer, not the worker
+			self.server.containConnection(func() {
+				if answerBytes := self.resolveQuery(query); answerBytes != nil {
+					self.writeAnswer(query, answerBytes)
+				}
+			})
 		}
 	}
 }

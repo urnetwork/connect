@@ -94,7 +94,7 @@ func (self *ExtenderServer) relayDatagram(
 	relayWorkers.Add(2)
 
 	// client carrier -> destination
-	go func() {
+	go self.containConnection(func() {
 		defer relayWorkers.Done()
 		defer relayCancel()
 		buffer := make([]byte, extenderDatagramReadBufferSize)
@@ -116,10 +116,10 @@ func (self *ExtenderServer) relayDatagram(
 			}
 			room.Passed()
 		}
-	}()
+	})
 
 	// destination -> client carrier
-	go func() {
+	go self.containConnection(func() {
 		defer relayWorkers.Done()
 		defer relayCancel()
 		buffer := make([]byte, extenderDatagramReadBufferSize)
@@ -143,11 +143,11 @@ func (self *ExtenderServer) relayDatagram(
 				return
 			}
 		}
-	}()
+	})
 
 	// Unblock both readers on cancellation or idle. Closing the sockets is the
 	// only way out of a blocking Read.
-	go func() {
+	go self.containConnection(func() {
 		select {
 		case <-relayCtx.Done():
 		case <-idle.C:
@@ -155,7 +155,7 @@ func (self *ExtenderServer) relayDatagram(
 		}
 		clientConn.Close()
 		forwardConn.Close()
-	}()
+	})
 
 	relayWorkers.Wait()
 	cancel()

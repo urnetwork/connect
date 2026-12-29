@@ -423,6 +423,16 @@ func (self *ExtenderServer) carrierCertificate(hello *tls.ClientHelloInfo) (*tls
 	return self.certificates.GetCertificate(hello)
 }
 
+// carrierCertificate for the udp carriers. crypto/tls runs a quic handshake on a
+// goroutine of its own, so a failure is contained here.
+func (self *ExtenderServer) quicCarrierCertificate(hello *tls.ClientHelloInfo) (certificate *tls.Certificate, err error) {
+	err = extenderFixedError("a failure ended the connection")
+	self.containConnection(func() {
+		certificate, err = self.carrierCertificate(hello)
+	})
+	return certificate, err
+}
+
 // Whether a name is a measurement name (N1, M1): any name under the
 // measurement zone, whether or not the API is on or serves it, or one the API
 // serves now. No carrier gives one an identity leaf, so a measurement name the
