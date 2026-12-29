@@ -524,11 +524,11 @@ the lifecycle.
 
 `sourceAckEvidence`, one per source, held in
 `RemoteUserNatProvider.sourceAckEvidences`, created with the source's first
-lifecycle under the provider lock, bounded by `MaxSourceCount` with the
-same arbitrary eviction as the other per-source maps, and removed on an
-authoritative disconnect. Every field is atomic and every time is
-`monotonicNanos()`, `time.Since` of a package epoch, so a wall-clock step
-on the host cannot read as a silent client:
+lifecycle under the provider lock and removed on an authoritative
+disconnect. The records in use are kept: a new one takes the room of those
+with nothing outstanding and no lifecycle. Every field is atomic and every
+time is `monotonicNanos()`, `time.Since` of a package epoch, so a wall-clock
+step on the host cannot read as a silent client:
 
 - `outstanding` and `outstandingSinceNanos`: the socket-owned returns
   admitted to Transfer and not yet acknowledged or failed, and when that

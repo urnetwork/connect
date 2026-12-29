@@ -8871,8 +8871,8 @@ type providerSourceLifecycle struct {
 // provider's own record that its socket-owned returns to that client are
 // deliverable. It outlives the source's lifecycles, which are reclaimed
 // whenever the source has no admitted producer, so an acknowledgement that
-// arrives between a flow's items still lands on the source. Bounded with the
-// provider's other per-source maps. All times are monotonicNanos, and every
+// arrives between a flow's items still lands on the source. The records in use
+// are kept (sourceAckEvidenceWithLock). All times are monotonicNanos, and every
 // field is atomic: the acknowledgement path is the send sequence goroutine,
 // the readers are parked return producers.
 type sourceAckEvidence struct {
@@ -9037,8 +9037,8 @@ type RemoteUserNatProvider struct {
 	sourceP2pPriorityRefresh map[Id]time.Time
 	// sourceAckEvidences is the per-source acknowledgement evidence behind
 	// the abandon decision (THROUGHPUTFIX §10): created with a source's first
-	// lifecycle, bounded by MaxSourceCount with the same arbitrary eviction,
-	// removed on an authoritative disconnect
+	// lifecycle, kept while in use (sourceAckEvidenceWithLock), removed on an
+	// authoritative disconnect
 	sourceAckEvidences map[Id]*sourceAckEvidence
 	// sourceLifecycles contains only active healthy sources and the terminal
 	// notes of sources that are gone. Healthy entries disappear at their final
@@ -9985,9 +9985,9 @@ func (self *RemoteUserNatProvider) returnSendNowNanos() int64 {
 }
 
 // The source's acknowledgement evidence, created on first use. Called with
-// stateLock held. At the cap an arbitrary entry is evicted; a source whose
-// evidence is evicted starts a fresh record with its next lifecycle, which
-// reads as nothing outstanding until its next admission.
+// stateLock held. The records in use are kept: a new one takes the room of
+// those with nothing outstanding and no lifecycle, which say no more than a
+// fresh one.
 func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourceAckEvidence {
 	if self.sourceAckEvidences == nil {
 		self.sourceAckEvidences = map[Id]*sourceAckEvidence{}
@@ -9996,9 +9996,13 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 		return evidence
 	}
 	if maxCount := self.settings.MaxSourceCount; 0 < maxCount && maxCount <= len(self.sourceAckEvidences) {
-		for evictSourceId := range self.sourceAckEvidences {
-			delete(self.sourceAckEvidences, evictSourceId)
-			break
+		for otherSourceId, other := range self.sourceAckEvidences {
+			if len(self.sourceAckEvidences) < maxCount {
+				break
+			}
+			if self.sourceLifecycles[otherSourceId] == nil && other.outstanding.Load() <= 0 {
+				delete(self.sourceAckEvidences, otherSourceId)
+			}
 		}
 	}
 	evidence := &sourceAckEvidence{
