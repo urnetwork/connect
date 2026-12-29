@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -20,6 +21,8 @@ type chosenExitWindow struct {
 	args    *MultiClientGeneratorClientArgs
 	// the session the exit was last asked in
 	session TransferKey
+	// the clients replaced because they gave a message up, in order
+	givenUp []Id
 }
 
 func newChosenExitWindow(fixture *returningClientFixture) *chosenExitWindow {
@@ -48,7 +51,10 @@ func (self *chosenExitWindow) redial(pageOnItsWay bool) Id {
 	t.Helper()
 	client, args := self.client, self.args
 	self.generator.RemoveClientWithArgs(client, args)
-	self.client, self.args = self.fixture.dial(self.fixture.ctx, self.identityReuseFixture)
+	nextClient, nextArgs := self.fixture.dial(self.fixture.ctx, self.identityReuseFixture)
+	self.fixture.stateLock.Lock()
+	self.client, self.args = nextClient, nextArgs
+	self.fixture.stateLock.Unlock()
 	client.Cancel()
 	if pageOnItsWay {
 		self.fixture.stateLock.Lock()
@@ -262,6 +268,332 @@ func TestChosenExitThatCannotBeReachedIsDialedLessAndLess(t *testing.T) {
 		}
 		if mostAtOnce != 1 {
 			t.Errorf("%d clients at once, want one", mostAtOnce)
+		}
+	})
+}
+
+// How long the first page may take when the window has to dial the exit again: a
+// few round trips each for the exit's answer, the dial and the app's next
+// question, and one resend.
+func chosenExitDialAgainTimeout() time.Duration {
+	return DefaultSendBufferSettings().MinResendInterval + 20*2*returningClientOneWay
+}
+
+// Asks the exit for a page or says a word, whichever client the window has.
+func (self *chosenExitWindow) ask(name string) {
+	self.fixture.stateLock.Lock()
+	client := self.client
+	self.fixture.stateLock.Unlock()
+	self.fixture.askForPage(client, name, 0)
+}
+
+// Dials the exit again when its client gave a message up, as a window does. The
+// app's connections have ended then, and it asks for its page again.
+func (self *chosenExitWindow) redialFailed(name string) {
+	if self.fixture.hasFailed(self.client) {
+		self.givenUp = append(self.givenUp, self.redial(false))
+		self.fixture.askForPage(self.client, name, chosenExitDialAgainTimeout())
+	}
+}
+
+// Asks the exit for a page every second until it comes, as a browser does, and
+// again when its connection ends. Fails the test when it does not come in time.
+func (self *chosenExitWindow) loadPageAskingAgain(name string, pageTimeout time.Duration) {
+	t := self.fixture.t
+	t.Helper()
+	start := time.Now()
+	again := time.NewTicker(time.Second)
+	defer again.Stop()
+	timeout := time.After(pageTimeout)
+	self.ask(name)
+	for {
+		select {
+		case page := <-self.fixture.received:
+			if page == name {
+				t.Logf("%s after %s", name, time.Since(start))
+				return
+			}
+		case <-self.fixture.failedWake:
+			self.redialFailed(name)
+		case <-again.C:
+			self.ask(name)
+		case <-timeout:
+			t.Errorf("%s did not load within %s", name, pageTimeout)
+			return
+		}
+	}
+}
+
+// Sends what `next` returns every 20 ms, as much as the client takes, until the
+// returned func is called.
+func (self *chosenExitWindow) keepSending(next func() string) (end func()) {
+	ctx, cancel := context.WithCancel(self.fixture.ctx)
+	var worker sync.WaitGroup
+	worker.Add(1)
+	go func() {
+		defer worker.Done()
+		for ctx.Err() == nil {
+			self.ask(next())
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	return func() {
+		cancel()
+		worker.Wait()
+	}
+}
+
+// Runs `test` with an app that has loaded a page through its chosen exit. No
+// later page may leave the app in the clear, every contract is given back once,
+// and every client is removed once.
+func testChosenExitDialedAgain(t *testing.T, test func(*testing.T, *returningClientFixture, *chosenExitWindow)) {
+	t.Helper()
+	testReturningClient(t, true, func(t *testing.T, fixture *returningClientFixture) {
+		window := newChosenExitWindow(fixture)
+		window.loadPage("the page before")
+		// the app has used the exit for a while
+		time.Sleep(10 * time.Second)
+		fixture.stateLock.Lock()
+		fixture.sealed = "page"
+		fixture.stateLock.Unlock()
+		test(t, fixture, window)
+		window.close(t, window.client, window.args)
+		if removed := fixture.removedClientIds(); !slices.Equal(removed, append(window.givenUp, window.args.ClientId)) {
+			t.Errorf("%d clients removed, want all %d, once each", len(removed), len(window.givenUp)+1)
+		}
+		// the reports of contracts that ended reach the platform
+		time.Sleep(time.Minute)
+		fixture.requireContractsClosed()
+	})
+}
+
+// The chosen exit of an app restarts, with a page on its way to it or without
+// one. The first page after the exit is back has to load right away.
+func TestChosenExitThatRestartsLoadsPagesRightAway(t *testing.T) {
+	for _, away := range []time.Duration{3 * time.Second, 20 * time.Second} {
+		for _, pageOnItsWay := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s page on its way %t", away, pageOnItsWay), func(t *testing.T) {
+				testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+					if pageOnItsWay {
+						fixture.exitCancel()
+						window.ask("the page on its way")
+					}
+					fixture.restartExit(away)
+					window.loadPageAskingAgain("the first page after the restart", chosenExitDialAgainTimeout())
+				})
+			})
+		}
+	}
+}
+
+// The chosen exit of an app restarts during a call, which says a word every 20
+// ms. The first page after the exit is back has to load right away, and the
+// call goes on.
+func TestChosenExitThatRestartsDuringACallLoadsPagesRightAway(t *testing.T) {
+	testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+		const word = "a word beside the page"
+		endCall := window.keepSending(func() string { return word })
+		time.Sleep(time.Second)
+		fixture.restartExit(3 * time.Second)
+		window.loadPageAskingAgain("the first page after the restart", chosenExitDialAgainTimeout())
+		answeredCount := 0
+		for end := time.After(time.Second); end != nil; {
+			select {
+			case message := <-fixture.received:
+				if message == word {
+					answeredCount += 1
+				}
+			case <-end:
+				end = nil
+			}
+		}
+		if answeredCount < 40 {
+			t.Errorf("%d words of the call answered in a second, want its 50", answeredCount)
+		}
+		endCall()
+	})
+}
+
+// The chosen exit of an app restarts during an upload. The first page after the
+// exit is back has to load right away.
+func TestChosenExitThatRestartsDuringAnUploadLoadsPagesRightAway(t *testing.T) {
+	testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+		part := strings.Repeat("part of the upload beside the page ", 512)
+		endUpload := window.keepSending(func() string { return part })
+		time.Sleep(time.Second)
+		fixture.restartExit(3 * time.Second)
+		window.loadPageAskingAgain("the first page after the restart", chosenExitDialAgainTimeout())
+		endUpload()
+	})
+}
+
+// An app is quiet for eight minutes, as on a phone that sleeps, while its chosen
+// exit runs on. The first page after that has to load right away.
+func TestFirstPageAfterALongPauseLoadsRightAway(t *testing.T) {
+	testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+		time.Sleep(8 * time.Minute)
+		window.loadPageAskingAgain("the first page after the pause", chosenExitDialAgainTimeout())
+	})
+}
+
+// An app is quiet for three minutes, while its chosen exit serves another app.
+// The first page after that has to load right away.
+func TestFirstPageAfterAPauseBesideAnotherAppLoadsRightAway(t *testing.T) {
+	testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+		time.Sleep(3 * time.Minute)
+		fixture.exit.encryptionSessionManager.Testing_DropSessions(window.args.ClientId)
+		window.loadPageAskingAgain("the first page after the pause", chosenExitDialAgainTimeout())
+	})
+}
+
+// An app dials its chosen exit again. Only the connections of that client end: a
+// second client of the exit in the same program and a client of another exit,
+// each saying a word every 20 ms, go on.
+func TestExitDialedAgainEndsNoOtherClient(t *testing.T) {
+	testReturningClient(t, true, func(t *testing.T, fixture *returningClientFixture) {
+		otherExit := newReturningClientFixture(t, true)
+		defer otherExit.close()
+		window := newChosenExitWindow(fixture)
+		window.loadPage("the page before")
+		fixture.keepAttached(window.client)
+		sameExit := newChosenExitWindow(fixture)
+		sameExit.loadPage("the second client's page before")
+		fixture.keepAttached(sameExit.client)
+		others := []*chosenExitWindow{sameExit, newChosenExitWindow(otherExit)}
+		others[1].loadPage("the other exit's page before")
+		time.Sleep(10 * time.Second)
+
+		endCalls := []func(){}
+		for _, other := range others {
+			endCalls = append(endCalls, other.keepSending(func() string { return "a word" }))
+		}
+		time.Sleep(time.Second)
+		fixture.exit.encryptionSessionManager.Testing_DropSessions(window.args.ClientId)
+		window.loadPageAskingAgain("the first page after the pause", chosenExitDialAgainTimeout())
+		time.Sleep(time.Second)
+		if len(window.givenUp) != 1 {
+			t.Errorf("%d clients given up, want one", len(window.givenUp))
+		}
+		for i, other := range others {
+			endCalls[i]()
+			if other.fixture.hasFailed(other.client) {
+				t.Errorf("client %d of another exit or beside it gave a message up", i)
+			}
+		}
+		for _, w := range append(others, window) {
+			w.close(t, w.client, w.args)
+		}
+	})
+}
+
+// A chosen exit that has to be dialed again is not dialed over and over, and
+// every dial loads pages.
+func TestChosenExitIsNotDialedOverAndOver(t *testing.T) {
+	testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+		loadedCount := 0
+		dialTime, shortest := time.Time{}, time.Hour
+		again := time.NewTicker(time.Second)
+		defer again.Stop()
+		for end := time.After(10 * time.Minute); end != nil; {
+			select {
+			case <-fixture.received:
+				loadedCount += 1
+			case <-fixture.failedWake:
+				if fixture.hasFailed(window.client) {
+					if !dialTime.IsZero() {
+						shortest = min(shortest, time.Since(dialTime))
+					}
+					dialTime = time.Now()
+				}
+				window.redialFailed("a page")
+			case <-again.C:
+				fixture.exit.encryptionSessionManager.Testing_DropSessions(window.args.ClientId)
+				window.ask("a page")
+			case <-end:
+				end = nil
+			}
+		}
+		t.Logf("%d pages loaded", loadedCount)
+		if loadedCount < len(window.givenUp) {
+			t.Error("a dial loaded no page")
+		}
+		if shortest < DefaultEncryptionSettings().UnknownWrapNackRestartCooldown {
+			t.Errorf("two dials %s apart, want at least %s", shortest, DefaultEncryptionSettings().UnknownWrapNackRestartCooldown)
+		}
+	})
+}
+
+// A chosen exit restarts twice. What the first run still says arrives late. It
+// must not change what runs by then.
+func TestLateAnswerOfARestartedExitChangesNothing(t *testing.T) {
+	testChosenExitDialedAgain(t, func(t *testing.T, fixture *returningClientFixture, window *chosenExitWindow) {
+		late := [][]byte{}
+		fixture.setHoldFromExit(func(frame []byte) bool {
+			if tlsWireControl(frame, protocol.EncryptedControlType_EncryptedControlUnknownWrapNack) == nil {
+				return false
+			}
+			late = append(late, frame)
+			return true
+		})
+		fixture.restartExit(time.Second)
+		for range 3 {
+			window.ask("a page of the first run")
+			time.Sleep(time.Second)
+		}
+		fixture.setHoldFromExit(nil)
+		synctest.Wait()
+		if len(late) == 0 {
+			t.Fatal("the first run said nothing")
+		}
+
+		fixture.restartExit(time.Second)
+		window.loadPageAskingAgain("the first page of the second run", 2*chosenExitDialAgainTimeout())
+		time.Sleep(10 * time.Second)
+		client, contractCount := window.client, fixture.contractCount()
+		for round := range 3 {
+			for _, frame := range late {
+				fixture.sendToClient(MessagePoolCopy(frame))
+			}
+			time.Sleep(10 * time.Second)
+			window.loadPage(fmt.Sprintf("the page after late answer %d", round+1))
+		}
+		for _, frame := range late {
+			MessagePoolReturn(frame)
+		}
+		if fixture.hasFailed(client) {
+			t.Error("the late answer ended the client that ran")
+		}
+		if after := fixture.contractCount(); after != contractCount {
+			t.Errorf("the late answer cost %d contracts, want none", after-contractCount)
+		}
+	})
+}
+
+// The chosen exit of an app restarts, and the app dials it again. Only the
+// client of that dial is stored for the app's next start, not the one before.
+// That start loads its first page right away and leaves neither behind.
+func TestAppStoresTheClientOfTheDialAfterARestartOfTheExit(t *testing.T) {
+	testReturningClient(t, true, func(t *testing.T, fixture *returningClientFixture) {
+		store := &appIdentityStore{}
+		ctx, cancel := context.WithCancel(fixture.ctx)
+		window := &chosenExitWindow{identityReuseFixture: fixture.newGenerator(ctx, store), fixture: fixture}
+		window.client, window.args = fixture.dial(ctx, window.identityReuseFixture)
+		window.loadPage("the page before")
+		time.Sleep(10 * time.Second)
+		fixture.restartExit(3 * time.Second)
+		window.loadPageAskingAgain("the first page after the restart", chosenExitDialAgainTimeout())
+		cancel()
+		window.close(t, window.client, window.args)
+		stored := store.snapshot()
+		if len(window.givenUp) != 1 || len(stored) != 1 || stored[0].ClientId != window.args.ClientId {
+			t.Errorf("%d clients given up and %d stored, want one and the one of the last dial", len(window.givenUp), len(stored))
+		}
+
+		time.Sleep(5 * time.Second)
+		_, end := fixture.run(store, "the first page after the app's next start")
+		defer end()
+		if removed := fixture.removedClientIds(); !slices.Equal(removed, append(window.givenUp, window.args.ClientId)) {
+			t.Errorf("%d clients removed, want the one given up and the one stored, once each", len(removed))
 		}
 	})
 }
