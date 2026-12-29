@@ -269,38 +269,63 @@ func udpReadScratchByteCount(maximumPayloadByteCount int) int {
 	return min(max(0, maximumPayloadByteCount), 65535-UdpHeaderSize) + 1
 }
 
-// The portable reader already owns a per-flow goroutine. Its real UDP socket
-// waits for readability without consuming the datagram, then obtains the same
-// credit as the shared poller. Quiet sockets therefore do not hoard flight
-// memory. Non-syscall test/custom connections retain the bounded pre-read wait.
-func (self *UdpSequence) awaitReturnRead(socket net.Conn, readBuffer []byte) (*udpReturnReadLease, error) {
+// The portable reader's next datagram, once the credit for its size is there: the
+// same credit as the shared poller's. A quiet connection holds none. A system socket
+// tells the size first and keeps the datagram until then. Any other connection, as
+// through a proxy, can't tell, so its datagram is read first and waits in readBuffer,
+// which the flow's claim has paid for.
+func (self *UdpSequence) readReturn(socket net.Conn, readBuffer []byte) (int, *udpReturnReadLease, error) {
+	if raw, ok := socketRawConn(socket); ok {
+		lease, err := self.awaitReturnRead(raw, readBuffer)
+		if err != nil {
+			return 0, nil, err
+		}
+		n, err := socket.Read(readBuffer)
+		return n, lease, err
+	}
+	n, err := socket.Read(readBuffer)
+	if n == 0 && err != nil || len(readBuffer) <= n {
+		return n, nil, err
+	}
+	lease, creditErr := self.awaitReturnCredit(n)
+	if creditErr != nil {
+		return 0, nil, creditErr
+	}
+	return n, lease, err
+}
+
+// Waits until a system socket is readable, without consuming the datagram, and then
+// for the credit of its size.
+func (self *UdpSequence) awaitReturnRead(raw syscall.RawConn, readBuffer []byte) (*udpReturnReadLease, error) {
 	if self.prepareReturnReadCallback == nil {
 		return nil, nil
 	}
-	maximumReadByteCount := udpReadScratchByteCount(self.udpBufferSettings.ReadBufferByteCount) - 1
-	readBytes := min(len(readBuffer), maximumReadByteCount)
-	if raw, ok := socketRawConn(socket); ok {
-		var readErr error
-		awaitReadiness := udpSocketPeekRequiresWait
-		if err := raw.Read(func(fd uintptr) bool {
-			if awaitReadiness {
-				awaitReadiness = false
-				return false
-			}
-			readBytes, readErr = peekUdpSocket(SocketHandle(fd), readBuffer)
-			return !errors.Is(readErr, syscall.EAGAIN) && !errors.Is(readErr, syscall.EWOULDBLOCK)
-		}); err != nil {
-			return nil, err
+	var readBytes int
+	var readErr error
+	awaitReadiness := udpSocketPeekRequiresWait
+	if err := raw.Read(func(fd uintptr) bool {
+		if awaitReadiness {
+			awaitReadiness = false
+			return false
 		}
-		if readErr != nil {
-			return nil, readErr
-		}
-		// The read will discard this datagram using existing flow scratch;
-		// it needs no retained packet or Transfer-credit owner.
-		if maximumReadByteCount < readBytes {
-			return nil, nil
-		}
+		readBytes, readErr = peekUdpSocket(SocketHandle(fd), readBuffer)
+		return !errors.Is(readErr, syscall.EAGAIN) && !errors.Is(readErr, syscall.EWOULDBLOCK)
+	}); err != nil {
+		return nil, err
 	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	// The read will discard this datagram using existing flow scratch;
+	// it needs no retained packet or Transfer-credit owner.
+	if udpReadScratchByteCount(self.udpBufferSettings.ReadBufferByteCount) <= readBytes {
+		return nil, nil
+	}
+	return self.awaitReturnCredit(readBytes)
+}
+
+// Waits for the credit of a datagram of this size; nil when nobody needs any.
+func (self *UdpSequence) awaitReturnCredit(readBytes int) (*udpReturnReadLease, error) {
 	for {
 		lease, err := self.prepareReturnRead(readBytes)
 		var pause *udpReturnReadPause

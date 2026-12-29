@@ -1376,6 +1376,15 @@ func natSendPacketBatchAdmittableCount(budget *TransferMemoryBudget, packets [][
 	return len(packets)
 }
 
+// What packets hold while they wait for the nat's worker.
+func natSendPacketsMemoryByteCount(packets [][]byte) ByteCount {
+	bytes := ByteCount(256 + 64*len(packets))
+	for _, packet := range packets {
+		bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
+	}
+	return bytes
+}
+
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {
 	if natProtocolOnlyPackets(packets) {
 		// A public batch previously drew its packet-list/root bound from byte
@@ -1383,10 +1392,7 @@ func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryR
 		return natMemoryReservation{}, len(packets) <= providerReturnBatchMaxFrames
 	}
 	if self.settings != nil && self.settings.MemoryBudget != nil {
-		bytes := ByteCount(256 + 64*len(packets))
-		for _, packet := range packets {
-			bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
-		}
+		bytes := natSendPacketsMemoryByteCount(packets)
 		budget := self.settings.MemoryBudget
 		memory, admitted := reserveNatMemory(budget, bytes)
 		if !admitted {
@@ -1408,9 +1414,17 @@ func (self *LocalUserNat) sendAdmittedTransferPacketsWithTimeout(
 	completed ...func(),
 ) bool {
 	var disposition *localUserNatSendDisposition
-	if memory.budget != nil || 0 < len(completed) && completed[0] != nil {
+	// acknowledgements come without a reservation: counted, never refused
+	var countedBudget *TransferMemoryBudget
+	var countedByteCount ByteCount
+	if memory.budget == nil && self.settings != nil && self.settings.MemoryBudget != nil {
+		countedBudget, countedByteCount = self.settings.MemoryBudget, natSendPacketsMemoryByteCount(packets)
+		countedBudget.Count(countedByteCount)
+	}
+	if memory.budget != nil || countedBudget != nil || 0 < len(completed) && completed[0] != nil {
 		disposition = newLocalUserNatSendDisposition(func() {
 			memory.release()
+			countedBudget.Uncount(countedByteCount)
 			if len(completed) > 0 && completed[0] != nil {
 				completed[0]()
 			}
@@ -4437,14 +4451,7 @@ func (self *UdpSequence) runSocket(opened net.Conn) {
 				// a deadline installed before this read began waits again, and
 				// so does one that finds the source sending: a flow on which
 				// only the source sends keeps its socket, and so its port.
-				lease, err = self.awaitReturnRead(socket, buffer)
-				if err != nil {
-					if readDeadline.retry(self.quietStartTime(readStart), err) {
-						continue
-					}
-					return
-				}
-				n, err = socket.Read(buffer)
+				n, lease, err = self.readReturn(socket, buffer)
 				if n == 0 && err != nil && readDeadline.retry(self.quietStartTime(readStart), err) {
 					lease.abort()
 					continue

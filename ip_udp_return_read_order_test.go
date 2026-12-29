@@ -175,14 +175,13 @@ func TestUdpReturnReadersShareScarceProviderCreditOnOneProcessor(t *testing.T) {
 			}
 		})
 		payload := bytes.Repeat([]byte{0x5a}, udpReturnReadOrderPayloadByteCount)
-		// Readers start, and so first wait, in index order. A socket without
-		// a raw descriptor skips the readiness peek, as a custom one does.
+		// Readers start, and so first wait, in index order.
 		for _, sequence := range order.sequences {
 			go func() {
 				defer func() { readersDone <- struct{}{} }()
 				buffer := make([]byte, len(payload))
 				for {
-					lease, err := sequence.awaitReturnRead(nil, buffer)
+					lease, err := sequence.awaitReturnCredit(len(buffer))
 					if err != nil || lease == nil {
 						return
 					}

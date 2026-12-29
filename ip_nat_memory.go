@@ -386,6 +386,9 @@ const (
 	natMemoryFragmentBytes = 16 * 1024
 	natMemoryReadBytes     = 4 * 1024
 	natMemoryBatchCount    = 2
+	// How many sends wait for the nat's worker, each counted in the nat's ledger
+	// while it waits. A call comes through beside a dozen downloads.
+	natMemoryQueueCount = 96
 )
 
 // Fixed ledger, held for the nat's life: 64 KiB shared maps/channel backing,
@@ -483,7 +486,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	}
 	copy := *settings
 	copy.SendShardCount = 1
-	copy.SequenceBufferSize = min(max(1, copy.SequenceBufferSize), 16)
+	copy.SequenceBufferSize = min(max(1, copy.SequenceBufferSize), natMemoryQueueCount)
 	flowDataRoomByteCount := natFlowDataRoomBytes
 	if copy.FlowMemoryBudget != nil {
 		// no data in the flows' own ledger

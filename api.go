@@ -979,7 +979,9 @@ func (self *BringYourApi) connectControlWithCtx(ctx context.Context, connectCont
 	// a request of the operation that covers the api's requests
 	ctx = withApiRequestMemory(ctx, self.requestOperation.Load())
 	ctx = withPlatformClock(ctx, self.platformClock.Load())
+	ctx, endWaiting := self.clientStrategy.countWaitingApiRequest(ctx)
 	go HandleError(func() {
+		defer endWaiting()
 		HttpPostWithRawFunction(
 			ctx,
 			func(ctx context.Context, requestUrl string, body []byte, byJwt string) ([]byte, error) {
