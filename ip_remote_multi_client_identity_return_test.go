@@ -357,6 +357,7 @@ func (self *returningClientFixture) newGenerator(ctx context.Context, store Mult
 		}
 	})
 	fixture.destination = RequireMultiHopId(exitId)
+	fixture.generator.SetPostQuantumEncryption(self.postQuantumEncryption)
 	if store != nil {
 		fixture.generator.SetIdentityStore(store)
 	}
