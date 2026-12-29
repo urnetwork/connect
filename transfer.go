@@ -10708,7 +10708,7 @@ func (self *SendSequence) coalesceReceivedAck(
 		}
 	} else if self.session.receiptsComeSealed() {
 		var counts bool
-		if ack, counts = self.plaintextReceipt(ack); !counts {
+		if ack, counts = self.plaintextReceipt(ackWindow, ack); !counts {
 			if ackLineageTraceEnabled && progressObserver != nil {
 				progress.Outcome = "not_sealed"
 				endTransferProgress(progressObserver, progress, "ack_coalesce_end", false, nil)
