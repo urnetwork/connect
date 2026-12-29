@@ -71,6 +71,64 @@ func TestAddrGeneratorStartsNoGoroutine(t *testing.T) {
 	})
 }
 
+// A walk counts its prefix's addresses in 64 bits whatever the size of an int:
+// the 2^32 of a /96 are zero in 32 bits, and the 2^64 of a /64 are zero in 64.
+func TestAddrWalksOfLargePrefixesHaveAddrs(t *testing.T) {
+	for _, c := range []struct {
+		prefix string
+		first  string
+		second string
+	}{
+		{"10.0.0.0/8", "10.0.0.1", "10.0.0.2"},
+		{"0.0.0.0/1", "0.0.0.1", "0.0.0.2"},
+		{"0.0.0.0/0", "0.0.0.1", "0.0.0.2"},
+		{localIpv6AllocatorPrefix.String(), "fd75:726e:6574::1", "fd75:726e:6574::2"},
+		{"2001:db8::/65", "2001:db8::1", "2001:db8::2"},
+		{"2001:db8::/64", "2001:db8::1", "2001:db8::2"},
+		{"2001:db8::/32", "2001:db8::1", "2001:db8::2"},
+		{"::/0", "::1", "::2"},
+	} {
+		want := []netip.Addr{netip.MustParseAddr(c.first), netip.MustParseAddr(c.second)}
+
+		g := NewAddrGenerator(netip.MustParsePrefix(c.prefix))
+		generatorAddrs := []netip.Addr{}
+		for range want {
+			if addr, ok := g.Next(); ok {
+				generatorAddrs = append(generatorAddrs, addr)
+			}
+		}
+		g.Close()
+		if !slices.Equal(generatorAddrs, want) {
+			t.Errorf("generator of %s starts with %v, want %v", c.prefix, generatorAddrs, want)
+		}
+
+		_, ipNet, err := net.ParseCIDR(c.prefix)
+		AssertEqual(t, err, nil)
+		netAddrs := []netip.Addr{}
+		for ip := range IpsInNet(ipNet) {
+			addr, _ := netip.AddrFromSlice(ip)
+			netAddrs = append(netAddrs, addr)
+			if len(netAddrs) == len(want) {
+				break
+			}
+		}
+		if !slices.Equal(netAddrs, want) {
+			t.Errorf("walk of %s starts with %v, want %v", c.prefix, netAddrs, want)
+		}
+	}
+}
+
+// The pool of the tun allocator starts at its first host whatever the size of
+// an int.
+func TestLocalIpv6AddressAllocatorGivesAddrsOfDefaultPool(t *testing.T) {
+	allocator := NewLocalIpv6AddressAllocator(localIpv6AllocatorPrefix, 128)
+	for _, want := range []string{"fd75:726e:6574::1", "fd75:726e:6574::2"} {
+		addr, ok := allocator.TakeAddr()
+		AssertEqual(t, ok, true)
+		AssertEqual(t, addr, netip.MustParseAddr(want))
+	}
+}
+
 // The generator hands out exactly the walk of AddrsInPrefix, in order, then
 // reports the prefix exhausted, every time it is asked.
 func TestAddrGeneratorFollowsAddrsInPrefixToExhaustion(t *testing.T) {
