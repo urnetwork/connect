@@ -18351,11 +18351,15 @@ func (self *multiClientWindow) expand(
 				// here, under the same lock as the install, either the
 				// removal's cut finds the installed client or this read finds
 				// the removal, whatever the generator excludes
-				// (ip_remote_multi_client_removed_providers.go). A fixed
+				// (ip_remote_multi_client_removed_providers.go). The same for
+				// a provider outside the location the user kept the
+				// connection to meanwhile
+				// (ip_remote_multi_client_strict_location.go). A fixed
 				// generator's deferred destination is never excluded at
 				// runtime.
 				if !args.deferredClientArgs &&
 					(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+						self.strictLocationRefuses(args) ||
 						self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 					excluded = true
 					return

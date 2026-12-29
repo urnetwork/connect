@@ -173,11 +173,14 @@ func (self *multiClientWindow) acceptDiscoveryDemandArgs(owner *multiClientEvalu
 	// before the user removed a hop of it from this window, whatever the
 	// generator excludes (ip_remote_multi_client_removed_providers.go).
 	// Refused the same way, so a removed provider is never dialed from a
-	// listing that predates its removal. A fixed generator's deferred
-	// destination is never excluded at runtime.
+	// listing that predates its removal. So is one listed outside the
+	// location the user has since kept the connection to
+	// (ip_remote_multi_client_strict_location.go). A fixed generator's
+	// deferred destination is never excluded at runtime.
 	exclusions, exclusionsOk := self.generator.(multiClientGeneratorExclusions)
 	if !args.deferredClientArgs &&
 		(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+			self.strictLocationRefuses(args) ||
 			self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"exclusion",
