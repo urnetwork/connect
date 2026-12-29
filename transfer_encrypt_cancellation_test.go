@@ -96,6 +96,7 @@ func TestTlsHandshakeCancellationReportsFirstOwner(t *testing.T) {
 		{"session then parent", "session_retired"},
 		{"manager then parent", "manager_retired"},
 		{"control enqueue rejected then parent", "control_enqueue_rejected"},
+		{"control enqueue rejected as the client ended", "parent_lifetime"},
 		{"control send worker recovered then parent", "worker_recovery"},
 		{"context still live", "unknown"},
 	} {
@@ -116,11 +117,16 @@ func TestTlsHandshakeCancellationReportsFirstOwner(t *testing.T) {
 		case "manager then parent":
 			f.session.manager.Close()
 			cancel(privateCause)
-		case "control enqueue rejected then parent", "control send worker recovered then parent":
+		case "control enqueue rejected then parent", "control enqueue rejected as the client ended", "control send worker recovered then parent":
 			// The sequence admission lifetime ends while the epoch is still
 			// wanted. Exercise the real send worker and its recovery handler.
 			sendCtx, stop := context.WithCancel(t.Context())
 			stop()
+			f.session.client.ctx = t.Context()
+			if test.want == "parent_lifetime" {
+				// the end the send buffer shares, not yet the epoch's
+				f.session.client.ctx = sendCtx
+			}
 			buffer := &SendBuffer{ctx: sendCtx, client: f.session.client, log: f.log}
 			if test.want == "worker_recovery" {
 				buffer.beforeEncryptedControlPackForTest = func([]byte) { panic("fixture worker stopped") }

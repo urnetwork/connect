@@ -2500,7 +2500,13 @@ func (self *peerEncryptionSession) sendEncryptedControlOnWorker(
 			afterSent()
 		}
 	} else if e.ctx.Err() == nil && self.isCurrentEpoch(e) {
-		self.closeWithCause(tlsControlEnqueueRejected)
+		cause := tlsControlEnqueueRejected
+		if self.client.ctx != nil && self.client.ctx.Err() != nil {
+			// The client ended, and its send buffer refuses what it is given a
+			// moment before the end reaches this epoch's own context.
+			cause = tlsParentLifetime
+		}
+		self.closeWithCause(cause)
 	}
 }
 
