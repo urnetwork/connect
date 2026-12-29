@@ -6,12 +6,12 @@
 package connect
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -105,7 +105,7 @@ type returningClientFixture struct {
 	// how often a client gave each of its contracts back
 	closedContracts map[Id]int
 	// what no frame of a client may say in the clear
-	sealed string
+	sealed *regexp.Regexp
 	// the clients that gave a message up, which ends a window's client, and a
 	// wake for each time one is added
 	failed     map[*Client]bool
@@ -580,7 +580,7 @@ func (self *returningClientFixture) contractCount() int {
 func (self *returningClientFixture) requireSealed(frame []byte) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.sealed != "" && bytes.Contains(frame, []byte(self.sealed)) {
+	if self.sealed != nil && self.sealed.Match(frame) {
 		self.t.Error("a page went out in the clear")
 	}
 }
