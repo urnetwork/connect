@@ -1845,14 +1845,19 @@ func (self *ApiMultiClientGenerator) RemoveClientWithArgs(client *Client, args *
 	// Only a failed attempt's identity is reused; an untracked client's age
 	// is unknown.
 	reusable := false
+	// whether this client's conversation with its exit, or the one its next
+	// dial starts, is encrypted
+	encrypted := self.postQuantumEncryption.Load() || client.EncryptionSessionManager().RequireEncryption()
 	self.transportLock.Lock()
 	if state := self.transports[client]; state != nil {
 		delete(self.transports, client)
 		transport = state.current
 		reusable = !state.refused && time.Since(state.createTime) < windowIdentityReuseMaxClientAge
-		if _, fixed := self.FixedDestinationSize(); !fixed {
-			// a discovery identity moves to another provider, so it parks
-			// only when no provider can have seen it
+		if _, fixed := self.FixedDestinationSize(); !fixed || encrypted {
+			// a discovery identity moves to another provider, and a chosen
+			// exit takes back a client it may have seen only without
+			// encryption, so either parks only when no provider can have
+			// seen it
 			reusable = reusable && !args.P2pOnly && !state.replacedMayHaveConnected && !windowTransportMayHaveConnected(transport)
 		}
 		if len(self.transports) == 0 && self.transportIdle != nil {
