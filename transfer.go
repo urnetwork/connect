@@ -12034,8 +12034,8 @@ sendSequenceLoop:
 		}
 		if sendPack == nil {
 			sendPack = scheduler.TakeUnorderedEligible(func(candidate *SendPack) bool {
-				return (candidate.NoBudget || self.resendQueue.lifetimeBudget &&
-					self.noAckPackCanBypassRecoveryAdmission(candidate)) && flightEligible(candidate)
+				return (candidate.NoBudget || self.noAckPackCanBypassRecoveryAdmission(candidate)) &&
+					flightEligible(candidate)
 			})
 			// A reliable protocol original keeps its normal contract/ACK path.
 			// Only a genuine NoAck bypass suppresses contract promotion.
