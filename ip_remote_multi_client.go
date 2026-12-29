@@ -5583,12 +5583,13 @@ func (self *RemoteUserNatMultiClient) scoredPlacementReorder(candidates []*multi
 	// counter is folded in so the capture also shows how much was elided.
 	// Emitted for every call (including ClassUnknown) so a capture can also
 	// show the classifier declining to name a class, not just its hits. The
-	// line says nothing of where the flow goes.
+	// line says whether an app the user pinned owns the flow, and neither
+	// which app that is nor where the flow goes.
 	if ok, suppressed := classifyLogThrottle.Allow(time.Now()); ok {
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"classify",
 			"class", class,
-			"app", flowClass.AppId,
+			"pinned", flowClass.AppId != "",
 			"suppressed", suppressed,
 		))
 	}

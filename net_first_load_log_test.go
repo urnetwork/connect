@@ -199,21 +199,24 @@ func TestLookupsOfAConnectLeaveNoNameInTheDefaultLog(t *testing.T) {
 	}
 }
 
-// The line on how a flow was classed says nothing of where the flow goes.
-func TestClassifyLogHasNoDestination(t *testing.T) {
+// The line on how a flow was classed says whether a pinned app owns the flow,
+// and neither which app that is nor where the flow goes.
+func TestClassifyLogHasNoAppAndNoDestination(t *testing.T) {
 	log := newDefaultLevelTestLogger()
 	parent, clients := flowCapTestParent(t, 0, 50, 1)
 	parent.log = log
 	throttle := classifyLogThrottle
-	classifyLogThrottle = newLogThrottle(classifyLogInterval)
 	defer func() { classifyLogThrottle = throttle }()
 
-	parent.scoredPlacementReorder(clients, testLightIpPath(IpProtocolTcp, "203.0.113.77", 48123), "")
-	for _, line := range log.until(t, "[rel]", 1) {
-		if !strings.Contains(line, "event=classify") {
-			t.Errorf("the line is %q", line)
+	for _, appId := range []string{"", "example.private.app"} {
+		classifyLogThrottle = newLogThrottle(classifyLogInterval)
+		parent.scoredPlacementReorder(clients, testLightIpPath(IpProtocolTcp, "203.0.113.77", 48123), appId)
+		lines := log.until(t, relPrefix, 1)
+		line := lines[len(lines)-1]
+		if !strings.Contains(line, "event=classify") || !strings.Contains(line, fmt.Sprintf(" pinned=%t", appId != "")) {
+			t.Errorf("the line for the app %q is %q", appId, line)
 		}
-		for _, secret := range []string{"203.0.113.77", "48123"} {
+		for _, secret := range []string{"203.0.113.77", "48123", "private.app"} {
 			if strings.Contains(line, secret) {
 				t.Errorf("the default log has %q", line)
 			}
