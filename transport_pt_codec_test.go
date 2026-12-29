@@ -38,7 +38,7 @@ func TestDnsRequestEncodeDecode(t *testing.T) {
 			n, encoded, err := encodeDnsRequest(uint16(i), header, data[i:], encodeBuf, tld)
 			AssertEqual(t, err, nil)
 
-			id, decodedHeader, decoded, decodedTld, err, otherData, edns := decodeDnsRequest(encoded, decodeBuf, tlds)
+			id, decodedHeader, decoded, decodedTld, err, otherData, edns, _ := decodeDnsRequest(encoded, decodeBuf, tlds)
 			AssertEqual(t, err, nil)
 			AssertEqual(t, id, uint16(i))
 			AssertEqual(t, data[i:i+n], decoded)
@@ -62,7 +62,7 @@ func TestDnsRequestEncodeDecode(t *testing.T) {
 	_, encoded, err := encodeDnsRequest(uint16(0), header, make([]byte, 0), encodeBuf, tld)
 	AssertEqual(t, err, nil)
 
-	id, decodedHeader, decoded, decodedTld, err, otherData, edns := decodeDnsRequest(encoded, decodeBuf, tlds)
+	id, decodedHeader, decoded, decodedTld, err, otherData, edns, _ := decodeDnsRequest(encoded, decodeBuf, tlds)
 	AssertEqual(t, err, nil)
 	AssertEqual(t, id, uint16(0))
 	AssertEqual(t, make([]byte, 0), decoded)
@@ -96,7 +96,7 @@ func TestDnsResponseEncodeDecode(t *testing.T) {
 			header[16] = uint8(c)
 			header[17] = 0
 
-			n, encoded, err := encodeDnsResponse(uint16(i), header, header, data[i:], encodeBuf, tld, i%2 == 0)
+			n, encoded, err := encodeDnsResponse(uint16(i), nil, header, header, data[i:], encodeBuf, tld, i%2 == 0)
 			AssertEqual(t, err, nil)
 
 			id, decodedPumpHeader, decodedHeader, decoded, err := decodeDnsResponse(encoded, decodeBuf, tlds)
@@ -118,7 +118,7 @@ func TestDnsResponseEncodeDecode(t *testing.T) {
 	header[16] = 0
 	header[17] = 0
 
-	_, encoded, err := encodeDnsResponse(uint16(0), header, header, make([]byte, 0), encodeBuf, tld, false)
+	_, encoded, err := encodeDnsResponse(uint16(0), nil, header, header, make([]byte, 0), encodeBuf, tld, false)
 	AssertEqual(t, err, nil)
 
 	id, decodedPumpHeader, decodedHeader, decoded, err := decodeDnsResponse(encoded, decodeBuf, tlds)
@@ -155,7 +155,7 @@ func TestDnsRequestLegacyTwoQuestionShapeDecodes(t *testing.T) {
 			t.Fatalf("fragment %d: the frozen encoder is not the legacy shape", i)
 		}
 
-		id, decodedHeader, decoded, decodedTld, err, otherData, edns := decodeDnsRequest(encoded, decodeBuf, tlds)
+		id, decodedHeader, decoded, decodedTld, err, otherData, edns, _ := decodeDnsRequest(encoded, decodeBuf, tlds)
 		if err != nil {
 			t.Fatalf("fragment %d: the legacy request was rejected: %v", i, err)
 		}
@@ -182,7 +182,7 @@ func TestDnsRequestLegacyTwoQuestionShapeDecodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, decodedHeader, decoded, _, err, otherData, edns := decodeDnsRequest(encoded, decodeBuf, tlds)
+	id, decodedHeader, decoded, _, err, otherData, edns, _ := decodeDnsRequest(encoded, decodeBuf, tlds)
 	if err != nil || otherData || edns || id != 9 || decodedHeader != header || len(decoded) != 0 {
 		t.Fatalf("legacy pump: err %v other %t edns %t id %d header %x data %d", err, otherData, edns, id, decodedHeader, len(decoded))
 	}
@@ -247,7 +247,7 @@ func TestDnsRequestEdnsDetectionReadsOnlyOptRecords(t *testing.T) {
 		{label: "opt only", additionals: optRecord, edns: true},
 	}
 	for _, c := range cases {
-		id, decodedHeader, _, decodedTld, err, otherData, edns := decodeDnsRequest(build(c.additionals), decodeBuf, [][]byte{tld})
+		id, decodedHeader, _, decodedTld, err, otherData, edns, _ := decodeDnsRequest(build(c.additionals), decodeBuf, [][]byte{tld})
 		if err != nil || otherData || id != 11 || decodedHeader != header || !slices.Equal(decodedTld, tld) {
 			t.Fatalf("%s: err %v other %t id %d header %x tld %q", c.label, err, otherData, id, decodedHeader, decodedTld)
 		}
@@ -258,9 +258,8 @@ func TestDnsRequestEdnsDetectionReadsOnlyOptRecords(t *testing.T) {
 }
 
 // A response carries the opt record only when the request it is paired
-// with carried one, as RFC 6891 requires, and the response without it is
-// byte for byte the response of before, so a client from before the shape
-// change sees nothing new. Either response decodes on the client.
+// with carried one, as RFC 6891 requires, and the two differ in nothing else.
+// Either response decodes on the client.
 func TestDnsResponseCarriesEdnsOnlyForEdnsRequests(t *testing.T) {
 	encodeBuf := make([]byte, dnsCarrierCodecByteCount)
 	decodeBuf := make([]byte, dnsCarrierCodecByteCount)
@@ -269,12 +268,12 @@ func TestDnsResponseCarriesEdnsOnlyForEdnsRequests(t *testing.T) {
 	header := dnsCarrierTestHeader(0x42, 1, 0)
 	packet := dnsCarrierTestPacket(300, 0x43)
 
-	n, withEdns, err := encodeDnsResponse(21, pumpHeader, header, packet, encodeBuf, tld, true)
+	n, withEdns, err := encodeDnsResponse(21, nil, pumpHeader, header, packet, encodeBuf, tld, true)
 	if err != nil || n != len(packet) {
 		t.Fatalf("with edns: n %d err %v", n, err)
 	}
 	withEdns = slices.Clone(withEdns)
-	m, withoutEdns, err := encodeDnsResponse(21, pumpHeader, header, packet, encodeBuf, tld, false)
+	m, withoutEdns, err := encodeDnsResponse(21, nil, pumpHeader, header, packet, encodeBuf, tld, false)
 	if err != nil || m != len(packet) {
 		t.Fatalf("without edns: n %d err %v", m, err)
 	}

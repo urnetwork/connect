@@ -420,7 +420,6 @@ func (self *packetTranslation) encodeDns() {
 	// written (writeWire, synchronous) before the next encode reuses it
 	buf := MessagePoolGet(dnsCarrierCodecByteCount)
 	defer MessagePoolReturn(buf)
-	var id uint16
 	var mostRecentAddr net.Addr
 	var dnsPumpTimer *time.Timer
 	var paceTimer *time.Timer
@@ -469,8 +468,7 @@ func (self *packetTranslation) encodeDns() {
 					startTime := time.Now()
 
 					header[17] = uint8(i)
-					m, packetData, err := encodeDnsRequest(id, header, p.data[n:], buf, tld)
-					id += 1
+					m, packetData, err := encodeDnsRequest(newDnsQueryId(), header, p.data[n:], buf, tld)
 					n += m
 					if err != nil {
 						return err
@@ -535,13 +533,12 @@ func (self *packetTranslation) encodeDns() {
 						header := self.newHeader()
 
 						_, packetData, err := encodeDnsRequest(
-							id,
+							newDnsQueryId(),
 							header,
 							make([]byte, 0),
 							buf,
 							tld,
 						)
-						id += 1
 						if err != nil {
 							// drop the packet
 							break
@@ -611,30 +608,32 @@ func (self *packetTranslation) encodeDns() {
 						return nil
 					}
 				} else {
-					var fillEdns bool
-					var fillTld []byte
-					pumpItems, fillEdns, fillTld = self.dnsPumpQueue.RemoveAvailable(p.addr, c)
-					// All synthesized fragments use one latest-request snapshot,
-					// even when its paired header was consumed by an earlier write.
-					// Its tld is one the peer decodes, since the peer encoded
-					// with it. A peer with no request in the state timeout gets
-					// the first tld, which a listener lists as the one every
-					// client decodes (DefaultDnsListenerTlds); a tld at random
-					// would lose to an old client every reply named under a tld
-					// it does not know.
-					if fillTld == nil {
-						fillTld = self.settings.DnsTlds[0]
+					var latest pumpPeerState
+					pumpItems, latest = self.dnsPumpQueue.RemoveAvailable(p.addr, c)
+					// All synthesized fragments answer the peer's latest request
+					// again, from one snapshot of it, even when its paired header
+					// was consumed by an earlier write. Its tld is one the peer
+					// decodes, since the peer encoded with it. A peer with no
+					// request in the state timeout gets the first tld, which a
+					// listener lists as the one every client decodes
+					// (DefaultDnsListenerTlds); a tld at random would lose to an
+					// old client every reply named under a tld it does not know.
+					// It has no question to repeat either (encodeDnsResponse).
+					if latest.tld == nil {
+						latest.tld = self.settings.DnsTlds[0]
 					}
 					for len(pumpItems) < c {
-						header := self.newHeader()
 						item := &pumpItem{
-							id:     id,
-							header: header,
-							tld:    fillTld,
-							edns:   fillEdns,
+							id:       latest.id,
+							header:   self.newHeader(),
+							tld:      latest.tld,
+							question: latest.question,
+							edns:     latest.edns,
+						}
+						if item.question == nil {
+							item.id = newDnsQueryId()
 						}
 						pumpItems = append(pumpItems, item)
-						id += 1
 					}
 				}
 
@@ -652,6 +651,7 @@ func (self *packetTranslation) encodeDns() {
 
 					m, packetData, err := encodeDnsResponse(
 						item.id,
+						item.question,
 						item.header,
 						header,
 						p.data[n:],
@@ -1060,7 +1060,8 @@ func (self *packetTranslation) decodeDns() {
 			var id uint16
 			var otherData bool
 			var edns bool
-			id, header, data, tld, err, otherData, edns = decodeDnsRequest(
+			var question *dnsmessage.Question
+			id, header, data, tld, err, otherData, edns, question = decodeDnsRequest(
 				packetData[:n],
 				buf,
 				self.settings.DnsTlds,
@@ -1084,11 +1085,12 @@ func (self *packetTranslation) decodeDns() {
 			}
 
 			item := &pumpItem{
-				addr:   addr,
-				id:     id,
-				header: header,
-				tld:    tld,
-				edns:   edns,
+				addr:     addr,
+				id:       id,
+				header:   header,
+				tld:      tld,
+				question: question,
+				edns:     edns,
 			}
 
 			select {
