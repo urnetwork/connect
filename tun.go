@@ -220,12 +220,20 @@ type TunSettings struct {
 	// (DnsUpgradeSettings.DohTlsTimeout). Zero or negative keeps the
 	// TlsTimeout of the base DohSettings.
 	DohTlsTimeout time.Duration
+	// DohNamedTlsTimeout is the part of it that the handshake under an
+	// operator's name may take (DohSettings.NamedTlsTimeout). Zero or negative
+	// keeps the base DohSettings'.
+	DohNamedTlsTimeout time.Duration
+	// DohDialTlsTimeout bounds a DoH connection's tcp connect and handshakes
+	// together (DohSettings.DialTlsTimeout). Zero or negative keeps the base
+	// DohSettings', which sets no such bound.
+	DohDialTlsTimeout time.Duration
 
 	// DohSettings, when set, is the base settings for the tun's resolver cache — a
 	// memory-constrained consumer bounds the cache and fan-out here (see the UpgradeMux).
-	// buildDohCache copies it and overlays the tun dialer, log, request timeout, tls timeout
-	// (DohTlsTimeout, when set) and resolver settings, so those fields of the base are
-	// ignored. nil uses DefaultDohSettings.
+	// buildDohCache copies it and overlays the tun dialer, log, request timeout, the dial's
+	// bounds (DohTlsTimeout, DohNamedTlsTimeout and DohDialTlsTimeout, each when set) and
+	// resolver settings, so those fields of the base are ignored. nil uses DefaultDohSettings.
 	DohSettings *DohSettings
 
 	UdpReceiveBufferByteCount int
@@ -1190,6 +1198,12 @@ func (self *Tun) dohCacheSettings(dnsResolverSettings *DnsResolverSettings, requ
 	}
 	if 0 < self.settings.DohTlsTimeout {
 		dohSettings.TlsTimeout = self.settings.DohTlsTimeout
+	}
+	if 0 < self.settings.DohNamedTlsTimeout {
+		dohSettings.NamedTlsTimeout = self.settings.DohNamedTlsTimeout
+	}
+	if 0 < self.settings.DohDialTlsTimeout {
+		dohSettings.DialTlsTimeout = self.settings.DohDialTlsTimeout
 	}
 	dohSettings.DialContextSettings = &DialContextSettings{
 		DialContext: self.DialContext,
