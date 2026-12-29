@@ -106,7 +106,8 @@ func TestNothingOfAPageStaysOpenAfterAConnectionChanges(t *testing.T) {
 			runInSilentSourceBubble(t, func(t *testing.T) {
 				const pageByteCount = 16 * 1024
 				var once sync.Once
-				var armed atomic.Bool
+				var armed, holding atomic.Bool
+				begun, gathered := make(chan struct{}), make(chan struct{})
 				written, goOn := make(chan struct{}), make(chan struct{})
 				f := newContendedProviderFixture(t, kib(256), nil, func(settings *ClientSettings, _ *LocalUserNatSettings) {
 					settings.SendBufferSettings.LogicalDataLaneCount = 0
@@ -120,6 +121,12 @@ func TestNothingOfAPageStaysOpenAfterAConnectionChanges(t *testing.T) {
 						}
 					}
 				})
+				f.provider.afterReturnSendAttemptForTest = func(providerReturnSendResult) {
+					if holding.CompareAndSwap(true, false) {
+						close(begun)
+						<-gathered
+					}
+				}
 				client := f.addSource(contendedRouteHold)
 				// a connection that takes messages of up to that many bytes
 				connect := func(maxMessageByteCount int) {
@@ -143,7 +150,20 @@ func TestNothingOfAPageStaysOpenAfterAConnectionChanges(t *testing.T) {
 				}
 				connect(64 * 1024)
 				page := client.open(40010, 8010, pageByteCount)
-				page.start()
+				load := func(byteCount int) {
+					if _, err := page.origin.remote.Write(make([]byte, byteCount)); err != nil {
+						t.Fatalf("premise: the page isn't taken: %v", err)
+					}
+				}
+				synctest.Wait()
+				// the rest of the page gathers behind its first byte and goes out
+				// together, in as many parts every time
+				holding.Store(true)
+				load(1)
+				<-begun
+				load(pageByteCount - 1)
+				synctest.Wait()
+				close(gathered)
 				select {
 				case <-written:
 				case <-time.After(time.Minute):
