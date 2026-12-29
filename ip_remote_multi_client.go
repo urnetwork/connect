@@ -5582,17 +5582,13 @@ func (self *RemoteUserNatMultiClient) scoredPlacementReorder(candidates []*multi
 	// field capture without paying flood cost; the throttle's own suppressed
 	// counter is folded in so the capture also shows how much was elided.
 	// Emitted for every call (including ClassUnknown) so a capture can also
-	// show the classifier declining to name a class, not just its hits.
+	// show the classifier declining to name a class, not just its hits. The
+	// line says nothing of where the flow goes.
 	if ok, suppressed := classifyLogThrottle.Allow(time.Now()); ok {
-		port := 0
-		if ipPath != nil {
-			port = ipPath.DestinationPort
-		}
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"classify",
 			"class", class,
 			"app", flowClass.AppId,
-			"port", port,
 			"suppressed", suppressed,
 		))
 	}
