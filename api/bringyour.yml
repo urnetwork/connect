@@ -4619,9 +4619,9 @@ paths:
         which are active and in good health.
         This allows random iteration by using the exclude input to mark
         visited providers.
-        A city or region the platform holds no admitted provider for, or
-        whose every provider the request's `exclude_client_ids` rules out, is
-        answered from its region, then its country, unless `strict` is set;
+        A city or region without a provider that can serve the request, as
+        when `exclude_client_ids` rules out every one, is answered from its
+        region, then its country, unless `strict` is set;
         each provider found that way carries `match`. To walk through the
         providers of one place with the exclude input, set `strict`: the
         walk then ends where the place does, and doesn't go on into its
@@ -20874,9 +20874,9 @@ components:
             locations. Unset, as a client before the field sends it, a
             `location_id` target that is a city or a region is answered from
             its region, then from its country if the region has none either,
-            and never from another country, in two cases: the platform holds
-            no admitted provider for it, or the request's
-            `exclude_client_ids` rules out every one it holds. Every filter
+            and never from another country, when it has no provider that can
+            serve the request: none at all, or only ones the request's
+            `exclude_client_ids` or its other filters rule out. Every filter
             of the request applies there, `exclude_client_ids` included, and
             each provider found that way carries `match`. A target with a
             provider that `exclude_destinations` removed is not widened,
