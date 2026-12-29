@@ -230,6 +230,8 @@ func TestStrictLocationForgetsARestoredExitOutsideTheLocation(t *testing.T) {
 type nearbyTestGenerator struct {
 	*removedProviderPublicGenerator
 	nearbyNames map[string]bool
+	// the quality window's listings, announced as each is answered
+	listed chan struct{}
 
 	strictLock sync.Mutex
 	strict     bool
@@ -239,6 +241,7 @@ func newNearbyTestGenerator(inner *reraceGenerator, nearbyNames ...string) *near
 	generator := &nearbyTestGenerator{
 		removedProviderPublicGenerator: newRemovedProviderPublicGenerator(inner),
 		nearbyNames:                    map[string]bool{},
+		listed:                         make(chan struct{}, 1),
 	}
 	for _, name := range nearbyNames {
 		generator.nearbyNames[name] = true
@@ -259,7 +262,15 @@ func (self *nearbyTestGenerator) refusesLocationMatch(locationMatch LocationMatc
 	return self.strict && locationMatch != LocationMatchExact
 }
 
-func (self *nearbyTestGenerator) located(destinations map[MultiHopId]DestinationStats) map[MultiHopId]DestinationStats {
+func (self *nearbyTestGenerator) located(rankMode string, destinations map[MultiHopId]DestinationStats) map[MultiHopId]DestinationStats {
+	if rankMode == WindowTypeQuality.RankMode() {
+		defer func() {
+			select {
+			case self.listed <- struct{}{}:
+			default:
+			}
+		}()
+	}
 	for _, exit := range self.reraceGenerator.exitList() {
 		stats, listed := destinations[exit.destination]
 		if !listed || !self.nearbyNames[exit.name] {
@@ -277,12 +288,27 @@ func (self *nearbyTestGenerator) located(destinations map[MultiHopId]Destination
 
 func (self *nearbyTestGenerator) NextDestinations(count int, excludeDestinations []MultiHopId, rankMode string) (map[MultiHopId]DestinationStats, error) {
 	destinations, err := self.removedProviderPublicGenerator.NextDestinations(count, excludeDestinations, rankMode)
-	return self.located(destinations), err
+	return self.located(rankMode, destinations), err
 }
 
 func (self *nearbyTestGenerator) NextDestinationsWithIpFamily(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
 	destinations, err := self.removedProviderPublicGenerator.NextDestinationsWithIpFamily(count, excludeDestinations, rankMode, ipFamily)
-	return self.located(destinations), err
+	return self.located(rankMode, destinations), err
+}
+
+// The quality window's exit of this name is want, the same client and not one
+// dialed since, or there is none for nil.
+func requireStrictLocationExit(t *testing.T, harness *reraceHarness, name string, want *multiClientChannel) {
+	t.Helper()
+	switch got := exitStallChannel(harness, name); {
+	case got == want:
+	case got == nil:
+		t.Fatalf("the window has no exit %s", name)
+	case want == nil:
+		t.Fatalf("the window has the exit %s", name)
+	default:
+		t.Fatalf("the window has another client of the exit %s", name)
+	}
 }
 
 // The user opts out while the connection uses an exit in the location and one
@@ -308,8 +334,8 @@ func TestStrictLocationEndsTheExitsOutsideTheLocationOnly(t *testing.T) {
 		// nothing leaves while nearby locations are allowed
 		harness.multiClient.SyncStrictLocation()
 		harness.sleep(time.Second)
-		AssertEqual(t, exitStallChannel(harness, "here"), here)
-		AssertEqual(t, exitStallChannel(harness, "nearby"), nearby)
+		requireStrictLocationExit(t, harness, "here", here)
+		requireStrictLocationExit(t, harness, "nearby", nearby)
 
 		generator.setStrict(true)
 		harness.multiClient.SyncStrictLocation()
@@ -317,11 +343,11 @@ func TestStrictLocationEndsTheExitsOutsideTheLocationOnly(t *testing.T) {
 			t.Fatal("the exit outside the location goes on after the opt-out")
 		}
 		harness.sleep(time.Second)
-		AssertEqual(t, exitStallChannel(harness, "nearby"), (*multiClientChannel)(nil))
-		AssertEqual(t, exitStallChannel(harness, "here"), here)
+		requireStrictLocationExit(t, harness, "nearby", nil)
+		requireStrictLocationExit(t, harness, "here", here)
 		harness.sleep(time.Minute)
-		AssertEqual(t, exitStallChannel(harness, "nearby"), (*multiClientChannel)(nil))
-		AssertEqual(t, exitStallChannel(harness, "here"), here)
+		requireStrictLocationExit(t, harness, "nearby", nil)
+		requireStrictLocationExit(t, harness, "here", here)
 
 		// the window's next search is put off by a minute at least
 		window := harness.multiClient.windows[WindowTypeQuality]
@@ -336,7 +362,48 @@ func TestStrictLocationEndsTheExitsOutsideTheLocationOnly(t *testing.T) {
 			t.Fatal("the window did not ask again once nearby locations were allowed")
 		}
 		AssertEqual(t, back.args.LocationMatch, LocationMatchRegion)
-		AssertEqual(t, exitStallChannel(harness, "here"), here)
+		requireStrictLocationExit(t, harness, "here", here)
+	})
+}
+
+// The user allows nearby locations again while the window searches. The search
+// has its answer already, from before, so it asks again, instead of waiting out
+// its time and the backoff after it.
+func TestNearbyLocationsAllowedAgainReachTheSearchInProgress(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		var generator *nearbyTestGenerator
+		harness := newReraceHarnessWithGenerator(t, []reraceExitSpec{
+			{name: "here", tier: 0},
+		}, exitStallWindowSettings(2, nil), func(inner *reraceGenerator) MultiClientGenerator {
+			generator = newNearbyTestGenerator(inner, "nearby")
+			generator.setStrict(true)
+			return generator
+		})
+		here := harness.channel("here")
+		harness.addExit(reraceExitSpec{name: "nearby", tier: 1})
+		// a listing from before the exit was there may be announced still
+		select {
+		case <-generator.listed:
+		default:
+		}
+		select {
+		case <-generator.listed:
+		case <-time.After(2 * time.Minute):
+			t.Fatal("the window never searched for a second exit")
+		}
+		synctest.Wait()
+		requireStrictLocationExit(t, harness, "nearby", nil)
+
+		generator.setStrict(false)
+		harness.multiClient.SyncStrictLocation()
+		harness.sleep(5 * time.Second)
+		nearby := exitStallChannel(harness, "nearby")
+		if nearby == nil {
+			t.Fatal("the search in progress did not ask again once nearby locations were allowed")
+		}
+		AssertEqual(t, nearby.args.LocationMatch, LocationMatchRegion)
+		requireStrictLocationExit(t, harness, "here", here)
 	})
 }
 
@@ -376,8 +443,8 @@ func TestStrictLocationRefusesACandidateListedBeforeIt(t *testing.T) {
 				done = true
 			}
 		}
-		AssertEqual(t, exitStallChannel(harness, "nearby"), (*multiClientChannel)(nil))
-		AssertEqual(t, exitStallChannel(harness, "here"), here)
+		requireStrictLocationExit(t, harness, "nearby", nil)
+		requireStrictLocationExit(t, harness, "here", here)
 	})
 }
 
@@ -408,15 +475,15 @@ func TestStrictLocationRefusesACandidateInEvaluation(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		AssertEqual(t, exitStallChannel(harness, "nearby"), (*multiClientChannel)(nil))
+		requireStrictLocationExit(t, harness, "nearby", nil)
 
 		generator.setStrict(true)
 		harness.multiClient.SyncStrictLocation()
 		hold.set(false)
 		harness.sleep(time.Second)
-		AssertEqual(t, exitStallChannel(harness, "nearby"), (*multiClientChannel)(nil))
+		requireStrictLocationExit(t, harness, "nearby", nil)
 		harness.sleep(time.Minute)
-		AssertEqual(t, exitStallChannel(harness, "nearby"), (*multiClientChannel)(nil))
-		AssertEqual(t, exitStallChannel(harness, "here"), here)
+		requireStrictLocationExit(t, harness, "nearby", nil)
+		requireStrictLocationExit(t, harness, "here", here)
 	})
 }

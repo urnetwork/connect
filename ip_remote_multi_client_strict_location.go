@@ -25,7 +25,9 @@
 //
 // Nothing is excluded: once the user allows nearby locations again, the same
 // providers may be found again. The windows then ask again at once, as they do
-// after the opt-out, whatever backoff their last empty passes left.
+// after the opt-out, whatever backoff their last empty passes left. A search in
+// progress asks again too: it lists once and then waits for candidates, up to
+// WindowExpandTimeout, and its answer is from before the change.
 //
 // Threading: the filter has its own small lock, taken under the window
 // stateLock and never the reverse.
@@ -70,7 +72,18 @@ func (self *multiClientWindow) syncStrictLocation() {
 		client.Cancel()
 	}
 	self.clearDiscoveryExpandRetry()
+	self.listAgainInSearch()
 	self.resizeMonitor.NotifyAll()
+}
+
+// Makes a search in progress list again. A window that is not searching lists
+// with its next pass, so a change that leaves it full mints no identity.
+func (self *multiClientWindow) listAgainInSearch() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.discoveryDemand.owner != nil {
+		self.generatorMonitor.NotifyAll()
+	}
 }
 
 // Whether the generator refuses the provider of args for where it was found.
