@@ -503,3 +503,48 @@ func TestUdpReturnReadPortablePauseCancelsWithoutReading(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A read that fails once it has its credit, as when the wait for the credit took longer
+// than a read may, gives the credit back, whether the reader goes on or ends.
+func TestUdpReturnReadThatFailsGivesItsCreditBack(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	for _, goesOn := range []bool{true, false} {
+		sequence, _ := newUdpReturnReadTestSequence(t)
+		sequence.sharedSocketLifecycle = false
+		socket := newUdpReturnReadTestSocket(t, []byte("answer"))
+		consumers := []*udpReturnReadTestConsumer{}
+		committed := make(chan struct{})
+		sequence.prepareReturnReadCallback = func(_ *UdpSequence, _ int, released func()) (udpReturnReadConsumer, bool) {
+			consumer := &udpReturnReadTestConsumer{released: released, onCommit: func() { released(); close(committed) }}
+			if consumers = append(consumers, consumer); len(consumers) == 1 {
+				if goesOn {
+					// the source sends, so the reader tries again
+					sequence.UpdateLastActivityTime()
+				}
+				if err := socket.SetReadDeadline(time.Unix(1, 0)); err != nil {
+					t.Error(err)
+				}
+			}
+			return consumer, true
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); sequence.runSocket(socket) }()
+		select {
+		case <-committed:
+			if !goesOn {
+				t.Error("the reader went on")
+			}
+		case <-done:
+			if goesOn {
+				t.Error("the reader ended")
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("goes on %t: the reader stands still", goesOn)
+		}
+		sequence.Close()
+		<-done
+		if len(consumers) == 0 || consumers[0].aborts != 1 || sequence.returnReadPending.Load() {
+			t.Errorf("goes on %t: the credit of the failed read is still held", goesOn)
+		}
+	}
+}
