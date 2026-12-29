@@ -363,8 +363,9 @@ func (r *receiveDeliveryReceipt) takePacketCredit(target *TransferMemoryBudget, 
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 	item := r.item
-	// This is explicit *additional* downstream credit prepaid before SACK,
-	// never an inferred slice of the retained receive-root charge.
+	// The packet's credit was prepaid before SACK, its bytes with the item's own.
+	// The item has given those back by now (returnPackets), so the charge goes
+	// with the only bytes that are left.
 	if item != nil && item.memoryBudget != nil && bytes <= item.deliveryPrepaid &&
 		item.memoryBudget.admissionRoot() == target.admissionRoot() {
 		if !item.memoryBudget.tryMoveReservation(target, bytes) {

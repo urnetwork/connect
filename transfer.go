@@ -22140,6 +22140,14 @@ func (self *receiveItem) receiveTag() sequenceTag {
 	return sequenceTag{sendTime: self.tagSendTime, set: self.tagSet}
 }
 
+// Gives the bytes of the message's packets back once its callback has returned. Who
+// goes on with a packet then has its own hold on them, or a copy.
+func (self *receiveItem) returnPackets() {
+	for _, frame := range self.frames {
+		returnDecodedFrameMessageBytes(frame)
+	}
+}
+
 func (self *receiveItem) messagePoolReturn() {
 	if receipt := self.immediateReceipt; receipt != nil {
 		receipt.immediateHistory.complete(receipt.immediateRange, receipt.immediateToken, false)

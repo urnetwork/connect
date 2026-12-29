@@ -446,16 +446,33 @@ func TestReceiveReceiptExplicitCancelReturnsOwners(t *testing.T) {
 	})
 }
 
+// Room for one message with this payload and not for two: one and a half times
+// what a message pays that has all the room it wants.
+func roomForOneReceipt(t *testing.T, payload []byte) ByteCount {
+	t.Helper()
+	f := newReceiptAdmissionFixture(t, 1)
+	f.offer(f.sequenceId, 0, 0, NewId(), 41000, tcpFlagAck, payload)
+	sequence := f.sequence(f.sequenceId, 0)
+	if sequence == nil || sequence.deliveryQueue == nil || len(sequence.deliveryQueue.items) != 1 {
+		t.Fatal("the message with all the room it wants holds no receipt")
+	}
+	room := sequence.deliveryQueue.bytes * 3 / 2
+	f.releaseTcp(f.firstTcp, 41000, nil)
+	f.releaseTcp(f.firstTcp, 41000, payload)
+	return room
+}
+
 // Constructor byte pressure, with spare receipt count, has the same retry
 // boundary. The observed first charge must prove the exact byte premise.
 func TestReceiveReceiptAdmissionBytePressureKeepsRetry(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
+		payload := bytes.Repeat([]byte("b"), 1000)
+		oneMessage := roomForOneReceipt(t, payload)
 		f := newReceiptAdmissionFixture(t, 4, func(settings *ReceiveBufferSettings) {
-			settings.ReceiveQueueMaxByteCount = 10 * 1024
+			settings.ReceiveQueueMaxByteCount = oneMessage
 		})
 		firstId, secondId := NewId(), NewId()
-		payload := bytes.Repeat([]byte("b"), 1000)
 		f.offer(f.sequenceId, 0, 0, firstId, 41000, tcpFlagAck, payload)
 		sequence := f.sequence(f.sequenceId, 0)
 		if sequence == nil || sequence.deliveryQueue == nil {
@@ -727,8 +744,10 @@ func TestReceiveReceiptAdmissionLateProviderRegistration(t *testing.T) {
 		releaseStart := sync.OnceFunc(func() { close(start) })
 		var f *receiptAdmissionFixture
 		registered := false
+		payload := bytes.Repeat([]byte("p"), 1000)
+		oneMessage := roomForOneReceipt(t, payload)
 		f = newReceiptAdmissionFixtureWithProvider(t, 2, false, func(settings *ReceiveBufferSettings) {
-			settings.ReceiveQueueMaxByteCount = 10 * 1024
+			settings.ReceiveQueueMaxByteCount = oneMessage
 			settings.beforeRunReceiveSequenceForTest = func(receiveSequenceId) { <-start }
 			settings.ProgressObserver = func(event TransferProgressEvent) {
 				if event.Stage != "deliver_begin" || registered {
@@ -742,7 +761,6 @@ func TestReceiveReceiptAdmissionLateProviderRegistration(t *testing.T) {
 		})
 		t.Cleanup(releaseStart)
 		firstId, secondId := NewId(), NewId()
-		payload := bytes.Repeat([]byte("p"), 1000)
 		f.offer(f.sequenceId, 0, 0, firstId, 41000, tcpFlagAck, payload)
 		f.offer(f.sequenceId, 0, 1, secondId, 41000, tcpFlagAck, payload)
 		releaseStart()
