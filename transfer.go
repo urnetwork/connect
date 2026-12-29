@@ -7326,9 +7326,9 @@ func (self *SendBuffer) openSendSequence(
 	// to retire now. The sequence decides on its own loop: it retires only if
 	// it is still idle, as at its idle timeout, and otherwise declines, which
 	// notifies admission waiters so they can ask the next one. A sequence that
-	// declined with no Pack since is not asked again until a Pack opens on it
-	// (its idle condition's modification id moves), so a waiter never asks the
-	// same idle condition held open over and over. A sequence already asked
+	// declined with no Pack since is not asked again while its idle condition is
+	// held open, so a waiter never asks the same one over and over
+	// (SendSequence.reclaimableSince). A sequence already asked
 	// keeps the request and is the one chosen again until it retires or
 	// declines. With none to ask, the caller waits for the next sequence that
 	// goes idle, and reclaimIdle reports true.
@@ -12779,7 +12779,8 @@ sendSequenceLoop:
 			// activity and renews idle life as a failed idle close does, so
 			// the next pass offers it as recently active. With no activity,
 			// only an idle condition held open (an open Pack, a pinned lane
-			// zero) declined: not offered again until a Pack opens on it.
+			// zero) declined: not offered again while it is held
+			// (reclaimableSince).
 			if self.idleCondition.Checkpoint() == checkpointId && self.resendQueue.Len() == 0 &&
 				scheduler.Len() == 0 {
 				self.reclaimDeclinedModId.Store(checkpointId + 1)
