@@ -232,11 +232,15 @@ type TunSettings struct {
 	// together (DohSettings.DialTlsTimeout). Zero or negative keeps the base
 	// DohSettings', which sets no such bound.
 	DohDialTlsTimeout time.Duration
+	// DohDialTlsConnectMultiple keeps that bound from ending a connection over
+	// a slow path (DohSettings.DialTlsConnectMultiple). Zero or negative keeps
+	// the base DohSettings', which sets none.
+	DohDialTlsConnectMultiple float64
 
 	// DohSettings, when set, is the base settings for the tun's resolver cache — a
 	// memory-constrained consumer bounds the cache and fan-out here (see the UpgradeMux).
 	// buildDohCache copies it and overlays the tun dialer, log, request timeout, the dial's
-	// bounds (DohTlsTimeout and the three after it, each when set) and resolver settings, so
+	// bounds (DohTlsTimeout and the four after it, each when set) and resolver settings, so
 	// those fields of the base are ignored. nil uses DefaultDohSettings.
 	DohSettings *DohSettings
 
@@ -1211,6 +1215,9 @@ func (self *Tun) dohCacheSettings(dnsResolverSettings *DnsResolverSettings, requ
 	}
 	if 0 < self.settings.DohDialTlsTimeout {
 		dohSettings.DialTlsTimeout = self.settings.DohDialTlsTimeout
+	}
+	if 0 < self.settings.DohDialTlsConnectMultiple {
+		dohSettings.DialTlsConnectMultiple = self.settings.DohDialTlsConnectMultiple
 	}
 	dohSettings.DialContextSettings = &DialContextSettings{
 		DialContext: self.DialContext,

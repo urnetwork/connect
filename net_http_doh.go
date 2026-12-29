@@ -527,6 +527,12 @@ type DohSettings struct {
 	// waiting out each part's own bound. Zero or negative leaves the parts to
 	// their own.
 	DialTlsTimeout time.Duration
+	// When positive, a connection that stands may take this multiple of the
+	// time its tcp connect took in all, where DialTlsTimeout is shorter: the
+	// round trips that are left take as long as the connect's did. The connect
+	// alone still ends at DialTlsTimeout. Zero or negative leaves
+	// DialTlsTimeout as it is.
+	DialTlsConnectMultiple float64
 	// The HTTP/2 health check of a DoH connection: with no frame received
 	// for Http2ReadIdleTimeout the client sends a PING, and closes the
 	// connection when no frame answers within Http2PingTimeout, failing its
@@ -841,22 +847,40 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	namedTlsMinTimeout := settings.NamedTlsTimeout
 	namedTlsConnectMultiple := settings.NamedTlsConnectMultiple
 	dialTlsTimeout := settings.DialTlsTimeout
+	dialTlsConnectMultiple := settings.DialTlsConnectMultiple
 	tr.DialTLSContext = leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
 		}
-		if 0 < dialTlsTimeout {
-			var dialCancel context.CancelFunc
-			ctx, dialCancel = context.WithTimeout(ctx, dialTlsTimeout)
-			defer dialCancel()
-		}
-		// called once connected: the connect has the dial's own bound
-		handshakeContext := func() (context.Context, context.CancelFunc) {
-			if 0 < tlsTimeout {
-				return context.WithTimeout(ctx, tlsTimeout)
+		dialStartTime := time.Now()
+		var connectTime time.Duration
+		connect := func() (net.Conn, error) {
+			connectCtx := ctx
+			if 0 < dialTlsTimeout {
+				var connectCancel context.CancelFunc
+				connectCtx, connectCancel = context.WithDeadline(ctx, dialStartTime.Add(dialTlsTimeout))
+				defer connectCancel()
 			}
-			return context.WithCancel(ctx)
+			conn, err := dialContext(connectCtx, network, address)
+			connectTime = time.Since(dialStartTime)
+			return conn, err
+		}
+		// called once connected: ends with TlsTimeout, which starts now, or with
+		// the whole dial, whichever is first
+		handshakeContext := func() (context.Context, context.CancelFunc) {
+			endTimes := []time.Time{}
+			if 0 < tlsTimeout {
+				endTimes = append(endTimes, time.Now().Add(tlsTimeout))
+			}
+			if 0 < dialTlsTimeout {
+				dialTimeout := max(dialTlsTimeout, time.Duration(dialTlsConnectMultiple*float64(connectTime)))
+				endTimes = append(endTimes, dialStartTime.Add(dialTimeout))
+			}
+			if len(endTimes) == 0 {
+				return context.WithCancel(ctx)
+			}
+			return context.WithDeadline(ctx, slices.MinFunc(endTimes, time.Time.Compare))
 		}
 		// one handshake over conn under serverName, and whether the server's
 		// first record was a ServerHello
@@ -896,7 +920,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			if serverName == "" {
 				serverName = tlsServerName
 			}
-			conn, err := dialContext(ctx, network, address)
+			conn, err := connect()
 			if err != nil {
 				return nil, err
 			}
@@ -909,14 +933,12 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			return tlsConn, nil
 		}
 
-		connectStartTime := time.Now()
-		conn, err := dialContext(ctx, network, address)
+		conn, err := connect()
 		if err != nil {
 			return nil, err
 		}
 		namedTlsTimeout := namedTlsMinTimeout
-		if 0 < namedTlsTimeout && 0 < namedTlsConnectMultiple {
-			connectTime := time.Since(connectStartTime)
+		if 0 < namedTlsTimeout {
 			namedTlsTimeout = max(namedTlsTimeout, time.Duration(namedTlsConnectMultiple*float64(connectTime)))
 		}
 		handshakeCtx, handshakeCancel := handshakeContext()
