@@ -8196,6 +8196,18 @@ func (self *SendBuffer) cancelSendSequences(sendSequenceIds map[sendSequenceId]b
 	return canceledSendSequenceIds
 }
 
+// Cancels every send sequence of a session. What waits there for an answer
+// ends with an error.
+//
+// called with mutex
+func (self *SendBuffer) cancelSessionSendSequencesWithLock(session *peerEncryptionSession) {
+	for sequence := range self.activeSendSequences {
+		if sequence.session == session {
+			sequence.Cancel()
+		}
+	}
+}
+
 // Admission closes permanently, even while the owning Client is still live.
 // Retry owners consult this only after an enqueue error.
 func (self *SendBuffer) admissionClosed() bool {
