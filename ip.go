@@ -8898,18 +8898,15 @@ type sourceAckEvidence struct {
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
-// outstanding, and on success the destination is reachable now. One clock
-// read and two atomic operations per acknowledged item.
+// outstanding, and on success the destination is reachable now. Every admitted
+// return has one result, in either order with `admitted`, so the count may be
+// below zero in between. One clock read and two atomic operations per
+// acknowledged item.
 func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 	if self == nil {
 		return
 	}
-	for {
-		count := self.outstanding.Load()
-		if count <= 0 || self.outstanding.CompareAndSwap(count, count-1) {
-			break
-		}
-	}
+	self.outstanding.Add(-1)
 	if err == nil {
 		self.lastAckNanos.Store(self.nowNanos())
 	}

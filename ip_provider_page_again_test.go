@@ -57,6 +57,30 @@ func testAPageComesWhenItIsOpenedAgainLater(t *testing.T, closed bool) {
 	})
 }
 
+// A client opens a page, and another one three minutes later, and a third. Each
+// of them comes.
+func TestPagesComeAfterAQuietTime(t *testing.T) {
+	runInSilentSourceBubble(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const pageByteCount = 8 * 1024
+		f := newContendedProviderFixture(t, kib(256), nil, func(settings *ClientSettings, _ *LocalUserNatSettings) {
+			settings.SendBufferSettings.LogicalDataLaneCount = 0
+		})
+		// time passes in the bubble only when everything else has settled
+		f.provider.afterReturnSendAttemptForTest = func(providerReturnSendResult) { time.Sleep(time.Second) }
+		client := f.addSource(contendedRouteDeliver)
+		for i := range 3 {
+			page := client.open(uint16(40010+i), 8010+i, pageByteCount)
+			page.start()
+			time.Sleep(3 * time.Minute)
+			synctest.Wait()
+			if received := client.receivedByteCount(page); received != pageByteCount {
+				t.Fatalf("page %d received %d of %d bytes", i+1, received, pageByteCount)
+			}
+		}
+	})
+}
+
 // A client that has left is let go after ReturnSendAbandonTimeout, also when it
 // never received anything, and nothing of it stays.
 func TestAClientThatHasLeftBeforeItsPageIsLetGo(t *testing.T) {
