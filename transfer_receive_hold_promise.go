@@ -130,8 +130,7 @@ func (self *ReceiveSequence) packetsByteCount(count ByteCount) ByteCount {
 	root := receiveMemoryScanCopyRoot(DefaultTunnelMtu)
 	byteCount := decodedPackOwnerQueueByteCount + (count+1)*root
 	if self.client != nil && self.client.reliableProviderIngress.Load() {
-		byteCount += count*(max(root, retainedMessageCapacity(DefaultTunnelMtu))+receiveDeliveryTcpItemByteCount) +
-			(receiveDeliveryReceiptByteCount+count*receiveDeliveryPacketByteCount+63)/64*64
+		byteCount += receiveDeliveryWayOnByteCount(count)
 	}
 	return byteCount
 }

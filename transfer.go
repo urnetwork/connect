@@ -1249,9 +1249,7 @@ func defaultReceiveBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetBy
 	// serves: tens, and 144 at its 16 sources' nine H1 lanes. A window
 	// client has one for each lane of its one provider, whose return
 	// stream sets DeliverImmediately on pure IP acks too, those of an
-	// upload. 256 retain at most 0.9 MB (3.5 KiB each with 32 receipt
-	// ranges, 2.2 KiB with a window's 18), where the default's 1024
-	// retained 3.6 MB.
+	// upload. What they retain is counted in the receive memory.
 	settings.ImmediateHistoryMaxCount = memoryTargetLowTierCount(memoryTargetByteCount, settings.ImmediateHistoryMaxCount, 256)
 	settings.WindowSizing = DefaultWindowSizing()
 	settings.applyWindowSizingForMemoryTarget(memoryTargetByteCount)
@@ -17511,9 +17509,9 @@ type ReceiveBufferSettings struct {
 	// head's history takes the place of one with no pending receipt that
 	// never secured a receipt, whose contract expired, or whose head has run
 	// no sequence for IdleTimeout; with none, the new head's Packs wait for
-	// their order instead of passing a gap. Nothing charges a history to a
-	// ledger (up to 3.5 KiB, with its receipt ranges), so a phone's memory
-	// target takes 256. A nonpositive value uses the default, 1024.
+	// their order instead of passing a gap. What a history retains is counted
+	// in ReceiveQueueBudget. A phone's memory target takes 256. A nonpositive
+	// value uses the default, 1024.
 	ImmediateHistoryMaxCount int
 	// The first Packs of a sequence that replaces another on its lane are kept
 	// while the older one ends, so that a peer that starts again waits for no
@@ -18403,6 +18401,7 @@ func (self *ReceiveBuffer) runReceiveSequence(
 		self.handOverToSuccessor(headKey)
 		self.mutex.Lock()
 		delete(self.activeReceiveSequences, receiveSequence)
+		self.closeImmediateHistoriesWithLock()
 		if ledger := self.client.memoryOwnerLedger; ledger != nil {
 			ledger.finish(transferMemoryOwnerReceive, receiveSequence.memoryOwnerChannelBytes(), cleanup)
 		}
@@ -18687,6 +18686,7 @@ func (self *ReceiveBuffer) Close() {
 	for _, receiveSequence := range self.receiveSequences {
 		receiveSequence.Cancel()
 	}
+	self.closeImmediateHistoriesWithLock()
 }
 
 func (self *ReceiveBuffer) Cancel() {
@@ -18698,6 +18698,7 @@ func (self *ReceiveBuffer) Cancel() {
 	for _, receiveSequence := range self.receiveSequences {
 		receiveSequence.Cancel()
 	}
+	self.closeImmediateHistoriesWithLock()
 }
 
 // closeAndWait closes receive-sequence admission and joins every admitted
@@ -22138,6 +22139,14 @@ type receiveItem struct {
 // bytes in every queued receive owner. Present-zero is distinct from missing.
 func (self *receiveItem) receiveTag() sequenceTag {
 	return sequenceTag{sendTime: self.tagSendTime, set: self.tagSet}
+}
+
+// Gives the bytes of the message's packets back once its callback has returned. Who
+// goes on with a packet then has its own hold on them, or a copy.
+func (self *receiveItem) returnPackets() {
+	for _, frame := range self.frames {
+		returnDecodedFrameMessageBytes(frame)
+	}
 }
 
 func (self *receiveItem) messagePoolReturn() {

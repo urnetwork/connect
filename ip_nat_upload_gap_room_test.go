@@ -42,6 +42,12 @@ func (self *natGapUpstream) bytes() []byte {
 	return bytes.Clone(self.received)
 }
 
+func (self *natGapUpstream) byteCount() int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return len(self.received)
+}
+
 func closeNatScriptedSource(source *natScriptedTcpSource, cancel context.CancelFunc) {
 	cancel()
 	source.stateLock.Lock()

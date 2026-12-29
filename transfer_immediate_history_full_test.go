@@ -1,7 +1,8 @@
-// Early delivery is bounded by what its receipts take: 32 ranges a sequence, a
-// limit on histories, a small delivery queue. These tests fill each bound and
-// check that the stream still moves: the next Pack in order is always taken,
-// and a Pack that finds no room is held in order instead of leaving a hole.
+// Early delivery is bounded by what its receipts take: a count of ranges a
+// sequence, a limit on histories, a small delivery queue. These tests fill each
+// bound and check that the stream still moves: the next Pack in order is always
+// taken, and a Pack that finds no room is held in order instead of leaving a
+// hole.
 package connect
 
 import (
