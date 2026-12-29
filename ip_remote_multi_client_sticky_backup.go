@@ -955,7 +955,8 @@ func (self *multiClientWindow) checkStickyPrimary(generation uint64) bool {
 // Implements MultiClientGeneratorWithSpecs: one find-providers2 request for the
 // specs, with the generator's exclusions and its modern requirement, in legacy
 // mode. Every destination the request excluded, or excluded while it was out,
-// is left out.
+// is left out, and so is one outside the specs' location once the user keeps
+// to it (ip_remote_multi_client_strict_location.go).
 func (self *ApiMultiClientGenerator) NextDestinationsForSpecs(
 	specs []*ProviderSpec,
 	count int,
@@ -982,8 +983,9 @@ func (self *ApiMultiClientGenerator) NextDestinationsForSpecs(
 	}
 	destinations := map[MultiHopId]DestinationStats{}
 	addProviderDestinations(destinations, result.Providers, false)
-	for destination := range destinations {
-		if self.excludesDestination(destination) || slices.Contains(excludeDestinations, destination) {
+	for destination, stats := range destinations {
+		if self.excludesDestination(destination) || self.refusesLocationMatch(stats.LocationMatch) ||
+			slices.Contains(excludeDestinations, destination) {
 			delete(destinations, destination)
 		}
 	}

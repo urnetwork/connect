@@ -1,15 +1,17 @@
 package connect
 
 // The exit filter of an api generator: the kind of exit every find-providers2
-// request it makes asks for (`FindProviders2Args.ExitClass` and `Carrier`),
-// the user's residential exits only and carrier choice (the sdk's advanced
-// provider settings). Every request carries it: a window's discovery, a family
-// top-up, a modern confirmation and a named redial alike, so a provider named
-// by client id is held to the exit class too, as the server filters it.
+// request it makes asks for (`FindProviders2Args.ExitClass`, `Carrier` and
+// `Strict`), the user's residential exits only, carrier choice and opt-out of
+// nearby locations (the sdk's advanced provider settings). Every request
+// carries it: a window's discovery, a family top-up, a modern confirmation, a
+// Fixed IP backup's place and a named redial alike, so a provider named by
+// client id is held to the exit class too, as the server filters it.
 //
 // The filter is live: each request reads it as it stands when the request is
 // built. Exits already in a window stay until their owner replaces them
-// (RemoteUserNatMultiClient.Shuffle).
+// (RemoteUserNatMultiClient.Shuffle), or, for Strict alone, ends those outside
+// the requested location (RemoteUserNatMultiClient.SyncStrictLocation).
 //
 // What the server says about the filter is handed to the observer after each
 // answer, outside every lock: a refusal for UR Pro
@@ -32,11 +34,14 @@ type ExitFilter struct {
 	ExitClass string
 	// a carrier id as the carrier list gives it, opaque; "" for any
 	Carrier string
+	// the requested location only, never one in the region or country above it
+	// (ip_remote_multi_client_strict_location.go)
+	Strict bool
 }
 
 // Whether the filter asks for anything.
 func (self ExitFilter) IsSet() bool {
-	return self.ExitClass != "" || self.Carrier != ""
+	return self.ExitClass != "" || self.Carrier != "" || self.Strict
 }
 
 // What one find-providers2 answer said about the filter it was asked with.
@@ -80,7 +85,8 @@ func (self *apiExitFilter) setObserver(observer func(ExitFilterObservation)) {
 
 // The request as sent: its own copy, with the filter as it stands. A part of
 // the filter that is not set leaves the request's own value: a discovery
-// beneath the generator may set its own class (the hosted proxy's lock).
+// beneath the generator may set its own class (the hosted proxy's lock) or
+// make the request strict (a hosted proxy kept to its location).
 func (self *apiExitFilter) stamp(findProviders2 *FindProviders2Args) (*FindProviders2Args, ExitFilter) {
 	filter := self.get()
 	if !filter.IsSet() {
@@ -92,6 +98,9 @@ func (self *apiExitFilter) stamp(findProviders2 *FindProviders2Args) (*FindProvi
 	}
 	if filter.Carrier != "" {
 		request.Carrier = filter.Carrier
+	}
+	if filter.Strict {
+		request.Strict = true
 	}
 	return &request, filter
 }
