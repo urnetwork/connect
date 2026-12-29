@@ -344,7 +344,11 @@ func TestReceiveBufferInvalidContractTombstonesItsSequence(t *testing.T) {
 	settings := DefaultClientSettings()
 	settings.Log = NewNoopLogger()
 	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
-	defer client.Cancel()
+	defer func() {
+		if err := client.CloseAndWait(context.Background()); err != nil {
+			t.Errorf("client cleanup: %v", err)
+		}
+	}()
 
 	source := SourceId(NewId())
 	sequenceId := NewId()
