@@ -1656,21 +1656,22 @@ func (self *ContractManager) LoadProvideSecretKeys(provideSecretKeys map[protoco
 	}
 }
 
+func newProvideSecretKey() []byte {
+	provideSecretKey := make([]byte, 32)
+	if _, err := rand.Read(provideSecretKey); err != nil {
+		panic(err)
+	}
+	return provideSecretKey
+}
+
 func (self *ContractManager) InitProvideSecretKeys() {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 
 	for i, _ := range protocol.ProvideMode_name {
 		provideMode := protocol.ProvideMode(i)
-		provideSecretKey, ok := self.provideSecretKeys[provideMode]
-		if !ok {
-			// generate a new key
-			provideSecretKey = make([]byte, 32)
-			_, err := rand.Read(provideSecretKey)
-			if err != nil {
-				panic(err)
-			}
-			self.provideSecretKeys[provideMode] = provideSecretKey
+		if _, ok := self.provideSecretKeys[provideMode]; !ok {
+			self.provideSecretKeys[provideMode] = newProvideSecretKey()
 		}
 	}
 }
@@ -1833,15 +1834,8 @@ func (self *ContractManager) applyProvideModes(provideModes map[protocol.Provide
 	// keep all keys (see note on `provideSecretKeys`)
 	for provideMode, allow := range provideModes {
 		if allow {
-			provideSecretKey, ok := self.provideSecretKeys[provideMode]
-			if !ok {
-				// generate a new key
-				provideSecretKey = make([]byte, 32)
-				_, err := rand.Read(provideSecretKey)
-				if err != nil {
-					panic(err)
-				}
-				self.provideSecretKeys[provideMode] = provideSecretKey
+			if _, ok := self.provideSecretKeys[provideMode]; !ok {
+				self.provideSecretKeys[provideMode] = newProvideSecretKey()
 			}
 		}
 	}
