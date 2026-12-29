@@ -370,8 +370,9 @@ func (self *receiveProviderPressureFixture) captureProviderFeedback(allowAck boo
 	}
 }
 
-// The NAT barrier is after the real partial move. Its receipt must keep the
-// decoded owner paid while only explicit downstream prepayment changed child.
+// The NAT barrier is after the real partial move. The packet's bytes were paid
+// with the decoded owner and went to the NAT with it: the owner holds none of
+// them any more, and pays for what is left of it. Only that credit changed child.
 func (self *receiveProviderPressureFixture) proveNatCustody() {
 	self.t.Helper()
 	synctest.Wait()
@@ -396,8 +397,7 @@ func (self *receiveProviderPressureFixture) proveNatCustody() {
 		}
 	}
 	valid := item != nil && item.decodedOwner != nil && item.decodedOwner.receivePack.receiveMemoryOwned &&
-		item.memoryBudget == self.rx && item.QueueByteCount() >= self.decodeBytes && physicalRoots > 0 &&
-		item.QueueByteCount() >= physicalRoots+decodedPackOwnerQueueByteCount &&
+		item.memoryBudget == self.rx && physicalRoots == 0 && item.QueueByteCount() >= decodedPackOwnerQueueByteCount &&
 		owner.memory.budget == self.natBudget && owner.memory.bytes > 0 &&
 		item.QueueByteCount()+owner.memory.bytes == self.deliveryBytes &&
 		item.deliveryPrepaid+owner.memory.bytes == self.prepaidBytes &&
@@ -405,7 +405,7 @@ func (self *receiveProviderPressureFixture) proveNatCustody() {
 	receipt.queue.mutex.Unlock()
 	if !valid || self.root.UsedByteCount() != self.rx.UsedByteCount()+self.natBudget.UsedByteCount()+self.foreignBytes ||
 		self.ackedCount != 1 || len(self.receiverOut) != 0 || len(self.tcp.sendItems) != 1 || self.dials.Load() != 0 {
-		self.t.Fatal("partial provider handoff released decoded roots, double charged the root, or ACKed before final TCP admission")
+		self.t.Fatal("partial provider handoff kept or charged the packet twice, left its owner unpaid, or ACKed before final TCP admission")
 	}
 	self.t.Logf("[rx-provider-pressure-custody] decode=%d full=%d moved=%d retained=%d physical_roots=%d root=%d ack=1", self.decodeBytes, self.deliveryBytes, owner.memory.bytes, item.QueueByteCount(), physicalRoots, self.root.UsedByteCount())
 }

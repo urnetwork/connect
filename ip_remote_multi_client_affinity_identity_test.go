@@ -104,8 +104,7 @@ func TestAffinityRenewalFreshIdentityBypassesRestoredSource(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		restored := &WindowClientIdentity{ClientId: NewId(), InstanceId: NewId(),
-			ByJwt: "synthetic-restored-token", Destination: f.destination}
+		restored := testingRestoredIdentity(f.destination, "synthetic-restored-token")
 		f.generator.SetIdentityStore(&fakeIdentityStore{persisted: []*WindowClientIdentity{restored}})
 		synctest.Wait()
 		window := &multiClientWindow{generator: f.generator}

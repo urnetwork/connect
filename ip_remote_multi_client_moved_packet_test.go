@@ -145,7 +145,11 @@ func TestMovedConnectionKeepsAPacketOnlyWhileItWaits(t *testing.T) {
 			for _, exit := range f.liveChannels() {
 				exit.Cancel()
 			}
-			f.removeExitOf(f.flow)
+			// the window lets go of an exit that has ended by itself
+			f.settle()
+			if f.boundTo(f.flow) != nil {
+				f.t.Fatal("premise: an exit still has the connection")
+			}
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
