@@ -425,8 +425,8 @@ var defaultLocalIpv4AddressAllocator = sync.OnceValue(func() *LocalIpv4AddressAl
 var LocalIpv6Prefix = netip.MustParsePrefix("fd75:726e:6574::/64")
 
 // localIpv6AllocatorPrefix is the low /96 of LocalIpv6Prefix that the tun
-// allocator hands out sequentially. A /96 keeps the address iterator's count
-// inside an int (a /64 has 2^64 hosts, which overflows it to zero).
+// allocator hands out sequentially: 2^32 addresses, which the generator counts
+// in 64 bits (see hostAddrCount).
 var localIpv6AllocatorPrefix = netip.MustParsePrefix("fd75:726e:6574::/96")
 
 // LocalIpv6AddressAllocator is the v6 counterpart of LocalIpv4AddressAllocator:

@@ -673,7 +673,8 @@ func readExtenderProbeFrame(reader io.Reader, message proto.Message, name string
 	if _, err := io.ReadFull(reader, lengthBytes); err != nil {
 		return err
 	}
-	messageByteCount := int(binary.BigEndian.Uint32(lengthBytes))
+	// compared as the unsigned length it is, whatever the size of an int
+	messageByteCount := binary.BigEndian.Uint32(lengthBytes)
 	if messageByteCount == 0 || ExtenderMaxHeaderByteCount < messageByteCount {
 		return fmt.Errorf(
 			"extender probe %s is %d bytes, at most %d",

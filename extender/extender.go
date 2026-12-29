@@ -2000,11 +2000,12 @@ func (self *ExtenderServer) serveTerminatedConnection(
 		}
 	}
 
-	headerByteCount := int(binary.BigEndian.Uint32(initialBytes))
+	// compared as the unsigned length it is, whatever the size of an int
+	headerByteCount := binary.BigEndian.Uint32(initialBytes)
 	if headerByteCount <= connect.ExtenderMaxHeaderByteCount {
 		// v1: a length-prefixed header and no response frame. No http method
 		// and no tls record begins with such a length.
-		self.handleV1Connection(ctx, cancel, clientConn, headerByteCount)
+		self.handleV1Connection(ctx, cancel, clientConn, int(headerByteCount))
 		return
 	}
 

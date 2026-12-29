@@ -242,7 +242,8 @@ func (self *extenderLagFeedConn) Write(b []byte) (int, error) {
 
 	self.writeBytes = append(self.writeBytes, b...)
 	for 4 <= len(self.writeBytes) {
-		frameByteCount := int(binary.BigEndian.Uint32(self.writeBytes[0:4]))
+		// compared as the unsigned length it is, whatever the size of an int
+		frameByteCount := binary.BigEndian.Uint32(self.writeBytes[0:4])
 		if connect.ExtenderFeedMaxFrameByteCount < frameByteCount {
 			return 0, fmt.Errorf(
 				"extender feed frame is %d bytes, at most %d",
@@ -250,14 +251,15 @@ func (self *extenderLagFeedConn) Write(b []byte) (int, error) {
 				connect.ExtenderFeedMaxFrameByteCount,
 			)
 		}
-		if len(self.writeBytes) < 4+frameByteCount {
+		frameEnd := 4 + int(frameByteCount)
+		if len(self.writeBytes) < frameEnd {
 			// the rest of the frame is in a later write
 			break
 		}
-		if err := self.ws.WriteMessage(websocket.BinaryMessage, self.writeBytes[4:4+frameByteCount]); err != nil {
+		if err := self.ws.WriteMessage(websocket.BinaryMessage, self.writeBytes[4:frameEnd]); err != nil {
 			return 0, extenderLagFeedConnError(err)
 		}
-		self.writeBytes = self.writeBytes[4+frameByteCount:]
+		self.writeBytes = self.writeBytes[frameEnd:]
 	}
 	if len(self.writeBytes) == 0 {
 		self.writeBytes = nil
