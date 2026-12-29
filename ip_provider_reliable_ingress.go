@@ -246,6 +246,13 @@ func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer
 		return
 	}
 	owner := &providerReliablePacket{provider: self, source: source, peer: peer, packet: packet}
+	budget := self.localUserNat.settings.MemoryBudget
+	// an acknowledgement takes no reservation (enterNat): counted, never refused
+	countedByteCount := ByteCount(0)
+	if budget != nil && protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, packet) {
+		countedByteCount = natSendPacketsMemoryByteCount([][]byte{packet})
+		budget.Count(countedByteCount)
+	}
 	owner.operation = peer.deliveryReceipt().operation(flow, smallNatControlPacket(packet),
 		self.localUserNat.reliableCapacity.subscribe, owner.enterNat, func() {
 			MessagePoolReturn(owner.packet)
@@ -255,19 +262,19 @@ func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer
 			}
 			owner.credit.release()
 			owner.memory.release()
+			budget.Uncount(countedByteCount)
 			self.releaseSourceLifecycle(source.SourceId, lifecycle)
 		})
 	if owner.operation == nil {
 		MessagePoolReturn(packet)
+		budget.Uncount(countedByteCount)
 		self.releaseSourceLifecycle(source.SourceId, lifecycle)
 		return
 	}
 	owner.operation.pipelined = true
 	// All sources are subscribed by the sequence worker before attempting.
 	owner.operation.contexts = []<-chan struct{}{self.ctx.Done(), self.localUserNat.ctx.Done(), lifecycle.ctx.Done()}
-	if budget := self.localUserNat.settings.MemoryBudget; budget != nil {
-		owner.operation.budget = budget
-	}
+	owner.operation.budget = budget
 }
 
 // Source retirement is terminal even before its asynchronous NAT tombstone.
