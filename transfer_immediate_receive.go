@@ -326,9 +326,8 @@ func (self *receiveImmediateHistory) secures(number uint64) bool {
 	return false
 }
 
-// Whether the ranges held take a part of the history's places, 1/divisor of them
-// or more. Nil holds none.
-func (self *receiveImmediateHistory) filled(divisor int) bool {
+// Whether the ranges held are 1/divisor of places or more. Nil holds none.
+func (self *receiveImmediateHistory) filled(places int, divisor int) bool {
 	if self == nil {
 		return false
 	}
@@ -340,7 +339,7 @@ func (self *receiveImmediateHistory) filled(divisor int) bool {
 			count++
 		}
 	}
-	return self.maxRanges <= count*divisor
+	return places <= count*divisor
 }
 
 func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, bool) {

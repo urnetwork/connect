@@ -206,8 +206,8 @@ type providerReliablePacket struct {
 
 // How long a connect that finds no room is held for some, and behind how many
 // separate ranges of messages delivered early (receiveImmediateHistory), as a
-// part of what the history holds. The messages behind a held one stay without a
-// cumulative receipt, so it is held for a moment only.
+// part of the deliveries that its sequence has open at once. The messages behind a
+// held one stay without a cumulative receipt, so it is held for a moment only.
 const (
 	providerOpeningHoldTime         = 1 * time.Second
 	providerOpeningHoldRangeDivisor = 2
@@ -227,7 +227,8 @@ func (owner *providerReliablePacket) waitForRoom() receiveDeliveryAttempt {
 		owner.waitingNanos = now
 		owner.waitingTimer = time.AfterFunc(providerOpeningHoldTime, queue.notify)
 	}
-	if now-owner.waitingNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(providerOpeningHoldRangeDivisor) {
+	if now-owner.waitingNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(
+		min(receiveImmediateDeliveryMaxCount, queue.maxCount), providerOpeningHoldRangeDivisor) {
 		return receiveDeliveryWaiting
 	}
 	owner.provider.localUserNat.flowCounters.tcp.openingDropped()

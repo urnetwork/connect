@@ -64,6 +64,45 @@ func TestUploadGoesOnBesideOnesOwnDownloadThroughAPhone(t *testing.T) {
 	})
 }
 
+// An app uploads through a phone that shares its connection. The upload goes on when the
+// same person opens a page.
+func TestUploadThroughAPhoneGoesOnWhenAPageOpens(t *testing.T) {
+	// start the message pool's worker outside the isolated clock
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		fixture := newExitPageFixture(t, 250000, func(settings *ClientSettings) {
+			// as on a phone
+			settings.ReceiveBufferSettings.SequenceBufferSize, settings.ReceiveBufferSettings.H1SequenceBufferSize = 21, 84
+		})
+		upload := fixture.open(40001)
+		fixture.leaveNoRoomForAConnect()
+		site := &natGapUpstream{}
+		go site.read(upload.origin)
+		fixture.uploadUnderWay(upload, site, 24)
+		time.Sleep(time.Second)
+
+		page := fixture.connect(40002)
+		pause, longest, last := time.Duration(0), time.Duration(0), site.byteCount()
+		const step = 10 * time.Millisecond
+		for range 2 * providerOpeningHoldTime / step {
+			time.Sleep(step)
+			uploaded := site.byteCount()
+			if pause += step; uploaded != last {
+				pause, last = 0, uploaded
+			}
+			longest = max(longest, pause)
+		}
+		if fixture.opened(page, 0) || fixture.exitNat.FlowStats().TcpOpeningDropCount == 0 {
+			t.Fatal("the page opened at once, so this shows nothing")
+		}
+		t.Logf("the longest pause of the upload was %s", longest)
+		if providerOpeningHoldTime/4 < longest {
+			t.Errorf("the upload stood still for %s when a page opened", longest)
+		}
+	})
+}
+
 // What a client took at an exit is counted, and given back: its messages when it has gone,
 // and the record of what it was delivered when another client needs the place or the exit
 // ends. A client that comes back counts once.
