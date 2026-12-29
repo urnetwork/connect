@@ -8452,14 +8452,16 @@ type RemoteUserNatProviderSettings struct {
 	// bound, for when the source's silence costs other clients: the shared
 	// resend budget of the provider's client alone holds a send sequence to
 	// a destination that is not silent itself, one with room in its window
-	// and none in the pool (ClientSendRecoveryStatsSnapshot
-	// .ResendBudgetRefusalCount counts those waits). Then a source with
-	// socket-owned returns outstanding that has left what was written to it
-	// unanswered this long is released and readmitted as above, parked or not,
-	// since a client that vanished holds its share of the budget until it is
-	// released. Any acknowledgement restarts the clock, so a slow client that
-	// acknowledges is never released, and nor is one whose returns all still
-	// wait for the budget. A source contending only with itself or with other silent
+	// and none in the pool, or a sender to such a destination waits for its
+	// sequence to open (ClientSendRecoveryStatsSnapshot
+	// .ResendBudgetRefusalCount counts those waits), or for its turn while
+	// another waits for either. Then a source with socket-owned returns
+	// outstanding that has left what was written to it unanswered this long is
+	// released and readmitted as above, parked or not, since a client that
+	// vanished holds its share of the budget until it is released. Any
+	// acknowledgement restarts the clock, so a slow client that acknowledges
+	// is never released, and nor is one whose returns all still wait for the
+	// budget. A source contending only with itself or with other silent
 	// sources, and every source while nothing contends, keeps
 	// ReturnSendAbandonTimeout. Time without a transport is not counted, and
 	// nothing is released while the backend is degraded. The client's notice
@@ -9843,12 +9845,12 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 	})
 }
 
-// Applies ReturnSendContendedAbandonTimeout. While the client's shared resend
-// budget alone holds some send sequence, it checks when the next silent
-// source would reach the bound, and on the client's notice of a sequence
-// starting such a wait if a silent source is only waiting for a live client
-// to be refused; nothing else wakes it, so a provider whose budget refuses no
-// one does no work here. Each check returns a later time to check again, so
+// Applies ReturnSendContendedAbandonTimeout. While some destination waits for
+// room (Client.resendBudgetBoundChanged), it checks when the next silent
+// source would reach the bound, and on the client's notice of such a wait
+// starting if a silent source is only waiting for a live client to be
+// refused; nothing else wakes it, so a provider that refuses no one room
+// does no work here. Each check returns a later time to check again, so
 // the timer cannot spin, and a notice checks at most once per wake. Started
 // by the constructor when the bound is positive; Close joins it.
 func (self *RemoteUserNatProvider) runContendedSourceRelease() {
@@ -9880,12 +9882,13 @@ func (self *RemoteUserNatProvider) runContendedSourceRelease() {
 
 // Releases every source with socket-owned returns outstanding whose
 // acknowledgements have been silent for ReturnSendContendedAbandonTimeout,
-// while the shared resend budget alone holds a destination that is not silent
-// itself, under abandonSilentSource's guards. A silent source is one with
-// returns outstanding that has left what was written to it unanswered for the
-// bound; one whose returns all still wait for room is starved, not silent, and
-// silence starts anew with the next write to it. When every held destination
-// is silent, releasing one frees the budget for no one, so
+// while a destination that is not silent itself waits for room, for a message
+// or to open its sequence, or for its turn behind returns that do, under
+// abandonSilentSource's guards. A silent source is one with returns
+// outstanding that has left what was written to it unanswered for the bound;
+// one whose returns all still wait for room is starved, not silent, and
+// silence starts anew with the next write to it. When every waiting
+// destination is silent, releasing one frees room for no one, so
 // ReturnSendAbandonTimeout governs. A source with no live generation, whose
 // returns were all admitted and none is parked, gets one to release, so its
 // flows and sequences retire as a parked source's do. Returns when to check
@@ -9907,7 +9910,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 	if self.backendDegraded() {
 		return
 	}
-	boundDestinationIds := self.client.resendBudgetBoundDestinationIds()
+	waitingDestinationIds := self.client.resendBudgetWaitingDestinationIds()
 	unanswered := self.client.sendBuffer.unansweredDurations()
 	var releaseSourceIds []Id
 	var releaseLifecycles []*providerSourceLifecycle
@@ -9920,7 +9923,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		return min(evidence.silence(nowNanos, nowNanos), unanswered[sourceId])
 	}
 	liveContender := false
-	for _, destinationId := range boundDestinationIds {
+	for _, destinationId := range waitingDestinationIds {
 		if silence(destinationId) < abandonTimeout {
 			liveContender = true
 			break

@@ -25,7 +25,8 @@ func (self *parsedPacketGroup) prepareNativeSynOpeningOffer(parent *RemoteUserNa
 	if update.synOpeningSerial != ^uint64(0) {
 		update.synOpeningSerial++
 	}
-	if owner := update.synRetry; owner != nil && owner.openingSerial != 0 {
+	if owner := update.synRetry; owner != nil && (owner.openingSerial != 0 ||
+		owner.exitGone && (!self.ipPath.Syn || self.ipPath.SequenceNumber != owner.sequence)) {
 		update.clearSynRetryWithLock()
 	}
 	request := self.synRetry
