@@ -734,6 +734,8 @@ func TestReplacedReceiveSequenceDeliversAKeptIdentityProof(t *testing.T) {
 			listings(side, settings)
 			d := DefaultClientSettings()
 			settings.EncryptionSettings.IdentityProofResendInterval = d.EncryptionSettings.IdentityProofResendInterval
+			// as to a peer that was not seen sealing yet
+			settings.EncryptionSettings.resendsProvenIdentityForTest = true
 			settings.SendBufferSettings, settings.ReceiveBufferSettings = d.SendBufferSettings, d.ReceiveBufferSettings
 			// over before the proof is sent again after 6 s
 			settings.SendBufferSettings.AckTimeout = 3 * time.Second
