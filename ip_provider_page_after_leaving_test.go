@@ -61,6 +61,7 @@ func TestAPageGoesOnAfterSeveralOthersHaveLeft(t *testing.T) {
 			natSettings.MemoryBudget = NewTransferMemoryBudget(mib(2))
 		})
 		f.budget = budget
+		f.originPause = 10 * time.Millisecond
 
 		first := []Id{}
 		for i := range connectionCount {

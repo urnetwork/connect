@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -354,7 +355,9 @@ func testChosenExitDialedAgain(t *testing.T, test func(*testing.T, *returningCli
 		// the app has used the exit for a while
 		time.Sleep(10 * time.Second)
 		fixture.stateLock.Lock()
-		fixture.sealed = "page"
+		// every page is named so. "page" alone is short enough to turn up in
+		// what is sealed.
+		fixture.sealed = regexp.MustCompile("[a-z] page")
 		fixture.stateLock.Unlock()
 		test(t, fixture, window)
 		window.close(t, window.client, window.args)
