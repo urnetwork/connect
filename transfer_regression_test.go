@@ -862,11 +862,12 @@ func TestSelectiveAckPauseKeepsAProbeScheduled(t *testing.T) {
 // retire mid-handshake dropped one in practice — and the peer then waits out
 // its full TlsTimeout for a proof that will never arrive, while data frames
 // under the new cipher stay undecryptable. The fix resends on
-// IdentityProofResendInterval for the establishment window; the resend is
-// unilateral and cheap because the receive side dedups verified proofs.
+// IdentityProofResendInterval for the establishment window, until the peer is
+// seen sealing under the epoch; the receive side dedups verified proofs.
 //
 // Two clients run the real handshake over real contracts, and the A->B wire is
-// tapped. EncryptedControl rides ForceUnwrapped (it bootstraps the cipher), so
+// tapped and loses the first two proofs, however often their packs are written,
+// so B opens nothing of A's until the third. EncryptedControl rides ForceUnwrapped (it bootstraps the cipher), so
 // proofs stay readable on the wire even after establishment.
 //
 // Distinct PACK IDS are counted, not writes: the send sequence retransmits an
@@ -877,6 +878,7 @@ func TestSelectiveAckPauseKeepsAProbeScheduled(t *testing.T) {
 // session for B's handshake and each would contribute its own one-shot proof.
 //
 // Without the fix A emits exactly one client-role proof, and this fails.
+// B verifies the third.
 func TestIdentityProofResendsDuringEstablishment(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	assertMessagePoolOwnership(t)
@@ -889,12 +891,13 @@ func TestIdentityProofResendsDuringEstablishment(t *testing.T) {
 	aSend := make(chan []byte)
 	bSend := make(chan []byte)
 
-	// tap A->B and count this session's proofs; B receives everything
+	// tap A->B, count this session's proofs and lose the first two
 	var proofPackIds sync.Map
 	var proofCount atomic.Int64
 	bReceive := make(chan []byte)
-	tapDone := startOwnedTestWireTap(ctx, aSend, bReceive, func(message []byte) {
-		countClientRoleIdentityProofs(message, &proofPackIds, &proofCount)
+	tapDone := startOwnedTestWireFilter(ctx, aSend, bReceive, func(message []byte) bool {
+		number := countClientRoleIdentityProofs(message, &proofPackIds, &proofCount)
+		return number == 0 || 2 < number
 	})
 	bConditioner, aReceive := newConditioner(ctx, bSend)
 	bConditioner.update(func() { bConditioner.randomDelay = 20 * time.Millisecond })
@@ -1015,26 +1018,37 @@ func TestIdentityProofResendsDuringEstablishment(t *testing.T) {
 	if got := proofCount.Load(); got < 3 {
 		t.Fatalf("A emitted %d distinct client-role identity proof(s), want 3+: a proof lost to churn is never replaced and the peer waits out its whole establishment window", got)
 	}
+	verified := func() bool {
+		session := b.EncryptionSessionManager().Lookup(aClientId, sequenceTlsRoleServer, false)
+		return session != nil && sessionEstablishedEpochId(session) != (Id{})
+	}
+	for !verified() && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !verified() {
+		t.Fatal("B did not verify the proof that was sent again")
+	}
 }
 
 // countClientRoleIdentityProofs records the pack id of a transfer frame that
-// carries a client-role identity proof, counting each pack once.
-func countClientRoleIdentityProofs(b []byte, seen *sync.Map, count *atomic.Int64) {
+// carries a client-role identity proof, counting each pack once. Returns which
+// of them the frame carries, from 1, or zero when it carries none.
+func countClientRoleIdentityProofs(b []byte, seen *sync.Map, count *atomic.Int64) int64 {
 	var tf protocol.TransferFrame
 	if proto.Unmarshal(b, &tf) != nil {
-		return
+		return 0
 	}
 	pack := tf.Pack
 	if pack == nil {
 		if f := tf.GetFrame(); f != nil && f.GetMessageType() == protocol.MessageType_TransferPack {
 			pack = &protocol.Pack{}
 			if proto.Unmarshal(f.MessageBytes, pack) != nil {
-				return
+				return 0
 			}
 		}
 	}
 	if pack == nil || len(pack.MessageId) == 0 {
-		return
+		return 0
 	}
 	for _, frame := range pack.Frames {
 		if frame.GetMessageType() != protocol.MessageType_TransferEncryptedControl {
@@ -1050,8 +1064,12 @@ func countClientRoleIdentityProofs(b []byte, seen *sync.Map, count *atomic.Int64
 		if ec.SessionRole != protocol.SequenceRole_SequenceRoleClient {
 			continue
 		}
-		if _, loaded := seen.LoadOrStore(string(pack.MessageId), true); !loaded {
-			count.Add(1)
+		if number, loaded := seen.Load(string(pack.MessageId)); loaded {
+			return number.(int64)
 		}
+		number := count.Add(1)
+		seen.Store(string(pack.MessageId), number)
+		return number
 	}
+	return 0
 }

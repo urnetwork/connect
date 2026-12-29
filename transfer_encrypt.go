@@ -698,8 +698,11 @@ type EncryptionSettings struct {
 	// interval for the establishment window. The proof is a one-shot control
 	// message racing transport and sequence churn (a wire-indistinguishable
 	// sequence retire can drop it with nothing resending it), and the peer's
-	// epoch waits its full TlsTimeout for it. The receive side dedups verified
-	// proofs, so duplicates are free. Zero or negative disables resends.
+	// epoch waits its full TlsTimeout for it. The resends end as soon as the
+	// peer is seen sealing under the epoch, which it does only once it has
+	// verified the proof: with its post-quantum part a proof is about 7.5 KB.
+	// The receive side dedups verified proofs. Zero or negative disables
+	// resends.
 	IdentityProofResendInterval time.Duration
 	// The establishment window the identity proof resends run for when
 	// TlsTimeout is not positive and so ends no establishment: about as long as
@@ -1053,6 +1056,9 @@ type EncryptionSettings struct {
 	// its established epoch (`observePeerSealed`), called outside the session
 	// lock.
 	peerSealedEstablishedForTest func(peerId Id, role sequenceTlsRole)
+	// Resends the identity proof for the whole window, as to a peer that is
+	// never seen sealing.
+	resendsProvenIdentityForTest bool
 	// Nil test observer of each reseal a session came to owe a peer that
 	// re-handshook on a carrier that replaced a live one
 	// (`peerEncryptionSession.oweResealForLostPeer`), called outside the session
@@ -1969,6 +1975,17 @@ func (self *peerEncryptionSession) provesIdentityWithLock(e *tlsHandshakeEpoch) 
 	return self.epoch == e || self.establishedEpoch == e
 }
 
+// peerHoldsProofWithLock reports whether the peer is known to have verified
+// this side's identity proof for e: a wrap it sealed under e has opened here
+// (`observePeerSealed`), and it seals under no epoch before that. Caller holds
+// stateLock.
+func (self *peerEncryptionSession) peerHoldsProofWithLock(e *tlsHandshakeEpoch) bool {
+	if self.settings.resendsProvenIdentityForTest {
+		return false
+	}
+	return e.derivedTlsCipher != nil && e.derivedTlsCipher.peerSealed.Load()
+}
+
 // sendsControl reports whether a control of epoch e may still be sent.
 // Handshake bytes are the newest epoch's alone; an identity proof goes out as
 // long as it is owed (provesIdentityWithLock).
@@ -2770,8 +2787,11 @@ func (self *peerEncryptionSession) markIdentityProofHandedOff(e *tlsHandshakeEpo
 // lost to transport or sequence churn (observed: a wire-indistinguishable
 // sequence retire mid-handshake dropped it) — the peer's epoch then waits its
 // full TlsTimeout for a proof that will never arrive while data frames under
-// the new cipher are undecryptable. Resending is unilateral and cheap: the
-// receive side dedups verified proofs. Local establishment is deliberately NOT
+// the new cipher are undecryptable. Resending is unilateral, and the receive
+// side dedups verified proofs. It ends once the peer is seen sealing under e
+// (peerHoldsProofWithLock): the peer seals under an epoch only after it has
+// verified this side's proof for it, and each proof more is about 7.5 KB of
+// the user's data. Local establishment is deliberately NOT
 // a stop condition — the asymmetric case (their proof arrived, ours was lost)
 // leaves the peer waiting after we are locally established. Nor is a newer
 // epoch, while e stays the established one (provesIdentityWithLock): the
@@ -2809,6 +2829,9 @@ func (self *peerEncryptionSession) resendIdentityProofForEstablishment(e *tlsHan
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 			if !self.provesIdentityWithLock(e) || e.identityFailed || !e.identityProofSent {
+				return nil, false
+			}
+			if self.peerHoldsProofWithLock(e) {
 				return nil, false
 			}
 			if len(e.tlsExporter) == 0 {

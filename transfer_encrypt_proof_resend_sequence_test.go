@@ -76,6 +76,7 @@ func TestProofResendOpensItsSequenceWithoutANewHandshake(t *testing.T) {
 					if side == 0 {
 						c.configure(s)
 					}
+					s.EncryptionSettings.resendsProvenIdentityForTest = true
 				})
 				defer p.close()
 				handshakes := p.handshakeStarts(nil)
@@ -97,6 +98,48 @@ func TestProofResendOpensItsSequenceWithoutANewHandshake(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A peer that seals has verified the proof, and is not sent it again. Every
+// session sent it four times more within half a minute, about 7.5 KB each with
+// the post-quantum part, and two devices hold four sessions: of the traffic
+// between two devices that had only said hello, two thirds were such proofs.
+func TestProofIsNotSentAgainToAPeerThatSeals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := proofResendPair(t, func(int, *ClientSettings) {})
+		defer p.close()
+		// the packs each session of a side sent a proof in, by epoch
+		proofs := map[string]map[string]bool{}
+		p.setWirePolicy(func(side int, wire []byte) bool {
+			if ec := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof); ec != nil {
+				key := fmt.Sprintf("side %d %s companion=%t %x", side, ec.SessionRole, ec.Companion, ec.EpochId)
+				if proofs[key] == nil {
+					proofs[key] = map[string]bool{}
+				}
+				pack, _ := tlsWireContents(wire)
+				proofs[key][string(pack.MessageId)] = true
+			}
+			return true
+		})
+		for side := range 2 {
+			if err := p.waitResult("a message", p.sendFrom(side, fmt.Sprintf("from %d", side))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// past every resend
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		p.wireLock.Lock()
+		defer p.wireLock.Unlock()
+		if len(proofs) < 2 {
+			t.Fatalf("%d sessions sent a proof, want one of each side at least", len(proofs))
+		}
+		for key, packs := range proofs {
+			if len(packs) != 1 {
+				t.Errorf("%s: the proof was sent %d times, want once", key, len(packs))
+			}
+		}
+	})
 }
 
 // What the resend is for: the peer missed the first proof, and the sequence
@@ -170,6 +213,7 @@ func TestProofOnANewSessionStartsItsHandshake(t *testing.T) {
 		start := time.Now()
 		p = proofResendPair(t, func(side int, s *ClientSettings) {
 			s.EncryptionSettings.Mode = EncryptionModeOpportunistic
+			s.EncryptionSettings.resendsProvenIdentityForTest = true
 			if side != 0 {
 				return
 			}

@@ -20,6 +20,8 @@ func TestRequiredSessionRestartWithDelayedWireProof(t *testing.T) {
 		ownedTestWireSynctest(t, func(t *testing.T) {
 			p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
 				s.EncryptionSettings.IdentityProofResendInterval = 200 * time.Millisecond
+				// sent before this side saw the peer seal
+				s.EncryptionSettings.resendsProvenIdentityForTest = true
 			})
 			defer p.close()
 			a := p.clients[0]

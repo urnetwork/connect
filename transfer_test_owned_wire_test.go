@@ -31,6 +31,16 @@ func forwardOwnedTestWire(ctx context.Context, out chan<- []byte, message []byte
 // Takes each received root, lets the observer borrow it, then forwards or
 // disposes it. The returned channel joins the relay after custody ends.
 func startOwnedTestWireTap(ctx context.Context, in <-chan []byte, out chan<- []byte, observe func([]byte)) <-chan struct{} {
+	return startOwnedTestWireFilter(ctx, in, out, func(message []byte) bool {
+		if observe != nil {
+			observe(message)
+		}
+		return true
+	})
+}
+
+// As startOwnedTestWireTap, and loses each root that keep refuses.
+func startOwnedTestWireFilter(ctx context.Context, in <-chan []byte, out chan<- []byte, keep func([]byte) bool) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -42,8 +52,9 @@ func startOwnedTestWireTap(ctx context.Context, in <-chan []byte, out chan<- []b
 				if !ok {
 					return
 				}
-				if observe != nil {
-					observe(message)
+				if !keep(message) {
+					MessagePoolReturn(message)
+					continue
 				}
 				if !forwardOwnedTestWire(ctx, out, message) {
 					return
