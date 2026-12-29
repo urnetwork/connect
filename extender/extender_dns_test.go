@@ -254,6 +254,44 @@ func TestExtenderRefusesAnAnyQuery(t *testing.T) {
 	}
 }
 
+// The forwarder reads questions only: a message with the answer bit is neither
+// resolved nor answered, and the question behind it is (A6).
+func TestExtenderForwarderReadsQuestionsOnly(t *testing.T) {
+	forwardCalls := make(chan struct{}, 4)
+	fixture := newExtenderFixture(t, "127.0.0.1", func(settings *ExtenderSettings) {
+		answerBytes := newTestDnsAnswer(
+			t,
+			testForwardName,
+			dnsmessage.TypeA,
+			netip.MustParseAddr("192.0.2.15"),
+			1,
+		)
+		settings.DnsForward = func(context.Context, dnsmessage.Type, string) ([]byte, bool) {
+			forwardCalls <- struct{}{}
+			return answerBytes, true
+		}
+	})
+
+	conn := newTestDnsClient(t, fixture)
+	message := newTestDnsQuery(t, 0x3601, testForwardName, dnsmessage.TypeA)
+	message[2] |= 0x80
+	if _, err := conn.Write(message); err != nil {
+		t.Fatal(err)
+	}
+	responseBytes := exchangeTestDnsQuery(t, conn, newTestDnsQuery(t, 0x3602, testForwardName, dnsmessage.TypeA))
+	var parser dnsmessage.Parser
+	header, err := parser.Start(responseBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.ID != 0x3602 {
+		t.Errorf("the first answer is to message %#x, expected the question", header.ID)
+	}
+	if count := len(forwardCalls); count != 1 {
+		t.Errorf("%d messages were resolved, expected the question alone", count)
+	}
+}
+
 // An answer over the response bound is replaced by a truncated header, which is
 // what tells a client to ask again over tcp (A6).
 func TestExtenderTruncatesAnOversizedAnswer(t *testing.T) {
