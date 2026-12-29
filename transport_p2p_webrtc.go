@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1547,6 +1548,9 @@ type WebRtcManager struct {
 	// must still select the dedicated SCTP window/budget. The map is hard
 	// bounded and does not reserve capacity by itself.
 	networkPeers map[Id]time.Time
+	// The P2P transports of each key, which pause between setups that fail
+	// (p2pSetupWatch).
+	setupWatches map[peerConnKey][]*p2pSetupWatch
 
 	peerConnectionFactoryLock        sync.Mutex
 	peerConnectionFactory            *webRtcPeerConnectionFactory
@@ -1623,6 +1627,7 @@ func NewWebRtcManager(ctx context.Context, signalSender SignalSender, settings *
 		prioritizedPeers:           map[Id]time.Time{},
 		pendingPrioritizedPeerSlot: map[Id]time.Time{},
 		networkPeers:               map[Id]time.Time{},
+		setupWatches:               map[peerConnKey][]*p2pSetupWatch{},
 		capacityMonitor:            NewMonitor(),
 		admissionStateMonitor:      NewMonitor(),
 		newPeerConnectionFactory:   newWebRtcPeerConnectionFactory,
@@ -1709,6 +1714,7 @@ func (self *WebRtcManager) Close() {
 		self.prioritizedPeers = nil
 		self.pendingPrioritizedPeerSlot = nil
 		self.networkPeers = nil
+		self.setupWatches = nil
 		self.stateLock.Unlock()
 		self.capacityMonitor.NotifyAll()
 		self.admissionStateMonitor.NotifyAll()
@@ -2431,6 +2437,11 @@ func (self *WebRtcManager) networkChanged() {
 		conn.requestImmediateReconnect()
 		self.retirePeerConnLocked(conn)
 	}
+	for _, watches := range self.setupWatches {
+		for _, watch := range watches {
+			offerSetupWake(watch.networkChanged)
+		}
+	}
 	self.peerConnectionFactoryLock.Lock()
 	if !self.peerConnectionFactoryClosed {
 		factory = self.peerConnectionFactory
@@ -2582,6 +2593,7 @@ func (self *WebRtcManager) ReceiveExchangeSignals(
 		}
 	}()
 	if conn == nil {
+		self.notePeerSetup(key, v)
 		return nil
 	}
 	// Signal delivery mutates the same Pion/state generation as asynchronous
@@ -2589,6 +2601,7 @@ func (self *WebRtcManager) ReceiveExchangeSignals(
 	// publication so teardown joins an in-flight batch and rejects a late one.
 	connWorkers := conn.lifecycleWorkers()
 	if !connWorkers.start() {
+		self.notePeerSetup(key, v)
 		return nil
 	}
 	defer connWorkers.finish()
@@ -2596,6 +2609,7 @@ func (self *WebRtcManager) ReceiveExchangeSignals(
 		conn.beforeReceiveSignalBatchForTest()
 	}
 	if conn.ctx != nil && conn.ctx.Err() != nil {
+		self.notePeerSetup(key, v)
 		return nil
 	}
 	resetOffer := false
@@ -2654,6 +2668,90 @@ func (self *WebRtcManager) ReceiveExchangeSignals(
 		}
 	}
 	return firstCandidateError
+}
+
+// What ends a P2P transport's pause between two setups of its association
+// early. Each channel holds one wake.
+type p2pSetupWatch struct {
+	// the peer began a setup that no association here took: its offer, or its
+	// word that it waits for one
+	peerCalled chan struct{}
+	// this device moved to another network
+	networkChanged chan struct{}
+}
+
+// Leaves a wake unless one is there already.
+func offerSetupWake(wake chan struct{}) {
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+// Takes back the peer's call, which an association of this side now answers.
+func (self *p2pSetupWatch) takePeerCall() {
+	select {
+	case <-self.peerCalled:
+	default:
+	}
+}
+
+// Whether the network changed since this was last asked.
+func (self *p2pSetupWatch) takeNetworkChange() bool {
+	select {
+	case <-self.networkChanged:
+		return true
+	default:
+		return false
+	}
+}
+
+// Watches for what ends the pauses of key's transport, until the returned
+// function is called. A closed manager wakes nobody.
+func (self *WebRtcManager) watchSetup(key peerConnKey) (*p2pSetupWatch, func()) {
+	watch := &p2pSetupWatch{
+		peerCalled:     make(chan struct{}, 1),
+		networkChanged: make(chan struct{}, 1),
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.setupWatches == nil {
+		return watch, func() {}
+	}
+	self.setupWatches[key] = append(self.setupWatches[key], watch)
+	return watch, func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		watches := slices.DeleteFunc(self.setupWatches[key], func(each *p2pSetupWatch) bool {
+			return each == watch
+		})
+		if len(watches) == 0 {
+			delete(self.setupWatches, key)
+		} else {
+			self.setupWatches[key] = watches
+		}
+	}
+}
+
+// Notes that the peer of key is in a setup of its own while no association
+// here takes its signals. A candidate or an answer belongs to a setup that has
+// begun already, and calls for none.
+func (self *WebRtcManager) notePeerSetup(key peerConnKey, signals *protocol.ExchangeSignals) {
+	if !slices.ContainsFunc(signals.Signals, func(signal *protocol.ExchangeSignal) bool {
+		switch signal.GetSignalType() {
+		case protocol.SignalType_SdpOffer, protocol.SignalType_WaitingForSdpOffer:
+			return true
+		default:
+			return false
+		}
+	}) {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for _, watch := range self.setupWatches[key] {
+		offerSetupWake(watch.peerCalled)
+	}
 }
 
 // The refusal of a p2p peer connection by a manager whose settings turn peer

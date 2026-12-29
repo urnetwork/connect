@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"slices"
@@ -161,6 +162,7 @@ func DefaultP2pTransportSettings() *P2pTransportSettings {
 		ReadTimeout:           15 * time.Second,
 		ConnectTimeout:        15 * time.Second,
 		ReconnectTimeout:      5 * time.Second,
+		ReconnectMaxTimeout:   10 * time.Minute,
 		AdmissionRetryTimeout: 30 * time.Second,
 		// Five seconds leaves a physical quiet window after a complete probe
 		// on the supported one-second regional path. A one-second cadence lets
@@ -246,6 +248,15 @@ type P2pTransportSettings struct {
 	ReadTimeout      time.Duration
 	ConnectTimeout   time.Duration
 	ReconnectTimeout time.Duration
+	// ReconnectMaxTimeout is the longest pause between two setups of an
+	// association that has not come about: the pause starts at
+	// ReconnectTimeout and doubles with each setup that fails in a row
+	// (p2pSetupPause). A setup is negotiated over the platform route, about
+	// 2 KB for each side, and where the peers have no direct path every one
+	// fails, for as long as the stream is open. A network change, or a peer
+	// that tries again, ends a pause at once. A value under ReconnectTimeout
+	// keeps every pause at ReconnectTimeout.
+	ReconnectMaxTimeout time.Duration
 	// AdmissionRetryTimeout is only the liveness fallback for a saturated
 	// peer-connection count/memory budget. Normal retries are woken
 	// immediately by a release, avoiding the former sub-second polling storm.
@@ -773,6 +784,24 @@ func (self *p2pSetupFailureStreak) Recover() bool {
 	return true
 }
 
+// The pause after failureCount setups in a row that ended before the peer's
+// ready header came: ReconnectTimeout after the first, twice as long after each
+// further one up to ReconnectMaxTimeout, and drawn from the upper half of that,
+// so that the streams of one client do not all try at the same moment.
+func p2pSetupPause(settings *P2pTransportSettings, failureCount int) time.Duration {
+	pause := settings.ReconnectTimeout
+	for range failureCount - 1 {
+		if settings.ReconnectMaxTimeout <= pause {
+			break
+		}
+		pause = min(2*pause, settings.ReconnectMaxTimeout)
+	}
+	if half := pause / 2; 0 < half {
+		pause -= time.Duration(mathrand.Int64N(int64(half)))
+	}
+	return pause
+}
+
 // Hands the ready header reader's result to the receive route worker: the
 // frames delivered ahead of the peer's marker and the generation's delay
 // state.
@@ -789,6 +818,13 @@ func (self *P2pTransport) run() {
 	}
 
 	var setupFailure p2pSetupFailureStreak
+	// the setups in a row that ended before the peer's ready header came
+	setupFailureCount := 0
+	setupWatch, unwatchSetup := self.webRtcManager.watchSetup(peerConnKey{
+		PeerId:   self.peerId,
+		StreamId: self.streamId,
+	})
+	defer unwatchSetup()
 	var admissionTimer *time.Timer
 	budgetWaiter := newTransferMemoryBudgetWaiter()
 	defer func() {
@@ -896,6 +932,10 @@ func (self *P2pTransport) run() {
 		// The signal is a persistent one-shot channel, so network changes or
 		// remote restart requests cannot be lost if they race setup.
 		immediateReconnect := conn.ImmediateReconnect()
+		// This association's own first signal answers what the peer said
+		// before it stood.
+		setupWatch.takePeerCall()
+		setupRecovered := false
 
 		// at this point, the connection should be able to ping the other side
 		// now we wait for the entire stream to be ready by propagating the `ReaderHeader`
@@ -1164,6 +1204,7 @@ func (self *P2pTransport) run() {
 			}, handleCancel)
 
 			markSetupReady := func() {
+				setupRecovered = true
 				if setupFailure.Recover() {
 					self.client.log.V(1).Infof("[p2p]s(%s) <>%s setup recovered\n", self.streamId, self.peerId)
 				}
@@ -1196,12 +1237,34 @@ func (self *P2pTransport) run() {
 		}
 
 		c()
+		if setupWatch.takeNetworkChange() {
+			setupFailureCount = 0
+		}
+		pause := reconnect.After()
+		if setupRecovered {
+			setupFailureCount = 0
+		} else {
+			setupFailureCount += 1
+			pause = afterDelay(p2pSetupPause(self.settings, setupFailureCount))
+		}
 		select {
 		case <-self.ctx.Done():
 			return
 		case <-immediateReconnect:
 			// peer requested fresh negotiation; skip the backoff delay
-		case <-reconnect.After():
+		case <-setupWatch.networkChanged:
+			// another network may have the path this one had not
+			setupFailureCount = 0
+		case <-setupWatch.peerCalled:
+			// The peer is in a setup now, and both sides must be in one at the
+			// same time. No sooner than any other setup, so that a peer cannot
+			// ask for more of them.
+			select {
+			case <-self.ctx.Done():
+				return
+			case <-reconnect.After():
+			}
+		case <-pause:
 		}
 	}
 }
