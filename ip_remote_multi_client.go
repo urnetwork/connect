@@ -7146,6 +7146,8 @@ func (self *RemoteUserNatMultiClient) updateClient(update *multiClientChannelUpd
 // fail-fast rst is correct), unestablished flows (no proven connection to
 // migrate; their own re-race already covers them), and rebindable flows with
 // no live under-cap replacement -- keeps the teardown-with-signal behavior.
+// A tcp connection that the exit has not answered yet has no remote end there:
+// it goes on with the next exit (leaveUnansweredToNextExitWithLock).
 func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 	self.takeFlowsOffClient(client, true)
 }
@@ -7182,6 +7184,7 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 	// or a new one (the app re-dialed).
 	reboundFlows := []reboundFlow{}
 	reboundReplacementCount := 0
+	unansweredCount := 0
 
 	func() {
 		self.stateLock.Lock()
@@ -7277,6 +7280,11 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 
 		for _, update := range teardownUpdates {
 			update.stateLock.Lock()
+			if update.leaveUnansweredToNextExitWithLock() {
+				update.stateLock.Unlock()
+				unansweredCount += 1
+				continue
+			}
 			update.discoveryAttemptStamp.Add(1)
 			update.sourceReset.Store(true)
 			update.invalidateNativeAckRetryWithLock()
@@ -7316,6 +7324,9 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 
 	for _, update := range synRetryReleases {
 		update.releaseSynRetryMemory()
+	}
+	if 0 < unansweredCount {
+		self.wakePublishedSynRetries()
 	}
 
 	// recorded outside stateLock -- the metrics take their own lock, and
