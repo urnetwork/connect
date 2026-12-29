@@ -56,9 +56,9 @@ func assertIosMemoryLiveSettings(t *testing.T, settings *PlatformTransportSettin
 		t.Fatalf("current iOS carrier profile=%+v", stats)
 	}
 	config := newPlatformQuicConfig(settings, 1)
-	// R20: the phone sizes, a claim of 923,532 bytes with 256 KiB of
-	// connection credit, so nine fit
-	if settings.H1BudgetByteCount != kib(256) || settings.H3BudgetByteCount != ByteCount(923532) ||
+	// R20: the phone sizes, a claim with 256 KiB of connection
+	// credit, so nine fit
+	if settings.H1BudgetByteCount != kib(256) || settings.H3BudgetByteCount != testPhoneH3ClaimByteCount ||
 		settings.H3SocketReadBufferByteCount != kib(32) || settings.H3SocketWriteBufferByteCount != kib(16) ||
 		config.InitialStreamReceiveWindow != uint64(kib(128)) || config.InitialConnectionReceiveWindow != uint64(kib(256)) ||
 		config.MaxStreamReceiveWindow != uint64(kib(192)) || config.MaxConnectionReceiveWindow != uint64(kib(256)) ||
@@ -209,7 +209,7 @@ func testIosMemoryLiveH3(t *testing.T, mode TransportMode) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
-		if cap(route) != 4 || opened.Load() != 1 || live.Load() != 1 {
+		if cap(route) != 1+testPhoneSmallSendPlaceCount || opened.Load() != 1 || live.Load() != 1 {
 			t.Fatalf("%s: route/socket graph depth=%d opened=%d live=%d", mode, cap(route), opened.Load(), live.Load())
 		}
 		assertClaim()

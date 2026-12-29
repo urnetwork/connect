@@ -26,7 +26,16 @@ import (
 //   - a flow's SYN retry and its readiness, the pure TCP control state its
 //     source's queue does not charge, counted at their computed backing-class
 //     size when the retry is kept and given back with its credit
+//     (reserveFlowControlMemory), also for a first SYN that waits for an exit
+//     (countFlowControlMemory);
+//   - a flow's newest acknowledgement that its exit's full lane refused
+//     (nativeAckRetryByteCount), counted when it is kept and given back with
+//     its credit when it has left, was replaced, or its flow ended
 //     (reserveFlowControlMemory);
+//   - a moved connection's latest packet, for the exit after the one that has it
+//     (movedPacket), counted with its pool buffer when it is kept and given back
+//     when the exit answers, a newer one replaces it, or the generation ends. All
+//     of them together have a limit (movedPacketsMaxByteCount);
 //   - a losing exit's reset that the exit refused (loserResetByteCount), counted
 //     when it is held and given back when it is given up, or when the group of
 //     the exit that took it ends (loserReset.release);
@@ -125,7 +134,8 @@ func (self *RemoteUserNatMultiClient) countFlowProbeWithLock(questionCount int) 
 }
 
 // Reserves the retained control credit of a pure TCP control a flow keeps:
-// its SYN retry, with the SYN's copy, and the retry's readiness. The source's
+// its SYN retry, with the SYN's copy, the retry's readiness, and its kept
+// acknowledgement. The source's
 // queue charges such a control nothing (a detached token,
 // SendSequence.reserveRetainedControlMemory), since each flow keeps at most
 // one; with a flows ledger the credit counts requiredBytes of it there, the
@@ -137,13 +147,25 @@ func (self *RemoteUserNatMultiClient) reserveFlowControlMemory(source *SendSeque
 	if !reserved || self == nil {
 		return credit, reserved
 	}
+	self.countFlowControlCredit(credit, requiredBytes)
+	return credit, true
+}
+
+// The same count for a control that no source has yet: a flow's first SYN that
+// found no exit.
+func (self *RemoteUserNatMultiClient) countFlowControlMemory(requiredBytes ByteCount) *transferRetainedControlCredit {
+	credit := &transferRetainedControlCredit{noBudget: true}
+	self.countFlowControlCredit(credit, requiredBytes)
+	return credit
+}
+
+func (self *RemoteUserNatMultiClient) countFlowControlCredit(credit *transferRetainedControlCredit, requiredBytes ByteCount) {
 	budget := self.flowMemoryBudget()
 	if budget == nil || requiredBytes <= 0 {
-		return credit, true
+		return
 	}
 	budget.countGivingWay(requiredBytes)
 	credit.budget, credit.byteCount, credit.counted = budget, requiredBytes, true
-	return credit, true
 }
 
 // Hands a generation the bytes counted for it, before it is published.
@@ -177,6 +199,7 @@ func (self *multiClientChannelUpdate) addFlowMemory(byteCount ByteCount) {
 // Gives back the generation's count, once, whichever path ends it first.
 // Safe with or without the parent lock.
 func (self *multiClientChannelUpdate) releaseFlowMemory() {
+	self.movedPacket.end()
 	if byteCount := self.flowMemoryByteCount.Swap(0); 0 < byteCount && self.flowMemoryBudget != nil {
 		self.flowMemoryBudget.Uncount(byteCount)
 	}

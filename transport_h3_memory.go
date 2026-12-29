@@ -92,18 +92,23 @@ func (self *PlatformTransport) h3NestedMemoryByteCount() ByteCount {
 	}
 	if self.clientStrategy != nil && self.settings.H3PacketConnFactory == nil {
 		if extender := self.clientStrategy.H3ExtenderConfig(); extender != nil {
-			if extender.Profile.ConnectMode == ExtenderConnectModeTcpTls {
-				byteCount += self.h1BaseBudgetByteCount()
-			} else {
-				policy := newExtenderQuicMemoryPolicy(self.dialContext(context.Background()), self.clientStrategy.ConnectSettings())
-				if extender.Profile.ConnectMode == ExtenderConnectModeDns {
-					policy.packetTranslationSettings()
-				}
-				byteCount += policy.byteCount
-			}
+			byteCount += self.extenderCarrierByteCount(extender)
 		}
 	}
 	return byteCount
+}
+
+// The claim of a carrier to this extender under the transport's own
+// (acquireExtenderTcpMemory, newExtenderQuicMemoryPolicy).
+func (self *PlatformTransport) extenderCarrierByteCount(extender *ExtenderConfig) ByteCount {
+	if extender.Profile.ConnectMode == ExtenderConnectModeTcpTls {
+		return self.h1BaseBudgetByteCount()
+	}
+	policy := newExtenderQuicMemoryPolicy(self.dialContext(context.Background()), self.clientStrategy.ConnectSettings())
+	if extender.Profile.ConnectMode == ExtenderConnectModeDns {
+		policy.packetTranslationSettings()
+	}
+	return policy.byteCount
 }
 
 // platformH3Ledger is one H3 graph's fixed retained ownership, row by row,
@@ -130,9 +135,10 @@ type platformH3Ledger struct {
 	reassembly ByteCount
 	// quic-go's received packets not yet processed, and the connection state
 	control ByteCount
-	// the routes, which hold the route depth of messages in each direction,
-	// five dispatcher, read and pending holds, the hybrid stream queue and the
-	// stream write batch, with their channel slots and pool headers
+	// the routes, which hold the places of messages to send, whichever queue
+	// they are in, and the route depth of received ones, five dispatcher, read
+	// and pending holds, and the stream write batch, with their channel slots
+	// and pool headers
 	application ByteCount
 }
 
@@ -167,6 +173,7 @@ func (self *PlatformTransportSettings) h3Ledger() platformH3Ledger {
 	if datagrams == nil {
 		datagrams = DefaultH3DatagramSettings()
 	}
+	messageByteCount := retainedMessageCapacity(ByteCount(datagrams.MaxMessageByteCount))
 	flightTables := ByteCount(limits.frames+limits.datagrams)*ByteCount(unsafe.Sizeof(quicSendFlightFrame{})) +
 		quicSendFlightPackets*ByteCount(unsafe.Sizeof(quicSendFlightPacket{})) +
 		quicSendFlightStreams*ByteCount(unsafe.Sizeof((*quicSendFlightWriter)(nil)))
@@ -180,8 +187,7 @@ func (self *PlatformTransportSettings) h3Ledger() platformH3Ledger {
 		reassembly: ByteCount(datagrams.MaxReassemblyByteCount) + platformH3ReplayWindowByteCount +
 			ByteCount(datagrams.MaxReassemblyMessageCount)*platformH3ReassemblyDescriptorByteCount,
 		control: ByteCount(unprocessed)*platformH3RootByteCount + platformH3ConnectionStateByteCount,
-		application: ByteCount(2*transport.h3TransportBufferSize()+5)*retainedMessageCapacity(ByteCount(datagrams.MaxMessageByteCount)) +
-			ByteCount(datagrams.HybridStreamQueueByteCount()) +
+		application: self.sendPlacesByteCount() + ByteCount(transport.h3TransportBufferSize()+5)*messageByteCount +
 			ByteCount(max(0, self.H3StreamWriteBatchMaxByteCount)) +
 			platformH3ApplicationDescriptorByteCount,
 	}
@@ -210,6 +216,7 @@ func (self *PlatformTransportSettings) h3DialTransientByteCount() ByteCount {
 // server targets retain their existing window policy unless their embedder
 // selects the mobile one, and unbudgeted defaults are unchanged.
 func applyPlatformH3MemoryPolicy(settings *PlatformTransportSettings, target ByteCount) {
+	settings.memoryTarget = target
 	settings.h3RetainedByteAccounting = 0 < target && target <= mib(32)
 	settings.h1RetainedByteAccounting = settings.h3RetainedByteAccounting
 	if !settings.h3RetainedByteAccounting {
@@ -222,10 +229,10 @@ func applyPlatformH3MemoryPolicy(settings *PlatformTransportSettings, target Byt
 // LBALTOPT2 R20). A phone has six to ten peers, each with an H3 carrier of
 // its own, beside its provider's control paths, so each carrier's queues and
 // buffers are sized for a share of the budget rather than for one carrier's
-// peak: with them every claim is about 0.88 MiB, nine fit the 8 MiB budget of
-// iOS's 32-MiB target and eighteen the 16 MiB of Android's 64. They are the
-// policy's values for the settings it is given, not settings of their own; an
-// embedder's smaller values stand.
+// peak: with them every claim is 0.86 to 0.89 MiB, nine fit the 8 MiB budget
+// of iOS's 32-MiB target and seventeen the 16 MiB of Android's 64. They are
+// the policy's values for the settings it is given, not settings of their own;
+// an embedder's smaller values stand.
 const (
 	// Connection receive credit, three quarters of it stream credit: about
 	// 21 Mbit/s of connection and 16 of stream data a carrier at 100 ms RTT.
@@ -244,14 +251,9 @@ const (
 	// roots.
 	mobilePlatformH3SendFlightFrameCount = 48
 	// The reassembler's peer payload cap holds two whole 8-KiB messages.
-	mobilePlatformH3ReassemblyByteCount    = 16 * 1024
-	mobilePlatformH3ReassemblyMessageCount = 8
-	// The hybrid stream queue holds as many messages as a route, and two of
-	// the 16-KiB framer maximum, so no message the stream lane carries is
-	// refused as oversize.
-	mobilePlatformH3HybridStreamQueueMessageCount     = platformH3MemoryQueueCount
-	mobilePlatformH3HybridStreamQueuePayloadByteCount = 32 * 1024
-	mobilePlatformH3StreamWriteBatchByteCount         = 16 * 1024
+	mobilePlatformH3ReassemblyByteCount       = 16 * 1024
+	mobilePlatformH3ReassemblyMessageCount    = 8
+	mobilePlatformH3StreamWriteBatchByteCount = 16 * 1024
 )
 
 // ApplyMobilePlatformTransportMemoryPolicy keeps mobile carrier ownership
@@ -259,11 +261,11 @@ const (
 // carrier's queues, buffers and receive credit (the mobilePlatformH3*
 // values), keeping an embedder's smaller ones. The claim is then exactly the
 // connection receive credit plus what the configured sizes bound
-// (platformH3Ledger), the same at every target, so a phone's budget holds as
-// many carriers as its bytes allow. A transport the budget cannot admit
-// carries on h1 meanwhile (transport_h3_budget_fallback.go). It must not turn
-// off retained-send, speculative-dial, socket, or application-queue
-// accounting. Call after target sizing and before starting transports.
+// (platformH3Ledger), the same at every target but for the places of messages
+// to send (smallSendPlaceCount), so a phone's budget holds as many carriers as
+// its bytes allow. A transport the budget cannot admit carries on h1 meanwhile
+// (transport_h3_budget_fallback.go). It must not turn off retained-send,
+// speculative-dial, socket, or application-queue accounting. Call after target sizing and before starting transports.
 // Applying it twice changes nothing. Desktop/server constructors retain their
 // existing policy unless their embedder explicitly selects this one.
 func ApplyMobilePlatformTransportMemoryPolicy(settings *PlatformTransportSettings, target ByteCount) {
@@ -286,6 +288,7 @@ func ApplyMobilePlatformTransportMemoryPolicy(settings *PlatformTransportSetting
 	}
 	settings.h3RetainedByteAccounting = true
 	settings.h1RetainedByteAccounting = true
+	settings.memoryTarget = target
 	settings.H3SocketReadBufferByteCount = phone(settings.H3SocketReadBufferByteCount, mobilePlatformH3SocketReadBufferByteCount)
 	settings.H3SocketWriteBufferByteCount = phone(settings.H3SocketWriteBufferByteCount, mobilePlatformH3SocketWriteBufferByteCount)
 	settings.H3MaxUnprocessedPacketCount = phoneCount(settings.H3MaxUnprocessedPacketCount, mobilePlatformH3UnprocessedPacketCount)
@@ -305,8 +308,6 @@ func ApplyMobilePlatformTransportMemoryPolicy(settings *PlatformTransportSetting
 		min(datagrams.MaxReassemblyByteCount, mobilePlatformH3ReassemblyByteCount))
 	datagrams.MaxReassemblyMessageCount = min(datagrams.MaxReassemblyMessageCount, mobilePlatformH3ReassemblyMessageCount)
 	datagrams.ProcessReassemblyByteCount = int64(datagrams.MaxReassemblyByteCount)
-	datagrams.HybridStreamQueueMessageCount = min(datagrams.HybridStreamQueueMessageCount, mobilePlatformH3HybridStreamQueueMessageCount)
-	datagrams.HybridStreamQueuePayloadByteCount = min(datagrams.HybridStreamQueuePayloadByteCount, mobilePlatformH3HybridStreamQueuePayloadByteCount)
 	connection := phone(settings.H3MaxConnectionReceiveWindowByteCount, mobilePlatformH3ConnectionReceiveWindowByteCount)
 	stream := connection * 3 / 4
 	if 0 < settings.H3MaxStreamReceiveWindowByteCount {

@@ -26,7 +26,6 @@ func newConsumerEstablishedWireHeadFixture(t *testing.T, compact bool, rx, recov
 		value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
 		value.SendBufferSettings.ApplyWindowSizing()
 		value.SendBufferSettings.SequenceBufferSize = 0
@@ -166,13 +165,13 @@ type consumerEstablishedWireHeadResult struct {
 // for its previous application ACK before another public Send. A promotion
 // root emits two applications, ACKs only their real prefix and waits for the
 // actual resend selector to promote the still-owned oldest successor.
-func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bool) consumerEstablishedWireHeadResult {
+func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown, grouped bool) consumerEstablishedWireHeadResult {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	var result consumerEstablishedWireHeadResult
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes = ByteCount(5120)
+		const foreignBytes = ByteCount(3072)
 		root := NewTransferMemoryBudget(2 * foreignBytes)
 		client := NewTransferMemoryBudgetWithParent(2*foreignBytes, root)
 		rx := NewTransferMemoryBudgetWithParent(foreignBytes, client)
@@ -204,6 +203,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 				packBudget.UsedByteCount() == 0 && packBudget.Stats().QuotaByteCount == 0
 		}
 		fixture, log, _, _ := newConsumerEstablishedWireHeadFixture(t, compact, rx, recovery, packBudget, time.Now().Add(time.Hour), stage)
+		fixture.receiver.settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		last := map[uint32]uint64{}
 		warm := consumerEstablishedWireHeadWrite(t, fixture, last)
 		fixture.forward(warm, fixture.receiverIn)
@@ -212,7 +212,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		sender := consumerEstablishedWireHeadSender(t, fixture, warm)
 		contract := target.receiveContract
 		if contract == nil || !contract.verifiedReceiveProofSet || contract.expired() ||
-			!target.holdPromise.establishedContract || target.holdPromise.ingressHead != nil ||
+			!target.holdPromise.establishedContract || target.hasReceiveIngress() ||
 			target.receiveQueue.Len() != 0 || target.holdPromise.set || target.holdPromise.reservedByteCount != 0 ||
 			len(sender.sendItems) != 0 || !sender.sendContractAcked || sender.sendContract == nil ||
 			compact && !sender.sendContract.compactContractRecoverySupported ||
@@ -239,6 +239,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		foreignTail := consumerForeignHeadWrite(t, fixture, last, 1)
 		foreign := consumerForeignHeadSequence(t, fixture, foreignHead)
 		fixture.forward(foreignTail, fixture.receiverIn)
+		fixture.wantNoPromise(grouped, foreignTail)
 		foreignId := RequireIdFromBytes(foreignTail.pack.MessageId)
 		foreignOwner := foreign.receiveQueue.GetByMessageId(foreignId)
 		if foreignOwner == nil || foreignOwner.committed || foreignOwner.memoryBudget != rx || foreignOwner.QueueByteCount() != foreignBytes ||
@@ -264,7 +265,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 			head.pack.Frames[0].MessageType != protocol.MessageType_IpIpPacketFromProvider ||
 			RequireIdFromBytes(head.pack.SequenceId) != target.sequenceId || head.pack.SequenceNumber != target.nextSequenceNumber ||
 			target.nextSequenceNumber != target.holdPromise.ingressFloor || target.receiveQueue.Len() != 0 ||
-			target.holdPromise.ingressHead != nil || target.holdPromise.set || target.holdPromise.reservedByteCount != 0 {
+			target.hasReceiveIngress() || target.holdPromise.set || target.holdPromise.reservedByteCount != 0 {
 			t.Fatal("real producer did not emit an exact current application Head without its own paid tail/promise")
 		}
 		if compact {
@@ -347,7 +348,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		if result.blocked {
 			if paid || result.drops != 1 || fixture.receiver.receivePackHandoffDropByteCount.Load()-beforeDropBytes != uint64(scan.messageByteCount) ||
 				fixture.deliveredCount != beforeDelivered || fixture.ackedCount != beforeAcked || len(fixture.receiverOut) != 0 ||
-				target.nextSequenceNumber != scan.sequenceNumber || target.holdPromise.ingressHead != nil ||
+				target.nextSequenceNumber != scan.sequenceNumber || target.hasReceiveIngress() ||
 				contract.ackedByteCount+contract.unackedByteCount != beforeDebit {
 				t.Fatal("current Head refusal was not exact predecode pressure without delivery/ACK/debit")
 			}
@@ -424,7 +425,7 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 		if fixture.deliveredCount != beforeDelivered+3 || fixture.ackedCount != beforeAcked+3 || targetDeliveries != 1 ||
 			target.nextSequenceNumber != scan.sequenceNumber+1 || target.receiveContract != contract ||
 			contract.ackedByteCount+contract.unackedByteCount != beforeDebit+max(contract.minUpdateByteCount, scan.messageByteCount) ||
-			target.receiveQueue.Len() != 0 || target.holdPromise.ingressHead != nil || target.ctx.Err() != nil ||
+			target.receiveQueue.Len() != 0 || target.hasReceiveIngress() || target.ctx.Err() != nil ||
 			root.UsedByteCount() != 0 || client.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || recovery.UsedByteCount() != 0 ||
 			packBudget.UsedByteCount() != 0 || packBudget.Stats().QuotaByteCount != 0 || len(log.messages()) != 0 {
 			t.Fatalf("actual current Head retry failed exact delivery/ACK/debit/refund cleanup: delivered=%d acked=%d expected=%d observed=%d", fixture.deliveredCount, fixture.ackedCount, beforeDelivered+3, observed)
@@ -435,7 +436,11 @@ func testConsumerEstablishedWireHead(t *testing.T, compact, promoted, unknown bo
 }
 
 func TestReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, true, false, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, true, false, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -446,7 +451,11 @@ func TestReceiveConsumerEstablishedQuietCompactHeadUnderForeignRx(t *testing.T) 
 }
 
 func TestReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, false, false, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, false, false, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -457,7 +466,11 @@ func TestReceiveConsumerEstablishedQuietFullProofHeadUnderForeignRx(t *testing.T
 }
 
 func TestReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, true, true, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, true, true, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -468,7 +481,11 @@ func TestReceiveConsumerEstablishedPromotedCompactHeadUnderForeignRx(t *testing.
 }
 
 func TestReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, false, true, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx)
+}
+
+func testReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, false, true, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -479,7 +496,11 @@ func TestReceiveConsumerEstablishedPromotedFullProofHeadUnderForeignRx(t *testin
 }
 
 func TestReceiveConsumerEstablishedCompactUnknownIdUsesOrdinaryWorker(t *testing.T) {
-	result := testConsumerEstablishedWireHead(t, true, false, true)
+	withBothAckForms(t, testReceiveConsumerEstablishedCompactUnknownIdUsesOrdinaryWorker)
+}
+
+func testReceiveConsumerEstablishedCompactUnknownIdUsesOrdinaryWorker(t *testing.T, grouped bool) {
+	result := testConsumerEstablishedWireHead(t, true, false, true, grouped)
 	if t.Failed() {
 		return
 	}

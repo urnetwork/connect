@@ -322,14 +322,14 @@ type smtpTlsScratch struct {
 // DefaultSmtpGuardSettings at the first inspection.
 type smtpEgressGuard struct {
 	memoryBudget *TransferMemoryBudget
-	// The room the guard's claims leave its ledger for the flows to move data
-	// (natFlowProgressByteCount at its nat's mtu), as a flow's lifetime claim
-	// leaves it (reserveNatFlowMemory): a flow's prefix is held until the flow
-	// ends or idles out, and its owner's connection times for the window.
-	progressByteCount ByteCount
-	settings          *SmtpGuardSettings
-	stateLock         sync.Mutex
-	flows             map[smtpFlowKey]*smtpFlowState
+	// The room the guard's claims leave its ledger for the flows to move data,
+	// as a flow's lifetime claim leaves it (reserveNatFlowMemory): a flow's
+	// prefix is held until the flow ends or idles out, and its owner's
+	// connection times for the window.
+	flowRoom  natFlowRoom
+	settings  *SmtpGuardSettings
+	stateLock sync.Mutex
+	flows     map[smtpFlowKey]*smtpFlowState
 	// the flows that are negotiating (smtpFlowState.negotiating)
 	negotiatingFlowCount int
 	clock                uint64
@@ -593,7 +593,7 @@ func (self *smtpEgressGuard) recordConnectionWithLock(ownerId Id, now time.Time)
 		memory, admitted := reserveNatFlowMemory(
 			self.memoryBudget,
 			smtpOwnerConnectionsByteCount(settings.MaxOwnerConnectionCount),
-			self.progressByteCount,
+			self.flowRoom,
 		)
 		if !admitted {
 			return false
@@ -651,7 +651,7 @@ func (self *smtpEgressGuard) newFlowWithLock(
 			return nil, false
 		}
 	}
-	memory, admitted := reserveNatFlowMemory(self.memoryBudget, natSmtpFlowBytes, self.progressByteCount)
+	memory, admitted := reserveNatFlowMemory(self.memoryBudget, natSmtpFlowBytes, self.flowRoom)
 	if !admitted {
 		return nil, false
 	}

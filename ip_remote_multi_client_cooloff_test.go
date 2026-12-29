@@ -96,16 +96,32 @@ func (self *cooloffTestGenerator) NextDestinations(count int, excludeDestination
 	return destinations, err
 }
 
+func (self *cooloffTestGenerator) holdListing(listingHeld <-chan struct{}) {
+	self.listingHeld = listingHeld
+}
+
+// A generator whose every listing waits while it is held.
+type cooloffTestHeldGenerator interface {
+	MultiClientGenerator
+	holdListing(listingHeld <-chan struct{})
+}
+
 // A live cool-off window over generator that holds its exit before any round
 // lists. The constructor starts the enumerator, and a round before the install
 // holds no provider, so the starvation escape rightly skips the exclusions: a
 // second such round evaluated again a provider the first had noted. Only the
 // first round can read the window early, and it has nothing noted to skip.
-func cooloffTestHeldWindow(t *testing.T, generator *cooloffTestGenerator) *multiClientWindow {
+func cooloffTestHeldWindow(t *testing.T, generator cooloffTestHeldGenerator) *multiClientWindow {
+	return cooloffTestHeldWindowWithProfile(t, generator, unfixedTestProfile(WindowTypeQuality))
+}
+
+// cooloffTestHeldWindow with the given performance profile, as
+// cooloffTestWindowWithProfile takes it.
+func cooloffTestHeldWindowWithProfile(t *testing.T, generator cooloffTestHeldGenerator, performanceProfile *PerformanceProfile) *multiClientWindow {
 	t.Helper()
 	listingHeld := make(chan struct{})
-	generator.listingHeld = listingHeld
-	window := cooloffTestWindow(t, generator, nil)
+	generator.holdListing(listingHeld)
+	window := cooloffTestWindowWithProfile(t, generator, nil, performanceProfile)
 	installStickyTestChannel(window, cooloffTestHeldChannel())
 	close(listingHeld)
 	return window
@@ -151,6 +167,9 @@ type cooloffFamilyTestGenerator struct {
 }
 
 func (self *cooloffFamilyTestGenerator) NextDestinationsWithIpFamily(count int, excludeDestinations []MultiHopId, rankMode string, ipFamily IpFamilyFilter) (map[MultiHopId]DestinationStats, error) {
+	if self.listingHeld != nil {
+		<-self.listingHeld
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.calls = append(self.calls, recentExitTestCall{kind: "discover"})
@@ -185,8 +204,7 @@ func TestCooloffLeavesAProviderThatFailedDuringAnIpv6ShortfallOutOfEveryRequest(
 		dualstack:      dualstack,
 		familyExcludes: map[IpFamilyFilter][][]MultiHopId{},
 	}
-	window := cooloffTestWindowWithProfile(t, generator, nil, nil)
-	installStickyTestChannel(window, cooloffTestHeldChannel())
+	window := cooloffTestHeldWindowWithProfile(t, generator, nil)
 
 	waitRecentExitTestCalls(t, &generator.recentExitTestGenerator, "evaluate the dual-stack provider and note it", func(calls []recentExitTestCall) bool {
 		return 0 < recentExitTestCount(calls, "evaluate", dualstack) && cooloffTestNoted(window, dualstack)

@@ -33,9 +33,12 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 			}
 		})
 		assertMessagePoolOwnership(t)
-		const smallCost, largeCost = ByteCount(1536), ByteCount(5120)
+		const smallCost, largeCost = ByteCount(1280), ByteCount(3072)
+		// what two missing predecessors are promised: a whole packet with a
+		// contract, and one more small message; and a predecessor above that
+		const promised, aboveCost = ByteCount(5120) + smallCost, ByteCount(9216)
 		repairCost := DefaultReceiveBufferSettings().receiveHeldHeadRepairByteCount(false)
-		rxLimit := 3*smallCost + 2*smallCost + repairCost
+		rxLimit := 3*smallCost + promised + repairCost
 		if !committed {
 			rxLimit = largeCost + smallCost
 		}
@@ -79,7 +82,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 		if !committed {
 			foreignFirst = writeConsumerFutureHeldData(t, fixture, 1, 1280, last)
 		}
-		payloadBytes, predecessorCost := 1280, largeCost
+		payloadBytes, predecessorCost := 6000, aboveCost
 		if !committed {
 			payloadBytes, predecessorCost = 32, smallCost
 		}
@@ -159,7 +162,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 			fixture.deliveredCount != 0 || fixture.ackedCount != 0 || len(fixture.receiverOut) != 0 {
 			t.Fatal("suffix fixture did not fill immutable RX with actual custody and selective leases")
 		}
-		if committed && (sequence.holdPromise.reservedByteCount != 2*smallCost ||
+		if committed && (sequence.holdPromise.reservedByteCount != promised ||
 			sequence.heldHeadRepair.reservedByteCount != repairCost || sequence.heldHeadRepair.eligibleCount != suffixCount) {
 			t.Fatal("committed suffix has no complete predecessor and copied-proof reservation")
 		}
@@ -184,7 +187,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 		func() {
 			root.admissionLock.Lock()
 			defer root.admissionLock.Unlock()
-			for current := sequence.holdPromise.ingressHead; current != nil; current = current.ingressNext {
+			for current := range sequence.receiveIngressFromWithLock(0) {
 				if current.decodedOwner != nil && current.decodedOwner.receiveItem.messageId == firstId {
 					firstOwner = current.decodedOwner
 					return
@@ -241,6 +244,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 		offer.messagePoolReturn()
 		offer = nil
 		synctest.Wait()
+		fixture.takePromiseless(second.pack)
 		afterRxReserved, afterRxReleased := rx.Counts()
 		afterHeadReserved, afterHeadReleased := head.Counts()
 		changed := afterRxReserved != beforeRxReserved || afterRxReleased != beforeRxReleased ||

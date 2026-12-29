@@ -68,7 +68,7 @@ type SecurityPolicy interface {
 |--------------------------------|-------|---------|
 | `SecurityPolicyResultDrop`     | 0     | Silently drop the packet. |
 | `SecurityPolicyResultAllow`    | 1     | Forward the packet. |
-| `SecurityPolicyResultIncident` | 2     | Drop **and** report abuse (ReportAbuse). |
+| `SecurityPolicyResultIncident` | 2     | Drop, and count it as abuse by its source.   |
 
 `payload` is the L4 payload (may be nil for header-only inspection) and is valid
 only for the duration of the call — detectors copy out anything they retain and
@@ -252,9 +252,8 @@ rule is still refused when it is this host or on one of its links:
 
 A refused destination is a **Drop** with the reason `provider-local`, not an
 incident (since rules generation 6): a consumer cannot know a provider's
-addresses, links or the network in front of it, and an incident reports its
-source for abuse (`Client.ReportAbuse`, sent when `ClientSettings.SendPeerAudits`
-is set). The reason is still counted in the policy's statistics. The client role
+addresses, links or the network in front of it, and an incident counts as abuse
+by its source. The reason is still counted in the policy's statistics. The client role
 has no guard, and `ProvideMode_Network` bypasses it with the rest of the public
 rules.
 
@@ -377,6 +376,20 @@ heuristic drops it. `RemoteUserNatMultiClient.securityRoute` therefore:
   `security` (a custom policy), `blocker` or `override`, so the apps can label
   blocks by the safety rules and offer the existing route-local override.
 
+- **Keeps refused ports and addresses inside the tunnel's rules.** With the
+  local security bypass on, a flow the CFAA layer (§3) refuses takes the
+  device's own route only when it is a program's own protocol on its TCP port
+  below 1024 (`localRouteTcpPorts` in `ip_security_local_route.go`: SSH, FTP,
+  plain IMAP and POP3, and the other system services, on refused and allowed
+  addresses alike). Everything else the layer refuses is blocked and rejected to
+  the app at once: every UDP and ICMP flow, TCP on any other port, DNS over TCP.
+  A user's own rule decides after this, so an allow or a local route for the
+  destination still routes it from the device. An allow that only extends from
+  an associated destination (`ip_assoc.go`) does not: like a local route, it
+  stays with the destination it matches. With the bypass off every refused flow
+  is blocked, as before. TCP/25 has its own rule and never reaches this one
+  (§3.1), and the encrypted heuristic's drops keep the hint's route above.
+
 None of this changes what a provider accepts or sends anything off the device.
 
 #### 2.4.2 Providers with older rules
@@ -493,6 +506,7 @@ and are local diagnostics: nothing about them is sent off the device.
 | `ip_security_dial.go`        | yes | `ProviderDialControl`: the provider's destination rules on the sockets of a dial a remote client names (§2.2.4). |
 | `ip_security_reason.go`      | yes | Verdict reasons recorded with the egress statistics. |
 | `ip_security_cfaa.go`        | yes | CFAA detector: settings, verdicts, port policy, `cfaaBlockedIp4`/`cfaaBlockedIp6` range lookups. |
+| `ip_security_local_route.go` | yes | Client only: which refused ports and addresses keep the local security bypass's local route (§2.4.1). |
 | `ip_security_telegram.go`    | yes | Exact Telegram call-reflector endpoint/port exception. |
 | `ip_security_gaming.go`      | yes | Provider-prefix + transport + documented-remote-port gaming exceptions. |
 | `ip_security_messaging.go`   | yes | Meta-prefix + TCP + port 5222 WhatsApp exception, the backstop behind the WhatsApp Noise detector. |
@@ -691,12 +705,26 @@ section). Both are validated before either is written. For the block tables:
    remain visibly unavailable in diagnostic output.
 4. **Merge** into a minimal sorted, pairwise-disjoint range set (overlapping and
    adjacent ranges coalesced).
-5. **Subtract reserved space** — non-global IPv4 (RFC 6890: `0/8, 10/8, 100.64/10,
-   127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16,
-   198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4`) and non-global IPv6
+5. **Subtract reserved space and the exempt addresses** — non-global IPv4
+   (RFC 6890: `0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24,
+   192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24,
+   224/4, 240/4`) and non-global IPv6
    (`::/8, 64:ff9b::/96, 100::/64, 2001:db8::/32, 2002::/16, fc00::/7, fe80::/10,
    ff00::/8`). The egress path already refuses these before the table; clipping also
    strips the large reserved blocks feeds (e.g. FireHOL fullbogons) sometimes include.
+   The same step subtracts what the table must never hold, because the check runs
+   before the port policy and the endpoint exceptions and sees only an address:
+   - `CfaaReputationExemptAddrs`, single addresses: Telegram's published call
+     endpoints and the resolvers;
+   - `CfaaReputationExemptPrefixes`, whole ranges: the front addresses of delivery
+     networks that share one address among many unrelated sites, as the network
+     publishes them (Cloudflare, https://www.cloudflare.com/ips/). A feed lists such
+     an address for one site behind it; an entry would refuse all of them.
+
+   A listed block that crosses an exempt range keeps what lies outside it. Exempt
+   addresses still get the port policy (§3.1) and payload inspection (§4). These two
+   sets only shape the generated table, so a change to them comes with a regenerated
+   table, which `security_policy_hash` identifies, and no new generation (§2.4.2).
 6. **Aggregate sanity** — fail under `-min-ranges` (default 10k IPv4 ranges),
    under `-min-ranges6` (default 100 IPv6 ranges), or over `-max-coverage`
    (default 64M IPv4 addresses; poison guard).
@@ -840,7 +868,7 @@ Internal verdicts and their mapping (default settings):
 | Internal verdict | Meaning | Maps to |
 |------------------|---------|---------|
 | `inspecting`     | Not yet decided | Allow (packet passes) |
-| `bittorrent`     | Positive plaintext BitTorrent signature | **Incident** (ReportAbuse) |
+| `bittorrent`     | Positive plaintext BitTorrent signature | **Incident** |
 | `dropEncrypted`  | Looks fully encrypted and is not a sanctioned standard/endpoint | **Drop** |
 | `allow`          | Sanctioned standard/endpoint, plaintext-unknown, or budget exhausted | Allow |
 
@@ -1272,9 +1300,9 @@ discovery by leaving discovery v4 enabled, which is admitted (§4.4.2).
   relationship but a same-network one, through each provider entry. The real
   entry point (`ip_provider_local_test.go`): `RemoteUserNatProvider.ClientReceive`
   never hands a frame to the provider's own addresses or an observed address to
-  the exit NAT, and still egresses a public destination; with audits on, its
-  provider-local and anycast drops send no abuse audit while a not-public
-  incident sends one; a neighbor and the gateway on a shared `/24`, the address
+  the exit NAT, and still egresses a public destination; its provider-local and
+  anycast destinations are drops while a not-public one is an incident; a
+  neighbor and the gateway on a shared `/24`, the address
   past a `/28` block and a host outside the `/56` in a `/40` interface prefix
   reach the exit and are dialed. Service anycast
   (`ip_security_provider_anycast_test.go`): each service's request (PCP MAP,

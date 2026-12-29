@@ -1,11 +1,11 @@
-// Early delivery is bounded by what its receipts take: 32 ranges a sequence, a
-// limit on histories, a small delivery queue. These tests fill each bound and
-// check that the stream still moves: the next Pack in order is always taken,
-// and a Pack that finds no room is held in order instead of leaving a hole.
+// Early delivery is bounded by what its receipts take: a count of ranges a
+// sequence, a limit on histories, a small delivery queue. These tests fill each
+// bound and check that the stream still moves: the next Pack in order is always
+// taken, and a Pack that finds no room is held in order instead of leaving a
+// hole.
 package connect
 
 import (
-	"bytes"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -143,6 +143,7 @@ func (self *immediateFullFixture) forwardCopy(wire *windowRoundFrame) {
 	self.t.Helper()
 	again := &windowRoundFrame{bytes: MessagePoolCopy(wire.bytes)}
 	self.heldFrames = append(self.heldFrames, again)
+	self.noteForwarded(wire.pack)
 	self.forward(again, self.receiverIn)
 }
 
@@ -299,7 +300,9 @@ func TestImmediateHistoryFullDeliversACopyThatFindsRoomOnce(t *testing.T) {
 	})
 }
 
-// The hold reserves room for each Pack still missing below what it acknowledged.
+// The hold reserves room for each Pack still missing below what it acknowledged:
+// that of a whole packet with a contract for one, and of the largest held Pack for
+// each other.
 // A control that is held, and whose copy finds the ranges with room, is one
 // arrival: counted as two, it would stand for a missing Pack too, which then
 // finds no memory when it comes.
@@ -325,8 +328,8 @@ func TestImmediateHistoryFullHoldPromisesEveryMissingPack(t *testing.T) {
 		if item == nil || !item.committed {
 			t.Fatal("the data Pack was not held and acknowledged")
 		}
-		if promise := receiver.holdPromise.reservedByteCount; promise != 2*item.queueByteCount {
-			t.Errorf("%d bytes are reserved, want %d for each of the two missing Packs", promise, item.queueByteCount)
+		if promise, want := receiver.holdPromise.reservedByteCount, 5120+item.queueByteCount; promise != want {
+			t.Errorf("%d bytes are reserved, want %d for the two missing Packs", promise, want)
 		}
 		fixture.forwardCopy(second)
 		fixture.forwardCopy(third)
@@ -362,7 +365,7 @@ func TestImmediateHistoryFullAcknowledgesDataBehindAHeldControl(t *testing.T) {
 		}
 		acknowledged := false
 		for _, ack := range fixture.takeAcknowledgements() {
-			acknowledged = acknowledged || ack.ack.Selective && bytes.Equal(ack.ack.MessageId, data.pack.MessageId)
+			acknowledged = acknowledged || ackHolds(t, ack.ack, data.pack)
 			fixture.forward(ack, fixture.senderIn)
 		}
 		if !acknowledged {

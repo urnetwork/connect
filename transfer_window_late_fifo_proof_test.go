@@ -51,9 +51,9 @@ func testWindowPacingLateFifoProof(t *testing.T, proof, tagged bool) {
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		settings.SendBufferSettings.WindowSizing = WindowSizingFromDelivery
 		settings.SendBufferSettings.ApplyWindowSizing()
-		if settings.SendBufferSettings.ReliableLaneProvenRecovery ||
-			settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard ||
-			settings.SendBufferSettings.SelectiveAckGapThreshold != 3 {
+		// the message is watched at its own time
+		settings.SendBufferSettings.EarlyResendRttScale = 0
+		if settings.SendBufferSettings.SelectiveAckGapThreshold != 3 {
 			t.Fatal("fixture changed the production recovery policy")
 		}
 		settings.SendBufferSettings.afterInitialWriteQueuedForTest = func(id sendSequenceId, number uint64) {

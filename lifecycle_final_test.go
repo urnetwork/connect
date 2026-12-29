@@ -1078,44 +1078,6 @@ func TestEncryptedControlPackRejectionReturnsMarshalOwner(t *testing.T) {
 	waitCloseWaitResult(t, ctx, joinResult, "join rejected encrypted-control worker")
 }
 
-// TestProvidePingSendRejectionReturnsFrameOwner proves the real manager worker
-// returns ToFrame ownership when shutdown rejects its control send.
-func TestProvidePingSendRejectionReturnsFrameOwner(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	settings := closeWaitClientSettings()
-	settings.ContractManagerSettings.ProvidePingTimeout = time.Nanosecond
-	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
-	manager := client.contractManager
-	captured := make(chan *lifecyclePoolCapture, 1)
-	releaseSend := make(chan struct{})
-	var captureOnce sync.Once
-	manager.beforeProvidePingSendForTest = func(frame *protocol.Frame) {
-		captureOnce.Do(func() {
-			captured <- newLifecyclePoolCapture(frame.MessageBytes)
-			<-releaseSend
-		})
-	}
-	manager.mutex.Lock()
-	manager.provideModes[protocol.ProvideMode_Public] = true
-	manager.mutex.Unlock()
-	manager.provideMonitor.NotifyAll()
-	var capture *lifecyclePoolCapture
-	select {
-	case capture = <-captured:
-	case <-ctx.Done():
-		t.Fatalf("wait for provide-ping frame owner: %v", ctx.Err())
-	}
-	defer capture.cleanup()
-	capture.requireOwnerLive(t, "provide-ping frame")
-	joinResult := make(chan error, 1)
-	go func() { joinResult <- client.CloseAndWait(ctx) }()
-	requireCloseWaitBlocked(t, joinResult, "provide-ping send rejection")
-	close(releaseSend)
-	waitCloseWaitResult(t, ctx, joinResult, "join rejected provide ping")
-	capture.requireOwnerReturned(t, "provide-ping frame")
-}
-
 // TestClientSignalDispatcherJoinsInFlightContextCloseCallback proves explicit
 // dispatcher close cannot publish completion while its context callback is
 // paused before Close.

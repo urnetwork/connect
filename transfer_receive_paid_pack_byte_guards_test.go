@@ -102,7 +102,6 @@ func newPaidPackByteGuardFixture(t *testing.T, geometry paidPackByteGuardSetting
 		settings.H1SequenceBufferByteCount = 0
 	}
 	settings.H1SequenceBufferSize = geometry.count
-	settings.H1SequenceBufferAdaptiveMaxSize = 0
 	f.buffer = &ReceiveBuffer{receiveBufferSettings: settings}
 	ctx, cancel := context.WithCancel(t.Context())
 	f.sequence = newReceiveSequence(ctx, &Client{log: NewNoopLogger()},
@@ -116,7 +115,7 @@ func newPaidPackByteGuardFixture(t *testing.T, geometry paidPackByteGuardSetting
 		}
 		f.sequence.releaseHoldPromise()
 		if f.sequence.packQueueCount.Load() != 0 || f.sequence.packQueueByteCount.Load() != 0 ||
-			f.sequence.holdPromise.ingressHead != nil {
+			f.sequence.hasReceiveIngress() {
 			t.Error("paid-byte guard retained channel or ingress ownership after close")
 		}
 		for _, budget := range []*TransferMemoryBudget{f.pack, f.quotaParent, f.rx, f.client, f.root, f.otherRoot} {
@@ -148,7 +147,7 @@ func (f *paidPackByteGuardFixture) original() *ReceivePack {
 		f.callers[pack] = true
 		return pack
 	}
-	owner := f.buffer.takeReceiveMemoryOwner(f.sequence, scan.messageId, scan.sequenceNumber, scan.retainedByteCount)
+	owner := f.buffer.takeReceiveMemoryOwner(f.sequence, scan.messageId, scan.sequenceNumber, scan.retainedByteCount, false)
 	if owner == nil {
 		MessagePoolReturn(wire)
 		f.t.Fatal("paid-byte guard failed its independently bounded physical reservation")
@@ -229,7 +228,7 @@ func TestReceivePaidPackBytesUsesSharedQuotaAtFullPhysicalRoot(t *testing.T) {
 		f.root.UsedByteCount() != 2*f.physical || f.client.UsedByteCount() != 2*f.physical {
 		t.Fatal("paid-byte exception lost encoded accounting or double charged the physical owner")
 	}
-	if extra := f.buffer.takeReceiveMemoryOwner(f.sequence, NewId(), 3, f.physical); extra != nil {
+	if extra := f.buffer.takeReceiveMemoryOwner(f.sequence, NewId(), 3, f.physical, false); extra != nil {
 		extra.release()
 		t.Fatal("paid-byte exception expanded the physical root")
 	}
@@ -258,9 +257,8 @@ func TestReceivePaidPackBytesKeepsCountBound(t *testing.T) {
 	before := f.pack.Stats()
 	if accepted, err := f.offer(third); accepted || err != nil || f.pack.Stats() != before ||
 		f.sequence.packQueueCount.Load() != 2 || f.sequence.packQueueByteCount.Load() != 2*f.encoded ||
-		f.root.UsedByteCount() != 3*f.physical || f.root.Available() < f.physical ||
-		f.sequence.client.ReceiveStats().PackHandoffDepthGrowCount != 0 {
-		t.Fatal("paid byte permission bypassed count, changed quota, or grew the queue")
+		f.root.UsedByteCount() != 3*f.physical || f.root.Available() < f.physical {
+		t.Fatal("paid byte permission bypassed count or changed quota")
 	}
 	assertH1PackRefusalCounts(t, f.sequence.client, 1, 0)
 }

@@ -55,7 +55,9 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 				t.Fatal(cause)
 			}
 		})
-		const foreignCost, smallCost = ByteCount(5120), ByteCount(1536)
+		const foreignCost, smallCost = ByteCount(5120), ByteCount(1280)
+		// in the 4096-byte pool class
+		const foreignPayload = 2100
 		const rxLimit = foreignCost + smallCost
 		root := NewTransferMemoryBudget(2 * rxLimit)
 		clientBudget := NewTransferMemoryBudgetWithParent(2*rxLimit, root)
@@ -126,12 +128,12 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 			t.Fatal("real recovery train source exhausted its bounded wire capture")
 			return nil
 		}
-		foreignFirst := write(1, 1280)
+		foreignFirst := write(1, foreignPayload)
 		var originals, backups []*windowRoundFrame
 		for index := range 4 {
 			payload := 32
 			if mode == "child-cap" && index == 0 {
-				payload = 1280
+				payload = foreignPayload
 			}
 			original := write(0, payload)
 			originals = append(originals, original)
@@ -142,7 +144,7 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 			fixture.heldFrames = append(fixture.heldFrames, backup)
 			backups = append(backups, backup)
 		}
-		foreignTail := write(1, 1280)
+		foreignTail := write(1, foreignPayload)
 		targetTail := write(0, 32)
 		MessagePoolShareReadOnly(targetTail.bytes)
 		tailBackup := &windowRoundFrame{bytes: targetTail.bytes, pack: targetTail.pack}
@@ -188,7 +190,7 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 				other.pack.SequenceNumber != otherCurrent.pack.SequenceNumber+1 ||
 				unrelated.nextSequenceNumber != otherCurrent.pack.SequenceNumber ||
 				unrelated.holdPromise.ingressFloor != otherCurrent.pack.SequenceNumber ||
-				unrelated.holdPromise.ingressHead != nil || unrelated.holdPromise.set || unrelated.receiveQueue.Len() != 0 {
+				unrelated.hasReceiveIngress() || unrelated.holdPromise.set || unrelated.receiveQueue.Len() != 0 {
 				t.Fatal("unrelated successor did not retain a genuine unpaid predecessor")
 			}
 		}
@@ -292,6 +294,9 @@ func testReceiveConsumerPaidRecoveryTrain(t *testing.T, mode string) {
 		t.Logf("[recovery-train] mode=%s missing=4 admitted_child_bytes=%d first_child_bytes=%d refused=%d rx=%d head_cap=%d timer_advance=0", mode, gotBytes, firstCost, drops, rx.UsedByteCount(), head.TotalByteCount())
 		release()
 		synctest.Wait()
+		for _, original := range originals[1:] {
+			fixture.takePromiseless(original.pack)
+		}
 		if mode == "canceled" {
 			// The already-admitted first owner may complete before Run observes
 			// cancellation. It cannot authorize the subsequently offered Pack.

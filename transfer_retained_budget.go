@@ -130,6 +130,18 @@ func (self *sendItem) heldOwnerByteCount() ByteCount {
 	return byteCount
 }
 
+// What the admission of an item adds to its owner by rounding it up.
+func (self *sendItem) ownerRoundingByteCount(frameCount int) ByteCount {
+	return max(0, self.admissionOwnerByteCount(frameCount)-self.heldOwnerByteCount())
+}
+
+// The most of its admission that an admitted item keeps in the budget once its
+// wire is built, with what the rewrite reserve takes of it
+// (settleRetainedSendItem).
+func (self *sendItem) settledMemoryByteCount(frameCount int) ByteCount {
+	return max(0, self.queueByteCount-self.ownerRoundingByteCount(frameCount))
+}
+
 // The heap the runtime allocates for byteCount bytes, for the sizes a retained
 // send item holds: the message pools' roots (each class with its metadata
 // tail) and the item's own structs, each measured once by an allocation of
@@ -180,7 +192,7 @@ func (self *SendSequence) settleRetainedSendItem(item *sendItem, frameCount int)
 	if excess <= 0 {
 		return
 	}
-	rewrite := max(0, excess-max(0, item.admissionOwnerByteCount(frameCount)-item.heldOwnerByteCount()))
+	rewrite := max(0, excess-item.ownerRoundingByteCount(frameCount))
 	kept := ByteCount(0)
 	if reserve := self.rewriteReserveFor(budget); reserve != nil {
 		kept = reserve.fill(item, rewrite)

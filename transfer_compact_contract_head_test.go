@@ -395,7 +395,6 @@ func TestReceiveAcknowledgedHeadUsesPreviouslyVerifiedContractId(t *testing.T) {
 		false,
 		settings.ReceiveBufferSettings,
 	)
-	sequence.peerAudit = NewSequencePeerAudit(client, source, 0)
 	contract := &sequenceContract{
 		log:                        client.log,
 		localId:                    NewId(),

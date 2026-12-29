@@ -104,7 +104,9 @@ func newProtocolDataPressureFixture(t *testing.T, version int, flowIsolation boo
 	if admitted, err := self.send(t, 1, tcpFlagAck, 1240, false, &warm, time.Second); !admitted || err != nil {
 		t.Fatalf("initial public data admission=%t error=%v", admitted, err)
 	}
-	self.wire.forward(self.take(t, 1, 0), self.wire.receiverIn)
+	warmFrame := self.take(t, 1, 0)
+	warmId := warmFrame.pack.MessageId
+	self.wire.forward(warmFrame, self.wire.receiverIn)
 	self.wire.acknowledge()
 	if warm.calls.Load() != 1 || warm.success.Load() != 1 || root.UsedByteCount() != 0 {
 		t.Fatal("initial real delivery did not acknowledge and release data custody")
@@ -136,8 +138,11 @@ func newProtocolDataPressureFixture(t *testing.T, version int, flowIsolation boo
 	}
 	// Keep selective feedback away from the sender, so both real data sends
 	// remain retained while the receiver owns the later decoded original.
+	// A receiver that answers it on its own sends only selective ones here. A
+	// grouped one repeats the head that it had, the warm message. A head beyond
+	// that says in either form that the missing one arrived.
 	for _, ack := range self.wire.takeAcknowledgements() {
-		if !ack.ack.Selective {
+		if !ack.ack.Selective && !bytes.Equal(ack.ack.MessageId, warmId) {
 			t.Fatal("missing data predecessor received a false cumulative acknowledgement")
 		}
 	}

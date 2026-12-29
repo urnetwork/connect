@@ -48,6 +48,7 @@ func BenchmarkPoolTrimStorm(b *testing.B) {
 			{name: "500-a-second", interval: 2 * time.Millisecond},
 		} {
 			b.Run(workload.name+"/"+storm.name, func(b *testing.B) {
+				keepMessagePoolSizesForTest(b)
 				ResizeMessagePoolsForMemoryBudget(mib(32))
 				ClearMessagePools()
 				line := ByteCount(1024)
@@ -91,6 +92,7 @@ func BenchmarkPoolTrimStorm(b *testing.B) {
 // One crossing that empties pools at their caps for a 32-MiB budget: the time
 // the caller that reads the backstop spends in it.
 func BenchmarkPoolTrim(b *testing.B) {
+	keepMessagePoolSizesForTest(b)
 	ResizeMessagePoolsForMemoryBudget(mib(32))
 	for range b.N {
 		b.StopTimer()

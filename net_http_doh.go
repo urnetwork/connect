@@ -68,6 +68,11 @@ const (
 	// becomes holds the same charge while it stays open, for its HTTP/2, tls and net/http state,
 	// about 32 KB, and its read loop (TestMemoryBoundIosDnsPooledConnectionsFitTheDnsLedger).
 	dohConnReserveByteCount = 48 * 1024
+	// dohClosedConnByteCount is what a closed DoH connection counts beside the dns memory target
+	// (MemoryTarget.CountBeside) while the tun's stack still holds its socket
+	// (TunTcpConn.AfterRelease): the endpoint, its port and its unacknowledged segments, 11.0 KB
+	// each at 525 of them on a tunnel that carried nothing.
+	dohClosedConnByteCount = 12 * 1024
 	// dnsLookupReserveByteCount is the dns memory target reservation for one plain-dns LookupIP
 	// (small udp/tcp exchanges via net.Resolver, no doh response body)
 	dnsLookupReserveByteCount = 4 * 1024
@@ -208,6 +213,26 @@ func dohCacheTargetRequestByteCount(targetByteCount ByteCount) ByteCount {
 	return max(dohQueryReserveByteCount, targetByteCount/4)
 }
 
+// The bytes of cached answers that a DoH cache keeps whatever its owner's dns
+// memory target lacks: three eighths of the most it holds
+// (DohSettings.CacheMaxByteCount), and a quarter of the target at most, for a
+// cache whose own cap was not sized inside it. On the packet tunnel the mux's
+// caches keep 384 KiB together, 256 of them the tunnel resolver's, some 500
+// answers, and they fit the target beside its pipelines and request slots all
+// taken.
+//
+// Answers are small, about half a KiB, and a page's questions count 16 KiB and
+// more each while they are in flight. While the answers made room for all of
+// that, a page of 200 names left none of the answers of the pages before it, and
+// each of those asked for its names again. Work in flight is never refused for
+// the target (owner 2026-12-19: count all, limit the big), so it needs no room
+// from these. They are counted as every other answer is, and a clear of the
+// cache drops them too. Zero without a byte cap, and for a target without a
+// capacity, which refuses nothing.
+func dohCacheKeptByteCount(cacheMaxByteCount ByteCount, targetByteCount ByteCount) ByteCount {
+	return max(0, min(3*cacheMaxByteCount/8, targetByteCount/4))
+}
+
 // the resolver tries the following sequence until there is a found record:
 // 1. if enable remote doh, remote doh
 // 2. if enable local doh, local doh (host-dialed, e.g. a sidecar resolver)
@@ -311,15 +336,22 @@ type DohSettings struct {
 	LocalExpiration    time.Duration
 	// MinCacheTtl floors the cache lifetime of a resolved record so very-low / zero-TTL records
 	// don't re-resolve (a full fan-out) on nearly every query. 0 disables the floor.
-	MinCacheTtl     time.Duration
-	CacheMaxEntries int
+	MinCacheTtl time.Duration
+	// The last part of a cached address answer's lifetime, as a fraction of
+	// it, in which a lookup the answer serves also has the name resolved again
+	// in the background (see net_http_doh_refresh.go). 0 never does, and the
+	// first lookup after the lifetime waits for the resolution.
+	RefreshAheadFraction float64
+	CacheMaxEntries      int
 	// CacheMaxByteCount bounds the bytes the cached answers hold, as
 	// dohCacheEntryByteCount estimates them: an answer's addresses, or a raw
 	// response's wire, can make one entry many times another, so the entry
 	// count alone bounded nothing in bytes. Past it, the oldest answers go
 	// first, as past CacheMaxEntries. An owner with a dns memory target sizes
 	// it inside that target (NewUpgradeMux), which the answers are charged to
-	// (MemoryTarget). Non-positive: the count alone.
+	// (MemoryTarget), and keeps the newest answers in three eighths of it
+	// whatever that target lacks (dohCacheKeptByteCount). Non-positive: the
+	// count alone.
 	CacheMaxByteCount ByteCount
 	// MaxConcurrentResolutions bounds in-flight resolutions (DohCache.resolveSem) so a burst
 	// or flood of distinct names cannot fan out unbounded. 0 uses a sane default.
@@ -400,7 +432,8 @@ type DohSettings struct {
 	// mid-session network change until the new path answers
 	// (DnsUpgradeSettings.NetworkChangeAttemptTimeout), and zero while it is
 	// otherwise cold. Warm is bounded by it as a fan-out is. Zero or
-	// negative, or nil, applies RequestTimeout alone.
+	// negative, or nil, applies RequestTimeout alone, until the path answers
+	// (DohPathProven).
 	DohRequestCap func() time.Duration
 	// DohDialCap reports a bound for one remote DoH connection's dial that
 	// applies now, below the dialer's own timeout. A connect through a
@@ -411,8 +444,37 @@ type DohSettings struct {
 	// a mid-session network change until the new path answers
 	// (DnsUpgradeSettings.NetworkChangeDohDialTimeout), and zero while it is
 	// otherwise cold, when a dial parks until a forming tunnel can carry it.
-	// Zero or negative, or nil, leaves the dial to the dialer's timeout.
+	// Zero or negative, or nil, leaves the dial to the dialer's timeout,
+	// until the path answers (DohPathProven).
 	DohDialCap func() time.Duration
+	// DohDialTries reports the tries of a remote DoH connection's dial that
+	// starts now: how long each waits for its connect before the next replaces
+	// it, one at a time, on the same server. A tcp stack sends an unanswered
+	// syn again after twice the wait each time, so a long dial soon sends
+	// hardly any, and misses a path that is back for many seconds; a new try
+	// sends its syns close together again. The last try is the longest a
+	// connect may take, and a path whose connect takes longer needs one try
+	// with the dialer's own timeout. So of the dials that wait at the same time
+	// half are made of the tries (dohDialTurns). The UpgradeMux reports
+	// DnsUpgradeSettings.ColdDohDialTries while its tunnel DoH is cold on a
+	// network that has answered, and none otherwise. None, or nil, makes every
+	// dial one try.
+	DohDialTries func() []time.Duration
+	// DohPathProven returns a context that ends at the path's next answer. A
+	// fan-out or dial that starts while no cap applies waits for a path that
+	// may carry nothing yet; once the path has answered another one, it is
+	// held to the cap that applies from then (DohRequestCap, DohDialCap),
+	// counted from that moment. Without this it kept its request slots, for
+	// up to RequestTimeout, on servers that do not answer over a path that
+	// works. nil leaves such a fan-out and dial without a cap to their end.
+	DohPathProven func() context.Context
+	// DohErrorCap reports the cap of a fan-out from the moment one of its
+	// servers sends a response that is no answer (dohServerResponded) while no
+	// other cap applies: an error, too, comes over a path that carries, so the
+	// servers still silent beside it are not waited for as for a path that is
+	// forming. Other fan-outs keep their time: their servers may only be slow.
+	// Zero or negative, or nil, changes nothing at an error.
+	DohErrorCap func() time.Duration
 	// How long a server whose request ended unanswered at a deadline (its
 	// fan-out's, a tcp dial's or a tls handshake's) is launched after every
 	// server that did not, within its tier (see launchOrder). Such a request
@@ -488,11 +550,12 @@ type DohSettings struct {
 	// owner's in-flight resolution memory tracks the target, its requests
 	// waiting (not failing) when it is exhausted. Each cached answer is
 	// charged its estimated bytes (dohCacheEntryByteCount) while the cache
-	// keeps it, or until work in flight needs its room, without waiting and
-	// never into the headroom kept for the requests
-	// (dohCacheTargetRequestByteCount), so the caches can not starve the
-	// requests: an answer the target has no room for evicts the cache's
-	// oldest answers, or is not kept (storeLocked). The owner shares one
+	// keeps it, without waiting. The newest answers, up to three eighths of
+	// CacheMaxByteCount, are counted and stay (dohCacheKeptByteCount). Those
+	// past it stay until work in flight needs their room, and never take the
+	// headroom kept for the requests (dohCacheTargetRequestByteCount): one
+	// the target has no room for evicts the cache's oldest answers
+	// (storeLocked). The owner shares one
 	// target across its caches (e.g. the mux's tunnel + fallback resolvers),
 	// each sized by CacheMaxByteCount inside it. nil disables the byte bound.
 	MemoryTarget *MemoryTarget
@@ -675,13 +738,25 @@ func configureDohHttp2Transport(h2tr *http2.Transport, settings *DohSettings) {
 // hold closes every connection whose key exchange has no post-quantum part
 // after its handshake, before a request goes out on it
 // (net_http_doh_key_exchange.go); nil holds none.
+//
+// A dial goes on without the request that started it, as net/http has it, but
+// only few such dials to each server (net_http_doh_left_dials.go).
 func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction, tlsNameCounts *dohTlsNameCounts, keyExchangeHold *dohKeyExchangeHold) *http.Client {
+	leftDials := &dohLeftDials{}
 	tr := &http.Transport{
 		// plain http urls only: every https dial is DialTLSContext's, below
-		DialContext: dialContext,
-		// Request cancellation releases httpSem, but net/http may keep its
-		// reusable dial alive. Bound dialing, handshaking and pooled sockets
-		// per resolver origin in this transport, including those detached dials.
+		DialContext: leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
+			conn, err := dialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			// no handshake to wait for
+			dohConnOpened(conn)
+			return conn, nil
+		}),
+		// Bounds dialing, handshaking and pooled sockets per resolver origin
+		// in this transport. A dial that its request left (leftDials) counts
+		// too.
 		MaxConnsPerHost: maxConcurrentHttpRequests(settings),
 		// keep the (typically single) DoH connection pooled across bursts so lookups don't
 		// re-pay a TCP+TLS handshake over the tunnel. Long: with session resumption the
@@ -728,9 +803,11 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// (DohTlsServerName), unless the caller's tls config names one itself.
 	// The config is cloned at each dial, after ConfigureTransports put h2 in
 	// its offer, and the transport takes h2 from the negotiated protocol of
-	// the *tls.Conn returned. The handshake is bounded by TlsTimeout, as the
-	// transport bounds its own (TLSHandshakeTimeout, which a DialTLSContext
-	// replaces); zero or negative leaves it to the dial's context.
+	// the *tls.Conn returned. The handshake is bounded by TlsTimeout from the
+	// end of the connect, as the transport bounds its own (TLSHandshakeTimeout,
+	// which a DialTLSContext replaces), so a connect that waited for the path
+	// leaves it all of its time; zero or negative leaves it to the dial's
+	// context.
 	//
 	// An address that a known operator serves is dialed under the operator's
 	// name first, for NamedTlsTimeout of TlsTimeout. When that handshake ends
@@ -748,16 +825,17 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 	// after its connections end (dohHeldDial).
 	tlsTimeout := settings.TlsTimeout
 	namedTlsTimeout := settings.NamedTlsTimeout
-	tr.DialTLSContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+	tr.DialTLSContext = leftDials.dialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			host = address
 		}
-		handshakeCtx := ctx
-		if 0 < tlsTimeout {
-			var handshakeCancel context.CancelFunc
-			handshakeCtx, handshakeCancel = context.WithTimeout(ctx, tlsTimeout)
-			defer handshakeCancel()
+		// called once connected: the connect has the dial's own bound
+		handshakeContext := func() (context.Context, context.CancelFunc) {
+			if 0 < tlsTimeout {
+				return context.WithTimeout(ctx, tlsTimeout)
+			}
+			return context.WithCancel(ctx)
 		}
 		// one handshake over conn under serverName, and whether the server's
 		// first record was a ServerHello
@@ -770,9 +848,15 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			watch := &dohServerHelloWatch{Conn: conn}
 			tlsConn := tls.Client(watch, config)
 			if err := tlsConn.HandshakeContext(attemptCtx); err != nil {
+				if attemptCtx.Err() == nil && watch.serverHello() {
+					// the server is there, and one side refused the other: it
+					// reads the alert before the close, as before
+					dohConnOpened(conn)
+				}
 				conn.Close()
 				return nil, watch.serverHello(), err
 			}
+			dohConnOpened(conn)
 			// the server answered, so a refusal here is never retried without
 			// a name
 			if err := keyExchangeHold.check(log, host, tlsConn.ConnectionState()); err != nil {
@@ -795,6 +879,8 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			if err != nil {
 				return nil, err
 			}
+			handshakeCtx, handshakeCancel := handshakeContext()
+			defer handshakeCancel()
 			tlsConn, _, err := handshake(handshakeCtx, conn, serverName)
 			if err != nil {
 				return nil, err
@@ -802,15 +888,17 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 			return tlsConn, nil
 		}
 
+		conn, err := dialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		handshakeCtx, handshakeCancel := handshakeContext()
+		defer handshakeCancel()
 		namedCtx := handshakeCtx
 		if 0 < namedTlsTimeout && (tlsTimeout <= 0 || namedTlsTimeout < tlsTimeout) {
 			var namedCancel context.CancelFunc
 			namedCtx, namedCancel = context.WithTimeout(handshakeCtx, namedTlsTimeout)
 			defer namedCancel()
-		}
-		conn, err := dialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
 		}
 		tlsConn, serverHello, namedErr := handshake(namedCtx, conn, tlsServerName)
 		if namedErr == nil {
@@ -842,7 +930,7 @@ func httpClientWithDialer(settings *DohSettings, dialContext DialContextFunction
 		tlsNameCounts.nameless.Add(1)
 		log.Infof("[doh]tls %s: the handshake under %s ended before the server's hello (%v); answered without a name", host, tlsServerName, namedErr)
 		return tlsConn, nil
-	}
+	})
 	httpClient := &http.Client{
 		Timeout:   settings.RequestTimeout,
 		Transport: tr,
@@ -904,6 +992,9 @@ type DohCache struct {
 	// A/AAAA split, multi-client dups) coalesce onto one resolution (single-flight). guarded
 	// by stateLock.
 	inflight map[DohKey]*dohFlight
+	// a resolution ahead of a cached answer's end is running (refresh), one at
+	// a time. guarded by stateLock.
+	refreshing bool
 
 	// bounds concurrent resolutions so a flood of distinct names can't fan out unbounded
 	resolveSem chan struct{}
@@ -1072,7 +1163,8 @@ func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func
 		return nil, nil, 0, false
 	}
 	self.workers.Add(1)
-	cancelCtx, linkedCancel := context.WithCancelCause(ctx)
+	// a lookup a transport's dial waits for opens sockets of its own
+	cancelCtx, linkedCancel := context.WithCancelCause(withTcpSocketBuffer(ctx, TcpSocketBufferSettings{}))
 	self.lastAdmissionId += 1
 	admissionId := self.lastAdmissionId
 	self.pathCancels[admissionId] = linkedCancel
@@ -1126,8 +1218,9 @@ func (self *dohCacheLifecycle) dialContext(dialContext DialContextFunction) Dial
 // waits (MemoryTarget.Charge): a dial serves requests the target already
 // admitted, which hold their reservations while they wait for it, so a dial
 // that waited for their headroom would stall them until their timeouts.
-// MaxConnsPerHost bounds the dials, and every admission after one sees the
-// headroom it leaves.
+// The request slots bound the dials that requests wait for, few for each server
+// go on without their request (dohLeftDials), and every admission after one sees
+// the headroom it leaves.
 func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) DialContextFunction {
 	held := self.holdDial(dialContext)
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
@@ -1158,6 +1251,7 @@ func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) 
 			return true
 		}()
 		if !tracked {
+			// nothing went out on it yet: it is reset (dohPathConn.opened)
 			pathConn.Close()
 			if cause := context.Cause(linkedCtx); cause != nil {
 				return nil, cause
@@ -1197,7 +1291,7 @@ func (self *dohCacheLifecycle) networkChanged(cause error) {
 	// connection under the wrapper calls no code that takes this lock.
 	for pathConn := range self.pathConns {
 		pathConn.withdrawn.Store(true)
-		pathConn.Conn.Close()
+		pathConn.closeConn()
 	}
 	self.pathConns = map[*dohPathConn]bool{}
 }
@@ -1309,23 +1403,69 @@ func (self *dohCacheLifecycle) withdrawnSlots() int {
 // owner, the http client's pool, closes it through Close when it retires it:
 // an HTTP/2 connection is no longer handed to a request by then. It holds its
 // dial's charge to the owner's dns memory target until its first Close
-// (dohConnReserveByteCount).
+// (dohConnReserveByteCount). From then on its socket is counted beside the
+// target until the tun's stack has let go of it (dohClosedConnByteCount): it
+// takes no room from the cached answers, which a network change, closing every
+// connection at once, would otherwise cost some of them.
 type dohPathConn struct {
 	net.Conn
 	lifecycle *dohCacheLifecycle
-	// a network change closed the connection (networkChanged)
+	// a network change closed the connection (networkChanged), or a request that
+	// found it silent for too long (closeSilent)
 	withdrawn atomic.Bool
+	// when something last came in on it, or when its dial ended
+	heardTime atomicHostTime
+	// The connection's tls handshake is over, or it has none (plain http): a
+	// request can go out on it. Until then nothing was asked on it, and its
+	// close gives up a dial. That close is a reset where the dialer's
+	// connection has one (connWithReset). While the tunnel carries nothing no
+	// one acknowledges a FIN, so the tun's stack would keep the socket with
+	// the handshake's bytes and send them again until its retries run out,
+	// and the flow would stay in the multi client's table with it: a page of
+	// many names gives up several dials a second then, and the app's memory
+	// grew by all of them. Once opened, it closes as any connection does.
+	opened atomic.Bool
 	// closed when the owner closed the connection
 	ownerClosed    chan struct{}
 	ownerCloseOnce sync.Once
 }
 
 func newDohPathConn(conn net.Conn, lifecycle *dohCacheLifecycle) *dohPathConn {
-	return &dohPathConn{
+	pathConn := &dohPathConn{
 		Conn:        conn,
 		lifecycle:   lifecycle,
 		ownerClosed: make(chan struct{}),
 	}
+	pathConn.heardTime.Store(time.Now())
+	return pathConn
+}
+
+func (self *dohPathConn) Read(b []byte) (int, error) {
+	n, err := self.Conn.Read(b)
+	if 0 < n {
+		self.heardTime.Store(time.Now())
+	}
+	return n, err
+}
+
+// How long a connection may be silent, with the device's sleep counted, before what
+// carries it on the way has let go of it: an exit does when it was idle for this long
+// (TcpBufferSettings.IdleTimeout). Closed sooner, one that still works would cost a new
+// one, which the server may not take just then.
+const dohConnSilenceTimeout = 5 * time.Minute
+
+// Closes a connection that was silent for dohConnSilenceTimeout, for the request that
+// was handed it, which then asks again over a new one
+// (dohClient.queryWireRawDetailedWithRoute). While the device is awake the health check
+// keeps an HTTP/2 connection from being silent for that long
+// (DohSettings.Http2ReadIdleTimeout), so of those only one that slept through it is
+// closed. By a reset: nobody may be left to acknowledge anything else.
+func (self *dohPathConn) closeSilent(now time.Time) {
+	if self.heardTime.Load().elapsed(now) < dohConnSilenceTimeout {
+		return
+	}
+	self.withdrawn.Store(true)
+	closeConnWithReset(self.Conn)
 }
 
 func (self *dohPathConn) Close() error {
@@ -1334,11 +1474,38 @@ func (self *dohPathConn) Close() error {
 		defer self.lifecycle.stateLock.Unlock()
 		delete(self.lifecycle.pathConns, self)
 	}()
+	first := false
 	self.ownerCloseOnce.Do(func() {
+		first = true
 		close(self.ownerClosed)
-		self.lifecycle.memoryTarget.Release(dohConnReserveByteCount)
 	})
+	err := self.closeConn()
+	if first {
+		// the target alone: the socket must not keep its closed cache
+		memoryTarget := self.lifecycle.memoryTarget
+		memoryTarget.CountBeside(dohClosedConnByteCount)
+		memoryTarget.Release(dohConnReserveByteCount)
+		afterConnRelease(self.Conn, func() {
+			memoryTarget.ReleaseBeside(dohClosedConnByteCount)
+		})
+	}
+	return err
+}
+
+// Closes the dialed connection: by a reset until it is opened.
+func (self *dohPathConn) closeConn() error {
+	if !self.opened.Load() {
+		return closeConnWithReset(self.Conn)
+	}
 	return self.Conn.Close()
+}
+
+// Marks the connection of a cache's http client under conn opened
+// (dohPathConn.opened).
+func dohConnOpened(conn net.Conn) {
+	if pathConn := dohPathConnOf(conn); pathConn != nil {
+		pathConn.opened.Store(true)
+	}
 }
 
 // The connection of a cache's http client under conn, the connection an
@@ -1365,6 +1532,7 @@ func dohPathConnOf(conn net.Conn) *dohPathConn {
 type dohFlight struct {
 	done          chan struct{}
 	addrs         []netip.Addr
+	kept          []netip.Addr
 	authoritative bool
 	fresh         bool
 	stale         bool
@@ -1381,6 +1549,7 @@ type dohFlight struct {
 func (self *dohFlight) result() dohLookupResult {
 	return dohLookupResult{
 		addrs:         self.addrs,
+		kept:          self.kept,
 		authoritative: self.authoritative,
 		fresh:         self.fresh,
 		stale:         self.stale,
@@ -1395,6 +1564,7 @@ func (self *dohFlight) result() dohLookupResult {
 // Publishes a leader's outcome on the flight, and returns it.
 func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 	self.addrs = result.addrs
+	self.kept = result.kept
 	self.authoritative = result.authoritative
 	self.fresh = result.fresh
 	self.stale = result.stale
@@ -1410,6 +1580,9 @@ func (self *dohFlight) setResult(result dohLookupResult) dohLookupResult {
 // evidence the mux needs for its resolver health and block count.
 type dohLookupResult struct {
 	addrs []netip.Addr
+	// the ones of addrs a dial tries first (DohResult.firstAddrs), none for no
+	// such order
+	kept []netip.Addr
 	// records, or an authoritative no-record answer (NXDOMAIN, NODATA)
 	authoritative bool
 	// a network resolution produced the answer, records or an authoritative
@@ -1695,8 +1868,9 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	// (localClient) must never be redeemed through the tunnel (remoteClient) — ticket reuse
 	// across paths would let the DoH server link the host address with the tunnel egress.
 	// Within a path, resumption saves a handshake round trip on every re-dial.
-	// the remote dials take the owner's dial cap (DohSettings.DohDialCap)
-	remoteDialContext := dohCappedDialContext(settings.DohDialCap, settings.DialContext)
+	// the remote dials take the owner's dial cap
+	// (DohSettings.DohDialCap) and, without one, its tries (DohDialTries)
+	remoteDialContext := dohCappedDialContext(settings, dohRetriedDialContext(settings.DohDialTries, settings.DialContext))
 	// one count of the named handshakes and their nameless retries for both
 	// paths (net_http_doh_tls_name.go)
 	tlsNameCounts := &dohTlsNameCounts{}
@@ -1773,20 +1947,166 @@ func NewDohCache(settings *DohSettings) *DohCache {
 	return cache
 }
 
-// A dial bounded by the cap dialCap reports at its start (DohSettings.DohDialCap);
-// with no cap, or a nil dialCap, the dial itself.
-func dohCappedDialContext(dialCap func() time.Duration, dial DialContextFunction) DialContextFunction {
+// A dial bounded by the owner's cap (DohSettings.DohDialCap): the one that
+// applies at its start, or, for a dial that starts with none, the one that
+// applies once the path has answered (DohSettings.DohPathProven), from then.
+// Either ends the dial as a timeout, which demotes its server. Without a cap
+// callback, the dial itself.
+func dohCappedDialContext(settings *DohSettings, dial DialContextFunction) DialContextFunction {
+	// the callbacks and not settings, which reach the cache's owner
+	// (dohHeldDial)
+	dialCap := settings.DohDialCap
+	pathProven := settings.DohPathProven
 	if dialCap == nil {
 		return dial
 	}
 	return func(ctx context.Context, network string, address string) (net.Conn, error) {
-		if dialTimeout := dialCap(); 0 < dialTimeout {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, dialTimeout)
-			defer cancel()
+		dialTimeout, proven := dohPathCap(dialCap, pathProven)
+		if 0 < dialTimeout {
+			dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+			defer dialCancel()
+			return dial(dialCtx, network, address)
 		}
-		return dial(ctx, network, address)
+		if proven == nil {
+			return dial(ctx, network, address)
+		}
+		dialCtx, dialCancel := context.WithCancelCause(ctx)
+		defer dialCancel(nil)
+		stop := context.AfterFunc(proven, func() {
+			dialTimeout := dialCap()
+			if dialTimeout <= 0 {
+				return
+			}
+			timer := time.AfterFunc(dialTimeout, func() {
+				dialCancel(context.DeadlineExceeded)
+			})
+			// the dial's end stops it
+			context.AfterFunc(dialCtx, func() {
+				timer.Stop()
+			})
+		})
+		defer stop()
+		conn, err := dial(dialCtx, network, address)
+		if err != nil && context.Cause(dialCtx) == context.DeadlineExceeded {
+			// the dialer saw a cancellation
+			return nil, fmt.Errorf("dial %s: %w", address, context.DeadlineExceeded)
+		}
+		return conn, err
 	}
+}
+
+// A dial made of the tries the owner reports at its start
+// (DohSettings.DohDialTries), one after another; with none, or a nil
+// dialTries, the dial itself. Only a try's own end starts the next: a dial
+// that fails, as on a refusal, has failed. While tries are reported, some dials
+// are still the dial itself (dohDialTurns). The turn is the path's, not a
+// server's: the next lookup asks other servers.
+func dohRetriedDialContext(dialTries func() []time.Duration, dial DialContextFunction) DialContextFunction {
+	if dialTries == nil {
+		return dial
+	}
+	turns := &dohDialTurns{}
+	return func(ctx context.Context, network string, address string) (net.Conn, error) {
+		tries := dialTries()
+		if len(tries) == 0 {
+			turns.reset()
+			return dial(ctx, network, address)
+		}
+		inTries := turns.start()
+		var conn net.Conn
+		var err error
+		defer func() {
+			turns.end(inTries, err == nil)
+		}()
+		if !inTries {
+			conn, err = dial(ctx, network, address)
+			return conn, err
+		}
+		for _, tryTimeout := range tries {
+			ended := func() bool {
+				tryCtx, tryCancel := context.WithTimeout(ctx, tryTimeout)
+				defer tryCancel()
+				conn, err = dial(tryCtx, network, address)
+				return err != nil && tryCtx.Err() != nil
+			}()
+			if !ended || ctx.Err() != nil {
+				break
+			}
+		}
+		return conn, err
+	}
+}
+
+// Which dials of a cold path are made of tries, and which are one connect
+// (dohRetriedDialContext). The tries find a path that is back, the one connect
+// crosses a path whose connect takes longer than a try, and nothing tells
+// which of the two the path is. So of the dials that wait at the same time, as
+// the two of a lookup do, half are of each kind. One that waits alone is of the
+// other kind than the last, and one connect after the path carried one: it then
+// costs a slow path nothing.
+// Safe for concurrent use.
+type dohDialTurns struct {
+	stateLock sync.Mutex
+	// the waiting dials of each kind
+	triesCount int
+	oneCount   int
+	// the last dial that started was one connect
+	oneLast bool
+}
+
+// Reports whether the dial that starts is made of tries; end it with end.
+func (self *dohDialTurns) start() bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	inTries := self.triesCount < self.oneCount || self.triesCount == self.oneCount && self.oneLast
+	if inTries {
+		self.triesCount += 1
+	} else {
+		self.oneCount += 1
+	}
+	self.oneLast = !inTries
+	return inTries
+}
+
+func (self *dohDialTurns) end(inTries bool, connected bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if inTries {
+		self.triesCount -= 1
+	} else {
+		self.oneCount -= 1
+	}
+	if connected {
+		self.oneLast = false
+	}
+}
+
+// The path carries answers: its next cold dial is one connect.
+func (self *dohDialTurns) reset() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.oneLast = false
+}
+
+// The cap that applies now (DohSettings.DohRequestCap or DohDialCap), or zero
+// and the context that ends at the path's next answer
+// (DohSettings.DohPathProven), nil without one. The cap is read again after
+// the context is taken, so an answer between the two is not missed.
+func dohPathCap(pathCap func() time.Duration, pathProven func() context.Context) (time.Duration, context.Context) {
+	if pathCap == nil {
+		return 0, nil
+	}
+	if timeout := pathCap(); 0 < timeout {
+		return timeout, nil
+	}
+	if pathProven == nil {
+		return 0, nil
+	}
+	proven := pathProven()
+	if timeout := pathCap(); 0 < timeout {
+		return timeout, nil
+	}
+	return 0, proven
 }
 
 func maxConcurrentHttpRequests(settings *DohSettings) int {
@@ -1863,7 +2183,9 @@ func (self *DohCache) NetworkChanged() {
 // a canceled one does. For a resolver over the host network whose owner
 // decides when it may ask the host at all (the mux's fallback,
 // DnsUpgradeSettings.FallbackUntilTunnelReady): an ask after the change could
-// come after that owner's window closed.
+// come after that owner's window closed. Such a cache sets no
+// DohSettings.RefreshAheadFraction: a lookup that joined a resolution ahead of
+// an answer's end would ask again.
 func (self *DohCache) networkChangedWithoutRetry() {
 	self.lifecycle.networkChanged(context.Canceled)
 	self.CloseIdleConnections()
@@ -2141,15 +2463,18 @@ func dohCacheEntryByteCount(key DohKey, result *DohResult) ByteCount {
 	return dohCacheEntryBaseByteCount +
 		ByteCount(len(key.RecordType)+len(key.Domain)) +
 		dohCacheAddressByteCount*ByteCount(len(result.AddrExpirations)) +
+		dohCacheKeptAddressByteCount*ByteCount(len(result.kept)+len(result.failed)) +
 		ByteCount(cap(result.Response))
 }
 
 // Estimates of Go object sizes, for dohCacheEntryByteCount: a DohResult with
-// its address map header and the cache map's slot for it, and one address
-// map entry (a netip.Addr, a time.Time and the map's per-entry slack).
+// its address map header and the cache map's slot for it, one address map
+// entry (a netip.Addr, a time.Time and the map's per-entry slack), and one
+// address of DohResult.kept or DohResult.failed.
 const (
-	dohCacheEntryBaseByteCount ByteCount = 256
-	dohCacheAddressByteCount   ByteCount = 64
+	dohCacheEntryBaseByteCount   ByteCount = 256
+	dohCacheAddressByteCount     ByteCount = 64
+	dohCacheKeptAddressByteCount ByteCount = 24
 )
 
 func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
@@ -2159,7 +2484,7 @@ func (self *DohCache) pruneCacheLocked(now time.Time, reserve int) {
 		// dohStaleServeBound) so a resolution failure during that window can fall back to it.
 		// memory stays bounded regardless: the CacheMaxEntries and CacheMaxByteCount caps below
 		// evict oldest-first over ALL entries, fresh and stale alike.
-		if !now.Before(result.pruneTime(self.settings.MissExpiration)) {
+		if !hostBefore(now, result.pruneTime(self.settings.MissExpiration)) {
 			self.removeLocked(key)
 		} else {
 			byteCount += dohCacheEntryByteCount(key, result)
@@ -2200,12 +2525,13 @@ func (self *DohCache) oldestLocked(except *DohKey) (DohKey, bool) {
 // Keeps r as the newest answer of q, in place of the one q held, within the
 // cache's caps (pruneCacheLocked) and the owner's dns memory target
 // (DohSettings.MemoryTarget). Its estimated bytes (dohCacheEntryByteCount)
-// are charged without waiting, and only while the target keeps the requests'
-// headroom (dohCacheTargetRequestByteCount) beside them, so however full the
-// owner's caches are, its resolutions can reserve for their requests. While
-// the target lacks the room, the cache's oldest other answers are evicted;
-// with none left the answer is not kept. Caching never blocks or fails a
-// resolution. A closed cache keeps nothing.
+// are charged without waiting. Within the bytes the cache keeps in any case
+// (dohCacheKeptByteCount) they are counted, whatever the target has left.
+// Past those they are taken only while the target keeps the requests'
+// headroom (dohCacheTargetRequestByteCount) beside them, and while it lacks
+// the room, the cache's oldest other answers are evicted; with none left the
+// answer is not kept. Caching never blocks or fails a resolution. A closed
+// cache keeps nothing.
 func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
 	if self.cacheClosed {
 		return
@@ -2219,7 +2545,15 @@ func (self *DohCache) storeLocked(q DohKey, r *DohResult, now time.Time) {
 	}
 	byteCount := dohCacheEntryByteCount(q, r)
 	keepByteCount := dohCacheTargetRequestByteCount(self.settings.MemoryTarget.Capacity())
-	for !self.settings.MemoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+	keptByteCount := dohCacheKeptByteCount(self.settings.CacheMaxByteCount, self.settings.MemoryTarget.Capacity())
+	for {
+		if self.cacheChargeByteCount+byteCount <= keptByteCount {
+			self.settings.MemoryTarget.Count(byteCount)
+			break
+		}
+		if self.settings.MemoryTarget.TryReserveLeaving(byteCount, keepByteCount) {
+			break
+		}
 		oldestKey, ok := self.oldestLocked(&q)
 		if !ok {
 			delete(self.queryResultExpiration, q)
@@ -2248,14 +2582,16 @@ func (self *DohCache) removeLocked(q DohKey) {
 }
 
 // Evicts the cache's oldest answers until they gave back at least byteCount
-// of their charge to the owner's dns memory target, or none is left, and
-// returns what they gave back: the target's work in flight comes before
-// answers that can be asked for again (MemoryTarget.AddReclaimer).
+// of their charge to the owner's dns memory target, or the cache is down to
+// what it keeps in any case (dohCacheKeptByteCount), and returns what they
+// gave back: past that, the target's work in flight comes before answers that
+// can be asked for again (MemoryTarget.AddReclaimer).
 func (self *DohCache) reclaim(byteCount ByteCount) ByteCount {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	heldByteCount := self.cacheChargeByteCount
-	for heldByteCount-self.cacheChargeByteCount < byteCount {
+	keptByteCount := dohCacheKeptByteCount(self.settings.CacheMaxByteCount, self.settings.MemoryTarget.Capacity())
+	for keptByteCount < self.cacheChargeByteCount && heldByteCount-self.cacheChargeByteCount < byteCount {
 		oldestKey, ok := self.oldestLocked(nil)
 		if !ok {
 			break
@@ -2574,6 +2910,8 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 	var leader bool
 	var hit bool
 	var hitResult dohLookupResult
+	var refresh *dohFlight
+	var refreshEnd time.Time
 	var staleAddrs []netip.Addr
 	func() {
 		self.stateLock.Lock()
@@ -2584,7 +2922,11 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 				hit = true
 				// a cached entry (records or an authoritative miss) is itself
 				// authoritative, and no network resolution produced it now
-				hitResult = dohLookupResult{addrs: r.Addrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				hitResult = dohLookupResult{addrs: r.Addrs(), kept: r.firstAddrs(), authoritative: true, blocked: r.Blocked, ttl: r.remainingTtl(now)}
+				refresh = self.takeRefreshLocked(q, r, now)
+				if refresh != nil {
+					refreshEnd = r.addrEnd()
+				}
 				return
 			}
 			if r.staleUsable(now) {
@@ -2605,6 +2947,9 @@ func (self *DohCache) queryResult(ctx context.Context, q DohKey) (result dohLook
 		}
 	}()
 	if hit {
+		if refresh != nil {
+			self.refresh(q, refresh, refreshEnd)
+		}
 		return hitResult, false
 	}
 
@@ -2747,6 +3092,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 		defer forwardDone()
 		now := time.Now()
 		capped := false
+		unreached := false
 		if rs.EnableRemoteDoh {
 			remote := self.remoteClient.forwardRaw(
 				forwardCtx,
@@ -2760,6 +3106,7 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 				return remote, false
 			}
 			capped = remote.capped
+			unreached = remote.unreached
 		}
 		if rs.EnableLocalDoh {
 			local := self.localClient.forwardRaw(
@@ -2774,9 +3121,10 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 				return local, false
 			}
 			capped = capped || local.capped
+			unreached = unreached || local.unreached
 		}
 		withdrawn := attemptCtx.Err() == nil && errors.Is(context.Cause(forwardCtx), errDohNetworkChanged)
-		return dohForwardResult{capped: capped && !withdrawn}, withdrawn
+		return dohForwardResult{capped: capped && !withdrawn, unreached: unreached}, withdrawn
 	}
 	result, withdrawn := attempt(ctx)
 	if withdrawn && 0 < self.settings.RequestTimeout {
@@ -2802,9 +3150,9 @@ func (self *DohCache) forward(ctx context.Context, qType dnsmessage.Type, domain
 	if response, ok := self.staleForward(qType, domain, time.Now()); ok {
 		self.staleServeCount.Add(1)
 		logStaleServe(self.log, fmt.Sprint(qType), domain, "raw")
-		return dohForwardResult{response: response, usable: true, stale: true, capped: result.capped}
+		return dohForwardResult{response: response, usable: true, stale: true, capped: result.capped, unreached: result.unreached}
 	}
-	return dohForwardResult{capped: result.capped}
+	return dohForwardResult{capped: result.capped, unreached: result.unreached}
 }
 
 // resolve runs the resolver chain (remote DoH -> local DoH -> remote DNS -> local DNS) for one
@@ -2996,6 +3344,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 
 	authoritative := 0 < len(addrExpirations) || cacheMiss
 	blocked := blockedMiss && cacheMiss && len(addrExpirations) == 0
+	var kept []netip.Addr
 	if ctx.Err() == nil && authoritative {
 		r := &DohResult{
 			Time:            now,
@@ -3010,6 +3359,15 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 			self.stateLock.Lock()
 			defer self.stateLock.Unlock()
 
+			if previous := self.queryResultExpiration[q]; previous != nil && previous.refreshTaken {
+				if r.Miss && previous.Valid(time.Now(), self.settings.MissExpiration) {
+					// a resolution ahead of the end (net_http_doh_refresh.go)
+					// takes no address that is still good
+					return
+				}
+				r.follow(previous)
+				kept = r.firstAddrs()
+			}
 			// the answer is the newest, so the caps evict older ones first
 			self.storeLocked(q, r, now)
 		}()
@@ -3024,6 +3382,7 @@ func (self *DohCache) resolve(ctx context.Context, q DohKey, now time.Time) dohL
 	}
 	return dohLookupResult{
 		addrs:         answer.Addrs(),
+		kept:          kept,
 		authoritative: authoritative,
 		fresh:         authoritative,
 		blocked:       blocked,
@@ -3289,6 +3648,8 @@ type dohServerUrl struct {
 	logUrl string
 	// dohEndpointBuiltIn
 	builtIn bool
+	// dohUrlOperator
+	operator string
 }
 
 func newDohServerLists(settings *DohSettings) *dohServerLists {
@@ -3313,9 +3674,10 @@ func newDohServerLists(settings *DohSettings) *dohServerLists {
 			continue
 		}
 		lists.urls[dohUrl] = dohServerUrl{
-			family:  dohUrlFamily(dohUrl),
-			logUrl:  DohUrlForLog(dohUrl),
-			builtIn: dohEndpointBuiltIn(dohUrl),
+			family:   dohUrlFamily(dohUrl),
+			logUrl:   DohUrlForLog(dohUrl),
+			builtIn:  dohEndpointBuiltIn(dohUrl),
+			operator: dohUrlOperator(dohUrl),
 		}
 	}
 	return lists
@@ -3357,6 +3719,14 @@ func (self *dohServerLists) family(dohUrl string) int {
 		return server.family
 	}
 	return dohUrlFamily(dohUrl)
+}
+
+// dohUrlOperator of the url.
+func (self *dohServerLists) operator(dohUrl string) string {
+	if server, ok := self.server(dohUrl); ok {
+		return server.operator
+	}
+	return dohUrlOperator(dohUrl)
 }
 
 // DohUrlForLog of the url.
@@ -3444,6 +3814,11 @@ type dohQueryResult struct {
 	// The fan-out reached its cap (DohSettings.DohRequestCap) with neither
 	// records nor a miss: the servers it waited on are stalled.
 	Capped bool
+	// One server's response that is no answer (dohServerResponded).
+	Failed bool
+	// One server's NOERROR response that it truncated. Without records it is
+	// no Miss but a failure (see parseDohWire).
+	Truncated bool
 	// The DoH url that answered: for one server's result that server, and
 	// for a fan-out's the server whose records won the race, or the first
 	// that reported its Miss.
@@ -3706,6 +4081,143 @@ func dohUrlFamily(dohUrl string) int {
 	return 6
 }
 
+// Who runs a DoH url's server, as far as its host tells: the name its operator
+// serves DoH under (DohTlsServerName), the same for each of its addresses, or
+// the host itself.
+func dohUrlOperator(dohUrl string) string {
+	u, err := url.Parse(strings.TrimSpace(dohUrl))
+	if err != nil {
+		return dohUrl
+	}
+	operator, _ := DohTlsServerName(strings.ToLower(u.Hostname()))
+	return operator
+}
+
+// The servers that failed one question while its owner keeps asking it
+// (UpgradeMux.resolveTunnelDoh and forwardTunnelDoh), so that each attempt asks
+// the others first. A server fails a question with a response that is no
+// answer: an rcode other than NOERROR and NXDOMAIN, a policy-filtered response
+// the guard rejects (dohGuardedResult), a DNS message that does not parse, or
+// an HTTP status other than 200. That depends on the name, so it says nothing
+// of the server's other answers and leaves its score alone, and the draw by
+// score (serverStats.order) gave every attempt to the servers that had just
+// failed it. A server that sends no response is no failure of the question: a
+// stall demotes it for every question (serverStats.recordStall). Every method
+// takes a nil *dohFailedServers, which holds none. Safe for concurrent use.
+type dohFailedServers struct {
+	stateLock sync.Mutex
+	// each once, the one that failed last at the end
+	dohUrls []string
+	// one of them truncated its answer (dohQueryResult.Truncated)
+	truncated bool
+}
+
+type dohFailedServersKey struct{}
+
+// ctx, for the attempts at one question, with the servers that failed it.
+func withDohFailedServers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dohFailedServersKey{}, &dohFailedServers{})
+}
+
+// The servers that failed the question ctx is for, nil when nothing keeps them.
+func dohFailedServersOf(ctx context.Context) *dohFailedServers {
+	failedServers, _ := ctx.Value(dohFailedServersKey{}).(*dohFailedServers)
+	return failedServers
+}
+
+func (self *dohFailedServers) add(dohUrl string) {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.dohUrls = slices.DeleteFunc(self.dohUrls, func(failedUrl string) bool {
+		return failedUrl == dohUrl
+	})
+	self.dohUrls = append(self.dohUrls, dohUrl)
+}
+
+// A server has truncated its answer to the question.
+func (self *dohFailedServers) setTruncated() {
+	if self == nil {
+		return
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.truncated = true
+}
+
+func (self *dohFailedServers) anyTruncated() bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.truncated
+}
+
+// The order of an attempt's servers with those that failed the question at the
+// end, the one that failed first ahead, and before them the servers of an
+// operator (operator) that failed it at another address, which mostly gives the
+// same answer there. The servers of each part keep their order.
+func (self *dohFailedServers) orderLast(ordered []string, operator func(dohUrl string) string) []string {
+	if self == nil {
+		return ordered
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if len(self.dohUrls) == 0 {
+		return ordered
+	}
+	// 0 for a server of an operator that has not failed it, 1 for one at
+	// another address, and from 2 the failed servers in the order they failed
+	rank := func(dohUrl string) int {
+		if i := slices.Index(self.dohUrls, dohUrl); 0 <= i {
+			return 2 + i
+		}
+		if slices.ContainsFunc(self.dohUrls, func(failedUrl string) bool {
+			return operator(failedUrl) == operator(dohUrl)
+		}) {
+			return 1
+		}
+		return 0
+	}
+	ordered = slices.Clone(ordered)
+	slices.SortStableFunc(ordered, func(a string, b string) int {
+		return rank(a) - rank(b)
+	})
+	return ordered
+}
+
+// The servers an attempt at maxServers of them chooses from, given their order
+// from orderLast: without those that failed the question while the others are
+// enough. The choice that brings in the other ip family (fanOutServers) then
+// takes no failed server in the place of one the question has not tried. With
+// fewer others all of ordered, so that failed servers fill the attempt and both
+// families keep their part in it.
+func (self *dohFailedServers) candidates(ordered []string, maxServers int) []string {
+	if self == nil || maxServers <= 0 {
+		return ordered
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	otherCount := slices.IndexFunc(ordered, func(dohUrl string) bool {
+		return slices.Contains(self.dohUrls, dohUrl)
+	})
+	if otherCount < maxServers {
+		return ordered
+	}
+	return ordered[:otherCount]
+}
+
+// Whether a DoH server responded, given the error of its request: with a DNS
+// message, or with an HTTP status or another body in its place.
+func dohServerResponded(err error) bool {
+	var statusErr *dohStatusError
+	var noAnswerErr *dohNoAnswerError
+	return err == nil || errors.As(err, &statusErr) || errors.As(err, &noAnswerErr)
+}
+
 // The servers one fan-out launches: the first maxServers of ordered (see
 // launchOrder), except that when those are literal servers of one ip family
 // and a server of the other family follows that no stall demotes
@@ -3767,6 +4279,73 @@ func dohFanOutTimeout(settings *DohSettings) (time.Duration, bool) {
 		}
 	}
 	return settings.RequestTimeout, false
+}
+
+// The time one fan-out has: timeout from its start, and, for one that starts
+// while no cap applies, the cap that applies once the path has answered
+// (DohSettings.DohPathProven), from then. The fan-out's collector selects on
+// both channels, so the fan-out has no worker for it. Not safe for concurrent
+// use.
+type dohFanOutLimit struct {
+	settings *DohSettings
+	timeout  time.Duration
+	// whether timeout, or since the path's answer or a server's error
+	// capTimer, is the owner's cap
+	capped bool
+	// ends at the path's next answer; nil once it did, or with none to wait for
+	proven   <-chan struct{}
+	capTimer *time.Timer
+	// receives when the cap of capTimer ends the fan-out
+	expired <-chan time.Time
+}
+
+// The limit of a fan-out that starts now. The caller stops it.
+func newDohFanOutLimit(settings *DohSettings) dohFanOutLimit {
+	limit := dohFanOutLimit{
+		settings: settings,
+	}
+	limit.timeout, limit.capped = dohFanOutTimeout(settings)
+	if !limit.capped && settings.DohRequestCap != nil && settings.DohPathProven != nil {
+		proven := settings.DohPathProven()
+		// read again: an answer before the context was taken is not missed
+		limit.timeout, limit.capped = dohFanOutTimeout(settings)
+		if !limit.capped {
+			limit.proven = proven.Done()
+		}
+	}
+	return limit
+}
+
+// The path has answered: the cap that applies now starts.
+func (self *dohFanOutLimit) pathProven() {
+	self.proven = nil
+	if requestCap, capped := dohFanOutTimeout(self.settings); capped {
+		self.startCap(requestCap)
+	}
+}
+
+// A server of the fan-out sent a response that is no answer: its cap
+// (DohSettings.DohErrorCap) starts, unless one applies already.
+func (self *dohFanOutLimit) serverFailed() {
+	if self.capped || self.settings.DohErrorCap == nil {
+		return
+	}
+	if errorCap := self.settings.DohErrorCap(); 0 < errorCap && errorCap < self.settings.RequestTimeout {
+		self.proven = nil
+		self.startCap(errorCap)
+	}
+}
+
+func (self *dohFanOutLimit) startCap(requestCap time.Duration) {
+	self.capped = true
+	self.capTimer = time.NewTimer(requestCap)
+	self.expired = self.capTimer.C
+}
+
+func (self *dohFanOutLimit) stop() {
+	if self.capTimer != nil {
+		self.capTimer.Stop()
+	}
 }
 
 // Whether a request failed at a deadline of its own path, a tcp dial's or a
@@ -4132,14 +4711,21 @@ func (self *dohClient) queryResultPass(
 	activeQueryCount, endQuery := self.beginQuery()
 	defer endQuery()
 
-	fanOutTimeout, capApplied := dohFanOutTimeout(settings)
-	queryCtx, queryCancel := context.WithTimeout(ctx, fanOutTimeout)
+	limit := newDohFanOutLimit(settings)
+	defer limit.stop()
+	queryCtx, queryCancel := context.WithTimeout(ctx, limit.timeout)
 	defer queryCancel()
 
 	// the lead servers first, then weighted-random order: the best recent performers tend to
 	// fire first (and the rest are skipped when an early server wins). Both ip families take
-	// part when the order holds both (fanOutServers).
-	ordered := self.fanOutServers(self.launchOrder(dohUrls), settings.MaxServersPerQuery)
+	// part when the order holds both (fanOutServers). The servers that failed this question's
+	// earlier attempts come last.
+	failedServers := dohFailedServersOf(ctx)
+	ordered := failedServers.orderLast(self.launchOrder(dohUrls), self.servers.operator)
+	ordered = self.fanOutServers(
+		failedServers.candidates(ordered, settings.MaxServersPerQuery),
+		settings.MaxServersPerQuery,
+	)
 	// an operator's v4 and v6 endpoints race inside one wave
 	waves := dohLaunchWaves(ordered, self.siblings)
 
@@ -4197,6 +4783,15 @@ func (self *dohClient) queryResultPass(
 							// fan-outs take the other servers first
 							self.stats.recordStall(dohUrl)
 						}
+						if !answered && dohServerResponded(err) {
+							// before the collector has the result, so the
+							// question's next attempt sees it
+							failedServers.add(dohUrl)
+							if result.Truncated {
+								failedServers.setTruncated()
+							}
+							result.Failed = true
+						}
 						select {
 						case receiveResults <- result:
 						case <-queryCtx.Done():
@@ -4223,33 +4818,46 @@ func (self *dohClient) queryResultPass(
 		}
 		return dohUrl
 	}
-	for range queryCount {
+	// the result at the fan-out's end with servers still unanswered, at a
+	// deadline of its own or its caller's end
+	unanswered := func(deadline bool) *dohQueryResult {
+		if deadline {
+			// demoted before the caller can retry
+			stalls.record(self.stats)
+		}
+		miss := mergedResult.Miss && ctx.Err() == nil
+		missServer := ""
+		if miss {
+			missServer = mergedResult.Server
+		}
+		return &dohQueryResult{
+			AddrTtls: mergedResult.AddrTtls,
+			Txts:     mergedResult.Txts,
+			// Keep an observed empty answer at our own fanout deadline.
+			// Caller cancellation retains the existing deadline outcome.
+			Miss:     miss,
+			Blocked:  miss && blockedMiss,
+			LoneMiss: miss && len(missSources) == 1 && builtInMisses,
+			// our own cap ended an unanswered fan-out
+			Capped: limit.capped && !miss && ctx.Err() == nil &&
+				len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
+			Server: missServer,
+		}
+	}
+	for received := 0; received < queryCount; {
 		select {
 		case <-queryCtx.Done():
-			if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
-				// demoted before the caller can retry
-				stalls.record(self.stats)
-			}
-			miss := mergedResult.Miss && ctx.Err() == nil
-			missServer := ""
-			if miss {
-				missServer = mergedResult.Server
-			}
-			return &dohQueryResult{
-				AddrTtls: mergedResult.AddrTtls,
-				Txts:     mergedResult.Txts,
-				// Keep an observed empty answer at our own fanout deadline.
-				// Caller cancellation retains the existing deadline outcome.
-				Miss:     miss,
-				Blocked:  miss && blockedMiss,
-				LoneMiss: miss && len(missSources) == 1 && builtInMisses,
-				// our own cap ended an unanswered fan-out
-				Capped: capApplied && !miss && ctx.Err() == nil &&
-					len(mergedResult.AddrTtls) == 0 && len(mergedResult.Txts) == 0,
-				Server: missServer,
-			}
+			return unanswered(errors.Is(queryCtx.Err(), context.DeadlineExceeded))
+		case <-limit.proven:
+			limit.pathProven()
+		case <-limit.expired:
+			return unanswered(true)
 		case result := <-receiveResults:
+			received += 1
 			stalls.completed(result.Server)
+			if result.Failed {
+				limit.serverFailed()
+			}
 			if len(mergedResult.AddrTtls) == 0 {
 				// the first records are the result's own map, which its
 				// request no longer touches, not a copy of it
@@ -4437,9 +5045,12 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	// not under the trace of the request whose dial looks the name up. The
 	// request is built on its traced context, not given it after (a second
 	// copy of the request, Request.WithContext's).
-	requestCtx := httptrace.WithClientTrace(untracedContext(ctx), &httptrace.ClientTrace{
+	requestCtx := httptrace.WithClientTrace(&dohRequestContext{Context: untracedContext(ctx)}, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			usedConn.Store(dohPathConnOf(info.Conn))
+			if pathConn := dohPathConnOf(info.Conn); pathConn != nil {
+				usedConn.Store(pathConn)
+				pathConn.closeSilent(time.Now())
+			}
 			if !self.captureRoute {
 				return
 			}
@@ -4466,10 +5077,11 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	// A request of the new path can be handed a connection of the old one
 	// that a network change closed (dohCacheLifecycle.networkChanged) before
-	// the pool learned it closed, and fail on it. Once the pool's owner of
-	// that connection retired it, so no request is handed it again, the
-	// request asks again, once per such connection: there are only as many
-	// as the old path left.
+	// the pool learned it closed, and fail on it; and one that it closed
+	// itself because it had been silent for too long (dohPathConn.closeSilent).
+	// Once the pool's owner of that connection retired it, so no request is
+	// handed it again, the request asks again, once per such connection: there
+	// are only as many as the old path, or the sleep, left.
 	var response *http.Response
 	var withdrawnConns []*dohPathConn
 	for {
@@ -4513,13 +5125,26 @@ func (self *dohClient) queryWireRawDetailedWithRoute(ctx context.Context, dohUrl
 	}
 	defer releaseHttpResponseBody(ctx, response)
 	if response.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("request %s: HTTP status %s", logUrl, response.Status)
+		return nil, nil, &dohStatusError{logUrl: logUrl, status: response.Status}
 	}
 	data, err := readDohResponseBody(response.Body, response.ContentLength)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
+	if !dohResponseAnswers(data, wire) {
+		return nil, nil, &dohNoAnswerError{logUrl: logUrl}
+	}
 	return data, route.Load(), nil
+}
+
+// A DoH server's response that is not HTTP 200.
+type dohStatusError struct {
+	logUrl string
+	status string
+}
+
+func (self *dohStatusError) Error() string {
+	return fmt.Sprintf("request %s: HTTP status %s", self.logUrl, self.status)
 }
 
 // The response httpClient.Do gives request, from its transport directly when
@@ -4708,6 +5333,9 @@ type dohForwardResult struct {
 	stale bool
 	// the fan-out reached its cap (DohSettings.DohRequestCap) unanswered
 	capped bool
+	// a path's servers were asked and none sent a response, not even one that
+	// is no answer: each connect or request failed, or was still out at the end
+	unreached bool
 	// the DoH url that answered, for a usable response
 	server string
 	// the response is a fresh one the cache kept (DohCache.cachedForward)
@@ -4745,11 +5373,19 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	activeQueryCount, endQuery := self.beginQuery()
 	defer endQuery()
 
-	fanOutTimeout, capApplied := dohFanOutTimeout(settings)
-	queryCtx, queryCancel := context.WithTimeout(ctx, fanOutTimeout)
+	limit := newDohFanOutLimit(settings)
+	defer limit.stop()
+	queryCtx, queryCancel := context.WithTimeout(ctx, limit.timeout)
 	defer queryCancel()
 
-	ordered := self.fanOutServers(self.launchOrder(dohUrls), settings.MaxServersPerQuery)
+	// the servers that failed this question's earlier attempts last (see
+	// queryResultPass)
+	failedServers := dohFailedServersOf(ctx)
+	ordered := failedServers.orderLast(self.launchOrder(dohUrls), self.servers.operator)
+	ordered = self.fanOutServers(
+		failedServers.candidates(ordered, settings.MaxServersPerQuery),
+		settings.MaxServersPerQuery,
+	)
 	if len(ordered) == 0 {
 		return dohForwardResult{}
 	}
@@ -4758,7 +5394,9 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 	type rawResult struct {
 		data   []byte
 		usable bool
-		server string
+		// the server sent a response, usable or not
+		responded bool
+		server    string
 	}
 	results := make(chan rawResult, len(ordered))
 
@@ -4798,8 +5436,13 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 						// a dial or handshake through a stalled exit (see queryResult)
 						self.stats.recordStall(dohUrl)
 					}
+					responded := dohServerResponded(err)
+					if !usable && responded {
+						// before the fan-out's end, as in queryResultPass
+						failedServers.add(dohUrl)
+					}
 					select {
-					case results <- rawResult{data: data, usable: usable, server: dohUrl}:
+					case results <- rawResult{data: data, usable: usable, responded: responded, server: dohUrl}:
 					case <-queryCtx.Done():
 					}
 				})
@@ -4807,24 +5450,41 @@ func (self *dohClient) forwardRawPass(ctx context.Context, dohUrls []string, qTy
 		}
 	})
 
-	for range ordered {
+	// a server has sent a response, usable or not
+	responded := false
+	// the result at the fan-out's end with servers still unanswered
+	// (see queryResultPass)
+	unanswered := func(deadline bool) dohForwardResult {
+		if deadline {
+			// demoted before the caller can retry
+			stalls.record(self.stats)
+		}
+		// our own cap ended the unanswered fan-out
+		return dohForwardResult{capped: limit.capped && ctx.Err() == nil, unreached: !responded}
+	}
+	for received := 0; received < len(ordered); {
 		select {
 		case <-queryCtx.Done():
-			if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
-				// demoted before the caller can retry
-				stalls.record(self.stats)
-			}
-			// our own cap ended the unanswered fan-out
-			return dohForwardResult{capped: capApplied && ctx.Err() == nil}
+			return unanswered(errors.Is(queryCtx.Err(), context.DeadlineExceeded))
+		case <-limit.proven:
+			limit.pathProven()
+		case <-limit.expired:
+			return unanswered(true)
 		case result := <-results:
+			received += 1
 			stalls.completed(result.server)
 			if result.usable {
 				queryCancel()
 				return dohForwardResult{response: result.data, usable: true, server: result.server}
 			}
+			if result.responded {
+				// and is no answer: a usable one has returned
+				responded = true
+				limit.serverFailed()
+			}
 		}
 	}
-	return dohForwardResult{}
+	return dohForwardResult{unreached: !responded}
 }
 
 // A copy of a DNS message with the ttl of every resource record, in the
@@ -4887,8 +5547,9 @@ func dnsResponseWithTtls(response []byte, ttl func(uint32) uint32) ([]byte, bool
 
 // How a raw DNS response is cached: positive for a NOERROR with answer
 // records, with the least ttl among them; otherwise (NXDOMAIN, or NODATA) a
-// miss. ok is false for one that does not parse, and for one that is neither
-// a NOERROR nor an NXDOMAIN.
+// miss. ok is false for one that does not parse, for one that is neither a
+// NOERROR nor an NXDOMAIN, and for a truncated NOERROR: the client asks again
+// over TCP for what was cut off, and the cache would give it the same again.
 func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool) {
 	var p dnsmessage.Parser
 	header, err := p.Start(response)
@@ -4897,6 +5558,9 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 	switch header.RCode {
 	case dnsmessage.RCodeSuccess:
+		if header.Truncated {
+			return 0, false, false
+		}
 	case dnsmessage.RCodeNameError:
 		// a miss, whatever chain it carries
 		return 0, false, true
@@ -4924,10 +5588,10 @@ func dnsResponseCacheTtl(response []byte) (minTtl uint32, positive bool, ok bool
 	}
 }
 
-// Whether a raw DNS response is a well-formed answer worth forwarding: a NOERROR (records or
-// NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the caller tries the next server). A
-// response from a built-in endpoint must also not be policy-filtered (dnsResponseFiltered);
-// forwardRaw checks that per endpoint.
+// Whether a raw DNS response that answers its question (dohResponseAnswers) is worth
+// forwarding: a NOERROR (records or NODATA) or NXDOMAIN. A SERVFAIL/REFUSED/other is not (the
+// caller tries the next server). A response from a built-in endpoint must also not be
+// policy-filtered (dnsResponseFiltered); forwardRaw checks that per endpoint.
 func dnsResponseUsable(response []byte) bool {
 	if len(response) < 12 {
 		return false
@@ -5235,7 +5899,8 @@ func dohGuardedResult(result *dohQueryResult) *dohQueryResult {
 
 // Parses an RFC 8484 wire-format DNS response, extracting the A or AAAA answers matching qType,
 // or the TXT values. NXDOMAIN, and a NOERROR with no matching answer, is a Miss; any other RCODE
-// is a failure (empty, not a Miss).
+// is a failure (empty, not a Miss), and so is a truncated NOERROR with no matching answer: what
+// was cut off says what the name has.
 //
 // It also classifies the response: Filtered is set when the response carries a policy extended
 // dns error under any RCODE (dnsPolicyEdeCode: a Quad9 malware block, a country withdrawal), or is
@@ -5258,6 +5923,8 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 		return result
 	}
 	nxdomain := header.RCode == dnsmessage.RCodeNameError
+	// for every way out below: the message may end inside a record
+	result.Truncated = header.Truncated
 	// an nxdomain is a Miss whatever its sections hold; a section that does
 	// not parse ends the read before any extended error
 	nxdomainResult := func(filtered bool, blocked bool) *dohQueryResult {
@@ -5344,7 +6011,7 @@ func parseDohWire(data []byte, qType dnsmessage.Type) *dohQueryResult {
 	}
 	result.Filtered = policyEde || (unspecified && !specified && len(result.Txts) == 0)
 	if len(result.AddrTtls) == 0 && len(result.Txts) == 0 {
-		result.Miss = true
+		result.Miss = !header.Truncated
 	}
 	return result
 }
@@ -5695,6 +6362,18 @@ type DohResult struct {
 	// The miss was a filtering block (dohQueryResult.Blocked), so a cache hit
 	// still counts as a block answer delivered.
 	Blocked bool
+	// This answer had its one resolution ahead of its end
+	// (DohCache.takeRefreshLocked), or gets none (follow). Guarded by the
+	// cache's stateLock.
+	refreshTaken bool
+	// The addresses that were in use before this answer (follow), which a dial
+	// tries before the others (firstAddrs). Set before the answer is cached and
+	// not changed after.
+	kept []netip.Addr
+	// The addresses whose last connect failed, or was overtaken by one that
+	// began later (DohCache.dialed). Noted only with a RefreshAheadFraction.
+	// Guarded by the cache's stateLock.
+	failed []netip.Addr
 	// A raw response entry (DohCache.storeForward): the response wire as it
 	// arrived at Time. nil for an address entry. A raw miss (NXDOMAIN, or
 	// NODATA with no answer record) keeps its response and is Valid as an
@@ -5709,18 +6388,21 @@ type DohResult struct {
 	cacheChargeByteCount ByteCount
 }
 
+// Whether the answer is still fresh at now. The lifetime its server gave it runs
+// on while the host sleeps, so it is over once either of the host's clocks has
+// passed it.
 func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
 	if self.Response != nil && !self.Miss {
-		return !self.Expiration.Before(now)
+		return !hostPast(now, self.Expiration)
 	}
 	if len(self.AddrExpirations) == 0 {
 		if 0 < self.MissExpiration && self.MissExpiration < missExpiration {
 			missExpiration = self.MissExpiration
 		}
-		return self.Miss && !self.Time.Add(missExpiration).Before(now)
+		return self.Miss && !hostPast(now, self.Time.Add(missExpiration))
 	}
 	for _, expireTime := range self.AddrExpirations {
-		if expireTime.Before(now) {
+		if hostPast(now, expireTime) {
 			return false
 		}
 	}
@@ -5738,7 +6420,7 @@ func (self *DohResult) Valid(now time.Time, missExpiration time.Duration) bool {
 // answers is stale-usable on the same bound past its Expiration.
 func (self *DohResult) staleUsable(now time.Time) bool {
 	if self.Response != nil {
-		return !self.Miss && now.Before(self.Expiration.Add(dohStaleServeBound))
+		return !self.Miss && hostBefore(now, self.Expiration.Add(dohStaleServeBound))
 	}
 	if len(self.AddrExpirations) == 0 {
 		return false
@@ -5749,7 +6431,7 @@ func (self *DohResult) staleUsable(now time.Time) bool {
 			latest = expireTime
 		}
 	}
-	return now.Before(latest.Add(dohStaleServeBound))
+	return hostBefore(now, latest.Add(dohStaleServeBound))
 }
 
 func (self *DohResult) Addrs() []netip.Addr {
@@ -5773,7 +6455,8 @@ func (self *DohResult) remainingTtl(now time.Time) uint32 {
 	if earliest.IsZero() {
 		return 0
 	}
-	return dohTtlSeconds(earliest.Sub(now))
+	// the shorter of what the host's two clocks leave (Valid)
+	return dohTtlSeconds(min(earliest.Sub(now), earliest.Round(0).Sub(now.Round(0))))
 }
 
 func Punycode(domain string) (string, error) {

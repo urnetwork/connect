@@ -128,7 +128,7 @@ func TestApiMultiClientGeneratorJoinsUnlinkedH1MigrationOwners(t *testing.T) {
 	writer := client.RouteManager().OpenMultiRouteWriter(DestinationId(NewId()))
 	defer client.RouteManager().CloseMultiRouteWriter(writer)
 	poolBefore := MessagePoolOutstandingByteCount()
-	message := MessagePoolGet(32 * 1024)
+	message := MessagePoolGet(8 * 1024)
 	if err := writer.Write(ctx, message, time.Second); err != nil {
 		MessagePoolReturn(message)
 		t.Fatal(err)

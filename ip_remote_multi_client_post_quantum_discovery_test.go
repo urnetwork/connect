@@ -433,12 +433,7 @@ func TestPostQuantumNeverReturnsRestoredDestinationThePlatformDoesNotConfirm(t *
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	restoredIdentity := &WindowClientIdentity{
-		ClientId:    NewId(),
-		ByJwt:       "synthetic-restored-token",
-		InstanceId:  NewId(),
-		Destination: RequireMultiHopId(NewId()),
-	}
+	restoredIdentity := testingRestoredIdentity(RequireMultiHopId(NewId()), "synthetic-restored-token")
 	discovered := RequireMultiHopId(NewId())
 	fixture := newModernConfirmFixture(t, ctx, []*ProviderSpec{{BestAvailable: true}}, []*WindowClientIdentity{restoredIdentity}, func(args *FindProviders2Args) (*FindProviders2Result, error) {
 		if testingModernConfirmRequest(args) {
@@ -513,12 +508,7 @@ func TestPostQuantumKeepsAndReusesConfirmedRestoredIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	restoredIdentity := &WindowClientIdentity{
-		ClientId:    NewId(),
-		ByJwt:       "synthetic-restored-token",
-		InstanceId:  NewId(),
-		Destination: RequireMultiHopId(NewId()),
-	}
+	restoredIdentity := testingRestoredIdentity(RequireMultiHopId(NewId()), "synthetic-restored-token")
 	fixture := newModernConfirmFixture(t, ctx, []*ProviderSpec{{BestAvailable: true}}, []*WindowClientIdentity{restoredIdentity}, func(args *FindProviders2Args) (*FindProviders2Result, error) {
 		if testingModernConfirmRequest(args) {
 			return testingNamedModernAnswer(args, restoredIdentity.Destination.Tail()), nil
@@ -530,7 +520,7 @@ func TestPostQuantumKeepsAndReusesConfirmedRestoredIdentity(t *testing.T) {
 
 	destinations, err := fixture.generator.NextDestinationsContext(ctx, 3, nil, "speed")
 	AssertEqual(t, err, nil)
-	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{restoredIdentity.Destination: {}})
+	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{restoredIdentity.Destination: {undiscovered: true}})
 	confirms, others := fixture.takeRequests()
 	AssertEqual(t, len(confirms), 1)
 	assertModernConfirmRequest(t, confirms[0], "speed", restoredIdentity.Destination.Tail())
@@ -569,7 +559,7 @@ func TestPostQuantumConfirmsFixedClientIdDestinations(t *testing.T) {
 
 	destinations, err := fixture.generator.NextDestinationsContext(ctx, 3, nil, "quality")
 	AssertEqual(t, err, nil)
-	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{RequireMultiHopId(modernClientId): {}})
+	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{RequireMultiHopId(modernClientId): {undiscovered: true}})
 	confirms, others := fixture.takeRequests()
 	AssertEqual(t, len(confirms), 1)
 	assertModernConfirmRequest(t, confirms[0], "quality", legacyClientId, modernClientId)
@@ -614,7 +604,7 @@ func TestPostQuantumConfirmsFixedClientIdDestinations(t *testing.T) {
 	pinnedModern.Store(true)
 	destinations, err = pinned.generator.NextDestinationsContext(ctx, 1, nil, "quality")
 	AssertEqual(t, err, nil)
-	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{RequireMultiHopId(pinnedClientId): {}})
+	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{RequireMultiHopId(pinnedClientId): {undiscovered: true}})
 }
 
 // Without the requirement nothing changes: fixed and restored destinations
@@ -626,19 +616,14 @@ func TestPostQuantumOffReturnsFixedAndRestoredWithoutConfirmation(t *testing.T) 
 	defer cancel()
 
 	fixedClientId := NewId()
-	restoredIdentity := &WindowClientIdentity{
-		ClientId:    NewId(),
-		ByJwt:       "synthetic-restored-token",
-		InstanceId:  NewId(),
-		Destination: RequireMultiHopId(NewId()),
-	}
+	restoredIdentity := testingRestoredIdentity(RequireMultiHopId(NewId()), "synthetic-restored-token")
 	fixture := newModernConfirmFixture(t, ctx, []*ProviderSpec{{ClientId: &fixedClientId}, {BestAvailable: true}}, []*WindowClientIdentity{restoredIdentity}, func(args *FindProviders2Args) (*FindProviders2Result, error) {
 		// a platform that would confirm nothing
 		return &FindProviders2Result{Providers: []*FindProvidersProvider{}}, nil
 	})
 	wantDestinations := map[MultiHopId]DestinationStats{
-		RequireMultiHopId(fixedClientId): {},
-		restoredIdentity.Destination:     {},
+		RequireMultiHopId(fixedClientId): {undiscovered: true},
+		restoredIdentity.Destination:     {undiscovered: true},
 	}
 	assertUnconfirmed := func() {
 		t.Helper()
@@ -671,7 +656,7 @@ func TestPostQuantumOffReturnsFixedAndRestoredWithoutConfirmation(t *testing.T) 
 	})
 	destinations, err := pinned.generator.NextDestinationsContext(ctx, 1, nil, "quality")
 	AssertEqual(t, err, nil)
-	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{RequireMultiHopId(pinnedClientId): {}})
+	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{RequireMultiHopId(pinnedClientId): {undiscovered: true}})
 	confirms, others := pinned.takeRequests()
 	AssertEqual(t, len(confirms)+len(others), 0)
 }
@@ -688,12 +673,7 @@ func TestPostQuantumConfirmationFailureDropsUnconfirmedDestinations(t *testing.T
 	defer cancel()
 
 	fixedClientId := NewId()
-	restoredIdentity := &WindowClientIdentity{
-		ClientId:    NewId(),
-		ByJwt:       "synthetic-restored-token",
-		InstanceId:  NewId(),
-		Destination: RequireMultiHopId(NewId()),
-	}
+	restoredIdentity := testingRestoredIdentity(RequireMultiHopId(NewId()), "synthetic-restored-token")
 	discovered := RequireMultiHopId(NewId())
 	// the failures the platform answers with, under the lock
 	var stateLock sync.Mutex
@@ -741,8 +721,8 @@ func TestPostQuantumConfirmationFailureDropsUnconfirmedDestinations(t *testing.T
 	destinations, err = fixture.generator.NextDestinationsContext(ctx, 3, nil, "quality")
 	AssertEqual(t, err, nil)
 	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{
-		RequireMultiHopId(fixedClientId): {},
-		restoredIdentity.Destination:     {},
+		RequireMultiHopId(fixedClientId): {undiscovered: true},
+		restoredIdentity.Destination:     {undiscovered: true},
 	})
 
 	// confirmed and discovered together
@@ -775,12 +755,7 @@ func TestPostQuantumConfirmsEveryHopOfRestoredMultiHopDestination(t *testing.T) 
 	intermediaryId := NewId()
 	exitId := NewId()
 	for _, modernClientIds := range [][]Id{{exitId}, {intermediaryId, exitId}} {
-		restoredIdentity := &WindowClientIdentity{
-			ClientId:    NewId(),
-			ByJwt:       "synthetic-restored-token",
-			InstanceId:  NewId(),
-			Destination: RequireMultiHopId(intermediaryId, exitId),
-		}
+		restoredIdentity := testingRestoredIdentity(RequireMultiHopId(intermediaryId, exitId), "synthetic-restored-token")
 		fixture := newModernConfirmFixture(t, ctx, []*ProviderSpec{{BestAvailable: true}}, []*WindowClientIdentity{restoredIdentity}, func(args *FindProviders2Args) (*FindProviders2Result, error) {
 			if testingModernConfirmRequest(args) {
 				return testingNamedModernAnswer(args, modernClientIds...), nil
@@ -795,7 +770,7 @@ func TestPostQuantumConfirmsEveryHopOfRestoredMultiHopDestination(t *testing.T) 
 		AssertEqual(t, len(confirms), 1)
 		assertModernConfirmRequest(t, confirms[0], "quality", intermediaryId, exitId)
 		if len(modernClientIds) == 2 {
-			AssertEqual(t, destinations, map[MultiHopId]DestinationStats{restoredIdentity.Destination: {}})
+			AssertEqual(t, destinations, map[MultiHopId]DestinationStats{restoredIdentity.Destination: {undiscovered: true}})
 			AssertEqual(t, fixture.generator.identityState.RestoredDestinations(), []MultiHopId{restoredIdentity.Destination})
 		} else {
 			AssertEqual(t, len(destinations), 0)

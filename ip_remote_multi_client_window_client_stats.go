@@ -311,6 +311,8 @@ const (
 	windowWarningQuarantine
 	// giving up its slot to a v6-capable candidate
 	windowWarningFamilySwap
+	// retired by the caller, until its connections ended
+	windowWarningRetire
 	windowWarningCauseCount
 )
 
@@ -330,6 +332,8 @@ func (self windowWarningCause) String() string {
 		return "quarantine"
 	case windowWarningFamilySwap:
 		return "family_swap"
+	case windowWarningRetire:
+		return "retire"
 	default:
 		return "none"
 	}
@@ -361,6 +365,9 @@ const (
 	// a hole in its return stream outlived the gap timeout: a verdict to every
 	// other reader (windowRemovalCauseOf), counted apart
 	windowRemovalReceiveGap
+	// it was retired and its connections ended; one that handed its slot over
+	// counts as that
+	windowRemovalRetired
 	windowRemovalCauseCount
 )
 
@@ -384,6 +391,8 @@ func (self windowRemovalCause) String() string {
 		return "idle_trim"
 	case windowRemovalReceiveGap:
 		return "receive_gap"
+	case windowRemovalRetired:
+		return "retired"
 	default:
 		return "unknown"
 	}
@@ -799,7 +808,13 @@ func (self *multiClientChannel) windowWarningCause() windowWarningCause {
 			return windowWarningSilent
 		case warnFamilySwap:
 			return windowWarningFamilySwap
+		case warnRetiring:
+			return windowWarningRetire
 		}
+	}
+	if !self.retireTime.IsZero() {
+		// before the pass that warns it for that
+		return windowWarningRetire
 	}
 	if self.quarantined {
 		return windowWarningQuarantine

@@ -12,19 +12,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func testConsumerEstablishedFullHeadAuthority(t *testing.T, expired bool) bool {
+func testConsumerEstablishedFullHeadAuthority(t *testing.T, expired bool, grouped bool) bool {
 	t.Helper()
 	fault := "bad-mac"
 	if expired {
 		fault = "expired"
 	}
-	return testConsumerEstablishedProofAuthority(t, fault, false)
+	return testConsumerEstablishedProofAuthority(t, fault, false, grouped)
 }
 
 // Negative wires retain the public sender's identity, payload and signed
 // contract. The non-Head arm changes only the shape before the selected fault;
 // the public successor-switch regression separately proves that shape's origin.
-func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead bool) bool {
+func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead bool, grouped bool) bool {
 	t.Helper()
 	expired, wrongSource := fault == "expired", fault == "source"
 	if fault != "bad-mac" && !expired && !wrongSource {
@@ -34,7 +34,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 	funded := false
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes = ByteCount(5120)
+		const foreignBytes = ByteCount(3072)
 		root := NewTransferMemoryBudget(2 * foreignBytes)
 		client := NewTransferMemoryBudgetWithParent(2*foreignBytes, root)
 		rx := NewTransferMemoryBudgetWithParent(foreignBytes, client)
@@ -70,6 +70,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 			deadline = time.Now().Add(time.Second)
 		}
 		fixture, log, forward, reverse := newConsumerEstablishedWireHeadFixture(t, false, rx, recovery, packBudget, deadline, stage)
+		fixture.receiver.settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		last := map[uint32]uint64{}
 		warm := consumerEstablishedWireHeadWrite(t, fixture, last)
 		fixture.forward(warm, fixture.receiverIn)
@@ -78,7 +79,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		contract := target.receiveContract
 		sender := consumerEstablishedWireHeadSender(t, fixture, warm)
 		if contract == nil || !contract.verifiedReceiveProofSet || contract.expired() || !target.holdPromise.establishedContract ||
-			len(sender.sendItems) != 0 || !sender.sendContractAcked || target.holdPromise.ingressHead != nil ||
+			len(sender.sendItems) != 0 || !sender.sendContractAcked || target.hasReceiveIngress() ||
 			target.receiveQueue.Len() != 0 || fixture.deliveredCount != 1 || fixture.ackedCount != 1 || root.UsedByteCount() != 0 {
 			t.Fatal("authority control did not first verify and drain an actual signed generation")
 		}
@@ -86,6 +87,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		foreignTail := consumerForeignHeadWrite(t, fixture, last, 1)
 		foreign := consumerForeignHeadSequence(t, fixture, foreignHead)
 		fixture.forward(foreignTail, fixture.receiverIn)
+		fixture.wantNoPromise(grouped, foreignTail)
 		foreignId := RequireIdFromBytes(foreignTail.pack.MessageId)
 		foreignOwner := foreign.receiveQueue.GetByMessageId(foreignId)
 		if foreignOwner == nil || foreignOwner.committed || foreignOwner.memoryBudget != rx || foreignOwner.QueueByteCount() != foreignBytes ||
@@ -158,7 +160,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		scan, status := scanReceiveMemoryPack(head.bytes, path)
 		if status != receiveMemoryPackScanReady || !scan.loanSafe || scan.head == nonHead || scan.consumerFrameCount != 1 || scan.frameCount != 1 ||
 			scan.retainedByteCount <= 0 || scan.retainedByteCount > recovery.Available() || scan.retainedByteCount > root.Available() ||
-			target.receiveContract != contract || target.holdPromise.ingressHead != nil || target.holdPromise.set {
+			target.receiveContract != contract || target.hasReceiveIngress() || target.holdPromise.set {
 			t.Fatal("negative actual full Head lost independently fundable current physical shape")
 		}
 		targetId, targetCost = scan.messageId, scan.retainedByteCount
@@ -172,7 +174,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		firstAttempt = false
 		funded = observed == 1
 		if funded && (!paid || target.ctx.Err() == nil || target.nextSequenceNumber != scan.sequenceNumber ||
-			target.holdPromise.ingressHead != nil || !target.holdPromise.closed) ||
+			target.hasReceiveIngress() || !target.holdPromise.closed) ||
 			!funded && (observed != 0 || paid || target.ctx.Err() != nil) {
 			t.Fatal("actual negative full Head failed the independently funded ordinary worker boundary")
 		}
@@ -201,7 +203,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		}
 		<-target.done
 		synctest.Wait()
-		if target.nextSequenceNumber != scan.sequenceNumber || target.holdPromise.ingressHead != nil ||
+		if target.nextSequenceNumber != scan.sequenceNumber || target.hasReceiveIngress() ||
 			fixture.deliveredCount != 1 || fixture.ackedCount != 1 || len(fixture.receiverOut) != 0 ||
 			contract.ackedByteCount+contract.unackedByteCount != beforeDebit || target.rejectRetransmits == expired ||
 			root.UsedByteCount() != 0 || client.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || recovery.UsedByteCount() != 0 ||
@@ -249,7 +251,11 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 }
 
 func TestReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac(t *testing.T) {
-	funded := testConsumerEstablishedFullHeadAuthority(t, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac)
+}
+
+func testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac(t *testing.T, grouped bool) {
+	funded := testConsumerEstablishedFullHeadAuthority(t, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -260,7 +266,11 @@ func TestReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac(t *tes
 }
 
 func TestReceiveConsumerEstablishedFullHeadPaidStorageDoesNotExtendSignedExpiry(t *testing.T) {
-	funded := testConsumerEstablishedFullHeadAuthority(t, true)
+	withBothAckForms(t, testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotExtendSignedExpiry)
+}
+
+func testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotExtendSignedExpiry(t *testing.T, grouped bool) {
+	funded := testConsumerEstablishedFullHeadAuthority(t, true, grouped)
 	if t.Failed() {
 		return
 	}

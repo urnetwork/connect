@@ -29,8 +29,8 @@ func newConsumerTentativeHeadFixture(t *testing.T, rx, recovery *TransferMemoryB
 		value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		value.ContractManagerSettings.LegacyCreateContract = false
 		value.SendBufferSettings.WindowSizing = WindowSizingConstant
+		value.SendBufferSettings.SuppressGroupedAck = senderIsOlder(t)
 		value.SendBufferSettings.ApplyWindowSizing()
 		value.SendBufferSettings.SequenceBufferSize = 0
 		value.SendBufferSettings.ProtocolVersion = 2
@@ -102,7 +102,7 @@ func testReceiveConsumerTentativeHead(t *testing.T, mode string) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignBytes, tailBytes = ByteCount(5120), ByteCount(1536)
+		const foreignBytes, tailBytes = ByteCount(3072), ByteCount(1280)
 		const rxBytes = foreignBytes + tailBytes
 		root := NewTransferMemoryBudget(2 * rxBytes)
 		rx := NewTransferMemoryBudgetWithParent(rxBytes, root)

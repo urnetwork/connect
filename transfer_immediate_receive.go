@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -14,7 +15,10 @@ import (
 // The default of ReceiveBufferSettings.ImmediateHistoryMaxCount, and the
 // count a nonpositive setting from an older configuration gets.
 const defaultReceiveImmediateHistoryLimit = 1024
-const receiveImmediateRangeCapacity = 32
+const receiveImmediateRangeCapacity = 64
+
+// The most early deliveries of a sequence that are open at once.
+const receiveImmediateDeliveryMaxCount = 32
 
 func (self *ReceiveBufferSettings) immediateHistoryLimit() int {
 	if 0 < self.ImmediateHistoryMaxCount {
@@ -58,6 +62,34 @@ type receiveImmediateHistory struct {
 	// when the last sequence of its head exited; zero before one has. Guarded
 	// by the ReceiveBuffer's mutex, not stateLock.
 	sequenceExitTime time.Time
+	// where what the history holds is counted, until close
+	memoryBudget     *TransferMemoryBudget
+	countedByteCount ByteCount
+}
+
+// Counts what the history holds in the receive memory, as small work is
+// (TransferMemoryBudget.Count). A range stays once allocated.
+func (self *receiveImmediateHistory) countWithLock(byteCount ByteCount) {
+	self.memoryBudget.Count(byteCount)
+	self.countedByteCount += byteCount
+}
+
+// Gives back what the history counts: its buffer is done with it.
+func (self *receiveImmediateHistory) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memoryBudget.Uncount(self.countedByteCount)
+	self.memoryBudget, self.countedByteCount = nil, 0
+}
+
+// A closed buffer's histories end with its last worker.
+func (self *ReceiveBuffer) closeImmediateHistoriesWithLock() {
+	if !self.closed || 0 < len(self.activeReceiveSequences) {
+		return
+	}
+	for _, history := range self.immediateHistories {
+		history.close()
+	}
 }
 
 func (self *ReceiveSequence) immediateHeadKey() receiveSequenceHeadKey {
@@ -115,6 +147,7 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 				!history.noExpiry && !history.expires.IsZero() && !now.Before(history.expires))
 			history.stateLock.Unlock()
 			if expired {
+				history.close()
 				delete(buffer.immediateHistories, headKey)
 			}
 		}
@@ -125,8 +158,9 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 	if buffer.immediateHistories == nil {
 		buffer.immediateHistories = map[receiveSequenceHeadKey]*receiveImmediateHistory{}
 	}
-	history := &receiveImmediateHistory{sequenceId: self.sequenceId,
-		maxRanges: min(receiveImmediateRangeCapacity, max(1, self.receiveBufferSettings.SequenceBufferSize))}
+	history := &receiveImmediateHistory{sequenceId: self.sequenceId, maxRanges: receiveImmediateRangeCapacity,
+		memoryBudget: self.receiveBufferSettings.ReceiveQueueBudget}
+	history.countWithLock(ByteCount(unsafe.Sizeof(*history)))
 	buffer.immediateHistories[key] = history
 	self.publishImmediateHistory(history)
 	return history
@@ -160,6 +194,11 @@ func (self *ReceiveSequence) immediateContract(item *receiveItem) (*sequenceCont
 	if contract == nil || contract.expired() {
 		return nil, false
 	}
+	if item.contractFrame != nil && contract != self.receiveContract {
+		// It brings the contract the stream changes to. Its turn makes that
+		// contract current, for the data behind it, which names none.
+		return nil, false
+	}
 	if item.contractFrame != nil && (item.contractFrame.MessageType != protocol.MessageType_TransferContract ||
 		!contract.verifiedReceiveProofSet || sha256.Sum256(item.contractFrame.MessageBytes) != contract.verifiedReceiveProof) {
 		return nil, false
@@ -191,6 +230,7 @@ func (self *receiveImmediateHistory) reserve(number uint64, contractId Id, expir
 	if free == nil {
 		free = &receiveImmediateRange{}
 		self.ranges[freeIndex] = free
+		self.countWithLock(ByteCount(unsafe.Sizeof(*free)))
 	}
 	self.nextToken++
 	if self.nextToken == 0 {
@@ -269,6 +309,39 @@ func (self *receiveImmediateHistory) replay(number uint64, contractId Id) (seque
 	return sequenceAck{}, false, false
 }
 
+// Whether the message of number was delivered immediately and lies past the
+// cumulative receipt. Its contract was checked when it was delivered, and a copy
+// only asks for the receipt again. Nil has none.
+func (self *receiveImmediateHistory) secures(number uint64) bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	for index := range self.maxRanges {
+		if span := self.ranges[index]; span != nil && span.secured && span.first <= number && number <= span.last {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether the ranges held are 1/divisor of places or more. Nil holds none.
+func (self *receiveImmediateHistory) filled(places int, divisor int) bool {
+	if self == nil {
+		return false
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	count := 0
+	for index := range self.maxRanges {
+		if span := self.ranges[index]; span != nil && (span.pending || span.secured) {
+			count++
+		}
+	}
+	return places <= count*divisor
+}
+
 func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, bool) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -322,7 +395,8 @@ func (self *ReceiveSequence) sendImmediateDeliveryAck(ack sequenceAck) {
 
 // Called after ordinary identity decoding, and before reorder/Head mutation.
 // A future unknown contract is not registered here: its Pack is received in
-// order, once ordered authority exists. So is one that finds no room for early
+// order, once ordered authority exists or its announcement has arrived
+// (readAnnouncedContract). So is one that finds no room for early
 // delivery (receiveImmediateInOrder), one its contract cannot pay for, and a
 // copy of one that is held.
 func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool) {
@@ -332,7 +406,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	if item.sequenceNumber == math.MaxUint64 || item.messageId != immediateMessageId(self.source.SourceId, self.sequenceId, item.sequenceNumber) {
 		return true, false
 	}
-	if self.session != nil && (item.unwrapped && self.session.RequireEncryption() || !self.session.admitInboundApplication()) {
+	if !self.sessionAdmitsEarly(item) {
 		return true, false
 	}
 	if item.sequenceNumber < self.nextSequenceNumber {
@@ -344,7 +418,13 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 			ack, known = self.immediateHistory.cumulative, self.immediateHistory.hasCumulative
 			self.immediateHistory.stateLock.Unlock()
 		}
-		if known {
+		if (!known || ack.sequenceNumber < item.sequenceNumber) && self.immediateHistory.secures(item.sequenceNumber) {
+			// An older message is still open at its owner, so the cumulative
+			// answer does not reach this one. Its own receipt does.
+			self.sendImmediateDeliveryAck(sequenceAck{sequenceNumber: item.sequenceNumber,
+				messageId: item.messageId, tag: item.receiveTag(), receivedAtNanos: item.receivedAtNanos,
+				unwrapped: item.unwrapped, transportType: item.transportType})
+		} else if known {
 			self.ackWindow.Update(ack)
 		}
 		return true, false
@@ -411,7 +491,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	}
 	if self.immediateDeliveryQueue == nil {
 		self.immediateDeliveryQueue = newReceiveDeliveryQueue(self,
-			min(receiveImmediateRangeCapacity, max(1, self.receiveBufferSettings.SequenceBufferSize)),
+			min(receiveImmediateDeliveryMaxCount, max(1, self.receiveBufferSettings.SequenceBufferSize)),
 			self.receiveBufferSettings.ReceiveQueueMaxByteCount)
 		self.immediateDeliveryQueue.immediate = true
 	}

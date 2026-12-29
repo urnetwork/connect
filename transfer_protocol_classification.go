@@ -20,6 +20,7 @@ func protocolOnlyFrames(frames []*protocol.Frame) bool {
 }
 
 // Unknown kinds and nested Pack/Subprotocol/application envelopes fail closed.
+// A new kind is decided here or in TestProtocolClassDecidesEveryMessageType.
 // Raw IP and legacy protobuf IP wrappers have the same packet classification.
 func protocolOnlyFrame(kind protocol.MessageType, raw bool, messageBytes []byte) bool {
 	switch kind {
@@ -57,7 +58,10 @@ func protocolOnlyFrame(kind protocol.MessageType, raw bool, messageBytes []byte)
 		protocol.MessageType_TransferNetworkSessionsChanged,
 		protocol.MessageType_TransferStreamAuthorization,
 		protocol.MessageType_TransferResidentMoveResult,
-		protocol.MessageType_TransferCloseSequences:
+		protocol.MessageType_TransferCloseSequences,
+		protocol.MessageType_TransferObservedAddresses,
+		protocol.MessageType_TransferContractsNoRecord,
+		protocol.MessageType_TransferQueuedOpeningOwned:
 		return true
 	default:
 		return false

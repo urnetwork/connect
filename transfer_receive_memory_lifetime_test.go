@@ -74,8 +74,6 @@ func (self *receiveMemoryLifecycleGate) sample(sequence *ReceiveSequence, owner 
 		if stage == "head_buffered" {
 			carrier = owner.receiveItem.transferFrameBytes
 		}
-		pooled, _ := MessagePoolCheck(carrier)
-		sample.LiveRoots = sample.LiveRoots && pooled
 		sample.Carrier = MessagePoolRootByteCount(carrier)
 		for _, frame := range owner.pack.Frames {
 			if frame == nil {
@@ -176,13 +174,13 @@ func (self *receiveMemoryLifecycleGate) before(t *testing.T, wire *windowRoundFr
 	self.beforeRoots, self.beforeBytes = messagePoolOutstandingSnapshot()
 }
 
-// The protocol-owned copied MTU slabs are live even if a future decoder
-// removes the carrier retention. This is physical ownership, not just a quota.
+// The protocol-owned copied MTU slabs are live, and the message they came in
+// went back to the pool. This is physical ownership, not just a quota.
 func assertReceiveMemoryLifecycleOwner(t *testing.T, sample receiveMemoryLifecycleSample) {
 	t.Helper()
 	if !sample.InUse || !sample.Identity || !sample.LiveRoots || !sample.RawPayloads || sample.Frames != 8 ||
-		sample.Payload != 8*2048 || sample.Carrier != 12288 || sample.Metadata <= 0 || sample.Cost != 30544 ||
-		sample.NewPoolRoots < 8 || sample.NewPoolBytes < sample.Payload {
+		sample.Payload != 8*2048 || sample.Carrier != 0 || sample.Metadata <= 0 || sample.Cost != 18256 ||
+		sample.NewPoolRoots != 8-1 || sample.NewPoolBytes != sample.Payload-12*1024 {
 		t.Fatalf("actual owned-decoder/slab premise failed: %+v", sample)
 	}
 }

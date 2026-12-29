@@ -105,7 +105,7 @@ func TestMemoryBudgetScaledSettings(t *testing.T) {
 	// profile: since R20 the phone sizes, 256 KiB of receive credit plus
 	// what the carrier's queues and buffers bound, so nine fit the 8-MiB
 	// budget.
-	AssertEqual(t, platformSettings.H3BudgetByteCount, ByteCount(923532))
+	AssertEqual(t, platformSettings.H3BudgetByteCount, testPhoneH3ClaimByteCount)
 	AssertEqual(t, platformSettings.H3SocketReadBufferByteCount, kib(32))
 	AssertEqual(t, platformSettings.H3SocketWriteBufferByteCount, kib(16))
 	quicConfig := newPlatformQuicConfig(platformSettings, 1)
@@ -162,7 +162,7 @@ func TestMemoryBudgetFloors(t *testing.T) {
 	legacyPlatformBudget := DefaultPlatformTransportBudget().Stats()
 	legacyPlatformSettings := testingDefaultPlatformTransportSettings()
 	AssertEqual(t, legacyPlatformBudget.TotalByteCount, mib(3))
-	AssertEqual(t, legacyPlatformSettings.H3BudgetByteCount, ByteCount(923532))
+	AssertEqual(t, legacyPlatformSettings.H3BudgetByteCount, testPhoneH3ClaimByteCount)
 	if legacyPlatformBudget.TotalByteCount <
 		legacyPlatformSettings.H1BudgetByteCount+legacyPlatformSettings.H3BudgetByteCount {
 		t.Fatal("8 MiB Auto budget cannot admit H1 and H3 together")
@@ -173,10 +173,26 @@ func TestMemoryBudgetFloors(t *testing.T) {
 	AssertEqual(t, DefaultSendBufferSettings().ResendQueueMaxByteCount, mib(2))
 }
 
+// Puts the pools back to the sizes they have now once the test is over. Later tests
+// in the process count on them.
+func keepMessagePoolSizesForTest(t testing.TB) {
+	t.Helper()
+	pools := orderedMessagePools()
+	capacities := make([]int, len(pools))
+	for index, pool := range pools {
+		capacities[index] = pool.capacity()
+	}
+	t.Cleanup(func() {
+		for index, pool := range pools {
+			pool.Resize(capacities[index])
+		}
+	})
+}
+
 func TestResizeMessagePoolsSplitsBudget(t *testing.T) {
 	// The small/full packet classes split the packet budget 1:3; the large
 	// object classes preserve old floors and split only residual allowance.
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 
 	ResizeMessagePools(mib(4), mib(2))
 	pools := orderedMessagePools()
@@ -229,7 +245,7 @@ func TestResizeMessagePoolsSplitsBudget(t *testing.T) {
 // at least one buffer a shard. A burst past the capacity retains exactly the
 // capacity and drops the rest, counted.
 func TestResizeMessagePoolsForMemoryBudgetSplitsTheShare(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	pools := orderedMessagePools()
@@ -296,7 +312,7 @@ func TestResizeMessagePoolsForMemoryBudgetSplitsTheShare(t *testing.T) {
 }
 
 func TestTrimMessagePoolsToWarmPreservesCapacity(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	ResizeMessagePools(mib(4), mib(2))
@@ -344,7 +360,7 @@ func TestTrimMessagePoolsToWarmPreservesCapacity(t *testing.T) {
 }
 
 func TestMobileMessagePoolWarmSetIsParameterized(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	ResizeMessagePools(mib(4), mib(2))
@@ -388,7 +404,7 @@ func TestMobileMessagePoolWarmSetIsParameterized(t *testing.T) {
 }
 
 func TestTinyPacketPoolWarmsAndTrimsToItsFullCapacity(t *testing.T) {
-	defer ResizeMessagePools(InitialMessagePoolByteCount/2, InitialMessagePoolByteCount/2)
+	keepMessagePoolSizesForTest(t)
 	defer ClearMessagePools()
 
 	const tinyPacketByteCount = ByteCount(256 * 1024)

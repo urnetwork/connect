@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 package connect
 
 import (
@@ -44,6 +42,8 @@ func TestPublicDeferredCurrentProbeKeepsHealthyFifoDrainSingleWrite(t *testing.T
 				if !receiver {
 					send := settings.SendBufferSettings
 					send.ResendQueueBudget = tx
+					// the budgets count queue bytes alone, without sequence envelopes
+					send.SequenceMemoryByteCount = 0
 					send.ResendQueueRetainedByteAccounting = true
 					send.ResendQueueMinByteCount = 0
 					send.ResendQueueMaxByteCount = leafBytes
@@ -83,8 +83,8 @@ func TestPublicDeferredCurrentProbeKeepsHealthyFifoDrainSingleWrite(t *testing.T
 		time.Sleep(25 * time.Millisecond)
 		fixture.acknowledge()
 		synctest.Wait()
-		if !done[0].Load() || fixture.sender.settings.SendBufferSettings.ReliableLaneProvenRecovery {
-			t.Fatal("healthy public H1 warm original or default lane policy changed")
+		if !done[0].Load() {
+			t.Fatal("healthy public H1 warm original changed")
 		}
 		var originals [count]consumerPaidPackByteWire
 		for index := range originals {
@@ -149,9 +149,6 @@ func TestDeferredCurrentProbePreservesOtherRecoveryAndPolicy(t *testing.T) {
 		{name: "deferral-disabled", change: func(sequence *SendSequence, _ *sendItem) {
 			sequence.sendBufferSettings.DeferTimeoutResendWhileCumulativeProgress = false
 		}},
-		{name: "explicit-lane-rule", change: func(sequence *SendSequence, _ *sendItem) {
-			sequence.sendBufferSettings.ReliableLaneProvenRecovery = true
-		}},
 		{name: "constant-window", change: func(sequence *SendSequence, _ *sendItem) { sequence.sendBufferSettings.DeliverySizedWindowScale = 0 }},
 		{name: "non-h1", change: func(sequence *SendSequence, _ *sendItem) {
 			sequence.contractMultiRouteWriter = &windowPacingPolicyWriter{}
@@ -170,8 +167,7 @@ func TestDeferredCurrentProbePreservesOtherRecoveryAndPolicy(t *testing.T) {
 		}},
 	} {
 		synctest.Test(t, func(t *testing.T) {
-			sequence, items, _ := newLaneHeadPromotionSequence(t)
-			sequence.sendBufferSettings.ReliableLaneProvenRecovery = false
+			sequence, items, _ := newRecoveryFlightSequence(t)
 			sequence.sendBufferSettings.DeliverySizedWindowScale = 2
 			sequence.contractMultiRouteWriter = &windowPacingPolicyWriter{policy: transferFlightPolicySnapshot{generation: 1, h1Only: true}}
 			current, tail := items[1], items[2]

@@ -81,7 +81,7 @@ func TestContractExpirationPresenceAndSignedBoundary(t *testing.T) {
 			} else if testCase.allowed {
 				t.Errorf("%s refused an unexpired no-ack writer", testCase.name)
 			}
-			queue := newContractQueue(NewNoopLogger(), false)
+			queue := newContractQueue(NewNoopLogger())
 			if err := queue.Add(wire, stored); err != nil {
 				t.Fatal(err)
 			}
@@ -105,7 +105,7 @@ func TestContractExpirationQueueReaddCannotExtendDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		deadline := time.Now().Add(time.Second).UnixMilli()
 		wire, stored := expirationTestContract(t, NewId(), NewId(), &deadline)
-		queue := newContractQueue(NewNoopLogger(), true)
+		queue := newContractQueue(NewNoopLogger())
 		if err := queue.Add(wire, stored); err != nil {
 			t.Fatal(err)
 		}

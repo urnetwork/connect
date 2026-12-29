@@ -230,12 +230,6 @@ func newVnetWebRtcPeerConnectionFactory(
 	settingEngine.EnableDataChannelBlockWrite(true)
 	settingEngine.SetSCTPMaxReceiveBufferSize(uint32(settings.ReceiveBufferSize))
 	settingEngine.SetSCTPMaxMessageSize(uint32(settings.MaxMessageSize))
-	if 0 < settings.SctpMinCwnd {
-		settingEngine.SetSCTPMinCwnd(settings.SctpMinCwnd)
-	}
-	if 0 < settings.SctpFastRtxWnd {
-		settingEngine.SetSCTPFastRtxWnd(settings.SctpFastRtxWnd)
-	}
 	if 0 < settings.SctpCwndCAStep {
 		settingEngine.SetSCTPCwndCAStep(settings.SctpCwndCAStep)
 	}

@@ -36,7 +36,8 @@ const ExtenderTokenRefusalTimeout = 24 * time.Hour
 type ExtenderTokenRefusal struct {
 	stateLock sync.Mutex
 	// the token last refused, empty before one was
-	byJwt       string
+	byJwt string
+	// with its monotonic reading, when the clock it came from has one
 	refusedTime time.Time
 }
 
@@ -51,10 +52,16 @@ func (self *ExtenderTokenRefusal) Refused(byJwt string, now time.Time) bool {
 	if byJwt == "" || byJwt != self.byJwt {
 		return false
 	}
-	// the wall clock, which runs while the host sleeps. One set back behind the
-	// refusal says nothing of how long ago it was, so the token is tried again
-	elapsedTime := now.Round(0).Sub(self.refusedTime)
-	return 0 <= elapsedTime && elapsedTime < ExtenderTokenRefusalTimeout
+	// the wall clock, which runs while the host sleeps
+	elapsedTime := now.Round(0).Sub(self.refusedTime.Round(0))
+	if elapsedTime < 0 {
+		// A look that read its clock before the refusal came, as a pass of a loop
+		// does, asks under a token refused by now. The monotonic clock tells it from
+		// a wall clock set back behind the refusal, which says nothing of how long
+		// ago that was, so the token is tried again.
+		return hasMonotonicTime(now) && hasMonotonicTime(self.refusedTime) && now.Before(self.refusedTime)
+	}
+	return elapsedTime < ExtenderTokenRefusalTimeout
 }
 
 // Takes what a request made with `byJwt` came to, and reports whether the operator
@@ -66,8 +73,13 @@ func (self *ExtenderTokenRefusal) Observe(byJwt string, err error, now time.Time
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	self.byJwt = byJwt
-	self.refusedTime = now.Round(0)
+	self.refusedTime = now
 	return true
+}
+
+// Whether the time carries a monotonic reading, which Round(0) strips.
+func hasMonotonicTime(t time.Time) bool {
+	return t != t.Round(0)
 }
 
 // Whether a request failed because the server refused its token: every cause of the

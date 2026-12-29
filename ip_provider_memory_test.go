@@ -144,7 +144,7 @@ func TestNatProviderMemoryWorstOverlapMakesUdpProgress(t *testing.T) {
 	oldProvider, oldUnsubscribe := create(oldNat)
 	newProvider, newUnsubscribe := create(newNat)
 	want := 3*natMemoryFixedBytes + 2*(natProviderMemoryByteCount(natProviderSourceLimit)+kib(1))
-	if want != kib(1874) || budget.UsedByteCount() != want || root.UsedByteCount() != want || budget.Available() != kib(174) {
+	if want != kib(1442) || budget.UsedByteCount() != want || root.UsedByteCount() != want || budget.Available() != kib(606) {
 		t.Fatalf("fallback + old/new NAT/provider ledger = %d, want %d", budget.UsedByteCount(), want)
 	}
 	if oldProvider.settings.MaxSourceCount != 16 || newProvider.settings.MaxSourceCount != 16 {
@@ -221,6 +221,8 @@ func TestNatProviderMemorySourceChurnAndPolicyBounds(t *testing.T) {
 	provider := newNatProviderMemory(t, client, nat, func(s *RemoteUserNatProviderSettings) {
 		s.SourceLifecycleSaturated = func() { saturated.Add(1) }
 	})
+	cleaned := make(chan struct{}, 1)
+	provider.afterSourceRetirementForTest = func(Id) { cleaned <- struct{}{} }
 	baseline := budget.UsedByteCount()
 	for range 1024 {
 		id := NewId()
@@ -233,28 +235,32 @@ func TestNatProviderMemorySourceChurnAndPolicyBounds(t *testing.T) {
 	if len(provider.sourceLifecycles) != 0 || provider.sourceLifecycleSaturated {
 		t.Fatal("healthy idle sources were not reclaimed")
 	}
-	for range natProviderSourceLimit {
+	// gone sources forget each other: the exit goes on, within the same bounds
+	for range 1024 {
 		id := NewId()
 		lifecycle := provider.acquireSourceLifecycle(id)
 		if lifecycle == nil {
-			t.Fatal("supported source refused")
+			t.Fatal("gone sources that are cleaned up keep another out")
 		}
 		provider.releaseSourceLifecycle(id, lifecycle)
 		provider.contractStatus(providerSourceReliabilityStatus(id))
-	}
-	for range 1024 {
-		id := NewId()
-		if lifecycle := provider.acquireSourceLifecycle(id); lifecycle != nil {
-			t.Fatal("saturated generation reopened")
-		}
-		provider.contractStatus(providerSourceReliabilityStatus(id))
+		waitProviderSourceLifecycleBarrier(t, cleaned, "clean-up of a gone source")
 		provider.recordProviderBlock(id, true, 1, 1)
 	}
 	provider.stateLock.Lock()
-	if len(provider.sourceLifecycles) != 16 || len(provider.sourceDiagnostics) > 16 {
+	if len(provider.sourceLifecycles) != 16 || provider.terminalSourceCount != 16 || len(provider.sourceDiagnostics) > 16 {
 		t.Fatal("source/diagnostics cap escaped")
 	}
 	provider.stateLock.Unlock()
+	nat.sourceRetirementLock.Lock()
+	owners, sources, done := len(nat.sourceRetirementOwnerIds), len(nat.sourceRetirementSourceIds), len(nat.sourceRetirementDoneIds)
+	nat.sourceRetirementLock.Unlock()
+	if owners != 1 || sources != 16 || 16 < done {
+		t.Fatal("the NAT keeps something of forgotten sources")
+	}
+	if saturated.Load() != 0 || provider.ForgottenSourceCount() != 1024-16 {
+		t.Fatalf("gone sources: %d rotations, %d forgotten", saturated.Load(), provider.ForgottenSourceCount())
+	}
 	policy := provider.securityPolicy.(*reverseSecurityPolicy).policy.(*securityPolicy)
 	if policy.dmca.settings.MaxFlows != 64 || policy.stats.settings.MaxDestinationsPerResult != 32 {
 		t.Fatal("DPI/stat floors escaped")
@@ -336,11 +342,12 @@ func TestNatProviderMemoryTransientOwnersAndTombstonesBounded(t *testing.T) {
 	}
 	unblock()
 	provider.unreachableSourceReleaseWorkers.Wait()
-	provider.stateLock.Lock()
-	if len(provider.unreachableTerminalOwnerIds) != 16 {
-		t.Fatal("terminal race silently omitted an exact tombstone owner")
+	nat.sourceRetirementLock.Lock()
+	owners, sources := len(nat.sourceRetirementOwnerIds), len(nat.sourceRetirementSourceIds)
+	nat.sourceRetirementLock.Unlock()
+	if owners != 1 || sources != 16 {
+		t.Fatal("terminal race left a transient owner or omitted an exact tombstone")
 	}
-	provider.stateLock.Unlock()
 	provider.Close()
 	if len(nat.sourceRetirementOwnerIds) != 0 || len(nat.sourceRetirementSourceIds) != 0 || len(nat.sourceRetirementDoneIds) != 0 {
 		t.Fatal("joined generation left retirement roots")
@@ -370,7 +377,10 @@ func TestNatProviderMemorySaturationCallbackRetainsEnvelope(t *testing.T) {
 				}
 			})
 			baseline := budget.UsedByteCount()
-			provider.contractStatus(providerSourceReliabilityStatus(NewId()))
+			holdSourceCleanUp(t, provider)
+			for range 2 {
+				provider.contractStatus(providerSourceReliabilityStatus(NewId()))
+			}
 			<-entered
 			if callbackCloses {
 				unblock()

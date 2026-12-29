@@ -138,14 +138,12 @@ func TestCanonicalDecodedMetadataRepairRefusalRetainsPaidOwner(t *testing.T) {
 			witness.pack.Ctx, witness.pack.ReceiveCallback = fixture.ctx, fixture.receiver.receiveCallback
 			sequence := NewReceiveSequence(fixture.ctx, fixture.receiver, SourceId(fixture.sender.ClientId()), sequenceId,
 				sequenceTlsRoleServer, false, fixture.receiver.settings.ReceiveBufferSettings)
-			sequence.peerAudit = NewSequencePeerAudit(fixture.receiver, sequence.source, 0)
 			defer func() {
 				sequence.Close()
 				for _, item := range sequence.receiveQueue.Clear() {
 					item.messagePoolReturn()
 				}
 				sequence.releaseHoldPromise()
-				sequence.peerAudit.Complete()
 			}()
 			if !sequence.bindReceiveMemoryOwner(witness.pack) || !witness.pack.receiveMemoryOwned ||
 				witness.owner.receiveItem.memoryBudget != receiveBudget || witness.owner.receiveItem.queueByteCount != witness.want {
@@ -168,7 +166,7 @@ func TestCanonicalDecodedMetadataRepairRefusalRetainsPaidOwner(t *testing.T) {
 			witness.returned = true
 			stats := receiveBudget.Stats()
 			if stats.UsedByteCount != 0 || stats.ReservedByteCount != witness.want || stats.ReleasedByteCount != witness.want ||
-				parent.UsedByteCount() != 0 || sequence.holdPromise.ingressHead != nil {
+				parent.UsedByteCount() != 0 || sequence.hasReceiveIngress() {
 				t.Fatal("actual paid-root return did not refund exactly one owner", count, stats)
 			}
 		})

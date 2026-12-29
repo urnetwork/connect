@@ -1,4 +1,4 @@
-// Real signed sparse H1 originals exercise fixed and adaptive count limits
+// Real signed sparse H1 originals exercise the fixed count limit
 // with exact physical ownership, shared quota admission, and sender recovery.
 // These component regressions make no throughput or SDK policy claim.
 package connect
@@ -41,7 +41,7 @@ type smallGroupCountResult struct {
 	quotaAvailable                    ByteCount
 	recovery                          time.Duration
 	ownerProofs                       int64
-	growthCount, saturationCount      uint64
+	saturationCount                   uint64
 	finalLimit                        int64
 	finalByteLimit                    ByteCount
 	channelCapacity                   int
@@ -107,7 +107,7 @@ func assertSmallGroupReverseControl(t *testing.T, fixture *windowRoundFixture, s
 }
 
 // Actual public wire ownership distinguishes count and encoded-byte permission.
-func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile, channelCapacity int, paused bool, receive func(*Client, func(Peer, [][]byte, bool)), sendReverse smallGroupReverseSend) smallGroupCountResult {
+func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile, paused bool, receive func(*Client, func(Peer, [][]byte, bool)), sendReverse smallGroupReverseSend) smallGroupCountResult {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	var result smallGroupCountResult
@@ -128,9 +128,6 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 				}
 			}
 			t.Log("SMALL_H1_COUNT_CLEANUP_JOINED")
-
-			t.Log("SMALL_H1_ADAPTIVE_COUNT_CLEANUP_JOINED")
-
 		})
 
 		var target atomic.Pointer[Id]
@@ -162,15 +159,6 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 				settings.ContractManagerSettings.StandardContractTransferByteCount = 256 * 1024 * 1024
 				if receiver {
 					receive := settings.ReceiveBufferSettings
-
-					// The base fixture disables all growth. Only the adaptive
-					// profiles install one finite count step before NewClient.
-					if profile.count < channelCapacity {
-						receive.H1SequenceBufferAdaptiveMaxSize = channelCapacity
-						receive.H1SequenceBufferAdaptiveStepSize = 1
-						receive.H1SequenceBufferAdaptiveSaturationThreshold = 1
-						receive.H1SequenceBufferAdaptiveSaturationWindow = time.Hour
-					}
 					receive.receiveOwnerStageForTest = func(_ *ReceiveSequence, owner *decodedPackOwner, stage string) {
 						if owner == nil || (stage != "handoff_refused" && stage != "pack_released") {
 							return
@@ -180,11 +168,15 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 							return
 						}
 						candidate := &owner.receivePack
-						charge := max(ByteCount(len(candidate.TransferFrameBytes)), candidate.sequenceQueueByteCount)
+						kept := owner.metadataQueueByteCount()
+						for _, frame := range owner.pack.Frames {
+							kept += MessagePoolRootByteCount(frame.MessageBytes)
+						}
 						if !owner.inUse || !candidate.receiveMemoryOwned || candidate.Pack != &owner.pack ||
 							candidate.TransportType != TransportTypeH1 || owner.receiveItem.memoryBudget != rx ||
-							receiveMemoryQuotaStop(pack, owner.receiveItem.memoryBudget) != root || charge <= 0 || charge > owner.receiveItem.QueueByteCount() {
-							t.Error("adaptive public target lost its exact canonical paid-H1 authority")
+							receiveMemoryQuotaStop(pack, owner.receiveItem.memoryBudget) != root ||
+							kept != owner.receiveItem.QueueByteCount() {
+							t.Error("public target lost its exact canonical paid-H1 authority")
 							return
 						}
 						paidOwnerProofs.Add(1)
@@ -263,8 +255,8 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 		sender := consumerEstablishedWireHeadSender(t, fixture, warm.frame)
 		permission, known := sender.receivedWindowAdvertisement()
 		if !warm.acked.Load() || !known || permission != profile.encoded || len(sender.sendItems) != 0 || root.UsedByteCount() != 0 ||
-			sequence.receiveQueue.Budget() != rx || sequence.packQueueH1Limit != int64(profile.count) || cap(sequence.packs) != channelCapacity ||
-			sequence.packQueueH1ByteLimit != profile.handoffEncoded || sequence.packQueueH1AdaptiveMaxLimit != int64(channelCapacity) ||
+			sequence.receiveQueue.Budget() != rx || sequence.packQueueH1Limit != int64(profile.count) || cap(sequence.packs) != profile.count ||
+			sequence.packQueueH1ByteLimit != profile.handoffEncoded ||
 			fixture.receiver.settings.ReceiveBufferSettings.ReceiveHeadRecoveryBudget != head || fixture.receiver.settings.ReceiveBufferSettings.PackQueueBudget != pack ||
 			rx.TotalByteCount() != profile.physical || head.TotalByteCount() != profile.encoded || pack.TotalByteCount() != profile.encoded {
 			t.Fatal("small-group warm source lost its real feedback, qualified profile or paid owner identities")
@@ -350,14 +342,14 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 			t.Fatal("blocked or refused small-group target received an invented ACK")
 		}
 		if sendReverse != nil {
-			if !result.refused || !result.ordinaryRefusal || len(sequence.packs) != channelCapacity ||
-				sequence.packQueueCount.Load() != int64(channelCapacity) || sequence.packQueueByteCount.Load() != result.queuedEncoded {
+			if !result.refused || !result.ordinaryRefusal || len(sequence.packs) != profile.count ||
+				sequence.packQueueCount.Load() != int64(profile.count) || sequence.packQueueByteCount.Load() != result.queuedEncoded {
 				t.Fatal("reverse control did not begin at the physical count ceiling after ordinary refusal")
 			}
 			assertSmallGroupReverseControl(t, fixture, sendReverse)
 			number, retained := sender.resendQueue.ContainsMessageId(overflow.scan.messageId)
 			if !retained || number != overflow.scan.sequenceNumber || overflow.acked.Load() || targetCumulative.Load() != 0 || targetSelective.Load() != 0 ||
-				len(sequence.packs) != channelCapacity || sequence.packQueueCount.Load() != int64(channelCapacity) || sequence.packQueueByteCount.Load() != result.queuedEncoded ||
+				len(sequence.packs) != profile.count || sequence.packQueueCount.Load() != int64(profile.count) || sequence.packQueueByteCount.Load() != result.queuedEncoded ||
 				rx.Available() != result.rxAvailable || root.Available() != result.rootAvailable || pack.receiveQuotaAvailable(root) != result.quotaAvailable {
 				t.Fatal("reverse control released forward ownership, changed its queue, or acknowledged the refused original")
 			}
@@ -400,19 +392,18 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 		stateLock.Unlock()
 		stats := fixture.receiver.ReceiveStats()
 		result.ownerProofs = paidOwnerProofs.Load()
-		result.growthCount = stats.PackHandoffDepthGrowCount - initialStats.PackHandoffDepthGrowCount
 		result.saturationCount = stats.PackHandoffSaturationCount - initialStats.PackHandoffSaturationCount
 		result.finalLimit, result.finalByteLimit = sequence.packQueueH1Limit, sequence.packQueueH1ByteLimit
 		result.channelCapacity = cap(sequence.packs)
 		if result.ownerProofs == 0 {
-			t.Fatal("adaptive target never exposed its real owned decoder custody")
+			t.Fatal("target never exposed its real owned decoder custody")
 		}
 		wantDrops := uint64(0)
 		if result.refused {
 			wantDrops = 1
 		}
 		if targetCumulative.Load() == 0 || targetSelective.Load() != 0 || len(sender.sendItems) != 0 || sequence.packQueueCount.Load() != 0 ||
-			sequence.packQueueByteCount.Load() != 0 || len(sequence.packs) != 0 || sequence.receiveQueue.Len() != 0 || sequence.holdPromise.ingressHead != nil ||
+			sequence.packQueueByteCount.Load() != 0 || len(sequence.packs) != 0 || sequence.receiveQueue.Len() != 0 || sequence.hasReceiveIngress() ||
 			root.UsedByteCount() != 0 || pack.Stats().QuotaByteCount != 0 || stats.PackHandoffDropCount-initialStats.PackHandoffDropCount != wantDrops ||
 			stats.ReceiveDecodePressureDropCount != initialStats.ReceiveDecodePressureDropCount || stats.ReceiveQueueDropCount != initialStats.ReceiveQueueDropCount ||
 			stats.ReceiveQueueEvictionCount != initialStats.ReceiveQueueEvictionCount || stats.ReceiveQueueTentativeEvictionCount != initialStats.ReceiveQueueTentativeEvictionCount || len(log.messages()) != 0 {
@@ -425,42 +416,10 @@ func testSharedPumpSmallGroupCount(t *testing.T, profile smallGroupCountProfile,
 	return result
 }
 
-// Paused and healthy controls use the same declared finite adaptive policy.
-func assertSmallGroupAdaptiveCountBehavior(t *testing.T, profile smallGroupCountProfile, paused bool, receive func(*Client, func(Peer, [][]byte, bool))) {
-	t.Helper()
-	result := testSharedPumpSmallGroupCount(t, profile, profile.count+1, paused, receive, nil)
-	if t.Failed() {
-		return
-	}
-	if result.channelCapacity != profile.count+1 || result.finalByteLimit != profile.handoffEncoded {
-		t.Fatal("adaptive witness changed its finite channel ceiling or local byte policy")
-	}
-	if paused && result.refused {
-		if !result.ordinaryRefusal || result.queued != int64(profile.count) || result.queuedEncoded <= profile.handoffEncoded ||
-			result.finalLimit != int64(profile.count) || result.growthCount != 0 || result.saturationCount != 1 {
-			t.Fatal("adaptive target failed outside the configured paid local-byte growth branch")
-		}
-		t.Logf("SMALL_H1_ADAPTIVE_COUNT_BEHAVIOR_DRAINED profile=%s paused=%t refused=true growth=%d paid_owner_proofs=%d cap=%d local_bytes=%d queued_bytes=%d", profile.label, paused,
-			result.growthCount, result.ownerProofs, result.channelCapacity, result.finalByteLimit, result.queuedEncoded)
-		t.Fatalf("SMALL_H1_ADAPTIVE_PAID_LOCAL_CAP_BLOCKED_GROWTH: profile=%s count=%d cap=%d queued=%d queued_bytes=%d local_cap=%d encoded_flight=%d incoming=%d physical=%d rx_free=%d root_free=%d quota_free=%d owner_proofs=%d; all originals ACKed and custody joined",
-			profile.label, profile.count, result.channelCapacity, result.queued, result.queuedEncoded, profile.handoffEncoded,
-			result.encodedFlight, result.incomingEncoded, result.incomingPhysical, result.rxAvailable, result.rootAvailable, result.quotaAvailable, result.ownerProofs)
-	}
-	wantLimit, wantGrowth, wantSaturation := int64(profile.count), uint64(0), uint64(0)
-	if paused {
-		wantLimit++
-		wantGrowth, wantSaturation = 1, 1
-	}
-	if result.refused || result.finalLimit != wantLimit || result.growthCount != wantGrowth || result.saturationCount != wantSaturation || result.recovery != 0 {
-		t.Fatalf("adaptive public source did not preserve its exact one-step policy: paused=%t refused=%t limit=%d growth=%d saturation=%d", paused, result.refused, result.finalLimit, result.growthCount, result.saturationCount)
-	}
-	t.Logf("SMALL_H1_ADAPTIVE_COUNT_BEHAVIOR_DRAINED profile=%s paused=%t refused=false growth=%d paid_owner_proofs=%d cap=%d local_bytes=%d queued_bytes=%d", profile.label, paused,
-		result.growthCount, result.ownerProofs, result.channelCapacity, result.finalByteLimit, result.queuedEncoded)
-}
-
-// The external consumer owns protocol callback decoding. This test-only bridge
+// An unpaused consumer drains every original without filling the queue. The
+// external consumer owns protocol callback decoding. This test-only bridge
 // keeps signed private fixture access out of the production package API.
-func RunSmallGroupAdaptiveCountFixture(t *testing.T, memoryMiB int, paused bool, receive func(*Client, func(Peer, [][]byte, bool))) {
+func RunSmallGroupUnpausedCountFixture(t *testing.T, memoryMiB int, receive func(*Client, func(Peer, [][]byte, bool))) {
 	t.Helper()
 	profile := smallGroupCount32()
 	switch memoryMiB {
@@ -470,7 +429,14 @@ func RunSmallGroupAdaptiveCountFixture(t *testing.T, memoryMiB int, paused bool,
 	default:
 		t.Fatal("unsupported small-group memory profile")
 	}
-	assertSmallGroupAdaptiveCountBehavior(t, profile, paused, receive)
+	result := testSharedPumpSmallGroupCount(t, profile, false, receive, nil)
+	if t.Failed() {
+		return
+	}
+	if result.refused || result.channelCapacity != profile.count || result.finalLimit != int64(profile.count) ||
+		result.finalByteLimit != profile.handoffEncoded || result.saturationCount != 0 || result.recovery != 0 {
+		t.Fatalf("unpaused H1 receipts: %+v", result)
+	}
 }
 
 // A fixed receiver refuses one over-capacity DATA original with funded byte
@@ -481,82 +447,14 @@ func RunSmallGroupFixedCountFixture(t *testing.T, receive func(*Client, func(Pee
 		t.Fatal("fixed H1 count fixture requires a public reverse sender")
 	}
 	profile := smallGroupCount32()
-	result := testSharedPumpSmallGroupCount(t, profile, profile.count, true, receive, sendReverse)
+	result := testSharedPumpSmallGroupCount(t, profile, true, receive, sendReverse)
 	if t.Failed() {
 		return
 	}
 	if !result.refused || !result.ordinaryRefusal || result.queued != int64(profile.count) || result.channelCapacity != profile.count ||
-		result.finalLimit != int64(profile.count) || result.finalByteLimit != profile.handoffEncoded || result.growthCount != 0 || result.saturationCount != 1 ||
+		result.finalLimit != int64(profile.count) || result.finalByteLimit != profile.handoffEncoded || result.saturationCount != 1 ||
 		result.queuedEncoded <= profile.handoffEncoded || result.encodedFlight+result.incomingEncoded >= profile.encoded ||
 		result.rxAvailable < result.incomingPhysical || result.rootAvailable < result.incomingPhysical || result.quotaAvailable < result.incomingEncoded {
 		t.Fatalf("fixed H1 boundary receipts: %+v", result)
-	}
-}
-
-// The maintained decoder guard has no running worker. Construct a fresh
-// sequence with every adaptive setting assigned before its first offer.
-func newSmallGroupAdaptivePaidGuard(t *testing.T, quotaSlots int) *paidPackByteGuardFixture {
-	t.Helper()
-	f := newPaidPackByteGuardFixture(t, paidPackByteGuardSettings{count: 2, physicalSlots: 5, quotaSlots: quotaSlots})
-	settings := *f.sequence.receiveBufferSettings
-	f.sequence.Close()
-	settings.H1SequenceBufferAdaptiveMaxSize = 3
-	settings.H1SequenceBufferAdaptiveStepSize = 1
-	settings.H1SequenceBufferAdaptiveSaturationThreshold = 1
-	settings.H1SequenceBufferAdaptiveSaturationWindow = time.Hour
-	settings.H1SequenceBufferAdaptiveMaxByteCount = 0
-	settings.H1SequenceBufferAdaptiveStepByteCount = 0
-	f.buffer.receiveBufferSettings = &settings
-	f.sequence = newReceiveSequence(t.Context(), &Client{log: NewNoopLogger()},
-		f.path.SourceMask(), f.sequenceId, TransferKey{}, &settings)
-	return f
-}
-
-// Both old and candidate must preserve the finite ceiling. The public roots
-// above separately require the configured growth step to be usable.
-func TestReceivePaidPackBytesAdaptiveKeepsFiniteCountCeiling(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	f := newSmallGroupAdaptivePaidGuard(t, 5)
-	for range 2 {
-		if accepted, err := f.offer(f.original()); !accepted || err != nil {
-			t.Fatal("finite adaptive control lost its paid prefix")
-		}
-	}
-	third := f.original()
-	acceptedThird, err := f.offer(third)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantCount := int64(2)
-	if acceptedThird {
-		wantCount++
-	}
-	if cap(f.sequence.packs) != 3 || f.sequence.packQueueH1Limit != wantCount || f.sequence.packQueueCount.Load() != wantCount {
-		t.Fatal("paid adaptive control lost its configured finite count/channel ceiling")
-	}
-	before := f.pack.Stats()
-	fourth := f.original()
-	if accepted, err := f.offer(fourth); accepted || err != nil || f.pack.Stats() != before ||
-		f.sequence.packQueueH1Limit != wantCount || f.sequence.packQueueCount.Load() != wantCount ||
-		len(f.sequence.packs) != int(wantCount) || f.pack.receiveQuotaAvailable(f.root) < f.encoded {
-		t.Fatal("paid adaptive control escaped its finite count ceiling despite free byte rights")
-	}
-}
-
-// Shared quota exhaustion still refuses growth despite spare physical backing.
-func TestReceivePaidPackBytesAdaptiveKeepsSharedQuotaBoundary(t *testing.T) {
-	assertMessagePoolOwnership(t)
-	f := newSmallGroupAdaptivePaidGuard(t, 2)
-	for range 2 {
-		if accepted, err := f.offer(f.original()); !accepted || err != nil {
-			t.Fatal("quota adaptive control lost its paid prefix")
-		}
-	}
-	before := f.pack.Stats()
-	third := f.original()
-	if accepted, err := f.offer(third); accepted || err != nil || f.pack.Stats() != before ||
-		f.sequence.packQueueH1Limit != 2 || f.sequence.packQueueCount.Load() != 2 || len(f.sequence.packs) != 2 ||
-		f.sequence.client.ReceiveStats().PackHandoffDepthGrowCount != 0 || f.pack.receiveQuotaAvailable(f.root) != 0 {
-		t.Fatal("paid adaptive control used growth to bypass shared Pack quota")
 	}
 }

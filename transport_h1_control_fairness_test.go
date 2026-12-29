@@ -68,7 +68,7 @@ func TestH1AckPriorityLaneDoesNotStarveControlEchoes(t *testing.T) {
 		for index := range ackMessages {
 			ackMessages[index] = bytes.Repeat([]byte{0x40 + byte(index)}, 24)
 			message := MessagePoolCopy(ackMessages[index])
-			if accepted, _ := fixture.writer.(*MultiRouteSelector).tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1); !accepted {
+			if accepted, _ := fixture.writer.(*MultiRouteSelector).tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1, 0); !accepted {
 				MessagePoolReturn(message)
 				t.Fatal("the ready acknowledgement lane refused selector admission")
 			}

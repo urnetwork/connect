@@ -163,6 +163,10 @@ type ConnectSettings struct {
 	// `DefaultLogger()`. `NewClientStrategy` propagates the strategy log
 	// here when nil.
 	Log Logger
+	// The order a strategy's dns carriers take their tlds in
+	// (transport_dns_tld.go), which NewClientStrategy sets on its own copy. Nil
+	// outside a strategy: each dial then takes its first tld.
+	dnsTldOrder *dnsTldOrder
 	// DialControl, when set, runs on every socket the default dialer creates,
 	// before it connects; the egress binding control runs after it. Not
 	// applied to a host-supplied DialContextSettings dial.
@@ -364,7 +368,8 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 
 	var dialContext DialContextFunction
 
-	if self.DialContextSettings != nil && self.DialContextSettings.DialContext != nil {
+	hostDial := self.DialContextSettings != nil && self.DialContextSettings.DialContext != nil
+	if hostDial {
 		dialContext = self.DialContextSettings.DialContext
 	} else {
 		// a DialContextSettings with only a packet endpoint leaves the stream
@@ -385,6 +390,10 @@ func (self *ConnectSettings) DialContext(ctx context.Context, network string, ad
 		conn, err = moveOverride.dialTargets(ctx, network, addr, dialContext)
 	} else if conn = self.dialPreferred(ctx, network, addr, dialContext); conn == nil {
 		conn, err = dialContext(ctx, network, addr)
+	}
+	if hostDial && err == nil {
+		// NetDialer sets the sockets of every other dial as it opens them
+		tcpSocketBufferFromContext(ctx).Apply(conn)
 	}
 	if log := loggerOrDefault(self.Log).V(2); log.Enabled() {
 		if err == nil {
@@ -449,14 +458,14 @@ func (self *ConnectSettings) NetDialer() *net.Dialer {
 	// FallbackDelay is explicit so any hostname dial that still reaches
 	// the stdlib race (a caller-injected use of this dialer) paces its
 	// families the same way raceDialContext does
-	return providerEgressDialer(egressDialer(&net.Dialer{
+	return tcpSocketBufferDialer(providerEgressDialer(egressDialer(&net.Dialer{
 		Timeout:         self.ConnectTimeout,
 		KeepAlive:       self.KeepAliveTimeout,
 		KeepAliveConfig: self.KeepAliveConfig,
 		FallbackDelay:   DefaultDialFallbackDelay,
 		Resolver:        egressAwareResolver(self.Resolver),
 		Control:         self.DialControl,
-	}))
+	})))
 }
 
 // The stream dial through ProxySettings over `forward`, bounded end to end by
@@ -465,7 +474,7 @@ func (self *ConnectSettings) NetDialer() *net.Dialer {
 // the exit nat dials with a context that has no deadline, so a proxy that
 // accepts and never answers would hold the dial for the life of the flow. The
 // bound ends with the dial: the connection it returns has no deadline.
-func (self *ConnectSettings) proxyDialContext(forward proxy.Dialer) DialContextFunction {
+func (self *ConnectSettings) proxyDialContext(forward *net.Dialer) DialContextFunction {
 	connectTimeout := self.ConnectTimeout
 	proxySettings := self.ProxySettings
 	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
@@ -474,8 +483,36 @@ func (self *ConnectSettings) proxyDialContext(forward proxy.Dialer) DialContextF
 			ctx, cancel = context.WithTimeout(ctx, connectTimeout)
 			defer cancel()
 		}
-		return proxySettings.NewDialContext(ctx, forward)(ctx, network, addr)
+		var forwardConn net.Conn
+		conn, err := proxySettings.NewDialContext(ctx, proxyForwardDialer(func(ctx context.Context, network string, addr string) (net.Conn, error) {
+			conn, err := forward.DialContext(ctx, network, addr)
+			forwardConn = conn
+			return conn, err
+		}))(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &proxiedConn{Conn: conn, forwardConn: forwardConn}, nil
 	}
+}
+
+// The dial of the connection to a proxy, as the proxy package takes it.
+type proxyForwardDialer DialContextFunction
+
+func (self proxyForwardDialer) DialContext(ctx context.Context, network string, addr string) (net.Conn, error) {
+	return self(ctx, network, addr)
+}
+
+func (self proxyForwardDialer) Dial(network string, addr string) (net.Conn, error) {
+	return self(context.Background(), network, addr)
+}
+
+// A connection through a proxy. The proxy package's own hides the connection to
+// the proxy.
+type proxiedConn struct {
+	net.Conn
+	// the connection to the proxy
+	forwardConn net.Conn
 }
 
 type ProxySettings struct {

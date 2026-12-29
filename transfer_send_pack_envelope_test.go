@@ -133,9 +133,10 @@ func TestClientRefusedSendReturnsItsEnvelope(t *testing.T) {
 // Root cause: a sequence whose route is stalled holds its whole admission of
 // Packs, and nothing of a no-acknowledgement one was counted: 21 of them held
 // 57 KiB of pool roots and envelopes against a charge of 0. Pinned: each
-// admitted Pack counts its envelope and its frames with their pool roots, the
-// admissions' own ledger bytes do not move, and all of it is given back once
-// the route takes the Packs.
+// admitted Pack counts its envelope and its frames with their pool roots, as the
+// heap sizes them, the admissions' own ledger bytes do not move, and all of it
+// is given back once the route takes the Packs. The sequence keeps only the
+// index of what waited.
 func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		budget := NewTransferMemoryBudget(mib(8))
@@ -145,7 +146,7 @@ func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
 			t.Fatal("the first send was refused")
 		}
 		synctest.Wait()
-		if countedByteCount := budget.CountedByteCount(); countedByteCount != 0 {
+		if countedByteCount := budget.CountedByteCount() - sendIndexByteCount(client); countedByteCount != 0 {
 			t.Fatalf("a written Pack still counts %d bytes", countedByteCount)
 		}
 		usedByteCount := budget.UsedByteCount()
@@ -159,14 +160,14 @@ func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
 				break
 			}
 			queuedCount += 1
-			want += ByteCount(unsafe.Sizeof(SendPack{})) + ByteCount(unsafe.Sizeof(protocol.Frame{})) +
-				MessagePoolRootByteCount(frame.MessageBytes)
+			want += HeapObjectByteCount(int(unsafe.Sizeof(SendPack{}))) + HeapObjectByteCount(int(unsafe.Sizeof(protocol.Frame{}))) +
+				HeapObjectByteCount(int(MessagePoolRootByteCount(frame.MessageBytes))+MessagePoolMetaByteCount)
 			synctest.Wait()
 		}
 		if queuedCount < 2 {
 			t.Fatalf("%d Packs queued behind the stalled route", queuedCount)
 		}
-		if countedByteCount := budget.CountedByteCount(); countedByteCount != want {
+		if countedByteCount := budget.CountedByteCount() - sendIndexByteCount(client); countedByteCount != want {
 			t.Errorf("%d queued Packs count %d bytes, want %d", queuedCount, countedByteCount, want)
 		}
 		if held := budget.UsedByteCount(); held != usedByteCount {
@@ -178,7 +179,7 @@ func TestQueuedSendPacksCountInTheSequenceLedger(t *testing.T) {
 			MessagePoolReturn(<-route)
 			synctest.Wait()
 		}
-		if countedByteCount := budget.CountedByteCount(); countedByteCount != 0 {
+		if countedByteCount := budget.CountedByteCount() - sendIndexByteCount(client); countedByteCount != 0 {
 			t.Errorf("the written Packs still count %d bytes", countedByteCount)
 		}
 	})

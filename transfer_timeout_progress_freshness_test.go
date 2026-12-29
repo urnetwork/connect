@@ -37,7 +37,7 @@ func newTimeoutProgressFreshnessFixture(t *testing.T, count int, beforeMarshal .
 	settings.WindowSizing = WindowSizingFromDelivery
 	settings.ApplyWindowSizing()
 	settings.ResendQueueRetainedByteAccounting = true
-	if !settings.DeferTimeoutResendWhileCumulativeProgress || settings.ReliableLaneProvenRecovery ||
+	if !settings.DeferTimeoutResendWhileCumulativeProgress ||
 		settings.MinResendInterval != 2*time.Second || settings.MaxResendInterval != 8*time.Second {
 		t.Fatal("selection witness lost its ordinary deferral and reliable recovery policy")
 	}

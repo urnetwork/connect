@@ -26,16 +26,17 @@ func TestSharedPumpPausedWorkerUnpausedStreamControl(t *testing.T) {
 	testSharedPumpPausedWorkerRecovery(t, false)
 }
 
-// All settings precede construction. The existing fixture installs the actual
-// 32 MiB RX/root and H1 limits and charges every decoded physical owner.
+// All settings precede construction. The existing fixture installs the H1
+// limits of 32 MiB and charges every decoded physical owner. The receive memory
+// is smaller than theirs, so that it is full before the handoff count is.
 func testSharedPumpPausedWorkerRecovery(t *testing.T, paused bool) {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
 		layout := consumerPaidPackByteLayout{
-			label: "32", byteLimit: 174762, leafBytes: 2181038,
-			rootBytes: 21810380, countLimit: 85,
+			label: "32", byteLimit: 174762, leafBytes: 1303602,
+			rootBytes: 13036020, countLimit: 85,
 		}
 		root := NewTransferMemoryBudget(layout.rootBytes)
 		rx := NewTransferMemoryBudgetWithParent(layout.leafBytes, root)
@@ -303,7 +304,7 @@ func testSharedPumpPausedWorkerRecovery(t *testing.T, paused bool) {
 			}
 		}
 		t.Logf("SHARED_PUMP_PAUSED_WORKER_RECOVERY paused=%t first_refusal=%s distance=%d initial_queue=%d initial_rx=%d initial_head=%d initial_root=%d refused=%d later_held=%d later_rx=%d elapsed_ns=%d hot_packs=%d delivered_packets=%d pending_originals=%d recovery_claims=%d floor=%d", paused, firstRefusalClass, firstRefusalDistance, firstRefusalCount, firstRefusalRx, firstRefusalHead, firstRefusalRoot, len(refused), heldCount, heldRx, time.Since(recoveryStarted).Nanoseconds(), len(hot), deliveredHot.Load(), remaining, recoveryClaims.Load(), sequence.nextSequenceNumber)
-		t.Logf("SHARED_PUMP_PAUSED_WORKER_SEND_POLICY lane_rule=%t defer_progress=%t timeout_writes=%d lane_probes=%d lane_rides=%d lane_promotions=%d selective_gap_writes=%d", sender.sendBufferSettings.ReliableLaneProvenRecovery, sender.sendBufferSettings.DeferTimeoutResendWhileCumulativeProgress, recoveryStats.TimeoutResendWriteCount, recoveryStats.LaneProbeWriteCount, recoveryStats.LaneProbeRideCount, recoveryStats.LaneHeadPromotionCount, recoveryStats.SelectiveGapWriteCount)
+		t.Logf("SHARED_PUMP_PAUSED_WORKER_SEND_POLICY defer_progress=%t timeout_writes=%d selective_gap_writes=%d", sender.sendBufferSettings.DeferTimeoutResendWhileCumulativeProgress, recoveryStats.TimeoutResendWriteCount, recoveryStats.SelectiveGapWriteCount)
 		if remaining != 0 {
 			t.Fatalf("PAUSED_WORKER_REFUSED_RUN_EXCEEDS_LOADED_REQUEST_BOUND: pending=%d/%d after5s, refused=%d first_loss=%s distance=%d rx=%d recovery=%d root=%d; shared resident still live=%t", remaining, len(hot), len(refused), firstRefusalClass, firstRefusalDistance, rx.UsedByteCount(), head.UsedByteCount(), root.UsedByteCount(), fixture.ctx.Err() == nil && sequence.ctx.Err() == nil)
 		}

@@ -116,6 +116,9 @@ type extenderOptions struct {
 	// onStart, when set, receives the running extender once every part is up.
 	// The test reads the live objects through it.
 	onStart func(run *extenderRun)
+	// onServeEnd, when set, runs once the server has ended and before the
+	// command hears of it. The test holds the end there.
+	onServeEnd func()
 	// admissionLogTimeout, when set, replaces extenderAdmissionLogTimeout as
 	// how often the admission counts are read for the log. The test reads
 	// them without waiting out the minute.
@@ -145,6 +148,8 @@ type extenderOptions struct {
 	// how often the borrowed names are verified again
 	// (--camouflage_revalidate_interval); zero takes the role's default
 	camouflageRevalidationInterval time.Duration
+	// the borrowed names left alone (--camouflage_exclude)
+	camouflageExcludeNames []string
 	// configureCamouflage, when set, adjusts the camouflage role's settings
 	// before it is built. The test installs a clock and a fake borrowed site
 	// through it.
@@ -303,6 +308,18 @@ func (self *extenderOptions) readCamouflageOpts(opts docopt.Opts) error {
 	}
 	if self.camouflageSplice && !self.camouflageEnabled {
 		return fmt.Errorf("--camouflage_splice needs --camouflage")
+	}
+	if excludeNames, ok := opts["--camouflage_exclude"].([]string); ok {
+		for _, excludeName := range excludeNames {
+			excludeName = strings.TrimSpace(excludeName)
+			if excludeName == "" || strings.ContainsAny(excludeName, ",/: \t") {
+				return fmt.Errorf("--camouflage_exclude must be one host name, such as www.site.example")
+			}
+			self.camouflageExcludeNames = append(self.camouflageExcludeNames, excludeName)
+		}
+	}
+	if 0 < len(self.camouflageExcludeNames) && !self.camouflageEnabled {
+		return fmt.Errorf("--camouflage_exclude needs --camouflage")
 	}
 	revalidationInterval, ok := opts["--camouflage_revalidate_interval"].(string)
 	if !ok {
@@ -822,7 +839,11 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 		})
 	}
 	go func() {
-		run.serveDone <- run.server.ListenAndServe()
+		err := run.server.ListenAndServe()
+		if options.onServeEnd != nil {
+			options.onServeEnd()
+		}
+		run.serveDone <- err
 	}()
 	if run.camouflage != nil {
 		// before the server goes down, whose splice dial the passes use
@@ -839,11 +860,20 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	case <-time.After(extenderStartTimeout):
 		return nil, fmt.Errorf("the extender carriers did not bind")
 	}
+	// why the server ended before a carrier was bound: its refusal of the
+	// settings, or a close
+	startError := func(err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			err = fmt.Errorf("the extender ended before its carriers were bound")
+		}
+		return err
+	}
 	select {
 	case err := <-run.serveDone:
-		if err != nil {
-			return nil, err
-		}
+		return nil, startError(err)
 	default:
 	}
 	Out.Printf("extender carriers: %s", strings.Join(run.server.Carriers(), ","))
@@ -854,10 +884,12 @@ func newExtenderRun(ctx context.Context, options *extenderOptions) (*extenderRun
 	// a host behind nat is accepted on, and the run goes on without the port.
 	if !slices.Contains(run.server.Carriers(), connect.ExtenderCarrierTcp) {
 		if !slices.Contains(run.server.Carriers(), connect.ExtenderCarrierWebRtc) {
-			return nil, fmt.Errorf(
-				"the extender tcp carrier did not bind: %w",
-				run.server.ListenErrors()[connect.ExtenderCarrierTcp],
-			)
+			if err := run.server.ListenErrors()[connect.ExtenderCarrierTcp]; err != nil {
+				return nil, fmt.Errorf("the extender tcp carrier did not bind: %w", err)
+			}
+			// no bind was tried, so the server is ending: it releases Listening
+			// just before it returns why
+			return nil, startError(<-run.serveDone)
 		}
 		Err.Printf(
 			"extender tcp carrier did not bind, serving on the webrtc carrier: %s",
@@ -1232,6 +1264,7 @@ func (self *extenderRun) newCamouflageRole(keySeed []byte) (*extender.ExtenderCa
 	}
 	settings := extender.DefaultExtenderCamouflageRoleSettings()
 	settings.Splice = self.options.camouflageSplice
+	settings.ExcludeNames = self.options.camouflageExcludeNames
 	if 0 < self.options.camouflageRevalidationInterval {
 		settings.RevalidationInterval = self.options.camouflageRevalidationInterval
 	}

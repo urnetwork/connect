@@ -22,7 +22,7 @@ func testFreshConsumerOpeningRejectedAuthority(t *testing.T, expired, wrongSourc
 	exercised := false
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		rootCapacity := 2 * cost
 		if protocolMode {
 			rootCapacity = cost
@@ -186,7 +186,7 @@ func testFreshConsumerOpeningRejectedAuthority(t *testing.T, expired, wrongSourc
 		firstAttempt = false
 		exercised = observed == 1
 		if exercised && (!paid || target == nil || target.ctx.Err() == nil || target.receiveContract != nil ||
-			len(target.openReceiveContracts) != 0 || target.nextSequenceNumber != opening.pack.SequenceNumber || target.holdPromise.ingressHead != nil) {
+			len(target.openReceiveContracts) != 0 || target.nextSequenceNumber != opening.pack.SequenceNumber || target.hasReceiveIngress()) {
 			t.Fatal("physical child bypassed proof/expiry, retained authority or failed its ordinary worker refund")
 		}
 		if exercised && wrongSource && target.source != path.SourceMask() {

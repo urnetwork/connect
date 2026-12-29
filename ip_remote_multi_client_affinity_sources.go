@@ -15,6 +15,8 @@ const (
 	affinitySourceMaterialized
 	affinitySourceFailed
 	affinitySourceSettled
+	// the group gave back what it counted (parsedPacketGroup.countHeld)
+	affinitySourceUncounted
 )
 
 // The remote NAT key includes the authenticated source, not the channel object
@@ -185,7 +187,7 @@ func (self *multiClientChannelUpdate) sendAffinityControlGroup(client *multiClie
 	self.stateLock.Lock()
 	group.collapseAdmission = tcpCollapseAdmission{update: self, epoch: self.sequenceAdmissionEpoch}
 	self.stateLock.Unlock()
-	group.measurement = self.exitPinned
+	group.setMeasurement(self.exitPinned)
 	return client.sendControlGroup(group, packet, timeout)
 }
 
@@ -197,6 +199,7 @@ func (self *multiClientChannel) sendControlGroup(group *parsedPacketGroup, packe
 		return false
 	}
 	shared := MessagePoolShareReadOnly(packet)
+	group.marks |= groupMarkUnasked
 	group.ipPath, group.byteCount = path, ByteCount(len(shared))
 	group.packets = []parsedPacket{{packet: shared, ipPath: path, payload: payload, collapseAdmission: group.collapseAdmission}}
 	accepted, _ := self.SendGroupDetailedWithAck(group, timeout, true)

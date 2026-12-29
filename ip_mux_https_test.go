@@ -10,12 +10,13 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/http2"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -371,133 +372,132 @@ func TestDohCacheForwardQuietRace(t *testing.T) {
 	}
 }
 
+// serveHttpsFallbackDoh is the far end of one in-memory connection to a DoH
+// server: TLS, then HTTP/2 with handler.
+func serveHttpsFallbackDoh(conn net.Conn, certificate tls.Certificate, handler http.Handler) {
+	tlsConn := tls.Server(conn, &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		NextProtos:   []string{"h2"},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		conn.Close()
+		return
+	}
+	(&http2.Server{}).ServeConn(tlsConn, &http2.ServeConnOpts{Handler: handler})
+}
+
 // TestUpgradeMuxHttpsLocalFallback verifies that opaque browser records get
 // the same bounded startup/stall fallback as A/AAAA. A half-open tunnel query
 // must not hold Chromium's origin bundle until its own DNS deadline, and the
-// winning local response must cancel that tunnel request.
+// winning local response must cancel that tunnel request. Both caches use their
+// own HTTP clients over in-memory connections, in virtual time: how long the
+// host takes for the handshakes decides nothing, and the answer comes at the
+// handicap exactly.
 func TestUpgradeMuxHttpsLocalFallback(t *testing.T) {
-	tunnelStarted := make(chan struct{})
-	tunnelCanceled := make(chan struct{})
-	var tunnelStartedOnce sync.Once
-	var tunnelCanceledOnce sync.Once
-	tunnelServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tunnelStartedOnce.Do(func() { close(tunnelStarted) })
-		<-r.Context().Done()
-		tunnelCanceledOnce.Do(func() { close(tunnelCanceled) })
-	}))
-	defer tunnelServer.Close()
-	tunnelPool := x509.NewCertPool()
-	tunnelPool.AddCert(tunnelServer.Certificate())
+	dnsFailoverSynctest(t, func(t *testing.T) {
+		const localFallbackTimeout = 200 * time.Millisecond
+		tunnelCertificate, tunnelPool := memoryBoundIosDnsPathCertificate(t, []string{dnsFailoverServerA})
+		fallbackCertificate, fallbackPool := memoryBoundIosDnsPathCertificate(t, []string{dnsFailoverServerB})
 
-	var fallbackRequests atomic.Int32
-	fallbackServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fallbackRequests.Add(1)
-		raw, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		var tunnelRequests atomic.Int32
+		var tunnelCancels atomic.Int32
+		tunnelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tunnelRequests.Add(1)
+			<-r.Context().Done()
+			tunnelCancels.Add(1)
+		})
+		var fallbackRequests atomic.Int32
+		fallbackHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fallbackRequests.Add(1)
+			raw, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var parser dnsmessage.Parser
+			header, err := parser.Start(raw)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			question, err := parser.Question()
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.Write(buildHttpsAnswer(t, header.ID, question, []string{"203.0.113.65"}, nil))
+		})
+
+		harness := newDnsFailoverMux(t, newDnsFailoverServers(t), []string{dnsFailoverServerA}, nil, func(settings *UpgradeMuxSettings) {
+			settings.Dns.Resolver.TlsConfig = &tls.Config{RootCAs: tunnelPool}
+			settings.Dns.Fallback = &DnsResolverSettings{
+				EnableLocalDoh:   true,
+				LocalDohUrlsIpv4: []string{dnsFailoverServerB},
+				TlsConfig:        &tls.Config{RootCAs: fallbackPool},
+			}
+			settings.Dns.LocalFallbackTimeout = localFallbackTimeout
+			settings.Dns.ColdLocalFallbackTimeout = 0
+			settings.Dns.ResolveTimeout = 5 * time.Second
+		})
+		defer harness.close()
+		mux := harness.mux
+		fallback := buildFallbackDohCache(dnsUpgradeSettings(mux.settings.Load()), mux.postQuantumRequired)
+		defer fallback.Close()
+		mux.fallbackDohCache.Store(fallback)
+		dialInMemory := func(cache *DohCache, certificate tls.Certificate, handler http.Handler) http.RoundTripper {
+			// the cache's own dial, so its Close ends the connections
+			dial := cache.lifecycle.connDialContext(func(ctx context.Context, network string, address string) (net.Conn, error) {
+				client, server := net.Pipe()
+				go serveHttpsFallbackDoh(server, certificate, handler)
+				return client, nil
+			})
+			return httpClientWithDialer(cache.settings, dial, &dohTlsNameCounts{}, nil).Transport
 		}
-		var parser dnsmessage.Parser
-		header, err := parser.Start(raw)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		harness.cache.remoteClient.httpClient.Transport = dialInMemory(harness.cache, tunnelCertificate, tunnelHandler)
+		fallback.localClient.httpClient.Transport = dialInMemory(fallback, fallbackCertificate, fallbackHandler)
+
+		start := time.Now()
+		harness.send("fallback-https.example.test", dnsTypeHttps, 0x6501)
+		time.Sleep(localFallbackTimeout - time.Nanosecond)
+		synctest.Wait()
+		if tunnel, local := tunnelRequests.Load(), fallbackRequests.Load(); tunnel != 1 || local != 0 {
+			t.Fatalf("before the handicap ends: tunnel requests=%d, fallback requests=%d, want 1 and 0", tunnel, local)
 		}
-		question, err := parser.Question()
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		reply, ok := harness.reply(0x6501)
+		if !ok {
+			t.Fatal("local HTTPS fallback did not answer")
 		}
-		w.Header().Set("Content-Type", "application/dns-message")
-		w.Write(buildHttpsAnswer(t, header.ID, question, []string{"203.0.113.65"}, nil))
-	}))
-	defer fallbackServer.Close()
-	fallbackPool := x509.NewCertPool()
-	fallbackPool.AddCert(fallbackServer.Certificate())
+		if elapsed := reply.time.Sub(start); elapsed != localFallbackTimeout {
+			t.Fatalf("local HTTPS fallback took %s, want %s", elapsed, localFallbackTimeout)
+		}
+		if got := tunnelCancels.Load(); got != 1 {
+			t.Fatal("local HTTPS fallback did not cancel the losing tunnel request")
+		}
+		if got := fallbackRequests.Load(); got != 1 {
+			t.Fatalf("fallback requests=%d, want 1", got)
+		}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	rec := &ipMuxRecorder{}
-	settings := DefaultUpgradeMuxSettings()
-	settings.Dns.Resolver = &DnsResolverSettings{
-		EnableLocalDoh:   true,
-		LocalDohUrlsIpv4: []string{tunnelServer.URL},
-		TlsConfig:        &tls.Config{RootCAs: tunnelPool},
-	}
-	settings.Dns.Fallback = &DnsResolverSettings{
-		EnableLocalDoh:   true,
-		LocalDohUrlsIpv4: []string{fallbackServer.URL},
-		TlsConfig:        &tls.Config{RootCAs: fallbackPool},
-	}
-	settings.Dns.LocalFallbackTimeout = 200 * time.Millisecond
-	settings.Dns.ColdLocalFallbackTimeout = 0
-	settings.Dns.ResolveTimeout = 5 * time.Second
-	mux, err := NewUpgradeMux(
-		ctx,
-		TransferPath{},
-		protocol.ProvideMode_Network,
-		0,
-		rec.receive,
-		settings,
-		NewNoopLogger(),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mux.Close()
-	mux.SetUpstream(rec.upstream)
-
-	start := time.Now()
-	if !mux.SendPacket(
-		TransferPath{},
-		protocol.ProvideMode_Network,
-		dnsQueryPacketTyped(t, "fallback-https.example.test.", dnsTypeHttps, 0x6501),
-		0,
-	) {
-		t.Fatal("HTTPS query was not claimed")
-	}
-	select {
-	case <-tunnelStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("tunnel HTTPS request did not start")
-	}
-	if !waitForCondition(2*time.Second, func() bool {
-		_, received := rec.counts()
-		return received == 1
-	}) {
-		t.Fatal("local HTTPS fallback did not answer")
-	}
-	if elapsed := time.Since(start); 2*time.Second <= elapsed {
-		t.Fatalf("local HTTPS fallback took %s, want <2s", elapsed)
-	}
-	select {
-	case <-tunnelCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("local HTTPS fallback did not cancel the losing tunnel request")
-	}
-	if got := fallbackRequests.Load(); got != 1 {
-		t.Fatalf("fallback requests=%d, want 1", got)
-	}
-
-	packet := rec.receivedPackets()[0]
-	_, payload, err := ParseIpPathWithPayload(packet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	header, question, _ := parseDnsBlockedReply(t, packet)
-	if header.RCode != dnsmessage.RCodeSuccess || question.Type != dnsTypeHttps {
-		t.Fatalf("fallback reply rcode/type = %v/%v, want NOERROR/HTTPS", header.RCode, question.Type)
-	}
-	if hints := parseHttpsHints(payload); !slices.Contains(hints, netip.MustParseAddr("203.0.113.65")) {
-		t.Fatalf("fallback HTTPS hints=%v, want 203.0.113.65", hints)
-	}
-	if !waitForCondition(time.Second, func() bool {
-		mux.inflightLock.Lock()
-		defer mux.inflightLock.Unlock()
-		return mux.inflight[NewDohKey(dnsTypeHttps.String(), "fallback-https.example.test")] == nil
-	}) {
-		t.Fatal("fallback HTTPS flight did not retire after the tunnel worker canceled")
-	}
+		var message dnsmessage.Message
+		if err := message.Unpack(reply.payload); err != nil {
+			t.Fatal(err)
+		}
+		if message.RCode != dnsmessage.RCodeSuccess || len(message.Questions) != 1 || message.Questions[0].Type != dnsTypeHttps {
+			t.Fatalf("fallback reply rcode/questions = %v/%v, want NOERROR/HTTPS", message.RCode, message.Questions)
+		}
+		if hints := parseHttpsHints(reply.payload); !slices.Contains(hints, netip.MustParseAddr("203.0.113.65")) {
+			t.Fatalf("fallback HTTPS hints=%v, want 203.0.113.65", hints)
+		}
+		func() {
+			mux.inflightLock.Lock()
+			defer mux.inflightLock.Unlock()
+			if mux.inflight[NewDohKey(dnsTypeHttps.String(), "fallback-https.example.test")] != nil {
+				t.Fatal("fallback HTTPS flight did not retire after the tunnel worker canceled")
+			}
+		}()
+	})
 }
 
 // TestUpgradeMuxHttpsTunnelWinnerSkipsLocalFallback guards the privacy side

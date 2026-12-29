@@ -50,15 +50,12 @@ subset. This is TTL/hop-limit mirroring, not a complete browser TCP profile.
   TCP SYN, but precedes the first ordinary UDP write. Socket-option refusal
   never fails the flow; existing control-chain errors retain their behavior.
   Ordinary client-strategy dials have no provider target and are unchanged.
-- `TcpBufferSettings.ProviderKeepAliveConfig *net.KeepAliveConfig` optionally
-  overrides keepalive after connect, including explicit disablement. Nil
-  preserves existing behavior. No unverified Chrome timing is selected:
-  default `ConnectSettings` still explicitly use 5-second idle/interval and
-  one probe. Provider overrides do not change client-strategy recovery.
+- Upstream sockets keep the keepalive of the dial: default `ConnectSettings`
+  use 5-second idle/interval and one probe, and a host-supplied dialer its own.
 - `LocalUserNat.EgressRealismStats()` exposes fixed-size, cumulative atomic
   counters shared across protocols, families, and dispatch shards: observed
   flows, mode, invalid TTL, pre/post-connect sockets, native TTL agreement,
-  failed reads/applies, unavailable sockets, and keepalive override failures.
+  failed reads/applies, and unavailable sockets.
   These are local aggregate diagnostics, not new per-source protocol fields.
   Socket counts can exceed flow counts if dialing creates multiple sockets;
   snapshots are concurrent-safe but not atomic across all fields.

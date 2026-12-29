@@ -320,6 +320,9 @@ func buildEquivalentAckFrame(m *sendAckFrame) *protocol.TransferFrame {
 		ordinal := m.immediateSequenceNumber
 		ack.ImmediateSequenceNumber = &ordinal
 	}
+	if m.held != nil {
+		ack.Held = m.held.protocol()
+	}
 	tf := &protocol.TransferFrame{
 		TransferPath: m.path.ToProtobuf(),
 	}
@@ -1623,8 +1626,10 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	// that now allocates only for that wire form. The ceiling is unchanged.
 	// The ACK's optional fixed-bounded predecessor field adds one generated
 	// byte-slice descriptor. Both the 704-byte cap and pool count stay fixed.
-	// Queued opening feedback adds only the optional generated message pointer.
-	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
+	// Queued opening feedback adds only the optional generated message pointer,
+	// and so does a grouped acknowledgement. Where its reader keeps that is
+	// one more.
+	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8+8+8) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
 		t.Fatalf("decoded TransferFrame owner=%d expected=%d, header-inclusive limit704, fixed pool256", size, want)
 	}
 	t.Logf(
@@ -1635,9 +1640,10 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	ackSize := unsafe.Sizeof(receiveAckMessage{})
 	// The existing 104-byte compact handoff gains exactly the declared
 	// Immediate ordinal/flags/alignment state, not a new queue or count.
+	// A grouped acknowledgement adds the pointer to what is held.
 	// Keep the separately accounted wrapper class and fixed 1-KiB Pack envelope.
-	if want := uintptr(104 + immediateAckOrdinalStateByteCount); ackSize != want {
-		t.Fatalf("compact receive ACK size = %d, want exact baseline plus Immediate receipt state, %d", ackSize, want)
+	if want := uintptr(104 + immediateAckOrdinalStateByteCount + groupedAckHeldStateByteCount); ackSize != want {
+		t.Fatalf("compact receive ACK size = %d, want exact baseline plus Immediate receipt and grouped answer state, %d", ackSize, want)
 	}
 	t.Logf("compact receive ACK=%d bytes", ackSize)
 }

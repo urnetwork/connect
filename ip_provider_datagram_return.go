@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/urnetwork/connect/protocol"
@@ -12,12 +13,16 @@ import (
 // packetization owner. This sender adds no packet channel or per-flow worker.
 // A refused zero-timeout Pack remains on that same bounded owner until retry.
 type providerDatagramSender struct {
-	provider   *RemoteUserNatProvider
-	mutex      sync.Mutex
-	head, tail *providerDatagramReturn
-	closed     bool
-	wake       chan struct{}
-	done       chan struct{}
+	provider *RemoteUserNatProvider
+	mutex    sync.Mutex
+	arrivals providerDatagramQueue
+	closed   bool
+	arrived  chan struct{} // a datagram is in arrivals
+	wake     chan struct{} // something changed for one that waits
+	done     chan struct{}
+	// what the datagrams hold that wait behind an earlier one of their flow
+	// (takeAheadCredit)
+	aheadByteCount atomic.Int64
 }
 
 type providerDatagramReturn struct {
@@ -27,18 +32,24 @@ type providerDatagramReturn struct {
 	flowContext           context.Context
 	path                  IpPath
 	prepared              *preparedSendMemory
+	aheadByteCount        ByteCount // its part of the sender's
 	released              func()
+	lease                 *udpReturnReadLease // told when the last packet waits in the send queue; nil when others own the read too
+	singlePacket          [1][]byte           // the list of a datagram in one packet: the flow's own is the next read's by then
 	ack                   *providerDatagramAck
 	packetIndex           int
 	awaiting              bool
 	policyChecked         bool
 	nextAttempt           time.Time
+	ahead, behind         *providerDatagramReturn // its neighbours in the flow, while they are not done
+	parked                bool                    // it waits behind one ahead, in no list
+	ending                bool                    // its flow ended, and the send queue has to let it go
 	publicDispatch        *providerDatagramPublicDispatch
 	admissionObservations *sendPackAdmissionObservations
 }
 
 func newProviderDatagramSender(provider *RemoteUserNatProvider) *providerDatagramSender {
-	sender := &providerDatagramSender{provider: provider, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	sender := &providerDatagramSender{provider: provider, arrived: make(chan struct{}, 1), wake: make(chan struct{}, 1), done: make(chan struct{})}
 	go func() { defer close(sender.done); sender.run() }()
 	return sender
 }
@@ -70,19 +81,76 @@ func (sender *providerDatagramSender) readCreditBudget() *TransferMemoryBudget {
 	return sender.provider.memoryBudget()
 }
 
+// The part of the read budget that datagrams behind an earlier one of their flow may
+// hold, all flows together: a quarter. The rest is for the downloads' messages and for
+// the first datagram of each flow, which alone was read before.
+const providerDatagramAheadBudgetDivisor = 4
+
+// Whether a datagram that is read ahead could be paid for now.
+func (sender *providerDatagramSender) aheadCreditFits(byteCount ByteCount) bool {
+	budget := sender.readCreditBudget()
+	return budget == nil || byteCount <= budget.Available() &&
+		sender.aheadByteCount.Load()+int64(byteCount) <= int64(budget.liveTotalByteCount()/providerDatagramAheadBudgetDivisor)
+}
+
+// Pays for a datagram that is read while an earlier one of its flow waits in the send
+// queue. It takes what is free and stands in no line for it: a refused flow asks again
+// when one of its own has left, and gets the credit of a first one then at the latest.
+func (sender *providerDatagramSender) takeAheadCredit(byteCount ByteCount) (*preparedSendMemory, bool) {
+	budget := sender.readCreditBudget()
+	if budget == nil {
+		return nil, true
+	}
+	if sender.aheadByteCount.Add(int64(byteCount)) <= int64(budget.liveTotalByteCount()/providerDatagramAheadBudgetDivisor) {
+		if credit, admitted := prepareSendMemory(budget, byteCount); admitted {
+			return credit, true
+		}
+	}
+	sender.aheadByteCount.Add(-int64(byteCount))
+	return nil, false
+}
+
 func (sender *providerDatagramSender) prepareUdp(sequence *UdpSequence, readBytes int, released func()) (udpReturnReadConsumer, bool) {
 	provider := sender.provider
-	if provider.ctx.Err() != nil || !provider.memoryOperations.start() {
+	if provider.ctx.Err() != nil {
+		return nil, false
+	}
+	creditByteCount := providerUdpReadCredit(sequence, readBytes, provider.settings.ProtocolVersion < 2)
+	ahead := 0 < sequence.returnReadPlacedCount.Load()
+	if ahead && !sender.aheadCreditFits(creditByteCount) {
+		// Whatever memory comes free wakes all that ask, and beside a full line most
+		// of them ask in vain.
+		return nil, false
+	}
+	if !provider.memoryOperations.start() {
+		return nil, false
+	}
+	if sequence.returnReadCreditQueued(sender.readCreditBudget()) {
+		// Its credit's grant wakes it. Taking a place only to give it back
+		// would keep that from a source that can use it.
+		provider.memoryOperations.finish()
 		return nil, false
 	}
 	source, transferKey := sequence.transferState.get()
 	lifecycle := provider.acquireSourceLifecycle(source.SourceId)
 	if lifecycle == nil {
+		// Those with a place may need the credit to finish and free one.
+		sequence.giveUpReturnReadCredit(sender.readCreditBudget())
 		provider.memoryOperations.finish()
 		return nil, false
 	}
-	credit, admitted := sequence.takeReturnReadCredit(sender.readCreditBudget(),
-		providerUdpReadCredit(sequence, readBytes, provider.settings.ProtocolVersion < 2))
+	var credit *preparedSendMemory
+	var admitted bool
+	aheadByteCount := ByteCount(0)
+	if ahead {
+		aheadByteCount = creditByteCount
+		credit, admitted = sender.takeAheadCredit(creditByteCount)
+	} else {
+		credit, admitted = sequence.takeReturnReadCredit(sender.readCreditBudget(), creditByteCount)
+	}
+	if credit == nil {
+		aheadByteCount = 0
+	}
 	if !admitted {
 		provider.releaseSourceLifecycle(source.SourceId, lifecycle)
 		provider.memoryOperations.finish()
@@ -91,6 +159,7 @@ func (sender *providerDatagramSender) prepareUdp(sequence *UdpSequence, readByte
 	provideMode := provider.sourceReturnProvideMode(source.SourceId, sequence.provideMode)
 	return &providerDatagramReturn{
 		sender: sender, flowContext: sequence.ctx, path: *sequence.IpPath(), prepared: credit, released: released,
+		aheadByteCount: aheadByteCount,
 		item: providerReturnItem{
 			source: source.LocalMask(), transferKey: providerReplyTransferKey(transferKey, provideMode),
 			provideMode: provideMode, recoveryMode: receiveRecoveryModePreparedDatagram,
@@ -104,7 +173,15 @@ func (owner *providerDatagramReturn) abort() {
 	owner.finish(false, false)
 }
 
+func (owner *providerDatagramReturn) leased(lease *udpReturnReadLease) {
+	owner.lease = lease
+}
+
 func (owner *providerDatagramReturn) commit(packets [][]byte) {
+	if len(packets) == 1 {
+		owner.singlePacket[0] = packets[0]
+		packets = owner.singlePacket[:]
+	}
 	owner.item.packets = packets
 	actualCredit := ByteCount(0)
 	for _, packet := range packets {
@@ -117,6 +194,10 @@ func (owner *providerDatagramReturn) commit(packets [][]byte) {
 		owner.finish(false, true)
 		return
 	}
+	if 0 < owner.aheadByteCount {
+		owner.sender.aheadByteCount.Add(int64(actualCredit - owner.aheadByteCount))
+		owner.aheadByteCount = actualCredit
+	}
 	owner.sender.append(owner)
 }
 
@@ -127,15 +208,10 @@ func (sender *providerDatagramSender) append(owner *providerDatagramReturn) {
 		owner.finish(false, true)
 		return
 	}
-	if sender.tail == nil {
-		sender.head = owner
-	} else {
-		sender.tail.next = owner
-	}
-	sender.tail = owner
+	sender.arrivals.push(owner)
 	sender.mutex.Unlock()
 	select {
-	case sender.wake <- struct{}{}:
+	case sender.arrived <- struct{}{}:
 	default:
 	}
 }
@@ -143,21 +219,26 @@ func (sender *providerDatagramSender) append(owner *providerDatagramReturn) {
 func (sender *providerDatagramSender) takeAll() *providerDatagramReturn {
 	sender.mutex.Lock()
 	defer sender.mutex.Unlock()
-	head := sender.head
-	sender.head, sender.tail = nil, nil
-	return head
+	return sender.arrivals.takeAll()
 }
 
 func (sender *providerDatagramSender) run() {
+	// those that arrived and are not done
+	waiting := providerDatagramQueue{}
 	defer func() {
 		sender.mutex.Lock()
 		sender.closed = true
 		sender.mutex.Unlock()
-		for owner := sender.takeAll(); owner != nil; {
-			next := owner.next
-			owner.next = nil
-			owner.finish(false, true)
-			owner = next
+		for _, owner := range [...]*providerDatagramReturn{waiting.takeAll(), sender.takeAll()} {
+			for owner != nil {
+				next := owner.next
+				if behind := owner.behind; behind != nil && behind.parked {
+					behind.next, next = next, behind
+				}
+				owner.next, owner.ahead, owner.behind = nil, nil, nil
+				owner.finish(false, true)
+				owner = next
+			}
 		}
 	}()
 	retry := sender.provider.settings.ReturnSendRetryTimeout
@@ -170,36 +251,30 @@ func (sender *providerDatagramSender) run() {
 	}
 	defer timer.Stop()
 	closing := false
+	// Whether those that wait are looked at too. Nothing changes for them when
+	// another datagram arrives, and many may wait.
+	lookAtWaiting := true
+	var capacity <-chan struct{}
+	var deadline <-chan time.Time
 	for {
-		var capacity <-chan struct{}
-		if budget := sender.provider.client.settings.SendBufferSettings.ResendQueueBudget; budget != nil {
-			capacity = budget.CapacityNotify()
-		}
 		if sender.provider.ctx.Err() != nil {
 			closing = true
 			sender.mutex.Lock()
 			sender.closed = true
 			sender.mutex.Unlock()
 		}
-		pending := false
-		for owner := sender.takeAll(); owner != nil; {
-			next := owner.next
-			owner.next = nil
-			if owner.step(retry) {
-				// Requeue without publishing another wake: otherwise a refused
-				// Pack would drive a self-waking busy loop instead of paced retry.
-				sender.mutex.Lock()
-				if sender.tail == nil {
-					sender.head = owner
-				} else {
-					sender.tail.next = owner
-				}
-				sender.tail = owner
-				sender.mutex.Unlock()
-				pending = true
+		if lookAtWaiting {
+			if budget := sender.provider.client.settings.SendBufferSettings.ResendQueueBudget; budget != nil {
+				capacity = budget.CapacityNotify()
 			}
-			owner = next
+			waiting.step(waiting.takeAll(), retry)
 		}
+		arrivals := sender.takeAll()
+		for owner := arrivals; owner != nil; owner = owner.next {
+			owner.followFlow()
+		}
+		waiting.step(arrivals, retry)
+		pending := waiting.head != nil
 		if closing && !pending {
 			return
 		}
@@ -207,11 +282,11 @@ func (sender *providerDatagramSender) run() {
 		if closing {
 			providerDone = nil
 		}
-		var deadline <-chan time.Time
-		if pending {
+		if pending && deadline == nil {
 			timer.Reset(retry)
 			deadline = timer.C
 		}
+		lookAtWaiting = true
 		select {
 		case <-providerDone:
 		case <-sender.wake:
@@ -219,14 +294,92 @@ func (sender *providerDatagramSender) run() {
 		case <-capacity:
 			sender.provider.localUserNat.providerReturnCapacity.notify()
 		case <-deadline:
-		}
-		if pending && !timer.Stop() {
+			deadline = nil
+		case <-sender.arrived:
 			select {
-			case <-timer.C:
+			case <-sender.wake:
+				// an earlier datagram of the same flow may have to go first
+				sender.provider.localUserNat.providerReturnCapacity.notify()
 			default:
+				lookAtWaiting = closing
 			}
 		}
+		if lookAtWaiting && deadline != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			deadline = nil
+		}
 	}
+}
+
+// Datagrams in the order in which they came.
+type providerDatagramQueue struct {
+	head, tail *providerDatagramReturn
+}
+
+func (queue *providerDatagramQueue) push(owner *providerDatagramReturn) {
+	if queue.tail == nil {
+		queue.head = owner
+	} else {
+		queue.tail.next = owner
+	}
+	queue.tail = owner
+}
+
+func (queue *providerDatagramQueue) takeAll() *providerDatagramReturn {
+	head := queue.head
+	queue.head, queue.tail = nil, nil
+	return head
+}
+
+// Takes each from owner on one step further, and queues those that are not done. It
+// publishes no wake for them: a refused Pack would drive a self-waking busy loop
+// instead of a paced retry.
+// A datagram in the send queue behind one of its flow leaves after that one, so it is
+// looked at again only when that one is done, or when the flow has ended.
+func (queue *providerDatagramQueue) step(owner *providerDatagramReturn, retry time.Duration) {
+	for owner != nil {
+		next := owner.next
+		owner.next = nil
+		waits := owner.step(retry)
+		if behind := owner.behind; behind != nil && (!waits || owner.ending) {
+			if behind.parked {
+				behind.parked = false
+				behind.next, next = next, behind
+			}
+			if !waits {
+				owner.behind, behind.ahead = nil, nil
+			}
+		}
+		if waits {
+			if owner.ahead != nil && owner.placed() && !owner.ending {
+				owner.parked = true
+			} else {
+				queue.push(owner)
+			}
+		}
+		owner = next
+	}
+}
+
+// Links a datagram that arrived to the one before it in its flow, if that one is not
+// done. Only the sender's goroutine touches the links of its datagrams.
+func (owner *providerDatagramReturn) followFlow() {
+	if owner.lease == nil {
+		return
+	}
+	if ahead := owner.lease.sequence.returnReadLast.Swap(owner); ahead != nil && ahead.sender == owner.sender {
+		owner.ahead, ahead.behind = ahead, owner
+	}
+}
+
+// Whether all of it is in the send queue.
+func (owner *providerDatagramReturn) placed() bool {
+	return owner.awaiting && owner.packetIndex+1 == len(owner.item.packets)
 }
 
 func (owner *providerDatagramReturn) step(retry time.Duration) bool {
@@ -235,6 +388,7 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 		if owner.awaiting && !owner.ack.handoff.cancelBeforeHandoff() {
 			// Provider teardown joins queued ownership, not a peer ACK. A
 			// materialized reliable flight remains detached and charged.
+			owner.ending = true
 			return true
 		}
 		owner.finish(false, true)
@@ -288,7 +442,7 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 			return true
 		}
 	}
-	if time.Now().Before(owner.nextAttempt) {
+	if time.Now().Before(owner.nextAttempt) && !(owner.ack != nil && owner.ack.place.ready()) {
 		return true
 	}
 	packet := owner.item.packets[owner.packetIndex]
@@ -303,6 +457,7 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 	if !owner.ack.credit.growRequired() {
 		return true
 	}
+	owner.ack.place.behind = owner.lease.behindPlaced()
 	options := providerReturnTransferOptions(provider.client.settings.DefaultTransferOpts, owner.item.provideMode, owner.item.transferKey)
 	options.Ack = !provider.settings.UdpTransferNoAck
 	// the observer holds the detached ack and the small stats edge, never the
@@ -349,9 +504,14 @@ func (owner *providerDatagramReturn) step(retry time.Duration) bool {
 		}
 	}
 	if sent {
+		// a write past the queue leaves the place unused
+		owner.ack.place.leave()
 		owner.awaiting = true
 		owner.ack.admitted()
 		provider.countReturnAdmitted(owner.ack.attribution)
+		if written, _, _ := owner.ack.disposition(); !written && owner.placed() {
+			owner.lease.releasePlace()
+		}
 	} else {
 		owner.nextAttempt = time.Now().Add(retry)
 	}
@@ -366,6 +526,7 @@ func (owner *providerDatagramReturn) newAck(credit *preparedSendMemory, attribut
 	}
 	return &providerDatagramAck{credit: credit, wake: owner.sender.wake,
 		handoff:  preparedSendHandoff{upstreamWake: owner.sender.wake},
+		place:    sendPackPlace{wake: owner.sender.wake},
 		evidence: evidence, observer: provider.returnAckTargetForTest, attribution: attribution}
 }
 
@@ -399,8 +560,13 @@ func (owner *providerDatagramReturn) finish(sent, softwareFailure bool) {
 	if owner.item.observerToken != 0 {
 		provider.observeReturnSend(&owner.item, providerReturnSendResult{packetCount: len(owner.item.packets), packetByteCount: owner.item.packetByteCount, sent: sent})
 	}
+	if owner.lease != nil {
+		owner.lease.sequence.returnReadLast.CompareAndSwap(owner, nil)
+	}
 	owner.item.returnPackets()
 	owner.prepared.release()
+	owner.sender.aheadByteCount.Add(-int64(owner.aheadByteCount))
+	owner.aheadByteCount = 0
 	provider.releaseSourceLifecycle(owner.item.source.SourceId, owner.item.sourceLifecycle)
 	provider.memoryOperations.finish()
 	released := owner.released

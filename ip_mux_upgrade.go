@@ -73,7 +73,10 @@ type DnsUpgradeSettings struct {
 	// flight retries at once through the others, until ResolveTimeout ends
 	// it. While cold, one attempt may use the whole ResolveTimeout, as a
 	// tunnel that is still forming needs, except after a mid-session network
-	// change (NetworkChangeAttemptTimeout). Non-positive disables the cap.
+	// change (NetworkChangeAttemptTimeout). The first answer to another
+	// attempt ends that: from then on it has the warm cap, since its servers
+	// are then what does not answer, not the tunnel. So does an error of one of
+	// the attempt's own servers. Non-positive disables the cap.
 	WarmAttemptTimeout time.Duration
 	// The caps on one tunnel DoH attempt, and on one in-tunnel DoH connect,
 	// after a mid-session network change (UpgradeMux.NetworkChanged once the
@@ -102,12 +105,16 @@ type DnsUpgradeSettings struct {
 	// answer served stale is a failed resolution. Non-positive: failures
 	// never make it cold.
 	ColdFailureCount int
-	// The waits before an A/AAAA flight retries an attempt that failed before
-	// any deadline, one retry per entry: each retry rebuilds a full server
+	// The waits before a flight retries an attempt that failed before any
+	// deadline (for HTTPS and the other raw types, one that reached no
+	// server, and only while no question waits for its pipeline), one retry
+	// per entry: each retry rebuilds a full server
 	// fan-out, and once the pipeline retires the clients' own retransmits
 	// start a fresh one anyway, so a long schedule only holds pipeline
 	// memory. An attempt the warm cap ended is retried at once and uses
-	// none. Empty: no retry after a fast failure.
+	// none. An address question that a server truncated its answer to uses one
+	// for each further attempt without the wait. Empty: no retry after a fast
+	// failure.
 	RetryBackoffs []time.Duration
 	// The RFC 8767 client response timer: when a flight's live lookup has
 	// not answered within it and the resolver keeps an expired answer still
@@ -133,7 +140,8 @@ type DnsUpgradeSettings struct {
 	// tunnel while the tunnel DoH is warm (DohDialTimeout, read live; a cold
 	// connect keeps the tun's 30s, which parks it until a forming tunnel can
 	// carry it, except after a mid-session network change,
-	// NetworkChangeDohDialTimeout), its tls handshake (DohTlsTimeout), and
+	// NetworkChangeDohDialTimeout, and from the tunnel's next answer has the
+	// warm one), its tls handshake (DohTlsTimeout), and
 	// the HTTP/2 health check of a pooled connection
 	// (DohHttp2ReadIdleTimeout, then DohHttp2PingTimeout; see
 	// DohSettings.Http2ReadIdleTimeout). The last
@@ -145,6 +153,18 @@ type DnsUpgradeSettings struct {
 	DohTlsTimeout           time.Duration
 	DohHttp2ReadIdleTimeout time.Duration
 	DohHttp2PingTimeout     time.Duration
+	// The tries of an in-tunnel DoH connect that starts while the tunnel DoH
+	// is cold on a network where it has answered (DohSettings.DohDialTries):
+	// after the warm lease passed, or after failures, as through an outage.
+	// One connect over the whole time sends its syns 1, 2, 4 and 8s apart and
+	// then none for its last 15s, so names waited up to 15s after the tunnel
+	// was back; these keep them 7s apart at most. Together they are the tun's
+	// dial timeout, and the last, the longest, lets a slow tunnel's connect
+	// through. Of the two connects of a lookup only one is made of them; the
+	// other is one try, for a tunnel whose connect takes longer
+	// (DohSettings.DohDialTries). A first connect has one try. Read live.
+	// Empty: one try always.
+	ColdDohDialTries []time.Duration
 	// The tunnel DoH's request slots (DohSettings.MaxConcurrentHttpRequests,
 	// and twice as many resolutions): what the MemoryTarget's capacity allows
 	// over a request's reservation, at least DohHttpConcurrencyFloor, which
@@ -428,13 +448,21 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			DohTlsTimeout:           8 * time.Second,
 			DohHttp2ReadIdleTimeout: 10 * time.Second,
 			DohHttp2PingTimeout:     5 * time.Second,
-			// a browser origin wave is commonly A + AAAA + HTTPS for several
-			// names in parallel; admitting 32 requests let those records (and
-			// their server hedges) compete with the page's TCP handshakes and
-			// payload on the same P2P congestion window. Twelve keeps four
-			// complete three-record origins moving per wave without turning
-			// the resolver into a second bulk workload
-			DohHttpWaveSize: 12,
+			// a try's syns go out 0, 1, 3 and 7s after its start: the next
+			// try starts 1s after the last of them, and the third has what
+			// is left of the tun's 30s
+			ColdDohDialTries: []time.Duration{8 * time.Second, 8 * time.Second, 14 * time.Second},
+			// a browser asks A, AAAA and HTTPS for several names in parallel,
+			// and a page of news has 250 names: at 12 requests a round trip,
+			// ten without the hedges' slots, its questions alone took 7.5 s at
+			// 100 ms, and an ordinary page's eight names three round trips.
+			// 24 answer those eight in two and halve the rest. A request and
+			// its answer are a few hundred bytes, so a full wave is a few
+			// packets a round trip beside the page's own: in the full tunnel
+			// at 50 Mbit/s and 100 ms the pages around it start as fast as
+			// with 12 (server connect/perfvar,
+			// TestFullTunH1Sdk32PagesAroundAPageWithManyNames)
+			DohHttpWaveSize: 24,
 			// deliberately above a healthy selected-peer DNS RTT: the former
 			// 100 ms fired a redundant second-server request for nearly every
 			// real-device query once a multi-origin page put modest load on
@@ -486,8 +514,9 @@ func DefaultUpgradeMuxSettings() *UpgradeMuxSettings {
 			// goroutines, where 96 of 32 held 3.5 MB
 			MaxInflightQueries:       MemoryLowTierCount(defaultMaxInflightDnsQueries, 32),
 			MaxRespondersPerQuestion: MemoryLowTierCount(defaultMaxDnsRespondersPerQuestion, 8),
-			// with the low tier's 32 pipelines, a page of 53 names asked three
-			// ways at once; 128 waiting questions hold about 0.1 MB
+			// with the low tier's 32 pipelines, a page of 96 names asked three
+			// ways at once, where a browser asks for up to 64 at a time; 256
+			// waiting questions hold about 0.2 MB
 			MaxWaitingQueries: defaultMaxWaitingDnsQueries,
 			// handicapped local fallback, when the owner enables it: if the tunnel-DoH hasn't
 			// answered within 1s, also resolve over the local host egress. A real multi-origin Android page exposed the
@@ -554,7 +583,7 @@ const (
 	// defaultMaxInflightDnsQueries is the DnsUpgradeSettings.MaxInflightQueries default.
 	defaultMaxInflightDnsQueries = 96
 	// defaultMaxWaitingDnsQueries is the DnsUpgradeSettings.MaxWaitingQueries default.
-	defaultMaxWaitingDnsQueries = 128
+	defaultMaxWaitingDnsQueries = 256
 	// defaultMaxDnsRespondersPerQuestion is the DnsUpgradeSettings.MaxRespondersPerQuestion
 	// default.
 	defaultMaxDnsRespondersPerQuestion = 32
@@ -704,6 +733,11 @@ type UpgradeMux struct {
 	// the generation a mid-session network change started: until it is
 	// proven, the network change caps apply (tunnelDohNetworkChanged)
 	tunnelDohNetworkChangeGeneration atomic.Uint64
+	// ends at the next tunnel DoH answer; nil until an attempt or dial that
+	// has no cap asks for it, one for all of them (tunnelDohNextAnswer).
+	// Under tunnelDohStateLock
+	tunnelDohAnswerCtx    context.Context
+	tunnelDohAnswerCancel context.CancelFunc
 
 	// dnsProberRunning guards the single cold-phase warm-probe goroutine.
 	// Explicit warm/network-change requests are coalesced through one buffered
@@ -748,6 +782,10 @@ type UpgradeMux struct {
 	// (MaxWaitingQueries, startWaitingDnsFlights). None waits while fewer than
 	// MaxInflightQueries run. Guarded by inflightLock.
 	waitingQuestions []dnsWaitingQuestion
+	// the HTTPS and other raw questions that keep their pipeline while they
+	// wait for their next try, oldest first (pauseRawDnsFlight): each is closed
+	// when its question must give it to one that waits. Guarded by inflightLock.
+	pausedQuestions []chan struct{}
 	// what the questions in flight count in their dns memory targets: the
 	// flights' charges (dnsFlight.reservedByteCount) and the TCP/53
 	// connections'. Guarded by inflightLock.
@@ -787,6 +825,10 @@ type UpgradeMux struct {
 	// tuple to the provider that carried it. Installed with the batch upstream;
 	// nil for generic/server uses where provider affinity is not meaningful.
 	upstreamMultiClient atomic.Pointer[RemoteUserNatMultiClient]
+
+	// when an app last asked for a name that the tunnel has to look up, zero if
+	// never. See tunnelPacketMarks.
+	appAskedTime atomicHostTime
 }
 
 // Whether the owner requires post-quantum now (DnsUpgradeSettings.PostQuantumRequired),
@@ -963,6 +1005,7 @@ func upgradeMuxTunSettings(settings *UpgradeMuxSettings, log Logger) *TunSetting
 	tunSettings.DialRace = 1
 	if settings != nil && settings.Dns != nil {
 		tunSettings.DohTlsTimeout = settings.Dns.DohTlsTimeout
+		tunSettings.PacketMemoryTarget = settings.Dns.MemoryTarget
 	}
 	return tunSettings
 }
@@ -1110,6 +1153,26 @@ func (self *UpgradeMux) tunnelDohSettings(settings *UpgradeMuxSettings) *DohSett
 			if !self.tunnelDohCold() {
 				return settings.Dns.DohDialTimeout
 			}
+		}
+		return 0
+	}
+	// a dial of a cold tunnel that has carried answers before waits for it in
+	// several tries, whose syns stay close together, so it connects soon after
+	// the tunnel is back
+	dohSettings.DohDialTries = func() []time.Duration {
+		if settings := self.settings.Load(); settings != nil && settings.Dns != nil && self.tunnelDohColdAfterAnswer() {
+			return settings.Dns.ColdDohDialTries
+		}
+		return nil
+	}
+	// an attempt or dial that started without a cap is held to the warm caps
+	// from the path's next answer
+	dohSettings.DohPathProven = self.tunnelDohNextAnswer
+	// and an attempt whose own server sent an error, which comes over a tunnel
+	// that carries, to the attempt's from then
+	dohSettings.DohErrorCap = func() time.Duration {
+		if settings := self.settings.Load(); settings != nil && settings.Dns != nil {
+			return settings.Dns.WarmAttemptTimeout
 		}
 		return 0
 	}
@@ -1342,6 +1405,7 @@ func (self *UpgradeMux) answerDnsTcpQuery(query []byte, deliver func([]byte) boo
 
 	key := NewDohKey(question.Type.String(), domain)
 	self.firstLoad.dnsStart(key)
+	self.appAskedTime.Store(time.Now())
 	tunnelDohGeneration := self.tunnelDohGeneration.Load()
 	// the resolver or, while failed over, the failover: one of them, never
 	// both; an attempt the warm cap ended is retried at once (forwardTunnelDoh)
@@ -1893,6 +1957,14 @@ func (self *UpgradeMux) tunnelDohNetworkChanged() bool {
 		self.tunnelDohProvenGeneration.Load() != generation
 }
 
+// tunnelDohColdAfterAnswer reports whether the tunnel DoH is cold though the
+// current generation has answered: the warm lease passed, or resolutions
+// failed in a row. The tunnel did form on this network, so a dial waits for
+// one that may be back at any moment (DnsUpgradeSettings.ColdDohDialTries).
+func (self *UpgradeMux) tunnelDohColdAfterAnswer() bool {
+	return self.tunnelDohProvenGeneration.Load() == self.tunnelDohGeneration.Load() && self.tunnelDohCold()
+}
+
 // The live warm lease and cold failure count (DnsUpgradeSettings.WarmLease
 // and ColdFailureCount); zero, which disables both, without DNS settings.
 func (self *UpgradeMux) tunnelDohWarmPolicy() (time.Duration, int) {
@@ -1922,18 +1994,40 @@ func (self *UpgradeMux) markTunnelDohProven() {
 // generation before touching connections, so a late completion from an old
 // socket cannot make the replacement path appear warm.
 func (self *UpgradeMux) markTunnelDohProvenForGeneration(generation uint64) bool {
+	answerCancel, ok := func() (context.CancelFunc, bool) {
+		self.tunnelDohStateLock.Lock()
+		defer self.tunnelDohStateLock.Unlock()
+		if self.tunnelDohGeneration.Load() != generation {
+			return nil, false
+		}
+		self.tunnelDohLastSuccessNanos.Store(time.Now().UnixNano())
+		self.tunnelDohFailures.Store(0)
+		self.tunnelDohFailureGeneration.Store(generation)
+		// Publish the matching generation last. A lock-free reader that observes
+		// it also observes the success time and cleared failure count above.
+		self.tunnelDohProvenGeneration.Store(generation)
+		answerCancel := self.tunnelDohAnswerCancel
+		self.tunnelDohAnswerCtx = nil
+		self.tunnelDohAnswerCancel = nil
+		return answerCancel, true
+	}()
+	if answerCancel != nil {
+		// the path is warm: the attempts and dials without a cap get one
+		answerCancel()
+	}
+	return ok
+}
+
+// A context that ends at the next tunnel DoH answer of the current generation
+// (DohSettings.DohPathProven), shared by every attempt and dial that waits for
+// one. One that never comes leaves nothing running.
+func (self *UpgradeMux) tunnelDohNextAnswer() context.Context {
 	self.tunnelDohStateLock.Lock()
 	defer self.tunnelDohStateLock.Unlock()
-	if self.tunnelDohGeneration.Load() != generation {
-		return false
+	if self.tunnelDohAnswerCtx == nil {
+		self.tunnelDohAnswerCtx, self.tunnelDohAnswerCancel = context.WithCancel(context.Background())
 	}
-	self.tunnelDohLastSuccessNanos.Store(time.Now().UnixNano())
-	self.tunnelDohFailures.Store(0)
-	self.tunnelDohFailureGeneration.Store(generation)
-	// Publish the matching generation last. A lock-free reader that observes
-	// it also observes the success time and cleared failure count above.
-	self.tunnelDohProvenGeneration.Store(generation)
-	return true
+	return self.tunnelDohAnswerCtx
 }
 
 // markTunnelDohUnproven advances the resolver generation and clears failures.
@@ -2021,6 +2115,13 @@ func (self *UpgradeMux) coldDohProbeNeeded() bool {
 // not open speculative DoH connections or retain their retry workers.
 func (self *UpgradeMux) dnsUpgradeEnabled() bool {
 	return dnsResolverSettings(self.settings.Load()) != nil
+}
+
+// AnswersDns reports whether the mux answers its host's DNS questions itself. A
+// question then opens no flow: it is one of at most MaxInflightQueries pipelines and
+// MaxWaitingQueries waiting questions (DnsUpgradeSettings), whatever its host asks.
+func (self *UpgradeMux) AnswersDns() bool {
+	return self.dnsUpgradeEnabled()
 }
 
 // ensureColdProber starts at most one background warm-probe worker. A cold mux
@@ -2605,6 +2706,7 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 	if self.answerFromCache(responder, forward, question.Type, recordType, domain) {
 		return true
 	}
+	self.appAskedTime.Store(time.Now())
 	fl, answerStale := self.attachDnsResponder(key, responder)
 	if answerStale {
 		// the flight answered stale and refreshes: so is this query, at once
@@ -2788,6 +2890,11 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 		}
 		memoryTarget.Count(dnsResponderReserveByteCount)
 		self.inflightChargeByteCount += dnsResponderReserveByteCount
+		if last := len(self.pausedQuestions) - 1; 0 <= last {
+			// its pipeline would do nothing for longest
+			close(self.pausedQuestions[last])
+			self.pausedQuestions = self.pausedQuestions[:last]
+		}
 		self.waitingQuestions = append(self.waitingQuestions, dnsWaitingQuestion{
 			key: key,
 			flight: &dnsFlight{
@@ -2808,6 +2915,41 @@ func (self *UpgradeMux) tryAttachDnsResponder(key DohKey, responder dnsResponder
 	}
 	self.inflight[key] = fl
 	return fl, false, memoryTarget
+}
+
+// Waits for the next try of a question that no server was reached for, and reports
+// whether it may be made: not once ctx is done, nor once another question waits for
+// a pipeline, which this one then gives up at once. A browser can do without the
+// HTTPS record, not without the address.
+func (self *UpgradeMux) pauseRawDnsFlight(ctx context.Context, timeout time.Duration) bool {
+	giveWay := make(chan struct{})
+	paused := func() bool {
+		self.inflightLock.Lock()
+		defer self.inflightLock.Unlock()
+		if 0 < len(self.waitingQuestions) {
+			return false
+		}
+		self.pausedQuestions = append(self.pausedQuestions, giveWay)
+		return true
+	}()
+	if !paused {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-giveWay:
+	case <-ctx.Done():
+	}
+	self.inflightLock.Lock()
+	defer self.inflightLock.Unlock()
+	index := slices.Index(self.pausedQuestions, giveWay)
+	if index < 0 {
+		return false
+	}
+	self.pausedQuestions = slices.Delete(self.pausedQuestions, index, index+1)
+	return ctx.Err() == nil
 }
 
 // The questions that may resolve at once and those that may wait for them
@@ -2997,14 +3139,17 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 	// once, at its TTL (answerTtl). A failure — no records and no authoritative no-record
 	// answer, from both the tunnel and the fallback — sends nothing: the clients time out
 	// and retry, which the OS tolerates far better than a SERVFAIL or empty NOERROR reply
-	// it would surface as "can't resolve address". A sink answer (0.0.0.0, ::) and an
+	// it would surface as "can't resolve address". Only when a tunnel server truncated its
+	// answer is that what they get (result.truncated): the client then asks over TCP, or
+	// goes on with the name's other addresses. A sink answer (0.0.0.0, ::) and an
 	// authoritative miss that was a filtering block (blocked) are block answers: each
 	// delivery is counted (DnsResolverHealth.BlockedAnswerCount), and a sink is never
 	// named in the reverse index (ADBLOCK3RD B4). A stale answer leaves the tunnel worker
 	// resolving; any other cancels every losing worker. source names the worker's
 	// resolver in the lookups the delivery records.
-	reply := func(result dohLookupResult, source string) {
-		if len(result.addrs) == 0 && !result.authoritative {
+	reply := func(result tunnelDohResult, source string) {
+		answered := 0 < len(result.addrs) || result.authoritative
+		if !answered && !result.truncated {
 			return
 		}
 		var responders []dnsResponder
@@ -3040,7 +3185,11 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			cached: !result.fresh && !result.stale,
 			stale:  result.stale,
 		}
-		self.deliverDnsAnswer(responders, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, result.stale), origin)
+		if answered {
+			self.deliverDnsAnswer(responders, domain, result.addrs, result.blocked, self.answerTtl(result.ttl, result.stale), origin)
+		} else {
+			self.deliverDnsStatus(responders, domain, dnsmessage.RCodeSuccess, true, dnsAnswerOrigin{source: source})
+		}
 		self.firstLoad.dnsDone(key, true)
 	}
 
@@ -3123,14 +3272,15 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			if tunnelOk != nil {
 				close(tunnelOk) // the tunnel won — signal the fallback to skip its local query (no leak)
 			}
-		} else {
+		} else if !result.truncated {
 			// a failure here includes losing the fallback race (reply cancels the shared
 			// ctx) and an answer only stale: one loss can be a hiccup, a run of losses means
 			// the tunnel is stalled — flip cold and start the unraced probe that will
-			// re-prove recovery
+			// re-prove recovery. A server that truncated its answer did answer over the
+			// tunnel, which is no failure of it
 			self.recordTunnelDohFailure(tunnelDohGeneration)
 		}
-		reply(result.dohLookupResult, dnsTunnelLookupSource(result.primary))
+		reply(result, dnsTunnelLookupSource(result.primary))
 	})
 
 	// handicapped local fallback: if the tunnel-DoH hasn't produced an answer within
@@ -3154,7 +3304,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 				// the connect window closed while this query waited its handicap
 				return
 			}
-			reply(fallback.lookup(answeredCtx, recordType, domain), DnsLookupSourceFallback)
+			reply(tunnelDohResult{dohLookupResult: fallback.lookup(answeredCtx, recordType, domain)}, DnsLookupSourceFallback)
 		})
 	}
 
@@ -3173,7 +3323,7 @@ func (self *UpgradeMux) startDnsPipeline(key DohKey, fl *dnsFlight, recordType s
 			}
 			// read again: a refresh that landed meanwhile answers fresh
 			if addrs, ok := tunnelCache.staleLookup(recordType, domain, time.Now()); ok {
-				reply(dohLookupResult{addrs: addrs, authoritative: true, stale: true}, dnsTunnelLookupSource(tunnelCachePrimary))
+				reply(tunnelDohResult{dohLookupResult: dohLookupResult{addrs: addrs, authoritative: true, stale: true}}, dnsTunnelLookupSource(tunnelCachePrimary))
 			}
 		})
 	}
@@ -3774,11 +3924,14 @@ func appendSvcbHints(hints []netip.Addr, r *dnsmessage.SVCBResource) []netip.Add
 	return hints
 }
 
-// One tunnel resolution's outcome (resolveTunnelDoh): the lookup's, and whether
-// its final attempt went to the resolver (Resolver) rather than the failover.
+// One tunnel resolution's outcome (resolveTunnelDoh): the lookup's, whether
+// its final attempt went to the resolver (Resolver) rather than the failover,
+// and whether a server of any attempt truncated its answer
+// (dohFailedServers.setTruncated).
 type tunnelDohResult struct {
 	dohLookupResult
-	primary bool
+	primary   bool
+	truncated bool
 }
 
 // resolveTunnelDoh resolves over the tunnel DoH cache in use (the resolver's, or the failover's
@@ -3788,14 +3941,18 @@ type tunnelDohResult struct {
 // DnsUpgradeSettings.WarmAttemptTimeout) waited on a stalled exit or connection: it is retried
 // at once, and its stalled servers are demoted, so the retry goes through the others. An
 // attempt that failed before any deadline is retried after DnsUpgradeSettings.RetryBackoffs,
-// one retry per entry. An answer only stale is no fresh answer: it is returned when nothing
-// fresher comes, and the attempts go on to refresh the cache meanwhile.
+// one retry per entry, and asks the servers that have not failed the question first
+// (dohFailedServers). Once a server has truncated its answer, the attempts left, one per entry
+// of RetryBackoffs, follow at once: the servers do respond, and their client gets the truncated
+// answer when none has a whole one. An answer only stale is no fresh answer: it is returned when
+// nothing fresher comes, and the attempts go on to refresh the cache meanwhile.
 //
 // An attempt that went to the resolver is health evidence as soon as it ends
 // (recordResolverEvidence): a fresh answer a success, and the query's first
 // failed attempt its one failure, so a resolver that black-holes the exit
 // counts at its first failed attempt rather than when the retries run out. The
-// query's later failed attempts add nothing. ctx is canceled only by another
+// query's later failed attempts add nothing, nor does one after a server has
+// truncated its answer. ctx is canceled only by another
 // path answering first or the mux closing, since the caller replies after this
 // returns, so a canceled attempt is no failure.
 func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string, domain string) tunnelDohResult {
@@ -3810,17 +3967,26 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 	retryCount := 0
 	var result tunnelDohResult
 	var staleResult tunnelDohResult
+	attemptCtx := withDohFailedServers(ctx)
+	failedServers := dohFailedServersOf(attemptCtx)
+	truncated := false
 	for {
 		// paces the capped retries: an attempt shorter than this cannot spin
 		reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
 		doh, primary := self.activeTunnelDohCache()
 		result = tunnelDohResult{
-			dohLookupResult: doh.lookup(ctx, recordType, domain),
+			dohLookupResult: doh.lookup(attemptCtx, recordType, domain),
 			primary:         primary,
 		}
+		if !truncated && failedServers.anyTruncated() {
+			// it came over the tunnel, which works then
+			truncated = true
+			self.markTunnelDohProvenForGeneration(generation)
+		}
+		result.truncated = truncated
 		if result.primary {
 			failure := result.stale || (len(result.addrs) == 0 && !result.authoritative)
-			if !failure || !failureSeen {
+			if !failure || !failureSeen && !truncated {
 				failureSeen = failureSeen || failure
 				self.recordResolverEvidence(generation, start, readyAtStart, errors.Is(ctx.Err(), context.Canceled), result.dohLookupResult)
 			}
@@ -3834,6 +4000,11 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 		var retryWait <-chan time.Time
 		switch {
 		case ctx.Err() != nil:
+		case truncated:
+			if retryCount < len(retryBackoffs) {
+				retryWait = afterDelay(0)
+				retryCount += 1
+			}
 		case result.capped:
 			// at once, through the servers the stall did not demote
 			retryWait = reconnect.After()
@@ -3852,6 +4023,7 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 		break
 	}
 	if staleResult.stale {
+		staleResult.truncated = truncated
 		return staleResult
 	}
 	return result
@@ -3861,27 +4033,46 @@ func (self *UpgradeMux) resolveTunnelDoh(ctx context.Context, recordType string,
 // (activeTunnelDohCache), attempt by attempt, until it gets a fresh usable
 // response or ctx is done. An attempt the warm cap ended
 // (dohForwardResult.capped) is retried at once through the servers its stall
-// did not demote, as resolveTunnelDoh retries; an attempt that failed before
-// any deadline ends it, as a raw forward always has. A response only stale is
-// returned when nothing fresher comes. primary reports whether the returned
-// response's attempt went to the resolver rather than the failover.
+// did not demote, as resolveTunnelDoh retries, and one that reached no server
+// (dohForwardResult.unreached) after DnsUpgradeSettings.RetryBackoffs, one retry
+// per entry, as an address question is, but only while no other question waits for
+// its pipeline (pauseRawDnsFlight). Either asks the servers that have not
+// failed the question first (dohFailedServers). A server's response that is no
+// answer ends it when none stalled: some domains' servers fail every HTTPS
+// question, and a browser waits for that failure before it opens the page. A
+// response only stale is returned when nothing fresher comes. primary reports
+// whether the returned response's attempt went to the resolver rather than the
+// failover.
 func (self *UpgradeMux) forwardTunnelDoh(ctx context.Context, qType dnsmessage.Type, domain string) (dohForwardResult, bool) {
+	var retryBackoffs []time.Duration
+	if dns := self.settings.Load().Dns; dns != nil {
+		retryBackoffs = dns.RetryBackoffs
+	}
+	retryCount := 0
 	var result dohForwardResult
 	primary := true
 	var staleResult dohForwardResult
 	stalePrimary := true
+	attemptCtx := withDohFailedServers(ctx)
 	for {
 		// paces the capped retries: an attempt shorter than this cannot spin
 		reconnect := NewPacedReconnect(DefaultDialFallbackDelay)
 		var doh *DohCache
 		doh, primary = self.activeTunnelDohCache()
-		result = doh.forward(ctx, qType, domain)
+		result = doh.forward(attemptCtx, qType, domain)
 		if result.usable && !result.stale {
 			return result, primary
 		}
 		if result.stale {
 			staleResult = result
 			stalePrimary = primary
+		}
+		if result.unreached && !result.capped && retryCount < len(retryBackoffs) {
+			retryCount += 1
+			if self.pauseRawDnsFlight(ctx, retryBackoffs[retryCount-1]) {
+				continue
+			}
+			break
 		}
 		if !result.capped || ctx.Err() != nil {
 			break
@@ -4059,7 +4250,8 @@ func reverseEntryByteCount(serverNames []string) ByteCount {
 //
 // Each record is charged to the owner's dns memory target while the index keeps it
 // (chargeLocked), and every record that goes gives its charge back (removeLocked),
-// so the target counts what the index holds. The records give way to the owner's
+// so the target counts what the index holds. The most recently active records stay
+// within keptByteCount whatever the target lacks, those past it give way to the owner's
 // in-flight work (reclaim), and the charges end with the owner (close). The target's
 // lock is taken under the index's, never the reverse.
 type reverseIndex struct {
@@ -4069,6 +4261,9 @@ type reverseIndex struct {
 	maxEntries func() int
 	// the target the records are charged to; nil bounds nothing
 	memoryTarget *MemoryTarget
+	// the bytes of records that stay, counted, whatever the target lacks
+	// (reverseKeptByteCount)
+	keptByteCount ByteCount
 
 	lock    sync.Mutex
 	entries map[netip.Addr]reverseEntry
@@ -4087,9 +4282,21 @@ func newReverseIndex(maxEntries func() int, memoryTarget *MemoryTarget) *reverse
 	return &reverseIndex{
 		maxEntries:       maxEntries,
 		memoryTarget:     memoryTarget,
+		keptByteCount:    reverseKeptByteCount(memoryTarget.Capacity()),
 		entries:          map[netip.Addr]reverseEntry{},
 		learnedCallbacks: NewCallbackList[ServerNamesLearnedFunction](),
 	}
+}
+
+// The bytes of affinity records that an owner's dns memory target keeps whatever its
+// questions in flight take: an eighth of its capacity, some 700 records of one name on
+// the packet tunnel's. While all of them made room for a page's questions, which count
+// 16 KiB and more each, a large page left the addresses of the pages before it without
+// their names, and an app that dials an address from its own dns cache never asks for
+// the name again. As for the cached answers (dohCacheKeptByteCount). Zero for a target
+// without a capacity, which refuses nothing.
+func reverseKeptByteCount(targetByteCount ByteCount) ByteCount {
+	return max(0, targetByteCount/8)
 }
 
 // record associates domain with each of addrs (a DoH resolution), refreshing their
@@ -4149,9 +4356,11 @@ func (self *reverseIndex) record(addrs []netip.Addr, domain string) {
 }
 
 // chargeLocked moves the charge of addr's record, e, to byteCount. What it gains is
-// taken from the memory target (reserveDnsTargetRetained), the least-recently-active
-// other records going while the target lacks the room. False, with e's charge as it
-// was, when letting all of them go would not make it: they then stay.
+// counted at once within the bytes the index keeps in any case (keptByteCount), and past
+// those taken from the memory target, the least-recently-active other records going
+// while it lacks the room. False, with e's charge as it was, when the gain is more than
+// the kept bytes and letting all the others go would not make the room
+// (reserveDnsTargetRetained): they then stay.
 func (self *reverseIndex) chargeLocked(addr netip.Addr, e *reverseEntry, byteCount ByteCount) bool {
 	if byteCount < e.chargeByteCount {
 		self.memoryTarget.Release(e.chargeByteCount - byteCount)
@@ -4159,8 +4368,24 @@ func (self *reverseIndex) chargeLocked(addr netip.Addr, e *reverseEntry, byteCou
 		evict := func() bool {
 			return self.evictOldestSampleLocked(addr)
 		}
-		if !reserveDnsTargetRetained(self.memoryTarget, gainByteCount, self.chargeByteCount-e.chargeByteCount, evict) {
-			return false
+		if self.keptByteCount < gainByteCount {
+			if !reserveDnsTargetRetained(self.memoryTarget, gainByteCount, self.chargeByteCount-e.chargeByteCount, evict) {
+				return false
+			}
+		} else {
+			keepByteCount := dohCacheTargetRequestByteCount(self.memoryTarget.Capacity())
+			for {
+				if self.chargeByteCount+gainByteCount <= self.keptByteCount {
+					self.memoryTarget.Count(gainByteCount)
+					break
+				}
+				if self.memoryTarget.TryReserveLeaving(gainByteCount, keepByteCount) {
+					break
+				}
+				if !evict() {
+					return false
+				}
+			}
 		}
 	}
 	self.chargeByteCount += byteCount - e.chargeByteCount
@@ -4192,15 +4417,16 @@ func (self *reverseIndex) compactLocked() {
 }
 
 // reclaim lets the least-recently-active records go (evictOldestSampleLocked) until
-// they give at least byteCount back to the memory target, or none are left, and returns
-// what they gave back: names are retained state, and in-flight dns work that lacks the
-// room goes before them (MemoryTarget.AddReclaimer). Called with no lock of the target
+// they give at least byteCount back to the memory target, or the index is down to what it
+// keeps in any case (keptByteCount), and returns what they gave back: past that, names are
+// retained state, and in-flight dns work that lacks the room goes before them
+// (MemoryTarget.AddReclaimer). Called with no lock of the target
 // held. A closed index holds no charge, and keeps its records for the adopt.
 func (self *reverseIndex) reclaim(byteCount ByteCount) ByteCount {
 	self.lock.Lock()
 	defer self.lock.Unlock()
 	heldByteCount := self.chargeByteCount
-	for 0 < self.chargeByteCount && heldByteCount-self.chargeByteCount < byteCount && self.evictOldestSampleLocked(netip.Addr{}) {
+	for self.keptByteCount < self.chargeByteCount && heldByteCount-self.chargeByteCount < byteCount && self.evictOldestSampleLocked(netip.Addr{}) {
 	}
 	self.compactLocked()
 	return heldByteCount - self.chargeByteCount
@@ -4558,8 +4784,18 @@ func (self *UpgradeMux) SetUpstreamBatchClient(upstream *RemoteUserNatMultiClien
 		packet []byte,
 		timeout time.Duration,
 	) bool {
-		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true)
+		return upstream.sendPacketWithPolicy(source, provideMode, packet, timeout, true, self.tunnelPacketMarks(time.Now()))
 	})
+}
+
+// The marks of a packet that the tunnel's DNS connections send now. Once an app has
+// asked for a name since the host last slept, an app waits for it; before that it is
+// what an idle connection sends by itself, such as its pings.
+func (self *UpgradeMux) tunnelPacketMarks(now time.Time) groupMarks {
+	if self.appAskedTime.awake(now) {
+		return groupMarkTunnel
+	}
+	return groupMarkTunnel | groupMarkUnasked
 }
 
 // SetSettings updates the mux's DNS and HTTP policy at runtime. The tun's DohCache is

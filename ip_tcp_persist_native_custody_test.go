@@ -127,7 +127,7 @@ type persistNativeBridgeHooks struct {
 type persistNativeFixture struct {
 	// Existing persist controls keep unsupported multi-member native custody
 	// explicit; the singleton recovery roots leave this fixture switch false.
-	batchReopen                    atomic.Bool
+	loseReopen                     atomic.Bool
 	t                              *testing.T
 	ctx                            context.Context
 	cancel                         context.CancelFunc
@@ -512,16 +512,18 @@ func (self *persistNativeFixture) offer(packet []byte, keepCopy bool) persistNat
 	}
 	beforeDrops := self.parent.TcpCollapseDropCount()
 	packets := [][]byte{packet}
-	if zero := self.zero.Load(); zero != nil && self.batchReopen.Load() && header.opens(*zero) {
-		packets = append(packets, MessagePoolCopy(packet))
-	}
-	accepted := make([]bool, len(packets))
-	for index := range accepted {
-		accepted[index] = true
-	}
+	accepted := []bool{true}
 	started := time.Now()
 	result.count = self.parent.SendNativePacketBatchWithResults(SourceId(self.sender.ClientId()), protocol.ProvideMode_Network, packets, 5*time.Second, accepted)
 	result.elapsed = time.Since(started)
+	if zero := self.zero.Load(); update != nil && zero != nil && self.loseReopen.Load() && header.opens(*zero) {
+		// The source keeps a refused reopening until the lane has room, which the
+		// held zero-window ACK denies it here. This one is lost instead, so that
+		// only the provider's own probe can find the window open.
+		update.stateLock.Lock()
+		update.advanceNativeAckRetryWithLock(true)
+		update.stateLock.Unlock()
+	}
 	if result.count == 0 {
 		for _, admitted := range accepted {
 			if admitted {
@@ -912,7 +914,7 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 	// A singleton zero->positive ACK now owns optional local recovery. The
 	// persist fallback remains required for an unsupported whole native batch;
 	// each member is a byte-exact copy of the actual emitted window update.
-	f.batchReopen.Store(holdZero)
+	f.loseReopen.Store(holdZero)
 	connection, err := f.tun.DialContext(f.ctx, "tcp4", "198.51.100.19:80")
 	if err != nil {
 		t.Fatal(err)
@@ -1082,7 +1084,7 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 	if openOffers == 0 {
 		t.Fatal("actual application drain produced no native window-reopen ACK")
 	}
-	f.batchReopen.Store(false)
+	f.loseReopen.Store(false)
 	if holdZero {
 		path, _, err := ParseIpPathWithPayload(refused.copy)
 		if err != nil {
@@ -1090,17 +1092,15 @@ func checkPersistNativeReopen(t *testing.T, holdZero, cancelAfterRefusal bool) {
 		}
 		f.parent.stateLock.Lock()
 		update := f.parent.affinityUpdateWithLock(path)
-		pending := f.parent.nativeAckRetryCount
+		kept := false
 		if update != nil {
 			update.stateLock.Lock()
-			if update.nativeAckRetry != nil {
-				pending++
-			}
+			kept = update.nativeAckRetry != nil && update.nativeAckRetry.attempt.currentWithLock()
 			update.stateLock.Unlock()
 		}
 		f.parent.stateLock.Unlock()
-		if pending != 0 {
-			t.Fatal("unsupported two-member native refusal gained singleton retry custody")
+		if kept {
+			t.Fatal("the source still keeps the reopening that this test loses")
 		}
 	}
 	if holdZero && f.openWire.Load() != nil {

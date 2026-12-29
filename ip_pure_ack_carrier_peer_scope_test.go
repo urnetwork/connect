@@ -71,6 +71,18 @@ func TestPureTcpAckEncryptedCarrierKeepsPeerRouteScope(t *testing.T) {
 			if controlSuccess.Load() != 0 || controlTerminals.Load() != controlTerminalsBefore || len(f.senderOut) != 0 || len(f.receiverOut) != 0 {
 				t.Fatal("replacement wrote or acknowledged unrelated platform traffic")
 			}
+			// The probe is the first message this source sends the provider, which
+			// answers it by publishing its identity without waiting. The fixture's
+			// send buffers hold nothing, so the identity left only when its new
+			// sequence was already waiting for it, and then the sender's
+			// acknowledgements of it stood on the wire at the last check. With the
+			// identity already published the probe is answered by its own
+			// acknowledgement alone.
+			identity := f.provider.providerDiagnosticsMessage(f.sender.ClientId())
+			if identity == nil {
+				t.Fatal("the provider has no identity to publish to a new source")
+			}
+			f.provider.markProviderDiagnosticsPublished(f.sender.ClientId(), identity.Sequence)
 			probe := budgetTestFrame(64)
 			probeType, probeRaw := probe.MessageType, probe.Raw
 			probeBytes := bytes.Clone(probe.MessageBytes)

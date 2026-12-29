@@ -21,7 +21,7 @@ func (self *receiveRootCutFixture) headRun(sequence *ReceiveSequence) ByteCount 
 // delivers the rest of the gap; each run owner returns its share.
 func TestReceiveRootCutHeadRunIsBounded(t *testing.T) {
 	// Two run Packs fit and a third does not.
-	const runLimit = ByteCount(80 * 1024)
+	const runLimit = ByteCount(48 * 1024)
 
 	t.Run("setting", func(t *testing.T) {
 		GetMessagePoolAggregateStats()

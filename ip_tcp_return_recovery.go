@@ -17,7 +17,12 @@ type tcpReturnChunk struct {
 	fin     bool
 }
 
+// The ledger of what the flow returned: its client's part of the nat's, or
+// without a nat's the return queue's.
 func (self *TcpSequence) returnMemoryBudget() *TransferMemoryBudget {
+	if self.clientReturnBudget != nil {
+		return self.clientReturnBudget
+	}
 	if self.tcpBufferSettings.MemoryBudget != nil {
 		return self.tcpBufferSettings.MemoryBudget
 	}
@@ -90,7 +95,7 @@ func (self *TcpSequence) returnRetentionLimit() ByteCount {
 		return limit
 	}
 	if budget := self.returnMemoryBudget(); budget != nil {
-		return budget.TotalByteCount()
+		return budget.largestReservationByteCount()
 	}
 	return max(ByteCount(self.tcpBufferSettings.MaxWindowSize), mib(1))
 }
@@ -120,7 +125,7 @@ func (self *TcpSequence) returnChunkSizeWithLock(payloadByteCount int, windowByt
 		byteLimit = min(byteLimit, max(1, (limit-128)/2))
 	}
 	if budget := self.returnMemoryBudget(); budget != nil {
-		byteLimit = min(byteLimit, max(1, (budget.TotalByteCount()-128)/2))
+		byteLimit = min(byteLimit, max(1, (budget.largestReservationByteCount()-128)/2))
 	}
 	byteCount = max(0, min(windowByteCount, int(byteLimit), payloadByteCount))
 	if 0 < packetPayloadByteCount {
@@ -137,7 +142,8 @@ func (self *TcpSequence) returnChunkSizeWithLock(payloadByteCount int, windowByt
 // flow's ledger: a source whose app stopped reading keeps its window shut for
 // as long as it likes, and whatever its reader held would be kept from every
 // other flow of the ledger. Only the socket reader calls it. False when the
-// flow ended, or when its replay limit can never take the chunk, which ends it.
+// flow ended or closed its upstream (TcpSequence.upstreamClosed), or when its
+// replay limit can never take the chunk, which ends it.
 func (self *TcpSequence) awaitReturnChunk(payloadByteCount int, forwardIter uint64) (full tcpReturnChunkPlan, least tcpReturnChunkPlan, ok bool) {
 	budget := self.returnMemoryBudget()
 	limit := self.returnRetentionLimit()
@@ -146,7 +152,7 @@ func (self *TcpSequence) awaitReturnChunk(payloadByteCount int, forwardIter uint
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	for {
-		if self.ctx.Err() != nil {
+		if self.ctx.Err() != nil || self.upstreamClosed.Load() {
 			return tcpReturnChunkPlan{}, tcpReturnChunkPlan{}, false
 		}
 		if windowByteCount := self.returnWindowByteCountWithLock(); 0 < windowByteCount {
@@ -157,7 +163,7 @@ func (self *TcpSequence) awaitReturnChunk(payloadByteCount int, forwardIter uint
 				return plan
 			}
 			full = planChunk(coldBatch)
-			if limit < full.charge || budget != nil && budget.TotalByteCount() < full.charge {
+			if limit < full.charge || budget != nil && budget.largestReservationByteCount() < full.charge {
 				self.cancel()
 				return tcpReturnChunkPlan{}, tcpReturnChunkPlan{}, false
 			}
@@ -242,7 +248,7 @@ func (self *TcpSequence) retainReturnChunk(payload []byte, start uint32, fin boo
 	charge := returnChunkChargeByteCount(len(payload))
 	budget := self.returnMemoryBudget()
 	limit := self.returnRetentionLimit()
-	if charge > limit || (budget != nil && charge > budget.TotalByteCount()) {
+	if charge > limit || (budget != nil && charge > budget.largestReservationByteCount()) {
 		self.cancel()
 		return false
 	}

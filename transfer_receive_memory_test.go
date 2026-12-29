@@ -25,7 +25,8 @@ func receiveMemoryTestState(t *testing.T, capacity ByteCount) (*TransferMemoryBu
 	queue.lifetimeBudget = true
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	sequence := &ReceiveSequence{ctx: ctx, receiveQueue: queue, receiveBufferSettings: settings, nextSequenceNumber: 1}
+	sequence := &ReceiveSequence{ctx: ctx, receiveQueue: queue, receiveBufferSettings: settings, nextSequenceNumber: 1,
+		ackWindow: newSequenceAckWindow()}
 	buffer := &ReceiveBuffer{receiveBufferSettings: settings}
 	t.Cleanup(func() {
 		sequence.releaseHoldPromise()
@@ -47,7 +48,7 @@ func TestReceiveMemoryPendingPromiseIdentityAndGrowth(t *testing.T) {
 	}
 	sequence.settleHoldPromise(true, 3, 2*cost)
 	id := NewId()
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, 1, cost, false)
 	if owner == nil {
 		t.Fatal("full-root promised head could not convert paid credit")
 	}
@@ -63,12 +64,12 @@ func TestReceiveMemoryPendingPromiseIdentityAndGrowth(t *testing.T) {
 		id     Id
 		number uint64
 	}{{id: id, number: 2}, {id: NewId(), number: 1}, {id: id, number: 1}} {
-		if duplicate := buffer.takeReceiveMemoryOwner(sequence, collision.id, collision.number, cost); duplicate != nil {
+		if duplicate := buffer.takeReceiveMemoryOwner(sequence, collision.id, collision.number, cost, false); duplicate != nil {
 			duplicate.release()
 			t.Fatal("pending original collision spent another promise")
 		}
 	}
-	if foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 1, cost); foreign != nil {
+	if foreign := buffer.takeReceiveMemoryOwner(nil, NewId(), 1, cost, false); foreign != nil {
 		foreign.release()
 		t.Fatal("unbound original borrowed another sequence's promise")
 	}
@@ -98,7 +99,7 @@ func TestReceiveMemoryClosedPromiseCannotRestoreIntoReplacement(t *testing.T) {
 		t.Fatal("promise setup failed")
 	}
 	sequence.settleHoldPromise(true, 3, 2*cost)
-	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost, false)
 	if owner == nil {
 		t.Fatal("initial loan failed")
 	}
@@ -137,7 +138,7 @@ func TestReceiveMemoryHeadAdvanceKeepsPendingOwnerFunded(t *testing.T) {
 		t.Fatal("promise setup failed")
 	}
 	sequence.settleHoldPromise(true, 3, 2*cost)
-	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, NewId(), 1, cost, false)
 	if owner == nil {
 		t.Fatal("initial loan failed")
 	}
@@ -281,7 +282,7 @@ func TestReceiveMemoryCoveredPackPreservesRetainedQuotaPolicy(t *testing.T) {
 			owner.receivePack.messagePoolReturn()
 			owner = nil
 			if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || packBudget.UsedByteCount() != 0 || packBudget.Stats().QuotaByteCount != 0 ||
-				sequence.holdPromise.ingressHead != nil || sequence.packQueueCount.Load() != 0 || sequence.packQueueByteCount.Load() != 0 {
+				sequence.hasReceiveIngress() || sequence.packQueueCount.Load() != 0 || sequence.packQueueByteCount.Load() != 0 {
 				t.Fatal("retained/encoded local policy did not return exact owner and quota")
 			}
 			t.Logf("[rx-retained-pack-quota] retained=%t admitted=%t encoded=%d physical=%d quota=%d", retained, accepted, encoded, cost, wantQuota)
@@ -608,7 +609,7 @@ func TestReceiveMemoryNoAckOwnerDoesNotBlockPromisedHead(t *testing.T) {
 				noAckOwner.receivePack.messagePoolReturn()
 				noAckOwner = nil
 			}
-			if sequence.holdPromise.ingressHead != nil || rx.Stats().UsedByteCount != cost || root.Stats().UsedByteCount != cost || rx.Stats().QuotaByteCount != 0 {
+			if sequence.hasReceiveIngress() || rx.Stats().UsedByteCount != cost || root.Stats().UsedByteCount != cost || rx.Stats().QuotaByteCount != 0 {
 				t.Fatal("coexisting originals did not retire their independent ownership")
 			}
 			sequence.releaseHoldPromise()
@@ -692,7 +693,7 @@ func TestReceiveMemoryProtocolDecodeKeepsReliablePromiseAtFullRoot(t *testing.T)
 				}()
 				if !ok || pressure || owner == nil || owner.receivePack.receiveMemoryOwned || owner.receiveItem.memoryBudget != nil ||
 					owner.receivePack.ingressLoanByteCount != 0 || owner.receivePack.ingressSequence != nil ||
-					sequence.holdPromise.reservedByteCount != cost || sequence.holdPromise.ingressLoanByteCount != 0 || sequence.holdPromise.ingressHead != nil {
+					sequence.holdPromise.reservedByteCount != cost || sequence.holdPromise.ingressLoanByteCount != 0 || sequence.hasReceiveIngress() {
 					t.Fatal("protocol decode borrowed, registered, or consumed the paid DATA prefix")
 				}
 				// This decoder-only fixture has not attached a ReceivePack for

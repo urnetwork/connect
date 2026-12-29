@@ -32,6 +32,7 @@ type receiveProviderPressureFixture struct {
 	prepaidBytes          ByteCount
 	natStandingBytes      ByteCount
 	smallPrefix           bool
+	pairedFrames          bool
 	diagnosticsMessageId  Id
 	diagnosticsSequenceId Id
 	closed                bool
@@ -57,7 +58,8 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 		natBudget:                  NewTransferMemoryBudgetWithParent(mib(3), root),
 		foreignBudget:              NewTransferMemoryBudgetWithParent(mib(4), root),
 		path:                       reliableDeliveryTestPath(4), gate: make(chan struct{}), entered: make(chan *providerReliablePacket, 16), ackCounts: map[uint64]int{},
-		smallPrefix: smallPrefix,
+		smallPrefix:  smallPrefix,
+		pairedFrames: smallPrefix || !holdTails,
 	}
 	self.windowRoundFixture = newWindowRoundFixture(t, func(settings *SendBufferSettings) {
 		settings.ProtocolVersion = 2
@@ -149,19 +151,26 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 			MessagePoolReturn(packet)
 			t.Fatal("provider pressure did not create a raw TCP frame")
 		}
-		accepted, err := self.sender.SendWithTimeoutDetailed(frame, self.receiver.ClientId(), func(err error) {
+		frames := []*protocol.Frame{frame}
+		for len(frames) < self.frameCount(number) {
+			frames = append(frames, &protocol.Frame{MessageType: protocol.MessageType_TestSimpleMessage,
+				MessageBytes: MessagePoolCopy(bytes.Repeat([]byte{byte(number)}, 1000))})
+		}
+		accepted := self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 			if err == nil {
 				self.ackedCount++
 				self.ackCounts[number]++
 			}
 		}, time.Second)
-		if !accepted || err != nil {
-			MessagePoolReturn(frame.MessageBytes)
+		if !accepted {
+			for _, frame := range frames {
+				MessagePoolReturn(frame.MessageBytes)
+			}
 			t.Fatal("provider pressure sender refused an original")
 		}
 		original := self.takePack(number)
 		self.nextNumber = number + 1
-		if original.pack.Nack || original.pack.SequenceNumber != number || len(original.pack.Frames) != 1 ||
+		if original.pack.Nack || original.pack.SequenceNumber != number || len(original.pack.Frames) != self.frameCount(number) ||
 			original.pack.Frames[0].MessageType != protocol.MessageType_IpIpPacketToProvider ||
 			!bytes.Equal(original.pack.SequenceId, warm.pack.SequenceId) {
 			t.Fatal("provider pressure changed reliable source identity or frame type")
@@ -199,12 +208,14 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 		}
 		return self
 	}
+	promised := ByteCount(0)
 	if smallPrefix {
 		self.forward(self.originals[2], self.receiverIn)
+		promised = self.sequence.holdPromiseByteCount(1)
 		prefix := self.sequence.receiveQueue.GetBySequenceNumber(2)
 		if prefix == nil || !prefix.committed || prefix.QueueByteCount() >= self.decodeBytes ||
 			!self.sequence.holdPromise.set || self.sequence.holdPromise.boundary != 2 ||
-			self.sequence.holdPromise.reservedByteCount != prefix.QueueByteCount() {
+			self.sequence.holdPromise.reservedByteCount != promised {
 			t.Fatal("small provider original did not establish its real smaller SACK promise")
 		}
 		acks := self.takeAcknowledgements()
@@ -212,7 +223,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 			t.Fatal("small committed original emitted no selective acknowledgement")
 		}
 		for _, ack := range acks {
-			if !ack.ack.Selective || !bytes.Equal(ack.ack.MessageId, self.originals[2].pack.MessageId) || len(ack.ack.EvictedSequenceNumbers) != 0 {
+			if !ackHolds(self.t, ack.ack, self.originals[2].pack) || len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("small committed original changed its selective custody")
 			}
 			self.forward(ack, self.senderIn)
@@ -236,7 +247,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 	repairBytes := ByteCount(0)
 	if smallPrefix {
 		prefix := self.sequence.receiveQueue.GetBySequenceNumber(2)
-		if prefix == nil || !prefix.committed || self.sequence.holdPromise.reservedByteCount != prefix.QueueByteCount() ||
+		if prefix == nil || !prefix.committed || self.sequence.holdPromise.reservedByteCount != promised ||
 			self.sequence.holdPromise.reservedByteCount >= self.decodeBytes || self.sequence.holdPromise.boundary != 2 {
 			t.Fatal("larger tentative owners changed the smaller committed prefix promise")
 		}
@@ -244,7 +255,7 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 		if repairBytes != 1024 {
 			t.Fatal("no-contract SACK did not own exactly its independent decoder repair envelope")
 		}
-		expectedBytes += 2*prefix.QueueByteCount() + repairBytes
+		expectedBytes += prefix.QueueByteCount() + self.sequence.holdPromise.reservedByteCount + repairBytes
 	} else if self.sequence.heldHeadRepair != (receiveHeldHeadRepair{}) {
 		t.Fatal("tentative provider tails created unfunded repair authority")
 	}
@@ -254,6 +265,22 @@ func newReceiveProviderPressureFixtureWithHold(t *testing.T, smallPrefix bool, h
 			root.Available(), rx.UsedByteCount(), expectedBytes, repairBytes, smallPrefix)
 	}
 	return self
+}
+
+// With pairedFrames an original brings, beside its TCP packet, a message the
+// provider does not read: its decoded cost is then above its downstream claim.
+// Behind a small original it brings five, and costs more than the whole packet
+// that the small one's promise has room for. The small original comes alone.
+func (self *receiveProviderPressureFixture) frameCount(number uint64) int {
+	switch {
+	case self.smallPrefix && number == 2:
+		return 1
+	case self.smallPrefix:
+		return 6
+	case self.pairedFrames:
+		return 2
+	}
+	return 1
 }
 
 func (self *receiveProviderPressureFixture) reserveForeign(bytes ByteCount) {
@@ -281,7 +308,7 @@ func (self *receiveProviderPressureFixture) retryHead() {
 	retry := self.naturalRetry(original)
 	scan, status := scanReceiveMemoryPack(retry.bytes, TransferPath{SourceId: self.sender.ClientId(), DestinationId: self.receiver.ClientId()})
 	if status != receiveMemoryPackScanReady || scan.retainedByteCount != self.decodeBytes || retry.pack.Nack ||
-		len(retry.pack.Frames) != 1 || !bytes.Equal(retry.pack.Frames[0].MessageBytes, original.pack.Frames[0].MessageBytes) {
+		len(retry.pack.Frames) != self.frameCount(1) || !bytes.Equal(retry.pack.Frames[0].MessageBytes, original.pack.Frames[0].MessageBytes) {
 		self.t.Fatal("provider retry changed paid decode size or original TCP bytes")
 	}
 	self.forward(retry, self.receiverIn)
@@ -343,8 +370,9 @@ func (self *receiveProviderPressureFixture) captureProviderFeedback(allowAck boo
 	}
 }
 
-// The NAT barrier is after the real partial move. Its receipt must keep the
-// decoded owner paid while only explicit downstream prepayment changed child.
+// The NAT barrier is after the real partial move. The packet's bytes were paid
+// with the decoded owner and went to the NAT with it: the owner holds none of
+// them any more, and pays for what is left of it. Only that credit changed child.
 func (self *receiveProviderPressureFixture) proveNatCustody() {
 	self.t.Helper()
 	synctest.Wait()
@@ -369,8 +397,7 @@ func (self *receiveProviderPressureFixture) proveNatCustody() {
 		}
 	}
 	valid := item != nil && item.decodedOwner != nil && item.decodedOwner.receivePack.receiveMemoryOwned &&
-		item.memoryBudget == self.rx && item.QueueByteCount() >= self.decodeBytes && physicalRoots > 0 &&
-		item.QueueByteCount() >= physicalRoots+decodedPackOwnerQueueByteCount &&
+		item.memoryBudget == self.rx && physicalRoots == 0 && item.QueueByteCount() >= decodedPackOwnerQueueByteCount &&
 		owner.memory.budget == self.natBudget && owner.memory.bytes > 0 &&
 		item.QueueByteCount()+owner.memory.bytes == self.deliveryBytes &&
 		item.deliveryPrepaid+owner.memory.bytes == self.prepaidBytes &&
@@ -378,7 +405,7 @@ func (self *receiveProviderPressureFixture) proveNatCustody() {
 	receipt.queue.mutex.Unlock()
 	if !valid || self.root.UsedByteCount() != self.rx.UsedByteCount()+self.natBudget.UsedByteCount()+self.foreignBytes ||
 		self.ackedCount != 1 || len(self.receiverOut) != 0 || len(self.tcp.sendItems) != 1 || self.dials.Load() != 0 {
-		self.t.Fatal("partial provider handoff released decoded roots, double charged the root, or ACKed before final TCP admission")
+		self.t.Fatal("partial provider handoff kept or charged the packet twice, left its owner unpaid, or ACKed before final TCP admission")
 	}
 	self.t.Logf("[rx-provider-pressure-custody] decode=%d full=%d moved=%d retained=%d physical_roots=%d root=%d ack=1", self.decodeBytes, self.deliveryBytes, owner.memory.bytes, item.QueueByteCount(), physicalRoots, self.root.UsedByteCount())
 }
@@ -433,7 +460,11 @@ func (self *receiveProviderPressureFixture) drain() {
 		}
 	}
 	synctest.Wait()
-	if self.deliveredCount != 12 || self.ackedCount != 12 || self.sequence.nextSequenceNumber != 12 ||
+	delivered := 1
+	for number := uint64(1); number <= 11; number++ {
+		delivered += self.frameCount(number)
+	}
+	if self.deliveredCount != delivered || self.ackedCount != 12 || self.sequence.nextSequenceNumber != 12 ||
 		self.sequence.receiveQueue.Len() != 0 || self.sequence.memoryPressure.activeSet || self.sequence.memoryPressure.pendingSet ||
 		self.rx.UsedByteCount() != 0 || self.sequence.ctx.Err() != nil || self.dials.Load() != 0 ||
 		self.receiver.ReceiveStats().ReceiveQueueEvictionCount != 0 {

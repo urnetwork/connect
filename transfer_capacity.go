@@ -5,7 +5,8 @@ import (
 	"sync/atomic"
 )
 
-// Waiting producers pass in arrival order. The zero value permits progress;
+// Waiting producers pass in arrival order, those that yield after the others. The
+// zero value permits progress;
 // zero-timeout producers keep their immediate open-gate offer. Intrusive links
 // leave no retained slice backing after a waiter departs.
 // Safe for concurrent use. The send loop is the capacity publisher.
@@ -29,6 +30,10 @@ type resendCapacityWaiter struct {
 	owner          atomic.Pointer[resendCapacityGate]
 	epoch          uint64
 	previous, next *resendCapacityWaiter
+	// Lets every waiter pass that doesn't yield, also when its turn has come.
+	// Those that yield keep their order among themselves. Only for a directed
+	// subscriber: the closed ready channel of the others can't take a turn back.
+	yields bool
 }
 
 func (self *resendCapacityGate) Load() bool { return self.closed.Load() || self.unavailable.Load() }
@@ -91,13 +96,26 @@ func (self *resendCapacityGate) appendWithLock(waiter *resendCapacityWaiter) {
 	if waiter.owner.Load() != self || waiter.queued {
 		panic("capacity waiter has another owner")
 	}
-	waiter.previous, waiter.next, waiter.queued, waiter.turn = self.last, nil, true, false
-	if self.last == nil {
+	previous, next := self.last, (*resendCapacityWaiter)(nil)
+	if !waiter.yields {
+		for next = self.first; next != nil && !next.yields; {
+			next = next.next
+		}
+		if next != nil {
+			previous, next.turn = next.previous, false
+		}
+	}
+	waiter.previous, waiter.next, waiter.queued, waiter.turn = previous, next, true, false
+	if previous == nil {
 		self.first = waiter
 	} else {
-		self.last.next = waiter
+		previous.next = waiter
 	}
-	self.last = waiter
+	if next == nil {
+		self.last = waiter
+	} else {
+		next.previous = waiter
+	}
 	self.waiterCount.Add(1)
 }
 

@@ -44,6 +44,9 @@ func privateNewDeferredTargetMulti(t *testing.T, limit int, profile *Performance
 	settings.StrictWindowSizeHardMax = true
 	settings.WindowSizeLimit = limit
 	settings.DefaultPerformanceProfile = profile
+	// the listings here are never answered; these tests are of the target
+	// while a pause lasts, not of when the first one starts
+	settings.DiscoveryExpandUnansweredMaxCount = 0
 	settings.WindowSizes[WindowTypeQuality] = WindowSizeSettings{
 		WindowSizeMin: 4, WindowSizeMax: 4, WindowSizeHardMax: 4,
 	}

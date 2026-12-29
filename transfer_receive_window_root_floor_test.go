@@ -3,11 +3,15 @@
 package connect
 
 import (
+	"encoding/binary"
 	"math"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // A child's share scales by the admission root's live limit over its nominal
@@ -159,11 +163,14 @@ func TestReceiveWindowRootFloorBoundsTheFollowedTerm(t *testing.T) {
 }
 
 // Below the floor, the window is the floor: a sender keeps one Pack or two
-// outstanding, and a transfer over a real wire completes. A root cut to
-// nothing still advertises the floor, never zero. Nothing it is sent can be
-// held, so the sender keeps probing with retransmissions; when the root grows
-// back, the next one is admitted and acknowledged, the full window returns,
-// and the transfer completes.
+// outstanding, and a transfer over a real wire completes. The apps cut the root
+// to half of its nominal total and no lower. This test cuts it to nothing, the
+// hardest case: the floor is still advertised, never zero, and the transfer goes
+// on. Only the exact next message of the sequence passes the cut, so the tree
+// holds at most the one in delivery and the one behind it, and nothing once they
+// are delivered. A message past it is refused and not acknowledged, so the
+// sender sends it again, until its turn comes or the root grows back. The full
+// window returns with the root, at the next acknowledgement.
 func TestReceiveWindowRootFloorDoesNotDeadlock(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
@@ -171,39 +178,174 @@ func TestReceiveWindowRootFloorDoesNotDeadlock(t *testing.T) {
 		f := newReceiveWindowRootFixture(t)
 		floor := f.receiver.settings.ReceiveBufferSettings.AdvertisedReceiveWindowRootFloorByteCount
 		receive := f.receiveSequence()
+
+		// While held is set each delivery waits for the test, which offers the
+		// receiver what follows and measures what it holds beside the delivery.
+		var held atomic.Bool
+		delivering, resume := make(chan int), make(chan struct{})
+		f.receiver.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+			if !held.Load() {
+				return
+			}
+			slot := -1
+			if len(frames) == 8 {
+				slot = (int(binary.BigEndian.Uint32(frames[0].MessageBytes[24:])) - 1000) / 8
+			}
+			select {
+			case delivering <- slot:
+			case <-f.ctx.Done():
+				return
+			}
+			select {
+			case <-resume:
+			case <-f.ctx.Done():
+			}
+		})
+		expectDelivery := func(slot int) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case delivered := <-delivering:
+				if delivered != slot {
+					t.Fatalf("a root cut to nothing delivered message %d, want %d", delivered, slot)
+				}
+			default:
+				t.Fatalf("a root cut to nothing did not deliver message %d: acked=%d refusals=%d used=%d",
+					slot, f.acked.Load(), f.refusals(), f.root.UsedByteCount())
+			}
+		}
+		// The Pack of slot, written and not yet at the receiver.
+		write := func(slot int) *windowRoundFrame {
+			t.Helper()
+			if !f.send(slot, time.Second) {
+				t.Fatalf("the sender refused Pack %d inside its window", slot)
+			}
+			written := f.written()
+			if len(written) != 1 {
+				t.Fatalf("the sender wrote %d Packs for Pack %d", len(written), slot)
+			}
+			return written[0]
+		}
+		// Offers a message the cut must refuse, and returns the one the sender
+		// sends again for it.
+		refuse := func(frame *windowRoundFrame) *windowRoundFrame {
+			t.Helper()
+			refusals, used, acked := f.refusals(), f.root.UsedByteCount(), f.acked.Load()
+			f.forward(frame, f.receiverIn)
+			if f.refusals() != refusals+1 || f.root.UsedByteCount() != used || len(f.receiverOut) != 0 || f.acked.Load() != acked {
+				t.Fatalf("a root cut to nothing took a message past the next one: refusals=%d of %d used=%d of %d answers=%d",
+					f.refusals()-refusals, 1, f.root.UsedByteCount(), used, len(f.receiverOut))
+			}
+			return f.naturalRetry(frame)
+		}
+
+		// three Packs leave under the full window before the root is cut
+		first, second, third := write(1), write(2), write(3)
+		f.root.SetTotalByteCount(0)
+		if got := receive.receiveWindowAdvertisement(); got != uint64(floor) {
+			t.Fatalf("a root cut to nothing advertised %d; want the floor %d", got, floor)
+		}
+		f.acknowledge() // the window alone
+		second = refuse(second)
+		held.Store(true)
+		f.forward(first, f.receiverIn)
+		expectDelivery(1)
+		one := f.root.UsedByteCount()
+		refusals := f.refusals()
+		f.forward(second, f.receiverIn)
+		peak := f.root.UsedByteCount()
+		if one == 0 || f.refusals() != refusals || peak <= one || 2*one < peak {
+			t.Fatalf("a delivery holds %d; with the message behind it %d, refusals=%d", one, peak, f.refusals()-refusals)
+		}
+		third = refuse(third)
+		resume <- struct{}{}
+		expectDelivery(2)
+		resume <- struct{}{}
+		f.acknowledge()
+		if f.acked.Load() != 2 || f.root.UsedByteCount() != 0 {
+			t.Fatalf("two messages were not acknowledged, or kept their bytes: acked=%d used=%d", f.acked.Load(), f.root.UsedByteCount())
+		}
+		held.Store(false)
+
+		// the root grows back: it takes the message past the next one
+		fourth := refuse(write(4))
+		f.root.SetTotalByteCount(receiveWindowRootByteCount)
+		refusals = f.refusals()
+		f.forward(fourth, f.receiverIn)
+		if f.refusals() != refusals || f.root.UsedByteCount() == 0 || f.acked.Load() != 2 {
+			t.Fatalf("the grown root did not hold the message sent again: refusals=%d used=%d acked=%d",
+				f.refusals()-refusals, f.root.UsedByteCount(), f.acked.Load())
+		}
+		f.forward(third, f.receiverIn)
+		f.acknowledge()
+		if f.acked.Load() != 4 || f.root.UsedByteCount() != 0 {
+			t.Fatalf("the grown root did not deliver both messages: acked=%d used=%d", f.acked.Load(), f.root.UsedByteCount())
+		}
+
+		// ten messages with the root at nothing, each offered while the one
+		// before it is in delivery
+		f.root.SetTotalByteCount(0)
+		f.acknowledge()
+		held.Store(true)
+		refusals = f.refusals()
+		f.forward(write(5), f.receiverIn)
+		for slot := 5; slot < 15; slot++ {
+			expectDelivery(slot)
+			if slot < 14 {
+				f.forward(write(slot+1), f.receiverIn)
+			}
+			peak = max(peak, f.root.UsedByteCount())
+			resume <- struct{}{}
+			f.acknowledge()
+			if f.acked.Load() != int64(slot) {
+				t.Fatalf("message %d was not acknowledged in its turn: acked=%d", slot, f.acked.Load())
+			}
+		}
+		held.Store(false)
+		if 2*one < peak || f.root.UsedByteCount() != 0 || f.refusals() != refusals {
+			t.Fatalf("the messages past the cut held up to %d and %d at the end, want at most two of %d, and nothing: refusals=%d",
+				peak, f.root.UsedByteCount(), one, f.refusals()-refusals)
+		}
+
 		f.root.SetTotalByteCount(kib(64))
 		if got := receive.receiveWindowAdvertisement(); got != uint64(floor) {
 			t.Fatalf("a root below the floor's share advertised %d; want the floor %d", got, floor)
 		}
 		f.startWire(10*time.Millisecond, 0)
-		f.startProducer(1, 20)
+		f.startProducer(15, 20)
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
-		if advertised, _ := f.sequence.receivedWindowAdvertisement(); f.acked.Load() != 20 || advertised != floor {
-			t.Fatalf("a transfer at the floor window did not complete: acked=%d of 20, advertised=%d", f.acked.Load(), advertised)
+		if advertised, _ := f.sequence.receivedWindowAdvertisement(); f.acked.Load() != 34 || advertised != floor {
+			t.Fatalf("a transfer at the floor window did not complete: acked=%d of 34, advertised=%d", f.acked.Load(), advertised)
 		}
 		<-f.producerDone
 
 		f.root.SetTotalByteCount(0)
-		if got := receive.receiveWindowAdvertisement(); got != uint64(floor) {
-			t.Fatalf("a root cut to nothing advertised %d; want the floor %d", got, floor)
-		}
-		resends := f.resends.Load()
-		f.startProducer(21, 10)
-		time.Sleep(5 * time.Second)
-		synctest.Wait()
-		if f.acked.Load() != 20 || f.resends.Load() == resends || f.root.UsedByteCount() != 0 {
-			t.Fatalf("a root cut to nothing admitted data or silenced the sender: acked=%d resends=%d used=%d",
-				f.acked.Load(), f.resends.Load()-resends, f.root.UsedByteCount())
-		}
-		f.root.SetTotalByteCount(receiveWindowRootByteCount)
+		f.startProducer(35, 10)
 		time.Sleep(20 * time.Second)
 		synctest.Wait()
-		if advertised, _ := f.sequence.receivedWindowAdvertisement(); f.acked.Load() != 30 ||
-			advertised != ByteCount(receiveWindowRootFullWindow) {
-			t.Fatalf("the transfer did not resume when the root grew back: acked=%d of 30, advertised=%d",
-				f.acked.Load(), advertised)
+		if advertised, _ := f.sequence.receivedWindowAdvertisement(); f.acked.Load() != 44 ||
+			f.root.UsedByteCount() != 0 || advertised != floor {
+			t.Fatalf("a transfer under a root cut to nothing did not complete: acked=%d of 44, used=%d, advertised=%d",
+				f.acked.Load(), f.root.UsedByteCount(), advertised)
 		}
-		t.Logf("[receive-window-root] floor=%d probes=%d", floor, f.resends.Load()-resends)
+		<-f.producerDone
+
+		f.root.SetTotalByteCount(receiveWindowRootByteCount)
+		f.startProducer(45, 1)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if advertised, _ := f.sequence.receivedWindowAdvertisement(); f.acked.Load() != 45 ||
+			advertised != ByteCount(receiveWindowRootFullWindow) {
+			t.Fatalf("the full window did not return when the root grew back: acked=%d of 45, advertised=%d", f.acked.Load(), advertised)
+		}
+		f.ackedLock.Lock()
+		defer f.ackedLock.Unlock()
+		for index, slot := range f.ackedSlots {
+			if 4 <= index && slot != index+1 {
+				t.Fatalf("the messages were not acknowledged in order: %v", f.ackedSlots)
+			}
+		}
+		t.Logf("[receive-window-root] floor=%d one=%d peak=%d", floor, one, peak)
 	})
 }

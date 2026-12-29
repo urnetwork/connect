@@ -224,12 +224,16 @@ func (self extenderQuicMemoryPolicy) acquire(ctx context.Context) (*platformTran
 	if self.unbudgeted {
 		return nil, nil
 	}
-	reservation := self.budget.register(platformTransportBudgetExtender, self.byteCount, self.usesSlot)
+	// an h1 transport's dial has its carrier's room, or learns of the refusal
+	// (transport_h1_carrier_claim.go)
+	dial := h1ExtenderDialFrom(ctx)
+	reservation := self.budget.registerExtenderCarrier(self.byteCount, self.usesSlot, dial.h1Claim())
 	if !reservation.tryAcquireAfterClosing(ctx) {
 		reservation.Release()
 		if err := ctx.Err(); err != nil {
 			return nil, errors.Join(errExtenderMemoryBudget, err)
 		}
+		dial.noteRefused(self.byteCount)
 		return nil, errExtenderMemoryBudget
 	}
 	return reservation, nil

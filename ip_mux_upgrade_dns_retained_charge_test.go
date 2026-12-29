@@ -12,8 +12,8 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// All the mux's retained state gives way to a question whose count passes the
-// target, not the cached answers alone: names and unfinished ClientHellos that
+// All the mux's retained state past what it keeps in any case gives way to a
+// question whose count passes the target, not the cached answers alone: names and unfinished ClientHellos that
 // fill what the target leaves them go as needed, the names last, and the
 // question is answered.
 func TestDnsFlightTakesTheRoomOfTheMuxsRetainedState(t *testing.T) {
@@ -28,6 +28,8 @@ func TestDnsFlightTakesTheRoomOfTheMuxsRetainedState(t *testing.T) {
 		answer := netip.MustParseAddr("203.0.113.62")
 		servers.answer("needed.example", dnsFailoverAnswer{addrs: []netip.Addr{answer}, ttl: 300})
 
+		// the names are past what the index keeps in any case
+		harness.mux.reverse.keptByteCount = 0
 		const nameCount = 256
 		for index := range nameCount {
 			harness.mux.reverse.record([]netip.Addr{memoryBoundDnsDocumentationAddr(index)}, fmt.Sprintf("name-%04d.example", index))

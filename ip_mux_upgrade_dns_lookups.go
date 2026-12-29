@@ -76,8 +76,9 @@ type DnsLookup struct {
 	// The response code the client got, when Answered. An address question
 	// whose name has no records, or does not exist, gets an empty NOERROR.
 	Rcode dnsmessage.RCode
-	// The response did not fit UDP/53 and went out with TC, so the client
-	// retries over TCP, and the retry is its own lookup.
+	// The response did not fit UDP/53, or the servers truncated theirs, and it
+	// went out with TC, so the client retries over TCP, and the retry is its
+	// own lookup.
 	Truncated bool
 	// The addresses the client got: the A and AAAA records, a block's 0.0.0.0
 	// or :: included, and the hint addresses of an SVCB or HTTPS answer.

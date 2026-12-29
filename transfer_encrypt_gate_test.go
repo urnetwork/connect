@@ -72,7 +72,6 @@ func requiredGatePair(
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 		s.EncryptionSettings.Mode = mode
 		s.EncryptionSettings.TlsTimeout = 30 * time.Second
 		s.EncryptionSettings.EncryptionControlUseCompanion = true

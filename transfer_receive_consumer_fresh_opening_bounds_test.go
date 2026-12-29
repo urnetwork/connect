@@ -12,7 +12,7 @@ func TestReceiveConsumerFreshOpeningCannotExceedPhysicalRoot(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		root := NewTransferMemoryBudget(cost)
 		client := NewTransferMemoryBudgetWithParent(2*cost, root)
 		rx := NewTransferMemoryBudgetWithParent(cost, client)
@@ -85,7 +85,7 @@ func TestReceiveConsumerFreshOpeningDuplicateKeepsOnePaidOwner(t *testing.T) {
 	blocked := false
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const cost = ByteCount(5120)
+		const cost = ByteCount(3072)
 		root := NewTransferMemoryBudget(4 * cost)
 		client := NewTransferMemoryBudgetWithParent(4*cost, root)
 		rx := NewTransferMemoryBudgetWithParent(2*cost, client)
@@ -139,7 +139,7 @@ func TestReceiveConsumerFreshOpeningDuplicateKeepsOnePaidOwner(t *testing.T) {
 			default:
 				t.Fatal("new target worker was not held before proof and ACK processing")
 			}
-			if target.receiveContract != nil || target.nextSequenceNumber != 0 || target.holdPromise.ingressHead == nil ||
+			if target.receiveContract != nil || target.nextSequenceNumber != 0 || !target.hasReceiveIngress() ||
 				head.UsedByteCount() <= 0 || f.deliveredCount != 0 || f.ackedCount != 0 || len(f.receiverOut) != 0 {
 				t.Fatal("unverified DATA winner gained delivery authority or lost its actual paid owner")
 			}

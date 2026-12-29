@@ -183,10 +183,12 @@ func TestDohCacheChargesItsAnswersToTheDnsTarget(t *testing.T) {
 
 // A full dns target never holds back the requests: two caches of one owner,
 // each allowed more answers than the whole target holds, fill it until it
-// refuses their answers, and still a quarter of it, more than one request's
-// reservation (dohQueryReserveByteCount), stays free for the requests, so
-// both go on resolving at once. The cache that filled the target keeps its
-// newest answers by evicting its oldest. Closing each gives its charge back.
+// refuses their answers, and both go on resolving at once. The first leaves a
+// quarter of the target, more than one request's reservation
+// (dohQueryReserveByteCount), free. It keeps its newest answers by evicting its
+// oldest, and the second keeps its own in the part each cache has in any case
+// (dohCacheKeptByteCount), so the two never pass the target. Closing each gives
+// its charge back.
 func TestDohCacheFullDnsTargetLeavesRoomForRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		target := NewMemoryTarget(256 * 1024)
@@ -205,7 +207,7 @@ func TestDohCacheFullDnsTargetLeavesRoomForRequests(t *testing.T) {
 		second := newDohCacheTargetTestCache(t, target, addressCount, configure)
 		defer second.Close()
 
-		check := func(label string) {
+		check := func(label string, leftByteCount ByteCount) {
 			t.Helper()
 			synctest.Wait()
 			_, firstByteCount := dohCacheTargetTestCached(first)
@@ -214,8 +216,8 @@ func TestDohCacheFullDnsTargetLeavesRoomForRequests(t *testing.T) {
 			if used != firstByteCount+secondByteCount {
 				t.Fatalf("%s: the dns target has %d bytes used while the caches keep %d and %d bytes", label, used, firstByteCount, secondByteCount)
 			}
-			if target.Capacity()-requestByteCount < used {
-				t.Fatalf("%s: the caches hold %d bytes of the %d-byte dns target, leaving less than the requests' %d", label, used, target.Capacity(), requestByteCount)
+			if target.Capacity()-leftByteCount < used {
+				t.Fatalf("%s: the caches hold %d bytes of the %d-byte dns target, leaving less than %d", label, used, target.Capacity(), leftByteCount)
 			}
 		}
 
@@ -227,7 +229,7 @@ func TestDohCacheFullDnsTargetLeavesRoomForRequests(t *testing.T) {
 				t.Fatalf("first-%04d.example waited %s for its answer", index, elapsed)
 			}
 		}
-		check("first filled")
+		check("first filled", requestByteCount)
 		if testingDohCacheEntry(first, "A", fmt.Sprintf("first-%04d.example", nameCount-1)) == nil {
 			t.Fatal("first filled: the newest answer was not kept")
 		}
@@ -244,14 +246,13 @@ func TestDohCacheFullDnsTargetLeavesRoomForRequests(t *testing.T) {
 				t.Fatalf("first-again-%02d.example waited %s for its answer in a full cache", index, elapsed)
 			}
 		}
-		check("both filled")
-		if !target.TryReserve(requestByteCount) {
-			t.Fatal("both filled: the dns target refused the requests' quarter")
+		check("both filled", 0)
+		if testingDohCacheEntry(second, "A", "second-31.example") == nil || testingDohCacheEntry(first, "A", "first-again-31.example") == nil {
+			t.Fatal("both filled: a newest answer was not kept")
 		}
-		target.Release(requestByteCount)
 
 		first.Close()
-		check("first closed")
+		check("first closed", requestByteCount)
 		second.Close()
 		if used := target.Used(); used != 0 {
 			t.Fatalf("closed: the dns target has %d bytes used", used)

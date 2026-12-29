@@ -164,6 +164,35 @@ func TestExtenderActivatorPostsARefusedTokenOnce(t *testing.T) {
 	}
 }
 
+// Root cause: a pass reads its clock once, before it takes what woke it, and a refusal
+// that another loop met in between lay ahead of that clock. It counted as none, so the
+// pass posted under the refused token, once for every family. Observable: a network
+// change right after another loop's 401 posts nothing, though the clock of the pass
+// is behind the refusal, and every family says why.
+func TestExtenderActivatorHoldsATokenRefusedAfterItsPassBegan(t *testing.T) {
+	tokenRefusal := NewExtenderTokenRefusal()
+	fixture := newTestTokenActivatorFixture(t, func(settings *ExtenderActivatorSettings) {
+		settings.TokenRefusal = tokenRefusal
+		settings.Now = time.Now
+	})
+	fixture.pass(0)
+	fixture.expectPostCounts("at start", 1, 1)
+
+	// ahead of every clock the passes below read
+	refused := &HttpStatusError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}
+	if !tokenRefusal.Observe(testRemovedJwt, refused, time.Now().Add(time.Hour)) {
+		t.Fatal("a 401 did not refuse its token")
+	}
+	fixture.networkChanged()
+	fixture.pass(0)
+	fixture.expectPostCounts("after another loop's 401", 1, 1)
+	for _, family := range fixture.activator.Status().Families {
+		if family.Activated || family.LastError != extenderActivateTokenRefusedMessage {
+			t.Fatalf("v%d status = %+v, expected the refused token", family.IpVersion, family)
+		}
+	}
+}
+
 // A host that signs in again activates every family under its new token, at once when
 // it says so and within the floor when nothing does.
 func TestExtenderActivatorPostsANewTokenAfterARefusal(t *testing.T) {

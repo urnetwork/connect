@@ -95,11 +95,13 @@ func exerciseIdleContractRecovery(t *testing.T, testSettings idleContractRecover
 			value.Log = log
 			value.EncryptionSettings.Mode = mode
 			value.EncryptionSettings.EncryptionControlUseCompanion = false
+			// the short form of the contract after any quiet time, which is what
+			// the receiver has to ask about
+			value.SendBufferSettings.CompactContractHeadMaxQuietTime = 0
 			// Synctest starts before the production activation date. Require
 			// real contracts at that synthetic time instead of exercising legacy.
 			value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 			value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-			value.ContractManagerSettings.LegacyCreateContract = false
 			value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 			return value
 		}

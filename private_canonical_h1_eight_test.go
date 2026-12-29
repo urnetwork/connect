@@ -293,9 +293,13 @@ func TestCanonicalH1EightFullContractRewriteAndEncryptionKeepRetainedCharge(t *t
 			if err != nil || !fullContract {
 				t.Fatal("full-budget actual rewrite failed", fullContract, err)
 			}
+			// the item still owns the old root here: its replacement returns it
+			if !bytes.Equal(original, originalCopy) || &original[0] == &rewritten[0] {
+				t.Fatal("rewrite mutated a live old root")
+			}
 			sequence.replaceSendItemFrame(item, rewritten)
-			if !bytes.Equal(original, originalCopy) || &original[0] == &rewritten[0] || leaf.UsedByteCount() != charge || parent.UsedByteCount() != charge {
-				t.Fatal("rewrite mutated a live old root or released/reborrowed its prepaid charge")
+			if leaf.UsedByteCount() != charge || parent.UsedByteCount() != charge {
+				t.Fatal("rewrite released/reborrowed its prepaid charge")
 			}
 			block, err := aes.NewCipher(bytes.Repeat([]byte{byte(version)}, 32))
 			if err != nil {
@@ -362,7 +366,7 @@ func TestCanonicalH1EightLargeFramedFlushPreservesByteBoundAndAckFairness(t *tes
 		}
 		before := time.Now()
 		sent := 0
-		open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, h1PlusOwnedTestMessage(0, 64), true, time.Second, func() { sent++ })
+		open, err := writeH1FramedReadyBatch(context.Background(), conn, ordinary, priority, nil, h1PlusOwnedTestMessage(0, 64), h1SendAck, time.Second, func() { sent++ }, h1SendLanes{})
 		if err != nil || !open || sent != 18 || len(priority) != 25 || len(ordinary) != 2 || webSocketWriteBatchMaxByteCount < cap(conn.storage) || raw.writeCalls != 2 {
 			t.Fatalf("large framed batch changed its bound/queue ownership: open=%t sent=%d priority=%d ordinary=%d scratch=%d writes=%d err=%v", open, sent, len(priority), len(ordinary), cap(conn.storage), raw.writeCalls, err)
 		}

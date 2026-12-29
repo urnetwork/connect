@@ -106,13 +106,14 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 	var result consumerForeignHeadResult
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignPhysical = ByteCount(5120)
+		const foreignPhysical = ByteCount(3072)
 		rxBytes := foreignPhysical
 		if foreignPromise {
-			// A real commitment funds both its missing predecessor and the
-			// configured copied-proof escrow before it can send a SACK.
+			// A real commitment funds both its missing predecessor, as a whole
+			// packet with a contract, and the configured copied-proof escrow
+			// before it can send a SACK.
 			repair := DefaultClientSettingsWithBufferSize(64).ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
-			rxBytes = 2*foreignPhysical + repair
+			rxBytes = foreignPhysical + 5120 + repair
 		}
 		root := NewTransferMemoryBudget(2 * rxBytes)
 		client := NewTransferMemoryBudgetWithParent(2*rxBytes, root)
@@ -177,7 +178,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 			foreign.receiveContract == nil || !foreign.receiveContract.verifiedReceiveProofSet ||
 			fixture.receiver.ContractManager().ReceiveNoContract(fixture.sender.ClientId()) ||
 			target.nextSequenceNumber != head.pack.SequenceNumber || target.receiveQueue.Len() != 0 ||
-			target.holdPromise.set || target.holdPromise.reservedByteCount != 0 || target.holdPromise.ingressHead != nil ||
+			target.holdPromise.set || target.holdPromise.reservedByteCount != 0 || target.hasReceiveIngress() ||
 			fixture.deliveredCount != 0 || fixture.ackedCount != 0 || rx.UsedByteCount() != 0 || root.UsedByteCount() != 0 {
 			t.Fatal("foreign-sequence fixture lacks two fully drained verified openings and a target current original")
 		}
@@ -211,7 +212,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 			targetScan.retainedByteCount <= rx.Available() || targetScan.retainedByteCount > recovery.Available() ||
 			targetScan.retainedByteCount > root.Available() || targetScan.retainedByteCount > client.Available() ||
 			path.SourceId != fixture.sender.ClientId() || path.DestinationId != fixture.receiver.ClientId() ||
-			target.receiveQueue.Len() != 0 || target.holdPromise.ingressHead != nil || target.holdPromise.set ||
+			target.receiveQueue.Len() != 0 || target.hasReceiveIngress() || target.holdPromise.set ||
 			target.holdPromise.reservedByteCount != 0 || target.receiveContract != contract || recovery.UsedByteCount() != 0 {
 			t.Fatal("foreign-only RX pressure is not the sole unavailable physical permission for this exact known current source")
 		}
@@ -232,7 +233,7 @@ func testReceiveConsumerForeignCurrentHead(t *testing.T, foreignPromise bool) co
 		if result.blocked {
 			if began != 0 || ended != 0 || released != 0 || refused != 0 || result.firstDrops != 1 ||
 				result.firstDropBytes != uint64(targetScan.messageByteCount) || fixture.ackedCount != ackedBefore ||
-				target.nextSequenceNumber != head.pack.SequenceNumber || target.receiveQueue.Len() != 0 || target.holdPromise.ingressHead != nil {
+				target.nextSequenceNumber != head.pack.SequenceNumber || target.receiveQueue.Len() != 0 || target.hasReceiveIngress() {
 				t.Fatal("target refusal was not isolated before decode/final callback and without an ACK")
 			}
 		} else if fixture.deliveredCount != 1 || began != 1 || ended != 1 || released != 1 || refused != 0 ||

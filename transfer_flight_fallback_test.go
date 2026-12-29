@@ -160,7 +160,9 @@ func TestSendSequenceUnreliableResendTimeoutReleasesFlightWhenReliableRouteAvail
 	}
 }
 
-func TestSendSequenceFloorSingleFlightKeepsOneMessageOnLossyCarrier(t *testing.T) {
+// A lossy carrier at its floor still takes its whole flight, and only then does
+// the reliable carrier take the rest.
+func TestSendSequenceFloorKeepsItsWholeFlightOnLossyCarrier(t *testing.T) {
 	settings := DefaultSendBufferSettings()
 	settings.UnreliableInitialFlightByteCount = 2048
 	settings.UnreliableMinimumFlightByteCount = 1024
@@ -168,43 +170,35 @@ func TestSendSequenceFloorSingleFlightKeepsOneMessageOnLossyCarrier(t *testing.T
 	settings.UnreliableInitialFlightMessageCount = 8
 	settings.UnreliableMinimumFlightMessageCount = 4
 	settings.UnreliableMaximumFlightMessageCount = 16
-	settings.UnreliableFloorSingleFlight = true
 	sequence := testUnreliableRecoverySequence(settings)
 	sequence.client = &Client{}
 	sequence.flightController = newSendFlightController(settings)
 	policy := transferFlightPolicySnapshot{generation: 1, limited: true, reliableRouteAvailable: true}
 	sequence.flightController.applyPolicy(policy)
 
-	// healthy carrier (limit above the floor): the flight decides alone
 	first := &sendItem{transferFrameBytes: make([]byte, 512)}
 	sequence.observeCarrierWrite(first, transferWriteDisposition{unreliable: true})
-	if sequence.flightController.atFloor() || sequence.reliableOnlyWrite(policy) {
-		t.Fatalf("healthy carrier forced reliable-only: floor=%t", sequence.flightController.atFloor())
+	if sequence.reliableOnlyWrite(policy) {
+		t.Fatal("a healthy carrier with room forced reliable-only")
 	}
 
-	// repeated loss pins the limit to the floor: one message may stay in
-	// flight, everything else goes reliable-only
+	// repeated loss pins the limit to the floor, 1024 bytes and 4 messages
 	for i := 0; i < 8; i++ {
 		sequence.flightController.reduceForLoss()
 	}
-	if !sequence.flightController.atFloor() {
-		t.Fatalf("flight not at floor after reductions: %d/%d", sequence.flightController.byteLimit, sequence.flightController.activeMinimumByteCount)
+	if sequence.flightController.byteLimit != 1024 {
+		t.Fatalf("flight limit = %d after reductions, want the floor of 1024", sequence.flightController.byteLimit)
 	}
+	if sequence.reliableOnlyWrite(policy) {
+		t.Fatal("a floor carrier with room forced reliable-only")
+	}
+	second := &sendItem{transferFrameBytes: make([]byte, 512)}
+	sequence.observeCarrierWrite(second, transferWriteDisposition{unreliable: true})
 	if !sequence.reliableOnlyWrite(policy) {
-		t.Fatal("floor carrier with a message in flight did not force reliable-only")
+		t.Fatal("a floor carrier with a full flight did not force reliable-only")
 	}
 	sequence.releaseUnreliableFlight(first)
-	if sequence.reliableOnlyWrite(policy) {
-		t.Fatal("floor carrier with an empty flight refused its single probe message")
-	}
-
-	// the rule is opt-in: without it only a full flight forces reliable-only
-	settings.UnreliableFloorSingleFlight = false
-	sequence.observeCarrierWrite(first, transferWriteDisposition{unreliable: true})
-	if sequence.reliableOnlyWrite(policy) {
-		t.Fatal("floor rule applied while disabled")
-	}
-	sequence.releaseUnreliableFlight(first)
+	sequence.releaseUnreliableFlight(second)
 }
 
 // A reply keeps its carrier affinity on reliable carriers but never rides a

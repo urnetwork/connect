@@ -541,7 +541,7 @@ func (self *multiClientChannel) holdsWindowForCooloff() bool {
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if self.quarantined || self.serviceRefreshReservation.Load() != nil {
+	if self.quarantined || !self.retireTime.IsZero() || self.serviceRefreshReservation.Load() != nil {
 		return false
 	}
 	return !self.warning || self.warnCause == warnCapacity

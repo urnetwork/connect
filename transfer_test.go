@@ -167,8 +167,17 @@ func TestSendItemPoolIsBoundedAndClearsAckLifetimeState(t *testing.T) {
 		t.Fatal("send-item reuse retained wire, contract, sequence, or acknowledgement state")
 	}
 	ClearMessagePools()
-	if len(sendItemPool) != 0 {
-		t.Fatal("host memory-pressure clearing retained reusable send items")
+	// The process shares the pool, so a client that is still ending can put an
+	// item back at any time. Only this test's item shows whether it was cleared.
+	for range len(sendItemPool) {
+		select {
+		case pooled := <-sendItemPool:
+			if pooled == item {
+				t.Fatal("host memory-pressure clearing retained reusable send items")
+			}
+			pooled.messagePoolReturn()
+		default:
+		}
 	}
 }
 
@@ -279,7 +288,6 @@ func runSendReceiveSenderReset(t *testing.T, encMode encryptionMode) {
 	clientSettingsA.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 	clientSettingsA.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 	clientSettingsA.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-	clientSettingsA.ContractManagerSettings.LegacyCreateContract = true
 	applyTestEncryptionSettings(clientSettingsA, encMode)
 	a := NewClient(ctx, aClientId, NewNoContractClientOob(), clientSettingsA)
 	aRouteManager := a.RouteManager()
@@ -301,7 +309,6 @@ func runSendReceiveSenderReset(t *testing.T, encMode encryptionMode) {
 	clientSettingsB.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 	clientSettingsB.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 	clientSettingsB.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-	clientSettingsB.ContractManagerSettings.LegacyCreateContract = true
 	applyTestEncryptionSettings(clientSettingsB, encMode)
 	b := NewClient(ctx, bClientId, NewNoContractClientOob(), clientSettingsB)
 	bRouteManager := b.RouteManager()
@@ -1046,7 +1053,6 @@ func TestSendReceiveEncryptedForceStreamData(t *testing.T) {
 		clientSettings.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 		clientSettings.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 		clientSettings.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-		clientSettings.ContractManagerSettings.LegacyCreateContract = true
 		applyTestEncryptionSettings(clientSettings, encryptionModeOn)
 		return clientSettings
 	}

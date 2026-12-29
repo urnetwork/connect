@@ -121,9 +121,10 @@ func (self *parsedPacketGroup) prepareCollapseAdmissionWithRefusal(update *multi
 }
 
 // Controls without SYN/ACK keep their established lock-free fast path. Inner
-// ACK authority and first/SYN responses serialize with admission and reset.
+// ACK authority and first/SYN responses serialize with admission and reset, and the
+// first of an exit that a flow was moved to with its next move.
 func (update *multiClientChannelUpdate) markReceivedInbound(client *multiClientChannel, control tcpControlObservation) bool {
-	established := update.receivedInbound.Load()
+	established := update.receivedInbound.byCurrentExit()
 	if !control.syn && !control.ack && established {
 		return false
 	}
@@ -162,7 +163,10 @@ func (update *multiClientChannelUpdate) markReceivedInboundWithLock(client *mult
 	update.clearSynRetryWithLock()
 	// Preserve protocol establishment and ACK custody ahead of a gap without
 	// spending the first ordered health receipt for this same generation.
-	firstInbound := update.receivedInbound.CompareAndSwap(false, true)
+	firstInbound := update.receivedInbound.markCurrentExit()
+	if firstInbound {
+		update.movedPacket.put(nil)
+	}
 	if update.connectSynReturn.offer != nil {
 		update.observeConnectSynReturnWithLock(client, control, firstInbound)
 	}
@@ -230,15 +234,21 @@ func (update *multiClientChannelUpdate) sequenceCoversWithLock(packet *parsedPac
 		int32(update.sequenceCoveredTo-end) >= 0
 }
 
+// A caller that knows the length gives it: the bytes of a packet that was
+// accepted can go at any moment, and are not looked at then.
+func (self *parsedPacket) payloadByteCount(known []int) int {
+	if len(known) != 0 {
+		return known[0]
+	}
+	return len(self.payload)
+}
+
 // Keep a single contiguous accepted interval inline. Overlap and adjacency
 // merge; a disjoint range replaces the proof instead of covering the gap.
 // Pure ACKs retain their own point and do not erase existing data coverage.
 func (update *multiClientChannelUpdate) updateSequenceCoverageWithLock(packet *parsedPacket, payloadByteCounts ...int) bool {
 	start := packet.ipPath.SequenceNumber
-	payloadByteCount := len(packet.payload)
-	if len(payloadByteCounts) != 0 {
-		payloadByteCount = payloadByteCounts[0]
-	}
+	payloadByteCount := packet.payloadByteCount(payloadByteCounts)
 	end := tcpPacketNextSequenceNumberWithPayloadByteCount(packet.ipPath, payloadByteCount)
 	if start == end {
 		changed := !update.sequenceAckPositionSeen || update.sequenceAckPosition != start

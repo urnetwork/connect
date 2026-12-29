@@ -44,7 +44,7 @@ func ackLineagePhysicalReply(t *testing.T, fixture *windowRoundFixture, trace *a
 			event := identity
 			event.Stage = "ack_physical_write_begin"
 			event = beginTransferProgress(trace.observe, event, wire)
-			_, err := writeH1FramedReadyBatch(ctx, writer, nil, nil, wire, false, DefaultPlatformTransportSettings().WriteTimeout, nil)
+			_, err := writeH1FramedReadyBatch(ctx, writer, nil, nil, nil, wire, h1SendOrdinary, DefaultPlatformTransportSettings().WriteTimeout, nil, h1SendLanes{})
 			endTransferProgress(trace.observe, event, "ack_physical_write_end", err == nil, err)
 		}()
 		t.Cleanup(func() { cancel(); writer.Close(); reader.Close(); <-done })

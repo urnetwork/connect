@@ -268,7 +268,8 @@ func TestUpgradeMuxNetworkChangeWithdrawsStalledTunnelDohAndAnswersNewQuestions(
 		t.Errorf("network change attempt cap %v, expected one well inside the %v question deadline", attemptCap, dns.ResolveTimeout)
 	}
 
-	const questionCount = 16
+	// more than the wave has slots for
+	questionCount := waveSize + 4
 	ids := make([]uint16, questionCount)
 	for i := range questionCount {
 		ids[i] = 0x5200 + uint16(i)
@@ -404,7 +405,8 @@ func TestMemoryBoundTunnelDohAcrossNetworkChanges(t *testing.T) {
 			}
 
 			const changeCount = 8
-			const questionCount = 16
+			// more than the wave has slots for
+			questionCount := waveSize + 4
 			nextId := uint16(0x5400)
 			if honorsCancel {
 				nextId = 0x5800

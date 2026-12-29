@@ -1,6 +1,8 @@
 // A first native SYN refused by raw protocol capacity may retain one optional
 // opening on its existing flow. Real byte permission funds both the packet and
 // every watched source; the original false result still belongs to its caller.
+// One that found no exit at all is kept in the same place, and the next exit
+// that is published wakes it.
 package connect
 
 import (
@@ -52,10 +54,7 @@ func (self *parsedPacketGroup) noteNativeSynOpeningRefusal(source *SendSequence,
 	update := request.update
 	update.stateLock.Lock()
 	defer update.stateLock.Unlock()
-	if request.openingOverflow || request.openingSerial != update.synOpeningSerial ||
-		request.openingEpoch != update.sequenceAdmissionEpoch || update.IsDone() ||
-		update.synRetry != nil || update.synGenerationSeen || update.client.loadSelection() != request.openingSelection ||
-		update.sourceReset.Load() || update.receivedInbound.Load() || source.ctx.Err() != nil {
+	if !request.openingCurrentWithLock() || source.ctx.Err() != nil {
 		return
 	}
 	owner := request.openingOwner
@@ -118,6 +117,48 @@ func (self *parsedPacketGroup) noteNativeSynOpeningRefusal(source *SendSequence,
 	ready.count++
 }
 
+// Whether this offer is still the flow's newest and may keep its SYN. The
+// caller holds the flow lock.
+func (self *tcpSynRetryRequest) openingCurrentWithLock() bool {
+	update := self.update
+	return !self.openingOverflow && self.openingSerial == update.synOpeningSerial &&
+		self.openingEpoch == update.sequenceAdmissionEpoch && !update.IsDone() &&
+		update.synRetry == nil && !update.synGenerationSeen && update.client.loadSelection() == self.openingSelection &&
+		!update.sourceReset.Load() && !update.receivedInbound.Load()
+}
+
+// There was no exit to offer this SYN to. Its flow keeps it, counted in the
+// flows' ledger, with no source to watch.
+func (self *parsedPacketGroup) noteNativeSynOpeningWithoutExit(parent *RemoteUserNatMultiClient) {
+	request := self.synRetry
+	if request == nil || request.serial != 0 || request.openingSerial == 0 {
+		return
+	}
+	update := request.update
+	update.stateLock.Lock()
+	defer update.stateLock.Unlock()
+	if request.openingOwner != nil || !request.openingCurrentWithLock() {
+		return
+	}
+	remoteCapacity := synRetryRemoteTailCapacity(parent, update)
+	if remoteCapacity <= 0 || !parent.synPublicationEnabled() {
+		return
+	}
+	packet := self.packets[0].packet
+	required := retainedMessageCapacity(ByteCount(unsafe.Sizeof(tcpSynRetry{})))
+	required = addReceiveQueueByteCount(required, retainedMessageCapacity(ByteCount(len(request.pin.appId))))
+	required = addReceiveQueueByteCount(required, retainedMessageCapacity(ByteCount(remoteCapacity)*ByteCount(unsafe.Sizeof(Id{}))))
+	required = addReceiveQueueByteCount(required, retainedMessageCapacity(ByteCount(len(packet))))
+	update.sequenceParent = parent
+	request.openingOwner = &tcpSynRetry{
+		update: update, packet: MessagePoolCopy(packet), credit: parent.countFlowControlMemory(required), references: 1,
+		source: request.source, provideMode: request.provideMode, pin: request.pin,
+		sequence: self.ipPath.SequenceNumber, openingSerial: request.openingSerial,
+		openingSelection: request.openingSelection, refusedRemoteIds: make([]Id, 0, remoteCapacity),
+		readinessEpoch: request.openingEpoch, readinessWidth: 1,
+	}
+}
+
 // All candidate calls and their refusal cleanup have joined. Only an overall
 // false result may publish optional custody; a successful sibling never does.
 // An extra reference keeps the owner alive through ready-before-watch races.
@@ -131,7 +172,8 @@ func (self *RemoteUserNatMultiClient) finishNativeSynOpening(group *parsedPacket
 	update.stateLock.Lock()
 	owner := request.openingOwner
 	request.openingOwner = nil
-	publish := owner != nil && !success && !request.openingOverflow && owner.readiness != nil && owner.readiness.count != 0 &&
+	waitsForExit := owner != nil && owner.waitsForExit()
+	publish := owner != nil && !success && !request.openingOverflow && (waitsForExit || owner.readiness != nil && owner.readiness.count != 0) &&
 		self.ctx.Err() == nil && self.affinityUpdateWithLock(group.ipPath) == update && self.affinityTransitions[update] == nil &&
 		request.openingSerial == update.synOpeningSerial && request.openingEpoch == update.sequenceAdmissionEpoch &&
 		update.synRetrySerial != ^uint64(0) && update.synRetry == nil && !update.synGenerationSeen &&
@@ -140,7 +182,9 @@ func (self *RemoteUserNatMultiClient) finishNativeSynOpening(group *parsedPacket
 	if publish {
 		update.synRetrySerial++
 		owner.serial, owner.retryLineage = update.synRetrySerial, update.synRetrySerial
-		owner.readiness.serial = owner.serial
+		if !waitsForExit {
+			owner.readiness.serial = owner.serial
+		}
 		owner.references++
 		update.synRetry = owner
 	} else if owner != nil {
@@ -150,8 +194,30 @@ func (self *RemoteUserNatMultiClient) finishNativeSynOpening(group *parsedPacket
 	self.stateLock.Unlock()
 	update.releaseSynRetryMemory()
 	if publish {
-		self.armSynRetryReadiness(owner)
+		if waitsForExit {
+			update.indexSynRetryPublication()
+			self.offerSynOpeningToPublishedExits(update, owner)
+		} else {
+			self.armSynRetryReadiness(owner)
+		}
 		self.finishSynRetry(owner)
+	}
+}
+
+// Whether this opening found no exit, rather than one without room for it.
+func (self *tcpSynRetry) waitsForExit() bool {
+	return self.openingSerial != 0 && self.readiness == nil
+}
+
+// An exit published after the offer had looked for one, and before its SYN was
+// kept, woke nothing. It is offered the SYN here.
+func (self *RemoteUserNatMultiClient) offerSynOpeningToPublishedExits(update *multiClientChannelUpdate, owner *tcpSynRetry) {
+	for _, window := range self.windows {
+		for _, client := range window.unorderedClients() {
+			if self.synPublicationClientAvailable(client) && !self.enqueuePublishedSynOwner(client, update, owner) {
+				self.enqueuePublishedSynRetries(client)
+			}
+		}
 	}
 }
 

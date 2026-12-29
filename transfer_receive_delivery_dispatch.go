@@ -8,13 +8,31 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
+// What a TCP packet's way on costs beside the packet's own bytes: what it holds
+// in the connection's queue, what its receipt holds here, and the receipt.
+const (
+	receiveDeliveryTcpItemByteCount = 320 + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
+	receiveDeliveryPacketByteCount  = ByteCount(unsafe.Sizeof(receiveDeliveryOperation{})+unsafe.Sizeof(receiveDeliveryClaim{})+
+		unsafe.Sizeof(providerReliablePacket{})) + 512
+	receiveDeliveryReceiptByteCount = ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})) + 64
+)
+
 func (peer Peer) deliveryReceipt() *receiveDeliveryReceipt {
 	receipt, _ := peer.delivery.(*receiveDeliveryReceipt)
 	return receipt
 }
 
-// Reliable-provider retained accounting prepays the future packet owner as a
-// distinct amount, in addition to all still-live receive roots and metadata.
+// What the way on of count TCP packets costs beside what their message pays anyway.
+// That pays for each packet's bytes already, and with them for the packet that goes
+// on: it is the same buffer, or a copy that is no larger, and the message gives its
+// own back as soon as they are handed on (returnPackets).
+func receiveDeliveryWayOnByteCount(count ByteCount) ByteCount {
+	return count*(MessagePoolMetaByteCount+receiveDeliveryTcpItemByteCount) +
+		(receiveDeliveryReceiptByteCount+count*receiveDeliveryPacketByteCount+63)/64*64
+}
+
+// Reliable-provider retained accounting prepays the future packet owner: the
+// packet's bytes, which the item pays for already, and what is new on its way on.
 // Classify TCP before provider publication; admission precedes any SACK lease.
 func (self *ReceiveSequence) prepareReceiveDeliveryCredit(item *receiveItem) bool {
 	if item.noBudget || item.deliveryPrepared || !item.ack || self.receiveQueue == nil ||
@@ -22,8 +40,7 @@ func (self *ReceiveSequence) prepareReceiveDeliveryCredit(item *receiveItem) boo
 		!receiveDeliveryHasTcp(item.frames) {
 		return true
 	}
-	prepaid := ByteCount(0)
-	metadata := ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})) + 64
+	prepaid, packetCount := ByteCount(0), ByteCount(0)
 	for _, frame := range item.frames {
 		if frame == nil || frame.MessageType != protocol.MessageType_IpIpPacketToProvider {
 			continue
@@ -39,11 +56,10 @@ func (self *ReceiveSequence) prepareReceiveDeliveryCredit(item *receiveItem) boo
 		// Normalized legacy/control roots cannot exceed this rounded size;
 		// raw data may retain a larger borrowed root, so charge the maximum.
 		root := max(ByteCount(cap(packet)), retainedMessageCapacity(ByteCount(len(packet))))
-		prepaid += 320 + root + ByteCount(unsafe.Sizeof(TcpSendItem{})) + 128
-		metadata += ByteCount(unsafe.Sizeof(receiveDeliveryOperation{})+unsafe.Sizeof(receiveDeliveryClaim{})+
-			unsafe.Sizeof(providerReliablePacket{})) + 512
+		prepaid += root + receiveDeliveryTcpItemByteCount
+		packetCount++
 	}
-	additional := prepaid + (metadata+63)/64*64
+	additional := receiveDeliveryWayOnByteCount(packetCount)
 	if item.memoryBudget != nil {
 		if !item.growReceiveMemory(additional) && !self.recoverProviderReceiveDeliveryCredit(item, additional) {
 			self.requestReceiveMemoryGrowth(item, additional)
@@ -201,7 +217,7 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 		if item.immediateReceipt != nil {
 			q = self.immediateDeliveryQueue
 		}
-		count := item.deliverFrameCount
+		count := int(item.deliverFrameCount)
 		if !item.deliverFrameCountSet {
 			count = len(item.frames)
 		}
@@ -261,6 +277,7 @@ func (self *ReceiveSequence) flushDeliveryReceipts(items []*receiveItem, frames 
 			if len(appFrames) != 0 {
 				item.receiveCallback(self.source, appFrames, itemPeer)
 			}
+			item.returnPackets()
 		}()
 	}
 	q.pump()

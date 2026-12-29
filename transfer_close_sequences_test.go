@@ -131,10 +131,15 @@ func (self *closeSequencesHarness) newReceiveContract(sourceId Id) (Id, *protoco
 // for the send sequence that takes contracts from the key.
 func (self *closeSequencesHarness) queueSendContract(contractKey ContractKey) Id {
 	self.t.Helper()
+	return self.queueSendContractWithByteCount(contractKey, mib(1))
+}
+
+func (self *closeSequencesHarness) queueSendContractWithByteCount(contractKey ContractKey, transferByteCount ByteCount) Id {
+	self.t.Helper()
 	contractId := NewId()
 	storedContractBytes, err := proto.Marshal(&protocol.StoredContract{
 		ContractId:        contractId.Bytes(),
-		TransferByteCount: uint64(mib(1)),
+		TransferByteCount: uint64(transferByteCount),
 		SourceId:          self.client.ClientId().Bytes(),
 		DestinationId:     contractKey.Destination.DestinationId.Bytes(),
 	})
@@ -399,10 +404,7 @@ func (self *closeSequencesHarness) checkpointedContract() (Id, closeSequencesRep
 func TestCloseSequencesReportsZeroFinalForCheckpointedContract(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
-		harness := newCloseSequencesHarness(t, func(settings *ClientSettings) {
-			// Keep the constructor worker live until its completion hook is installed.
-			settings.ContractManagerSettings.ProvidePingTimeout = time.Hour
-		})
+		harness := newCloseSequencesHarness(t)
 		contractId, checkpoint := harness.checkpointedContract()
 
 		harness.closeSequences([]Id{contractId}, nil)
@@ -423,10 +425,7 @@ func TestCloseSequencesReportsZeroFinalForCheckpointedContract(t *testing.T) {
 func TestCloseSequencesAnswersNoRecordForContractWithoutRecord(t *testing.T) {
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
-		harness := newCloseSequencesHarness(t, func(settings *ClientSettings) {
-			// Keep the constructor worker live until its completion hook is installed.
-			settings.ContractManagerSettings.ProvidePingTimeout = time.Hour
-		})
+		harness := newCloseSequencesHarness(t)
 		checkpointedContractId, checkpoint := harness.checkpointedContract()
 		lostContractIds := []Id{NewId(), NewId()}
 
@@ -456,8 +455,6 @@ func TestCloseSequencesAnswersNoRecordPastCheckpointRecordTimeout(t *testing.T) 
 	MessagePoolReturn(MessagePoolGet(1))
 	synctest.Test(t, func(t *testing.T) {
 		harness := newCloseSequencesHarness(t, func(settings *ClientSettings) {
-			// Keep the constructor worker live until its completion hook is installed.
-			settings.ContractManagerSettings.ProvidePingTimeout = 2 * time.Hour
 			settings.ContractManagerSettings.CloseRequestCheckpointRecordTimeout = time.Hour
 		})
 		contractId, checkpoint := harness.checkpointedContract()

@@ -32,6 +32,7 @@ package connect
 // exit.
 
 import (
+	"runtime"
 	"time"
 )
 
@@ -51,10 +52,147 @@ func (self *RouteManager) noteCarrierReceiveAt(now time.Time) {
 	if !receivedAt.IsZero() && receivedAt.elapsed(now) < uplinkStampCoarseness {
 		return
 	}
+	if !receivedAt.IsZero() {
+		if sleep := receivedAt.slept(now); carrierMinSleep <= sleep {
+			self.carrierReadAfterSleep.Store(&carrierReadAfterSleep{sleep: sleep, readTime: now})
+		}
+	}
 	if receivedAt.IsZero() || self.carrierReceiveRunBreak < receivedAt.elapsed(now) {
 		self.carrierReceivingSinceTime.Store(now)
 	}
 	self.carrierReceivedTime.Store(now)
+}
+
+// The shortest sleep of the host that counts between two of a carrier's reads.
+// Awake, the wall clock and the monotonic one part by a second or so (hostSlept).
+const carrierMinSleep = 2 * time.Second
+
+// A carrier's first read after a sleep of the host. What it read may have waited
+// in the system since before the sleep, so it does not show that the carrier
+// lives.
+type carrierReadAfterSleep struct {
+	// how long the host slept since the read before
+	sleep    time.Duration
+	readTime time.Time
+}
+
+// How long the host slept at now since the carrier last read something, or
+// before a first read after a sleep that is less than awakeTimeout old. Zero for
+// no such sleep, and while no carrier has read anything. Lock-free.
+func (self *RouteManager) carrierSlept(now time.Time, awakeTimeout time.Duration) time.Duration {
+	if self == nil {
+		return 0
+	}
+	receivedAt := self.carrierReceivedTime.Load()
+	if receivedAt.IsZero() {
+		return 0
+	}
+	if sleep := receivedAt.slept(now); carrierMinSleep <= sleep {
+		return sleep
+	}
+	read := self.carrierReadAfterSleep.Load()
+	if read == nil || awakeTimeout <= now.Sub(read.readTime) {
+		return 0
+	}
+	return read.sleep
+}
+
+// How long the host slept at now since the carrier last showed that it lives: since
+// it read something or the newest one came up, or right before its only read since
+// then. What it read first after a sleep may have waited in the system all along, so it
+// shows nothing once carrierReadOnTimeout passed without another read. Zero for no such
+// sleep, for a carrier that read on after it, when a new one came up after it, also
+// beside the old one, and while none is up or none has read anything. Lock-free.
+func (self *RouteManager) carrierSleptUnheard(now time.Time) time.Duration {
+	if self == nil {
+		return 0
+	}
+	heardAt := self.carrierReceivedTime.Load()
+	if self.carrierUpSinceTime.Load().IsZero() || heardAt.IsZero() {
+		return 0
+	}
+	registeredAt := self.carrierRegisteredTime.Load()
+	if heardAt.time().Before(registeredAt.time()) {
+		heardAt = registeredAt
+	}
+	if sleep := heardAt.slept(now); carrierMinSleep <= sleep {
+		return sleep
+	}
+	if registeredAt.slept(now) < carrierMinSleep {
+		// nothing waited for a carrier that came up after the sleep
+		return 0
+	}
+	read := self.carrierReadAfterSleep.Load()
+	if read == nil || hostTimeOf(read.readTime) != heardAt || now.Sub(read.readTime) < carrierReadOnTimeout {
+		return 0
+	}
+	return read.sleep
+}
+
+// How soon a carrier that lives and is used reads again after its first read.
+const carrierReadOnTimeout = 500 * time.Millisecond
+
+// One wait for an app to send something, shared by everything that waits.
+type appSendWait struct {
+	notify chan struct{}
+	// how long the host slept since an app last sent something, for who was notified
+	sleep time.Duration
+}
+
+// Records that an app sends something for the carrier, at most once per
+// uplinkStampCoarseness. The first time after a sleep of the host ends the waits for
+// it. Without a lock and without an allocation. Of two packets that apps send at the
+// same moment the later one's time stands, for which one of them may wait for the few
+// steps of the other's store.
+func (self *RouteManager) noteAppSend(now time.Time) {
+	if self == nil {
+		return
+	}
+	sentAt := self.appSentTime.Load()
+	awake := self.appSentTime.awake(now)
+	if awake && sentAt.elapsed(now) < uplinkStampCoarseness {
+		return
+	}
+	for {
+		if self.appSendStoreForTest != nil {
+			self.appSendStoreForTest(now)
+		}
+		if self.appSentTime.storeLatest(now) {
+			break
+		}
+		runtime.Gosched()
+	}
+	if awake {
+		return
+	}
+	if wait := self.appSendWait.Swap(nil); wait != nil {
+		wait.sleep = sentAt.slept(now)
+		close(wait.notify)
+	}
+}
+
+// Notifies of the first thing that an app sends for the carrier after a sleep of the
+// host: once for each sleep, so that who ends a wait with it does so once. Take it
+// before appSentAwake, so that nothing is missed between the two.
+func (self *RouteManager) awaitAppSend() *appSendWait {
+	if self == nil {
+		return &appSendWait{}
+	}
+	for {
+		wait := self.appSendWait.Load()
+		if wait == nil {
+			wait = &appSendWait{notify: make(chan struct{})}
+			if !self.appSendWait.CompareAndSwap(nil, wait) {
+				continue
+			}
+		}
+		return wait
+	}
+}
+
+// Whether an app has sent something for the carrier since the host last slept.
+func (self *RouteManager) appSentAwake(now time.Time) bool {
+	return self.appSentTime.awake(now)
 }
 
 // The carrier's reads at now: whether it reads within carrierReceiveRunBreak,

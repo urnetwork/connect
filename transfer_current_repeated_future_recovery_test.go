@@ -1,5 +1,3 @@
-//go:build urnetwork_synthetic_fixture
-
 // A future original can actually time out and be rewritten before the real
 // cumulative prefix ACK makes it current. Its old backoff is not proof that
 // the current owner is still queued on the reliable carrier.
@@ -74,6 +72,8 @@ func TestPublicRepeatedFutureRetriesDoNotDelayNewCurrentDataProbe(t *testing.T) 
 				send := settings.SendBufferSettings
 				send.ProgressObserver = progress
 				send.ResendQueueBudget = tx
+				// the budgets count queue bytes alone, without sequence envelopes
+				send.SequenceMemoryByteCount = 0
 				send.ResendQueueRetainedByteAccounting = true
 				send.ResendQueueMinByteCount = 0
 				send.ResendQueueMaxByteCount = leafBytes
@@ -117,7 +117,7 @@ func TestPublicRepeatedFutureRetriesDoNotDelayNewCurrentDataProbe(t *testing.T) 
 			})
 		ownedSender.Store(fixture.sender)
 		defaults, configured := DefaultSendBufferSettings(), fixture.sender.settings.SendBufferSettings
-		if configured.ReliableLaneProvenRecovery || !configured.DeferTimeoutResendWhileCumulativeProgress ||
+		if !configured.DeferTimeoutResendWhileCumulativeProgress ||
 			!configured.DeferTimeoutResendBackoff || configured.MinResendInterval != defaults.MinResendInterval ||
 			configured.RttMinResendInterval != defaults.RttMinResendInterval || configured.MaxResendInterval != defaults.MaxResendInterval ||
 			configured.AckTimeout != defaults.AckTimeout || configured.DeliverySizedWindowScale <= 0 {

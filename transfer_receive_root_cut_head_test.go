@@ -7,6 +7,9 @@ package connect
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,16 +25,28 @@ type receiveRootCutFixture struct {
 	root, rx, head, pack *TransferMemoryBudget
 	// the highest sequence number the sender has written
 	written uint64
+	// Set, send keeps the sender's announcement of its next contract here
+	// instead of forwarding it.
+	keepAnnouncement bool
+	announcement     *windowRoundFrame
 }
 
 // The warm round delivers one Pack and returns every claim before the test.
 // configure adjusts the receiver's settings before its client starts.
 func newReceiveRootCutFixture(t *testing.T, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
 	t.Helper()
-	self := &receiveRootCutFixture{root: NewTransferMemoryBudget(receiveRootCutByteCount)}
-	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
-	self.head = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
-	self.pack = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, self.root)
+	root := NewTransferMemoryBudget(receiveRootCutByteCount)
+	return newReceiveRootCutFixtureUnder(t, root, root, configure...)
+}
+
+// As newReceiveRootCutFixture, with the receiver's budgets under parent: the
+// root, or a part of its tree.
+func newReceiveRootCutFixtureUnder(t *testing.T, root *TransferMemoryBudget, parent *TransferMemoryBudget, configure ...func(*ReceiveBufferSettings)) *receiveRootCutFixture {
+	t.Helper()
+	self := &receiveRootCutFixture{root: root}
+	self.rx = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
+	self.head = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
+	self.pack = NewTransferMemoryBudgetWithParent(receiveRootCutLeafByteCount, parent)
 	layout := consumerPaidPackByteLayout{label: "receive-root-cut", leafBytes: receiveRootCutLeafByteCount,
 		rootBytes: receiveRootCutByteCount, countLimit: 64, byteLimit: 1024 * 1024}
 	self.windowRoundFixture, _, _, _ = newConsumerPaidPackByteFixture(t, layout, self.rx, self.head, self.pack, nil,
@@ -59,11 +74,23 @@ func (self *receiveRootCutFixture) send(slot int, count int) *windowRoundFrame {
 	self.t.Helper()
 	frames := make([]*protocol.Frame, count)
 	for index := range frames {
-		packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck,
-			uint32(1000+slot*8+index), bytes.Repeat([]byte{0x58}, 1240))
-		frames[index] = &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider,
-			Raw: true, MessageBytes: MessagePoolCopy(packet)}
+		frames[index] = self.packetFrame(slot*8 + index)
 	}
+	return self.sendFrames(frames...)
+}
+
+// A raw 1280-byte packet to the consumer.
+func (self *receiveRootCutFixture) packetFrame(number int) *protocol.Frame {
+	packet := ipOosTcpPacketSequence(reliableDeliveryTestPath(4), tcpFlagAck,
+		uint32(1000+number), bytes.Repeat([]byte{0x58}, 1240))
+	return &protocol.Frame{MessageType: protocol.MessageType_IpIpPacketFromProvider,
+		Raw: true, MessageBytes: MessagePoolCopy(packet)}
+}
+
+// As send, one Pack of the frames, which it takes.
+func (self *receiveRootCutFixture) sendFrames(frames ...*protocol.Frame) *windowRoundFrame {
+	self.t.Helper()
+	count := len(frames)
 	if !self.sender.SendMultiWithTimeout(frames, self.receiver.ClientId(), func(err error) {
 		if err == nil {
 			self.ackedCount++
@@ -81,6 +108,10 @@ func (self *receiveRootCutFixture) send(slot int, count int) *windowRoundFrame {
 		}
 		// the sequence's signed opening is ordinary protocol traffic
 		if len(wire.pack.Frames) == 0 {
+			if self.keepAnnouncement && self.announcement == nil && wire.pack.GetContractAhead() {
+				self.announcement = wire
+				continue
+			}
 			self.forward(wire, self.receiverIn)
 			self.acknowledge()
 			continue
@@ -129,10 +160,16 @@ func (self *receiveRootCutFixture) refusals() uint64 {
 // nominal total, the hold drains, and the root falls below its cut. Nothing
 // acknowledged is withdrawn, and the cut still refuses ordinary data.
 func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
+	withBothAckForms(t, testReceiveRootCutAdmitsHeldSequenceHead)
+}
+
+func testReceiveRootCutAdmitsHeldSequenceHead(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		f := newReceiveRootCutFixture(t)
+		f := newReceiveRootCutFixture(t, func(settings *ReceiveBufferSettings) {
+			settings.SuppressGroupedAck = !grouped
+		})
 
 		head := f.send(1, 8)
 		var tails []*windowRoundFrame
@@ -144,10 +181,12 @@ func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
 		}
 		acks := f.takeAcknowledgements()
 		selective := 0
-		for _, ack := range acks {
-			if ack.ack.Selective {
+		for _, tail := range tails {
+			if slices.ContainsFunc(acks, func(ack *windowRoundFrame) bool { return ackHolds(t, ack.ack, tail.pack) }) {
 				selective++
 			}
+		}
+		for _, ack := range acks {
 			if len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("the hold withdrew an acknowledgement before the cut")
 			}
@@ -213,6 +252,96 @@ func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
 	})
 }
 
+// The sender opens a lane and has two messages for it. The lane opens with its
+// contract alone, and they come right behind that.
+func (self *receiveRootCutFixture) openLane(lane uint32) (opening *windowRoundFrame, first *windowRoundFrame, second *windowRoundFrame) {
+	self.t.Helper()
+	for number := range 2 {
+		frame := self.packetFrame(500 + number)
+		if !self.sender.SendMultiWithTimeout([]*protocol.Frame{frame}, self.receiver.ClientId(), func(err error) {
+			if err == nil {
+				self.ackedCount++
+			}
+		}, time.Second, TransferKey{LogicalLane: lane}) {
+			MessagePoolReturn(frame.MessageBytes)
+			self.t.Fatal("the sender refused a message on a new lane")
+		}
+	}
+	for second == nil {
+		wire := self.take(self.senderOut)
+		switch {
+		case wire.pack == nil || wire.pack.LogicalLane != lane || wire.pack.GetContractAhead():
+		case wire.pack.SequenceNumber == 0 && receiveHeadRecoveryOpeningPack(wire.pack):
+			opening = wire
+		case wire.pack.SequenceNumber == 1 && opening != nil && len(wire.pack.Frames) == 1 && !wire.pack.Head:
+			first = wire
+		case wire.pack.SequenceNumber == 2 && first != nil && len(wire.pack.Frames) == 1:
+			second = wire
+		default:
+			self.t.Fatalf("premise: message %d with %d frames opened the lane", wire.pack.SequenceNumber, len(wire.pack.Frames))
+		}
+	}
+	return
+}
+
+// A lane opens for an answer while the root is cut and other owners hold all that is
+// left of it. The answer comes right behind the lane's contract, before the receiver
+// has looked at that. It is the lane's next message and is let in. Before, it was
+// refused, and came only when its sender sent it again. Nothing else is let
+// in that way: neither what comes without the contract nor the message after it.
+func TestReceiveRootCutAdmitsTheFirstMessageBehindAnOpening(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const lane = 2
+		released := make(chan struct{})
+		release := sync.OnceFunc(func() { close(released) })
+		defer release()
+		f := newReceiveRootCutFixture(t, func(settings *ReceiveBufferSettings) {
+			settings.beforeRunReceiveSequenceForTest = func(id receiveSequenceId) {
+				if id.LogicalLane == lane {
+					<-released
+				}
+			}
+		})
+		opening, first, second := f.openLane(lane)
+		others := NewTransferMemoryBudgetWithParent(kib(64), f.root)
+		if !others.TryReserve(kib(64)) {
+			t.Fatal("premise: the root has no room for other owners")
+		}
+		f.root.SetTotalByteCount(kib(64))
+
+		refusals := f.refusals()
+		alone, early := freshConsumerOpeningClone(f.windowRoundFixture, first), freshConsumerOpeningClone(f.windowRoundFixture, second)
+		f.forward(alone, f.receiverIn)
+		if f.refusals() != refusals+1 {
+			t.Fatal("the cut root let in a message of a lane that has not opened")
+		}
+		f.forward(opening, f.receiverIn)
+		f.forward(early, f.receiverIn)
+		if f.refusals() != refusals+2 {
+			t.Fatal("the cut root let in a message that is not the lane's next one")
+		}
+		f.forward(first, f.receiverIn)
+		if f.refusals() != refusals+2 || receiveRootCutByteCount < f.root.UsedByteCount() {
+			t.Fatalf("the cut root refused the first message behind the lane's contract, or holds more than its nominal %d: %d", receiveRootCutByteCount, f.root.UsedByteCount())
+		}
+		release()
+		f.acknowledge()
+		if f.deliveredCount != 2 || f.ackedCount != 2 {
+			t.Fatalf("delivered %d messages and acknowledged %d, want the lane's first one", f.deliveredCount, f.ackedCount)
+		}
+		// the lane goes on as any other
+		f.forward(second, f.receiverIn)
+		f.acknowledge()
+		if f.deliveredCount != 3 || f.ackedCount != 3 || f.root.UsedByteCount() != kib(64) {
+			t.Fatalf("delivered %d messages and acknowledged %d, want 3, and the root holds %d beside the other owners",
+				f.deliveredCount, f.ackedCount, f.root.UsedByteCount()-kib(64))
+		}
+		others.Release(kib(64))
+	})
+}
+
 // Forwards every frame either side has already written, both ways, until
 // neither writes more. No time passes: no retransmission timer fires.
 func (self *receiveRootCutFixture) pump() {
@@ -246,6 +375,60 @@ func (self *receiveRootCutFixture) writtenRetry(frame *windowRoundFrame) *window
 		}
 	}
 	return nil
+}
+
+// A message is lost, the receiver holds a later one, and the root is cut to what that
+// takes and a little more. The lost one is the next message and passes the cut. That
+// the receiver started over in between doesn't change it, though it then expects the
+// first message of all: the sender's head tells which one comes next. Before, every
+// copy was refused there, and the later message waited behind it for good.
+func TestReceiveRootCutAdmitsTheNextMessageAfterARestart(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	for _, startOver := range []bool{false, true} {
+		for _, packetCount := range []int{1, 8} {
+			acknowledgedCount := map[bool]int{}
+			for more := ByteCount(0); more <= kib(32); more += 1024 {
+				t.Run(fmt.Sprintf("started over %t, %d packets with room for the later message and %d more", startOver, packetCount, more), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						assertMessagePoolOwnership(t)
+						f := newReceiveRootCutFixture(t)
+						lost, later := f.send(1, packetCount), f.send(2, 1)
+						f.drop(lost)
+						if startOver {
+							f.receiveSequence().Cancel()
+							synctest.Wait()
+						}
+						f.root.SetTotalByteCount(f.root.UsedByteCount() + f.cost(later) + more)
+						f.forward(later, f.receiverIn)
+						f.acknowledge()
+						held := f.receiveSequence().receiveQueue.GetByMessageId(RequireIdFromBytes(later.pack.MessageId))
+						if held == nil || f.deliveredCount != 1 {
+							t.Fatalf("premise: the later message is not held, delivered %d", f.deliveredCount)
+						}
+						acknowledgedCount[held.committed]++
+
+						refusals := f.refusals()
+						// without the contract the first copy only asks for it
+						copyCount := 1
+						if startOver {
+							copyCount = 2
+						}
+						for range copyCount {
+							f.forward(f.naturalRetry(lost), f.receiverIn)
+							f.acknowledge()
+						}
+						if f.refusals() != refusals || f.deliveredCount != 1+packetCount+1 || f.root.UsedByteCount() != 0 {
+							t.Fatalf("the next message was refused %d times: delivered %d of %d, held %d, root %d of %d",
+								f.refusals()-refusals, f.deliveredCount, 1+packetCount+1, f.receiveSequence().receiveQueue.Len(), f.root.UsedByteCount(), f.root.TotalByteCount())
+						}
+					})
+				})
+			}
+			if acknowledgedCount[true] == 0 || acknowledgedCount[false] == 0 {
+				t.Errorf("started over %t, %d packets: the later message was acknowledged %d times and only held %d times, want both", startOver, packetCount, acknowledgedCount[true], acknowledgedCount[false])
+			}
+		}
+	}
 }
 
 // Under a full root a sequence's head is late, the three Packs after it are

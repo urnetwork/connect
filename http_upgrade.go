@@ -417,7 +417,7 @@ func DialFramedUpgrade(ctx context.Context, address string, header http.Header, 
 	if handshake != nil {
 		// the wait for the answer scales with the same round trip, and still
 		// leaves the fallback half the dial's time
-		if scaled := timing.answerTimeout(responseTimeout, handshake.tcpRoundTrip()); responseTimeout < scaled {
+		if scaled := timing.answerTimeout(responseTimeout, handshake.connectRoundTrip()); responseTimeout < scaled {
 			if deadline, ok := ctx.Deadline(); ok {
 				scaled = min(scaled, time.Until(deadline)/2)
 			}
@@ -771,7 +771,10 @@ func RecordFramedUpgradeFailure(address, protocol string, err error) {
 
 // limitH1UpgradeBackoff bounds recovery while this socket exchanges the HTTP
 // upgrade. Leave the first RTT-based timer and established-carrier policy in
-// place. Only the local userspace TCP stack exposes this socket option.
+// place. Only the local userspace TCP stack exposes this socket option, and of
+// its versions only our gvisor (../gvisor). The public one, which a module that
+// requires a published connect gets, refuses to read it, and the socket keeps
+// the stack's own limit.
 func limitH1UpgradeBackoff(conn net.Conn) func() {
 	for depth := 0; depth < 4; depth++ {
 		switch socket := conn.(type) {

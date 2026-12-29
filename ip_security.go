@@ -474,8 +474,7 @@ func newProviderSecurityPolicy(
 // or on one of its links. decided is false when the destination passes. A
 // non-public destination is an incident; the provider-local guard's refusals
 // are drops, since a consumer cannot know a provider's addresses, links or
-// failed read, and an incident reports its source for abuse
-// (Client.ReportAbuse).
+// failed read, and an incident counts as abuse by its source.
 func (self *securityPolicy) inspectDestination(ipPath *IpPath) (result SecurityPolicyResult, reason SecurityPolicyReason, decided bool) {
 	if !isPublicUnicast(ipPath.DestinationIp) && !isSyntheticSpeedDestination(ipPath) {
 		return SecurityPolicyResultIncident, SecurityPolicyReasonNotPublic, true

@@ -405,6 +405,15 @@ func newDialFailureBackoff(base time.Duration, max time.Duration) *pinnedDialBac
 	return backoff
 }
 
+// A dial failure backoff for each mode of the h3 family.
+func newH3FailBackoffs(base time.Duration, max time.Duration) map[TransportMode]*pinnedDialBackoff {
+	return map[TransportMode]*pinnedDialBackoff{
+		TransportModeH3:        newDialFailureBackoff(base, max),
+		TransportModeH3Dns:     newDialFailureBackoff(base, max),
+		TransportModeH3DnsPump: newDialFailureBackoff(base, max),
+	}
+}
+
 // delay is the wait before the next dial: zero after a success or a reset (or
 // within the grace), otherwise uniform in [d/2, d) where d doubles per
 // consecutive failure past the grace up to the cap.
@@ -654,7 +663,7 @@ func (self *PlatformTransport) updateHold() {
 // (transport_client_limit.go), or by a hold on its refused credential
 // (transport_credential_refusal.go). False means the transport is closing.
 func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
-	admitted, _ := self.waitDialAdmissionParked(ctx, nil)
+	admitted, _ := self.waitDialAdmissionParked(ctx, nil, nil)
 	return admitted
 }
 
@@ -664,12 +673,13 @@ func (self *PlatformTransport) waitDialAdmission(ctx context.Context) bool {
 // held back the dial, and holds end per device (see nextDialTime). The runner,
 // nil for none, reads refused while the hold on its credential parks it
 // (transport_refusal_hold.go), and idle after.
-func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner) (admitted bool, parked bool) {
+func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runner *platformRunner, h1Claim *platformTransportBudgetReservation) (admitted bool, parked bool) {
 	defer runner.set(platformRunnerIdle)
 	for {
 		held, notify := self.held.Get()
 		if held {
 			parked = true
+			h1Claim.park()
 			if self.settings.heldParkForTest != nil {
 				self.settings.heldParkForTest()
 			}
@@ -686,6 +696,7 @@ func (self *PlatformTransport) waitDialAdmissionParked(ctx context.Context, runn
 			return true, parked
 		}
 		parked = true
+		h1Claim.park()
 		if clientLimitStatus.Exceeded && self.settings.clientLimitHoldForTest != nil {
 			self.settings.clientLimitHoldForTest()
 		}
@@ -805,14 +816,16 @@ func (self *PlatformTransport) routeHoldAfter(hold time.Duration) <-chan time.Ti
 	return time.After(hold)
 }
 
-// Tags a dial with the transport's settings and its h1+ upgrade settings
-// (H1UpgradeSettings), with the pinned family so the strategy's tls dial
-// helper narrows the network before resolution, and with the attempt observer
-// that classifies each dialer attempt's typed error (see noteDialError).
+// Tags a dial with the transport's settings, its h1+ upgrade settings
+// (H1UpgradeSettings) and its sockets' buffers (TcpSocketBufferSettings), with
+// the pinned family so the strategy's tls dial helper narrows the network
+// before resolution, and with the attempt observer that classifies each dialer
+// attempt's typed error (see noteDialError).
 func (self *PlatformTransport) dialContext(ctx context.Context) context.Context {
 	ctx = context.WithValue(ctx, extenderTransportSettingsContextKey{}, self.settings)
 	if self.settings != nil {
 		ctx = withH1UpgradeSettings(ctx, self.settings.H1Upgrade)
+		ctx = withTcpSocketBuffer(ctx, self.settings.TcpSocketBuffer)
 	}
 	if !self.pinned() {
 		return ctx
@@ -887,6 +900,8 @@ const (
 	dialWaitHeld
 	// the runner's context ended
 	dialWaitClosed
+	// an app sent something (waitDialUntil alone)
+	dialWaitAppSent
 )
 
 // waitDial waits for `after` unless the runner's context ends, a kick lands
@@ -895,6 +910,11 @@ const (
 // (updateHold), so a wake without a kick is a hold. The subscription comes
 // before the reads, so a kick or a hold that lands as the wait begins is seen.
 func (self *PlatformTransport) waitDial(ctx context.Context, after <-chan time.Time, kickGeneration uint64) dialWait {
+	return self.waitDialUntil(ctx, after, nil, kickGeneration)
+}
+
+// waitDial, which appSend ends too, with dialWaitAppSent. Nil for none.
+func (self *PlatformTransport) waitDialUntil(ctx context.Context, after <-chan time.Time, appSend <-chan struct{}, kickGeneration uint64) dialWait {
 	kick := self.kickedSince(kickGeneration)
 	if self.kicked(kickGeneration) {
 		return dialWaitKicked
@@ -912,6 +932,8 @@ func (self *PlatformTransport) waitDial(ctx context.Context, after <-chan time.T
 		return dialWaitHeld
 	case <-after:
 		return dialWaitElapsed
+	case <-appSend:
+		return dialWaitAppSent
 	}
 }
 
@@ -923,14 +945,86 @@ func (self *PlatformTransport) pacingAfter(delay time.Duration) <-chan time.Time
 	return time.After(delay)
 }
 
+// Whether the lost connection ended because the host slept: the host slept past
+// the read timeout, which is the platform's too, since the connection last read,
+// or just before what it read last. The platform ended that connection alone and
+// no other client's with it, so its re-dial needs no spread once an app waits for it.
+// True once for each sleep: a connection that comes up after it and is lost again
+// spreads its re-dial.
+func (self *PlatformTransport) takeSleepEnd() bool {
+	return self.takeSleepEndAt(time.Now())
+}
+
+func (self *PlatformTransport) takeSleepEndAt(now time.Time) bool {
+	if self.settings == nil || self.settings.ReadTimeout <= 0 {
+		return false
+	}
+	if self.routeManager.carrierSlept(now, self.settings.ReadTimeout) < self.settings.ReadTimeout {
+		return false
+	}
+	if takenAt := self.sleepEndTakenTime.Load(); !takenAt.IsZero() && takenAt.slept(now) < self.settings.ReadTimeout {
+		return false
+	}
+	self.sleepEndTakenTime.Store(now)
+	return true
+}
+
+// waitDial after a failed dial, before the next one. The first thing that an app
+// sends after a sleep of the host past the read timeout ends it: the network may have
+// changed in the sleep, and the wait may last for a minute. A shorter sleep does not,
+// or a host that dozes for seconds at a time beside a busy app would dial at every
+// one. The failures still count, so another failed dial is followed by the wait that
+// is its due. A wait that the platform asked for (refused) lasts as long as it asked.
+func (self *PlatformTransport) waitDialRetry(ctx context.Context, after <-chan time.Time, refused bool, kickGeneration uint64) dialWait {
+	if refused {
+		return self.waitDial(ctx, after, kickGeneration)
+	}
+	for {
+		appSend := self.routeManager.awaitAppSend()
+		wait := self.waitDialUntil(ctx, after, appSend.notify, kickGeneration)
+		if wait != dialWaitAppSent {
+			return wait
+		}
+		if self.settings.ReadTimeout <= appSend.sleep {
+			return dialWaitElapsed
+		}
+	}
+}
+
+// Waits out the spread of a re-dial, a draw over [0, ReconnectJitter). After a sleep
+// that ended the connection an app that sends something ends the wait, and one that
+// has done so since the sleep leaves none.
+func (self *PlatformTransport) waitSpread(ctx context.Context, kickGeneration uint64) dialWait {
+	var appSend <-chan struct{}
+	if self.takeSleepEnd() {
+		// before the look back, so that no packet is missed between the two
+		appSend = self.routeManager.awaitAppSend().notify
+		if self.routeManager.appSentAwake(time.Now()) {
+			return dialWaitElapsed
+		}
+	}
+	reconnectJitter := self.reconnectJitter()
+	if reconnectJitter <= 0 {
+		return dialWaitElapsed
+	}
+	wait := self.waitDialUntil(ctx, self.pacingAfter(reconnectJitter), appSend, kickGeneration)
+	if wait == dialWaitAppSent {
+		return dialWaitElapsed
+	}
+	return wait
+}
+
 // waitDialPacing waits out the pacing before a dial. A connection that ran
 // and died without a kick may have died with every other client's in a
 // platform restart, so its re-dial first waits a draw over
 // [0, ReconnectJitter), pinned or not. Before the spread, the fast path's
 // 250 ms jitter, or a pinned transport's zero backoff after a success,
-// re-dialed the whole fleet in the same instant. The spread comes before the
-// strategy's pacing (nextDialTime), so no fast-path slot or staircase step is
-// held through it, and a staircase lead is never stacked on it.
+// re-dialed the whole fleet in the same instant. A connection that ended because
+// this host slept waits so only until an app sends something (waitSpread). With no
+// app the spread stays, so a host that wakes for a moment at a time dials no more
+// often for it. The spread comes before the strategy's pacing (nextDialTime), so no
+// fast-path slot or staircase step is held through it, and a staircase lead is never
+// stacked on it.
 //
 // A kick during the spread re-dials at once on the kick's path. A kick during
 // the strategy's pacing dials at once, without the pacing the old path
@@ -950,16 +1044,14 @@ func (self *PlatformTransport) waitDialPacing(
 ) (wait dialWait, releaseReconnect func(), cancelConnect func()) {
 	noop := func() {}
 	if hadConnection && !afterKick {
-		if reconnectJitter := self.reconnectJitter(); 0 < reconnectJitter {
-			switch spreadWait := self.waitDial(ctx, self.pacingAfter(reconnectJitter), *kickGeneration); spreadWait {
-			case dialWaitHeld, dialWaitClosed:
-				return spreadWait, noop, noop
-			case dialWaitKicked:
-				// the network changed: re-dial over the new path now
-				self.noteKick()
-				*kickGeneration = self.kickGeneration.Load()
-				afterKick = true
-			}
+		switch spreadWait := self.waitSpread(ctx, *kickGeneration); spreadWait {
+		case dialWaitHeld, dialWaitClosed:
+			return spreadWait, noop, noop
+		case dialWaitKicked:
+			// the network changed: re-dial over the new path now
+			self.noteKick()
+			*kickGeneration = self.kickGeneration.Load()
+			afterKick = true
 		}
 	}
 	connectTime, releaseReconnect, cancelConnect := self.nextDialTime(hadConnection, afterKick)
@@ -981,7 +1073,26 @@ func (self *PlatformTransport) waitDialPacing(
 	return dialWaitElapsed, releaseReconnect, cancelConnect
 }
 
-// noteDialFailure records a failed connect. A pinned transport's failure is
+// The backoff of the mode's failed dials. Each mode has its own: on a network that
+// carries nothing for a while, the dials of all modes fail in turn, and together they
+// made h1 wait for up to ReconnectMaxTimeout after its second failure, also once the
+// network carried it again.
+func (self *PlatformTransport) dialFailBackoff(mode TransportMode) *pinnedDialBackoff {
+	if backoff := self.h3FailBackoffs[mode]; backoff != nil {
+		return backoff
+	}
+	return self.failBackoff
+}
+
+// Every mode's next failed dial is its first.
+func (self *PlatformTransport) resetFailBackoffs() {
+	self.failBackoff.reset()
+	for _, backoff := range self.h3FailBackoffs {
+		backoff.reset()
+	}
+}
+
+// noteDialFailure records a failed connect of the mode. A pinned transport's failure is
 // evidence about one family on this device, not about the backend, so it only
 // feeds the transport's own backoff, and its no-route hold when the routing
 // refused every attempt of the dial; the process-wide degraded gate is left to
@@ -992,7 +1103,7 @@ func (self *PlatformTransport) waitDialPacing(
 // gate for as long as the dns carrier carried the client, and with it every
 // contract request and the window's growth. Nor is a 429: the platform
 // answered it, so the backend is reachable (transport_retry_after.go).
-func (self *PlatformTransport) noteDialFailure(err error) {
+func (self *PlatformTransport) noteDialFailure(mode TransportMode, err error) {
 	if self.pinned() {
 		self.pinnedBackoff.fail()
 		// a live connection of another mode is a route of the family,
@@ -1006,7 +1117,7 @@ func (self *PlatformTransport) noteDialFailure(err error) {
 		}
 		return
 	}
-	self.failBackoff.fail()
+	self.dialFailBackoff(mode).fail()
 	if !self.clientStrategy.platformConnected() && !platformRateLimited(err) {
 		noteBackendFailure()
 	}
@@ -1052,23 +1163,23 @@ func (self *PlatformTransport) withinNoRouteHoldGrace() bool {
 // every transport then retried a full dial roughly every second for as long
 // as the outage lasted -- the reconnect storm in
 // https://github.com/urnetwork/connect/issues/175. After the first failure
-// (which keeps the old timing) consecutive failures now back off
+// (which keeps the old timing) consecutive failures of the mode now back off
 // exponentially from ReconnectTimeout to ReconnectMaxTimeout. A successful
-// dial or a network change resets it.
+// dial of any mode or a network change resets it.
 //
 // err is the failed dial's: a refusal that asked the client to wait, a 429
 // with Retry-After or the platform's QUIC connection cap close, holds the
 // retry at least that long, on top of either timing
 // (transport_retry_after.go).
-func (self *PlatformTransport) dialRetryAfter(reconnect *Reconnect, err error) <-chan time.Time {
-	return afterDelay(self.dialRetryDelay(reconnect, err))
+func (self *PlatformTransport) dialRetryAfter(mode TransportMode, reconnect *Reconnect, err error) <-chan time.Time {
+	return afterDelay(self.dialRetryDelay(mode, reconnect, err))
 }
 
 // The wait dialRetryAfter waits out.
-func (self *PlatformTransport) dialRetryDelay(reconnect *Reconnect, err error) time.Duration {
+func (self *PlatformTransport) dialRetryDelay(mode TransportMode, reconnect *Reconnect, err error) time.Duration {
 	delay := time.Duration(0)
 	if !self.pinned() {
-		delay = self.failBackoff.delay()
+		delay = self.dialFailBackoff(mode).delay()
 	}
 	if delay <= 0 {
 		delay = reconnect.delay()
@@ -1087,7 +1198,7 @@ func (self *PlatformTransport) noteDialSuccess() {
 		self.routeHold.reset()
 		return
 	}
-	self.failBackoff.reset()
+	self.resetFailBackoffs()
 	noteBackendSuccess()
 }
 
@@ -1130,7 +1241,7 @@ func (self *PlatformTransport) noteKick() {
 	if self.pinned() {
 		self.pinnedBackoff.reset()
 	} else {
-		self.failBackoff.reset()
+		self.resetFailBackoffs()
 	}
 }
 
@@ -2183,13 +2294,13 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 	plain := func(_ context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
 		return packetConn, nil
 	}
-	translated := func(mode PacketTranslationMode, tld []byte) h3PacketConnWrapper {
-		return func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
+	translated := func(mode PacketTranslationMode, tldDial *dnsTldDial) h3PacketConnWrapper {
+		return tldDial.wrap(func(attemptCtx context.Context, packetConn net.PacketConn) (net.PacketConn, error) {
 			if err := attemptCtx.Err(); err != nil {
 				return nil, err
 			}
 			ptSettings, _ := boundedQuicPacketTranslationSettings()
-			ptSettings.DnsTlds = [][]byte{tld}
+			ptSettings.DnsTlds = [][]byte{tldDial.tld}
 			claim, preadmitted := attemptCtx.Value(h3TranslationReservationContextKey{}).(*platformTransportBudgetReservation)
 			if !preadmitted {
 				var err error
@@ -2221,7 +2332,7 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 			}
 			return quicDialReceiveClockPacketConn(attemptCtx,
 				&extenderBudgetPacketConn{PacketConn: translation, reservation: claim}), nil
-		}
+		})
 	}
 	host, ports, err := self.h3CarrierDestination(ptMode, serverName)
 	if err != nil {
@@ -2242,27 +2353,32 @@ func (self *PlatformTransport) h3DialCandidatesWithResolver(
 		var wrap h3PacketConnWrapper = plain
 		switch ptMode {
 		case TransportModeH3Dns:
-			wrap = translated(PacketTranslationModeDns, self.randomDnsTld())
+			wrap = translated(PacketTranslationModeDns, self.nextDnsTld(dnsTldPathRelayedListener))
 		case TransportModeH3DnsPump:
-			wrap = translated(PacketTranslationModeDnsPump, self.randomDnsTld())
+			wrap = translated(PacketTranslationModeDnsPump, self.nextDnsTld(dnsTldPathRelayedListener))
 		}
 		return []*net.UDPAddr{extenderPlaceholderUDPAddr(ports[0])}, wrap, nil
 	}
 	switch ptMode {
 	case TransportModeH3Dns:
-		tld := self.randomDnsTld()
 		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports, resolve)
 		if err != nil {
 			return nil, nil, err
 		}
-		return udpAddrs, translated(PacketTranslationModeDns, tld), nil
+		return udpAddrs, translated(PacketTranslationModeDns, self.nextDnsTld(dnsTldPathListener)), nil
 	case TransportModeH3DnsPump:
-		tld := self.randomDnsTld()
-		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, host, ports, resolve)
+		tldDial := self.nextDnsTld(dnsTldPathListener)
+		lookupTime := time.Now()
+		udpAddrs, err := self.resolveDnsCarrierAddrs(ctx, dnsPumpHostForTld(host, tldDial.tld), ports, resolve)
 		if err != nil {
+			if ctx.Err() == nil {
+				// the pump host that goes with the tld has no address here:
+				// the next dial takes the other one
+				tldDial.unanswered(lookupTime)
+			}
 			return nil, nil, err
 		}
-		return udpAddrs, translated(PacketTranslationModeDnsPump, tld), nil
+		return udpAddrs, translated(PacketTranslationModeDnsPump, tldDial), nil
 	default:
 		// a move's targets, and a target a move left preferred, stand in for
 		// the resolved addresses on the platform's own port, but only while
@@ -2551,14 +2667,11 @@ func (self *PlatformTransport) dialH3(
 	return attempt, nil
 }
 
-// randomDnsTld picks the tld one dns carrier attempt encodes with:
-// DefaultDnsTld when the settings name none, as the alt whodis dialer falls
-// back (altDnsTld).
-func (self *PlatformTransport) randomDnsTld() []byte {
-	if len(self.settings.DnsTlds) == 0 {
-		return []byte(DefaultDnsTld)
-	}
-	return self.settings.DnsTlds[mathrand.IntN(len(self.settings.DnsTlds))]
+// nextDnsTld takes the tld one dns carrier dial encodes with, from the
+// settings' tlds in the strategy's order (transport_dns_tld.go), as the alt
+// whodis dialer does.
+func (self *PlatformTransport) nextDnsTld(path dnsTldPath) *dnsTldDial {
+	return self.clientStrategy.dnsTlds().next(path, self.settings.DnsTlds)
 }
 
 // extenderPlaceholderUDPAddr stands in for the address an extender dial does

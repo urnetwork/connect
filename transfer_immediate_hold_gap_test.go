@@ -3,7 +3,6 @@
 package connect
 
 import (
-	"bytes"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -93,11 +92,12 @@ func testImmediateReceiptDataHoldPromise(t *testing.T, count int) {
 				count, receiver.nextSequenceNumber, f.nextNumber-1, held != nil,
 				receiver.holdPromise.reservedByteCount, rx.UsedByteCount(), rx.Available())
 		}
-		if receiver.holdPromise.reservedByteCount != held.queueByteCount {
+		// one real hole has the room of one whole packet with a contract
+		if receiver.holdPromise.reservedByteCount != 5120 {
 			t.Fatalf("one real hole has phantom protocol credit: promise=%d original=%d", receiver.holdPromise.reservedByteCount, held.queueByteCount)
 		}
 		ack := f.take(f.receiverOut)
-		if ack.ack == nil || !ack.ack.Selective || !bytes.Equal(ack.ack.MessageId, tailId[:]) {
+		if ack.ack == nil || !ackHolds(t, ack.ack, tail.pack) {
 			t.Fatal("held DATA did not get its actual selective receipt")
 		}
 		f.forward(ack, f.senderIn)

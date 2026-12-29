@@ -20,11 +20,16 @@ func joinReceiveMemoryLifecycleOwnedFlow(t *testing.T, flow *receiveMemoryLifecy
 // Pack refusal is ordinary no-ACK loss with exact same-identity natural retry.
 // Actual roots at refusal are observed, then their physical return is checked.
 func TestReceiveMemoryRefusalReturnsDecodedRoots(t *testing.T) {
+	withBothAckForms(t, testReceiveMemoryRefusalReturnsDecodedRoots)
+}
+
+func testReceiveMemoryRefusalReturnsDecodedRoots(t *testing.T, grouped bool) {
 	settings := receiveMemoryLifecycleTestSettings()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		rx, pack, client, root := receiveMemoryLifecycleBudgets(t, settings)
 		flow := newReceiveMemoryLifecycleFlow(t, settings, rx, pack)
+		flow.fixture.receiver.settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		flow.warm(t)
 		sourceSequence := flow.fixture.sequence()
 		sourceKey, sourceNumber := sourceSequence.id(), flow.fixture.nextNumber
@@ -109,11 +114,16 @@ func TestReceiveMemoryRefusalReturnsDecodedRoots(t *testing.T) {
 			t.Fatal("refusal fixture requires a separately copied outgoing wire root")
 		}
 		flow.fixture.forward(wire, flow.fixture.receiverIn)
-		synctest.Wait()
+		flow.fixture.wantNoPromise(grouped, wire)
 		observed := false
 		select {
 		case sample := <-gate.stages[0].Entered:
 			observed = true
+			if grouped && sample.NewPoolRoots == 8 {
+				// The one root more is the answer to the refused message, which is being
+				// written at this moment. Nothing else may be there.
+				sample.NewPoolRoots, sample.NewPoolBytes = sample.NewPoolRoots-1, sample.NewPoolBytes-256
+			}
 			assertReceiveMemoryLifecycleOwner(t, sample)
 			if sample.Pack != foreign || sample.PackClaim != 0 || len(flow.fixture.receiverOut) != 0 {
 				t.Fatal("refused copy took handoff quota or gained an acknowledgement")

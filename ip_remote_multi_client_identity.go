@@ -3,6 +3,8 @@ package connect
 import (
 	"context"
 	"sync"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Window identity persistence (PROXYDRAIN1.md §3.5).
@@ -17,8 +19,10 @@ import (
 // A `MultiClientIdentityStore` closes that gap: the generator records each
 // live (window client identity, destination) pair as it forms, and a
 // restarted process restores the pairs — reusing the SAME client id,
-// jwt, and instance id against the SAME destination, so the provider's
-// flows resume instead of orphaning. The store is provided by the embedding
+// jwt, instance id and provide secret keys against the SAME destination, so
+// the provider's flows resume instead of orphaning. A store that leaves out the
+// keys (an app's file) restores the destinations alone: each gets a new client,
+// and the one before it is retired. The store is provided by the embedding
 // host (e.g. the proxy service persists per hosted device in redis with a
 // short ttl); with no store set, behavior is exactly as before.
 
@@ -35,6 +39,20 @@ type WindowClientIdentity struct {
 	// provider shows where it is without discovery. nil when unknown: a fixed
 	// destination, or an identity stored before locations were kept.
 	Location *ProviderLocation
+	// ProvideSecretKeys are this client's own, by provide mode, so pages load
+	// right away when it comes back. Kept beside ByJwt and treated like it.
+	// Shared between copies of an identity and never changed. Empty in an
+	// identity from a store that leaves them out, or stored before they were
+	// kept.
+	ProvideSecretKeys map[protocol.ProvideMode][]byte
+}
+
+// The keys of a new window client, one for each mode NewClientContext enables.
+func newWindowProvideSecretKeys() map[protocol.ProvideMode][]byte {
+	return map[protocol.ProvideMode][]byte{
+		protocol.ProvideMode_Network: newProvideSecretKey(),
+		protocol.ProvideMode_Stream:  newProvideSecretKey(),
+	}
 }
 
 // MultiClientIdentityStore persists the live window identities across a
@@ -50,8 +68,9 @@ type MultiClientIdentityStore interface {
 
 // MultiClientIdentityStoreContext is the cancellation-aware load capability.
 // Remote stores should implement it so abandoning optional restoration also
-// terminates the underlying Redis/database request. Legacy stores remain
-// supported and are isolated to one load worker per identity state.
+// terminates the underlying Redis/database request. The load must return once
+// ctx is done: closing the window waits for it. Legacy stores remain supported
+// and are isolated to one load worker per identity state.
 type MultiClientIdentityStoreContext interface {
 	LoadWindowClientIdentitiesContext(ctx context.Context) []*WindowClientIdentity
 }
@@ -117,7 +136,9 @@ type windowIdentityState struct {
 	// carry SEVERAL identities (the window may run more than one client to
 	// the same destination, e.g. a racy initial double-expand), so each
 	// take pops one. Consumed at most once: a failed reuse falls back to
-	// minting, never to a second restore.
+	// minting, never to a second restore. Only one that is left behind for a
+	// new client comes back when that client cannot be registered
+	// (PutBackRestored).
 	restored map[MultiHopId][]*WindowClientIdentity
 	// the live pairs, by client id, mirrored to the store on every change
 	live map[Id]*WindowClientIdentity
@@ -179,13 +200,23 @@ func newWindowIdentityState(ctx context.Context, store MultiClientIdentityStore)
 }
 
 // CloseAndWait joins the persistence writer after its owning context has been
-// canceled. Context-aware loads receive that same cancellation separately;
-// a legacy store's unbounded Load remains isolated to its documented single
-// worker and cannot be joined by an interface that has no cancellation seam.
+// canceled, and a context-aware load, which that cancellation ends: a load may
+// write too (the sdk's store clears an earlier destination's snapshot there),
+// and nothing may reach the store once its owner is closed. A legacy store's
+// unbounded Load remains isolated to its documented single worker and cannot
+// be joined by an interface that has no cancellation seam.
 func (self *windowIdentityState) CloseAndWait(ctx context.Context) error {
 	self.cancelLoad()
 	select {
 	case <-self.storeDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if _, ok := self.store.(MultiClientIdentityStoreContext); !ok {
+		return nil
+	}
+	select {
+	case <-self.loadDone:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -348,6 +379,14 @@ func (self *windowIdentityState) TakeRestoredContext(ctx context.Context, destin
 		self.restored[destination] = identities[1:]
 	}
 	return identity, nil
+}
+
+// PutBackRestored makes a taken identity pending again: its destination got no
+// client. The store has it until the next client is recorded.
+func (self *windowIdentityState) PutBackRestored(identity *WindowClientIdentity) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.restored[identity.Destination] = append(self.restored[identity.Destination], identity)
 }
 
 // ForgetRestored drops every identity still pending reuse for a destination

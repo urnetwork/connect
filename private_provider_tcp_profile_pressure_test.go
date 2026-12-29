@@ -317,9 +317,8 @@ func runPrivateTcpProfilePressure(t *testing.T, target ByteCount, overlap bool) 
 		if fixture.budget.UsedByteCount() != fixed || fixture.root.UsedByteCount() != fixed+fixture.rootSiblingBytes {
 			t.Fatal("actual fallback/provider generation topology differs from pinned fixed claims")
 		}
-		// the flows' claims leave the room flows move data in free
-		// (natFlowProgressByteCount)
-		room := natFlowProgressByteCount(settings.Mtu)
+		// the flows' claims leave the room flows move data in free (natFlowRoom)
+		room := settings.flowRoom().ledgerByteCount()
 		fanout := int((fixture.budget.TotalByteCount() - fixed - room) / flowClaim)
 		baselineFanout := int((fixture.budget.TotalByteCount() - fixed - room) / baseClaim)
 		if fanout < 2 || settings.UserLimit < fanout || settings.GlobalLimit < fanout {

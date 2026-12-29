@@ -8,11 +8,11 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
-// These transaction tests own real carrier/payload roots. Only the existing
+// These transaction tests own real payload roots. Only the existing
 // heap comparators stop the worker; no production hook or owner field is added.
 func receivePressureInterleavingOwner(t *testing.T, buffer *ReceiveBuffer, sequence *ReceiveSequence, id Id, number uint64) *decodedPackOwner {
 	t.Helper()
-	owner := buffer.takeReceiveMemoryOwner(sequence, id, number, receivePressureTestCost)
+	owner := buffer.takeReceiveMemoryOwner(sequence, id, number, receivePressureTestCost, false)
 	if owner == nil {
 		t.Fatal("interleaving could not acquire its paid owner")
 	}
@@ -22,8 +22,7 @@ func receivePressureInterleavingOwner(t *testing.T, buffer *ReceiveBuffer, seque
 	item := &owner.receiveItem
 	item.decodedOwner, item.ack = owner, true
 	item.frames, item.messageByteCount = owner.pack.Frames, 1280
-	item.transferFrameBytes = MessagePoolGet(1280)
-	if MessagePoolRootByteCount(item.transferFrameBytes)+MessagePoolRootByteCount(item.frames[0].MessageBytes)+owner.metadataQueueByteCount() != item.QueueByteCount() {
+	if MessagePoolRootByteCount(item.frames[0].MessageBytes)+owner.metadataQueueByteCount() != item.QueueByteCount() {
 		item.messagePoolReturn()
 		t.Fatal("interleaving physical roots do not match the paid owner class")
 	}
@@ -117,7 +116,7 @@ func TestReceiveMemoryPressurePlanningDefersForActualIngressOwner(t *testing.T) 
 		for _, item := range sequence.receiveQueue.Clear() {
 			item.messagePoolReturn()
 		}
-		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 			t.Fatal("planning interleaving failed terminal owner retirement")
 		}
 		t.Log("[rx-pressure-plan-install] ingress_after_snapshot=true proposal_preserved=true extra_evictions=0 actual_retry_adopted=true root=0")
@@ -176,7 +175,7 @@ func TestReceiveMemoryPressureCancellationDuringActualReclaimBatch(t *testing.T)
 		go func() { sequence.applyReceiveMemoryPressure(); close(done) }()
 		<-entered
 		afterRoots, afterBytes := messagePoolOutstandingSnapshot()
-		if afterRoots != beforeRoots-2 || afterBytes != beforeBytes-4096 || root.UsedByteCount() != 5*receivePressureTestCost ||
+		if afterRoots != beforeRoots-1 || afterBytes != beforeBytes-2048 || root.UsedByteCount() != 5*receivePressureTestCost ||
 			sequence.memoryPressure.reservedByteCount != receivePressureTestCost || sequence.memoryPressure.ready ||
 			sequence.client.receiveQueueTentativeEvictionCount.Load() != 1 {
 			t.Fatal("reclaim barrier did not follow one actual fully paid root return")
@@ -198,7 +197,7 @@ func TestReceiveMemoryPressureCancellationDuringActualReclaimBatch(t *testing.T)
 		for _, item := range sequence.receiveQueue.Clear() {
 			item.messagePoolReturn()
 		}
-		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.holdPromise.ingressHead != nil {
+		if root.UsedByteCount() != 0 || rx.UsedByteCount() != 0 || sequence.memoryPressure != (receiveMemoryPressure{}) || sequence.hasReceiveIngress() {
 			t.Fatal("canceled reclaim batch did not retire escrow and remaining actual roots")
 		}
 		t.Log("[rx-pressure-cancel-reclaim] canceled_after_actual_return=1 batch_returns=3 live_claims_preserved=true escrow_closed=true root=0")

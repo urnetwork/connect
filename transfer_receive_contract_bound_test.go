@@ -77,7 +77,6 @@ func newReceiveContractBoundHarness(t *testing.T) *receiveContractBoundHarness {
 	h.client.ContractManager().AddContractStatsCallback(func([]*ContractStatsEvent) {})
 	h.sequence = NewReceiveSequence(t.Context(), h.client, SourceId(h.source), NewId(),
 		sequenceTlsRoleClient, false, DefaultReceiveBufferSettings())
-	h.sequence.peerAudit = NewSequencePeerAudit(h.client, SourceId(h.source), 0)
 	t.Cleanup(func() {
 		h.finishSequence()
 		if err := h.client.CloseAndWait(context.Background()); err != nil {
@@ -303,8 +302,14 @@ func TestReceiveContractAheadPreservesHeldSuccessorAndFinancialTail(t *testing.T
 			t.Fatal("sequence retirement abandoned financial close work before callback completion")
 		}
 		unblock()
+		// The sender can still go on with a contract that has no use, so the end of
+		// this sequence closes its record here and reports nothing.
+		delete(h.expected, future.contractId)
 		h.requirePosts(true)
-		t.Logf("accepted future closed unused; current checkpointed; %d held close owners completed with exact byte accounting", pendingCloses)
+		if !future.statsEntry.closed.Load() {
+			t.Error("sequence retirement left the unused future open")
+		}
+		t.Logf("accepted future not reported; current checkpointed; %d held close owners completed with exact byte accounting", pendingCloses)
 	})
 }
 

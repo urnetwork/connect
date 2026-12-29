@@ -55,14 +55,18 @@ func writeConsumerFutureHeldData(t *testing.T, fixture *windowRoundFixture, lane
 }
 
 // The configured leaf can fund the target's ordinary whole-prefix promise
-// and default repair slot by itself. Four genuine foreign owners create the
+// and default repair slot by itself. Genuine foreign owners create the
 // shortage, while a bounded same-parent child still has physical capacity.
 func TestReceiveConsumerFutureHeldHeadUsesPaidChild(t *testing.T) {
+	withBothAckForms(t, testReceiveConsumerFutureHeldHeadUsesPaidChild)
+}
+
+func testReceiveConsumerFutureHeldHeadUsesPaidChild(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		const foreignOwnerBytes, tailBytes = ByteCount(5120), ByteCount(1536)
-		const foreignCount = 4
+		const foreignOwnerBytes, tailBytes = ByteCount(3072), ByteCount(1280)
+		const foreignCount = 7
 		const foreignBytes = foreignCount * foreignOwnerBytes
 		const rxBytes = foreignBytes + tailBytes
 		root := NewTransferMemoryBudget(2 * rxBytes)
@@ -77,6 +81,7 @@ func TestReceiveConsumerFutureHeldHeadUsesPaidChild(t *testing.T) {
 			}
 		})
 		fixture, log := newConsumerTentativeHeadFixture(t, rx, recovery)
+		fixture.receiver.settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		repairBytes := fixture.receiver.settings.ReceiveBufferSettings.ReceiveHeadContractRepairByteCount
 		if repairBytes != DefaultReceiveBufferSettings().ReceiveHeadContractRepairByteCount ||
 			rx.TotalByteCount() < repairBytes+3*tailBytes {
@@ -141,6 +146,7 @@ func TestReceiveConsumerFutureHeldHeadUsesPaidChild(t *testing.T) {
 				t.Fatal("CONSUMER_FUTURE_HELD_FOREIGN_ORIGINAL_PREMISE_FAILED")
 			}
 			fixture.forward(frame, fixture.receiverIn)
+			fixture.wantNoPromise(grouped, frame)
 			item := foreign.receiveQueue.GetByMessageId(RequireIdFromBytes(frame.pack.MessageId))
 			if item == nil || item.committed || item.memoryBudget != rx || item.QueueByteCount() != foreignOwnerBytes ||
 				foreign.holdPromise.set || foreign.heldHeadRepair.eligibleCount != 0 ||

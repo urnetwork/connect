@@ -74,7 +74,8 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 		self.mutex.Unlock()
 		return nil
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, settings.HandshakeTimeout)
+	// the prepared socket is the transport's own (PlatformTransport.dialContext)
+	dialCtx, cancel := context.WithTimeout(withTcpSocketBuffer(ctx, transportSettings.TcpSocketBuffer), settings.HandshakeTimeout)
 	preparation := &replacementH1Preparation{
 		strategy: self, dialer: direct, address: address,
 		networkGeneration: self.findProvidersNetworkGeneration,
@@ -86,7 +87,7 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	preparation.budget = transportSettings.PlatformTransportBudget
 	preparation.byteCount = transportSettings.H1MemoryReservationByteCount()
 	if budget := preparation.budget; budget != nil {
-		preparation.reservation = budget.register(platformTransportBudgetH1, preparation.byteCount, true)
+		preparation.reservation = budget.registerWithPriority(platformTransportBudgetH1, preparation.byteCount, true, transportSettings.PlatformTransportBudgetPriority)
 		if !preparation.reservation.tryAcquire(true) {
 			preparation.reservation.Release()
 			cancel()
@@ -101,6 +102,7 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 	if dialBudget := transportSettings.DialMemoryBudget; dialBudget != nil {
 		dialByteCount := min(transportSettings.dialMemoryByteCount(TransportModeH1), dialBudget.TotalByteCount())
 		if 0 < dialByteCount {
+			dialBudget = dialBudget.dialShare(TransportModeH1)
 			tryReserve := dialBudget.tryReserveBehindTurn
 			if transportSettings.MemoryBackstop.Over() {
 				tryReserve = dialBudget.tryReserveAlone

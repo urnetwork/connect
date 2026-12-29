@@ -31,7 +31,7 @@ func h1FullHeadEnvelopeByteCount(frameWireByteCount int, contractByteCount int, 
 		path:               path, sequenceNumber: ^uint64(0), head: true, nack: true,
 		tagSendTime: ^uint64(0), contractId: &contractId,
 		forceStream: true, companionContract: true, logicalLane: 8,
-		contractAhead: true,
+		contractAhead: true, groupedAck: true,
 	}
 	packByteCount := pack.sizePack() + frameWireByteCount
 	if hasContract {

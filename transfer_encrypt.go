@@ -85,7 +85,7 @@ The identity `companion` is distinct from `carrierCompanion` — which contract 
 bit for a client session, but EncryptionControlUseCompanion for a server reply.
 */
 
-type sequenceTlsRole int
+type sequenceTlsRole int32
 
 const (
 	sequenceTlsRoleClient sequenceTlsRole = iota
@@ -3290,6 +3290,9 @@ func (self *peerEncryptionSession) markEstablishedWithLock(e *tlsHandshakeEpoch)
 	}
 	self.priorEstablishedEpoch = self.establishedEpoch
 	self.establishedEpoch = e
+	if self.RequireEncryption() {
+		self.nextUnknownWrapNackRestartTime = time.Now().Add(self.unknownWrapNackRestartCooldown())
+	}
 	self.clearInitialHandshakeFailureWithLock()
 	self.notifyRequiredCipherChangedWithLock()
 }
@@ -5068,9 +5071,9 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 //     active-injection resistance — Required exists for that.
 //   - Required: the entry gate holds new application packs at cipher-nil and
 //     the write backstop refuses sequenced backlog, so nothing is ever
-//     plaintext; the handshake controls lead the recovery and application
-//     flow resumes sealed under the fresh epoch. A forged nack costs a
-//     rate-limited re-handshake, never a downgrade.
+//     plaintext. The backlog fails at once, and the next send opens a
+//     sequence and a handshake of its own. One nack is honoured per
+//     cooldown. A nack never leads to a downgrade.
 //
 // Restarting the handshake WITHOUT demoting cannot work here: rekey
 // continuity would keep sealing the backlog under the dead epoch, the
@@ -5080,6 +5083,14 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 // that never fills (the §8.1 head-of-line shape; both observed directly).
 // Client-role only: in TLS only the client can initiate.
 func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
+	var backlog *SendBuffer
+	if self.RequireEncryption() && self.client != nil && self.client.sendBuffer != nil {
+		// the backlog ends with its epochs in one step: no send finds or opens
+		// a sequence in between
+		backlog = self.client.sendBuffer
+		backlog.mutex.Lock()
+		defer backlog.mutex.Unlock()
+	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if self.role != sequenceTlsRoleClient {
@@ -5132,6 +5143,14 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 	}
 	self.establishedEpoch.cancel()
 	self.establishedEpoch = nil
+	if self.RequireEncryption() {
+		self.epoch = nil
+		self.notifyRequiredCipherChangedWithLock()
+		if backlog != nil {
+			backlog.cancelSessionSendSequencesWithLock(self)
+		}
+		return
+	}
 	self.buildAndStartEpochWithLock()
 }
 

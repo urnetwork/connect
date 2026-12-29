@@ -34,7 +34,7 @@ import (
 
 // A self-signed certificate for the synthetic servers' addresses, valid over
 // the bubble's clock, and a pool that trusts it.
-func memoryBoundIosDnsPathCertificate(t *testing.T, dohUrls []string) (tls.Certificate, *x509.CertPool) {
+func memoryBoundIosDnsPathCertificate(t *testing.T, dohUrls []string, dnsNames ...string) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -49,6 +49,7 @@ func memoryBoundIosDnsPathCertificate(t *testing.T, dohUrls []string) (tls.Certi
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
+		DNSNames:              dnsNames,
 	}
 	for _, dohUrl := range dohUrls {
 		addr, err := netip.ParseAddr(dnsFailoverHost(t, dohUrl))

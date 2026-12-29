@@ -1957,9 +1957,11 @@ paths:
       description: |
         The single sign-on providers the api can complete, in the order the
         apps and ur.io stack their buttons: `google`, `apple`, `microsoft`,
-        `x`. Google and Apple are always listed; Microsoft and X only once
-        their server configuration is complete. The apps show a provider's
-        button only when it is listed. An api without this route (404)
+        `x`. Google and Apple are listed; Microsoft and X only once their
+        server configuration is complete. A provider that is switched off for
+        now is in `off` instead: a sign-in, a new network and an added sign-in
+        method with it are refused, and the apps grey its button. A provider
+        that is in neither list has no button. An api without this route (404)
         completes Google and Apple only.
       operationId: authSignInMethods
       security: []
@@ -2083,13 +2085,32 @@ paths:
         https://ur.io. The messages quoted below are the ones people's
         clients get.
 
+        Hosted proxies are part of Pro. A network that has none in its plan
+        (`plan.hosted_proxies` on `/network/proxies` is `pro_required`) is
+        refused a new one: 200 with `error.reason` `proxy_pro_required`,
+        `error.upgrade_required`, `error.client_limit_exceeded` false and the
+        message "Hosted proxies and the browser extension come with UR Pro,
+        together with 10 TiB a month. Get UR Pro at ur.io. Special proxy
+        needs? Tell us about your use case: support@ur.io". Nothing is created,
+        and neither limit below is spent. A re-auth of a hosted proxy's own client
+        is refused the same way. The refusal removes no proxy: those the
+        network holds work again once it has Pro or an Embed plan's allowance.
+        A free network created before
+        hosted proxies became part of Pro that had an email address or phone
+        number by then keeps the free plan's for 30 days, under the limits
+        below.
+
         Two more limits apply to every hosted proxy create (a new client
         with `proxy_config`, top-level or ancillary), and these are always
         enforced, whether or not the deployment enforces concurrent clients:
-        - The active proxy cap: a free network may hold 1 active hosted
-          proxy and a Pro network 20. A network on Pro (Founder), Pro since
-          before the cap went from 1000 to 20 (`plan_label` and `founder` on
-          `/subscription/balance`), keeps 1000. Over it the call answers with
+        - The active proxy cap: a Pro network may hold 20 active hosted
+          proxies. A free network has none, except that until January 25,
+          2027, one created before December 26, 2026, 22:00 UTC, may keep 1,
+          over HTTPS, if it had an email address or phone number by then. The
+          address or number has to be confirmed. A network on Pro (Founder),
+          Pro since before the cap went from 1000 to 20 (`plan_label` and
+          `founder` on `/subscription/balance`), keeps 1000. Over it the call
+          answers with
           `error.client_limit_exceeded` and the message "Your plan's limit
           of 1 active proxy is reached. Remove proxies you no longer use at
           https://ur.io/app/proxies to create another, or upgrade to UR Pro
@@ -2097,9 +2118,10 @@ paths:
           "create another". A lower cap removes nothing: proxies a network
           holds over it keep working, and it creates again once it holds
           fewer than its cap.
-        - The create rate: a free network may create 5 hosted proxies a
-          minute and a Pro network 20. A create these limits refuse still
-          counts toward its minute. Over the rate the call answers with
+        - The create rate: a Pro network may create 20 hosted proxies a
+          minute, and a free network that may still keep one, 5. A create
+          these limits refuse still counts toward its minute. Over the rate
+          the call answers with
           `error.client_limit_exceeded` and the message "Your plan allows 5
           new proxies a minute. Try again in a minute, or upgrade to UR Pro
           for more." A Pro network's message stops after "Try again in a
@@ -2139,8 +2161,9 @@ paths:
           `initial_device_state.performance_profile` (the rules are on that
           field), for example "Invalid performance profile: Window size
           [2, 1] invalid. Max must be >= min"
-        - "Invalid location", when `initial_device_state` is omitted, or has
-          no `location` and no `country_code` that names a country
+        - "Invalid location", when `initial_device_state` is omitted, or
+          names no place that is found (see its `location` and
+          `country_code`)
         - "Could not parse lock ip " and the entry, for a `lock_ip_list`
           entry that is neither an IP address nor a subnet
 
@@ -3531,6 +3554,10 @@ paths:
         network has no such device (a child client, an inactive or removed
         client, or another network's client).
 
+        For a network with more than 2,000 clients, the first page answered to
+        an app or the website holds only its newest devices, without its
+        providers, and has no next page. `newest_devices_only` is then true.
+
         A request with none of `client_id`, `limit` and `cursor` (an empty
         value is absent) answers the whole list in one answer, with no
         `next_cursor`, for the app versions that page nothing. An app's answer
@@ -3600,6 +3627,9 @@ paths:
         the public fields and `has_preshared_key`; `client_private_key` and
         `config` are empty and `preshared_key` is absent. To download a
         config again, make a new one with `/network/proxy/wg-config`.
+
+        `plan.hosted_proxies` is `pro_required` for a network whose plan has
+        no hosted proxies. The list shows the proxies it holds all the same.
 
         SOCKS, WireGuard and OpenVPN are part of Pro. Each proxy's
         `pro_features` lists the Pro-only features it used in the last 14 days
@@ -4589,9 +4619,13 @@ paths:
         which are active and in good health.
         This allows random iteration by using the exclude input to mark
         visited providers.
-        A city or region the platform holds no admitted provider for is
+        A city or region the platform holds no admitted provider for, or
+        whose every provider the request's `exclude_client_ids` rules out, is
         answered from its region, then its country, unless `strict` is set;
-        each provider found that way carries `match`.
+        each provider found that way carries `match`. To walk through the
+        providers of one place with the exclude input, set `strict`: the
+        walk then ends where the place does, and doesn't go on into its
+        region and country.
         A request with `select` is in selector mode: providers are classified
         by capability (ip `dualstack` or `ipv4`, protocol `dualproto` or
         `tcp`) instead of excluded, every provider carries its
@@ -5433,13 +5467,9 @@ paths:
       tags: [Network]
       summary: Report that a provider carried nothing
       description: |
-        A real client network reporting that a provider carried nothing. It
-        feeds the provider probe control plane, but unlike that plane's
-        routes it is not authenticated by the operator secret: the reporter
-        is a network, and the network is the unit the quorum counts, so the
-        reporting network is taken from the session jwt and never from the
-        body. A met quorum only brings the provider's next probe forward.
-        Unknown fields in the body are rejected.
+        A real client network reporting that a provider carried nothing. The
+        report is checked and accepted, and nothing stores it until the apps
+        report. Unknown fields in the body are rejected.
       operationId: providerClientVerdictSubmit
       security:
         - BearerAuth: []
@@ -5819,6 +5849,83 @@ paths:
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
 
+  /subscription/stripe/trial-answer:
+    post:
+      tags: [Subscription]
+      summary: Answer the question after a refused trial
+      description: |
+        Each card and each account gets one free trial, and a free trial needs a
+        card. When a trial doesn't start for one of these reasons,
+        /subscription/verify-stripe-checkout answers `invalid` with
+        `trial_question`: nothing was charged, and the customer is asked whether
+        to subscribe now. This takes the answer.
+
+        `subscribe` true charges the payment method the customer chose exactly
+        `amount_due` and starts the plan, without its details being entered
+        again. Send it only after the customer said yes to that amount. `status`
+        is `subscribed` once it is paid. It is `confirm` when the bank wants to
+        confirm the payment: open `confirm_url`, Stripe's page for this invoice,
+        and report the same `subscription_id` to
+        /subscription/verify-stripe-checkout again, which then answers for the
+        paid plan. A declined payment charges nothing (`card_declined`); the
+        customer can try again or pay another way.
+
+        `subscribe` false charges nothing and removes the payment method, unless
+        another plan is paid with it. `status` is `closed`, and the network stays
+        on its plan.
+
+        Sending an answer again charges nothing more, also after a lost answer.
+        The question can be answered until `answer_before`; after that, start a
+        new purchase.
+
+        A refusal returns `error` with a 200 (PurchaseError).
+      operationId: stripeTrialAnswer
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StripeTrialAnswerArgs"
+            examples:
+              subscribe:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: true
+                  amount_due: {amount_micros: 40000000, currency: USD}
+              not_now:
+                value:
+                  subscription_id: sub_synthetic
+                  subscribe: false
+      responses:
+        "200":
+          description: OK.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StripeTrialAnswerResult"
+              examples:
+                subscribed:
+                  value:
+                    status: subscribed
+                confirm:
+                  value:
+                    status: confirm
+                    confirm_url: https://invoice.stripe.com/i/synthetic
+                closed:
+                  value:
+                    status: closed
+                declined:
+                  value:
+                    error:
+                      code: card_declined
+                      message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/EmbedClientJwtRefused"
+
   /subscription/stripe/plan-change/preview:
     post:
       tags: [Subscription]
@@ -5901,6 +6008,9 @@ paths:
       operationId: stripePlanChange
       security:
         - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
       requestBody:
         required: true
         content:
@@ -5914,6 +6024,9 @@ paths:
       responses:
         "200":
           description: OK.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
           content:
             application/json:
               schema:
@@ -5931,8 +6044,16 @@ paths:
                     error:
                       code: card_declined
                       message: Your payment didn't go through, and nothing was charged. Try again, or pay another way.
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
         "403":
           $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyUnavailable"
 
   /subscription/cancel:
     post:
@@ -6282,6 +6403,15 @@ paths:
         refused trial's subscription is already canceled). Cards that pass
         the check, or whose bank returns no CVC result, start the trial as
         before.
+
+        Each card and each account gets one free trial. When either had one
+        before, the trial does not start, nothing is charged, and the report
+        answers `invalid` with `error.code` `trial_used` and `trial_question`.
+        A free trial needs a card: with another payment method, such as Amazon
+        Pay or Link's own, the report answers `trial_needs_card` in the same
+        way. Ask the customer, and send the answer to
+        /subscription/stripe/trial-answer. Once the customer said yes, a report
+        of the same trial answers for the paid plan.
 
         Shares the per-account budget of the Play and Apple endpoints; every
         attempt counts, including failures.
@@ -6856,7 +6986,9 @@ paths:
         for this account. The purchase spends the account's deposit, so an
         Embed network's client JWT, which its operator hands to the users of
         its app, is refused (403); a network JWT or an API key is served, and
-        so is a client JWT of any other network. The same hotkey serves
+        so is a client JWT of any other network, except for a balance code
+        (delivery `code`): a device's client JWT buys none
+        (`sign_in_required`). The same hotkey serves
         every later purchase; each purchase has its own 32-byte
         `reference`, which names it here and in
         its status (a spend on chain carries none).
@@ -6916,9 +7048,10 @@ paths:
         `invalid_request`, `asset_unavailable` (purchases are off, or minting
         is off while the deposit cannot already pay: `mint_unavailable_reason`
         says why), `plan_unavailable`, `item_unavailable`, `offer_unavailable`,
-        `invalid_email`, `deposit_coldkey_mismatch` (every hotkey of the
-        account belongs to another coldkey), `rate_limited` or
-        `start_failed`.
+        `invalid_email`, `sign_in_required` (a client JWT asked for delivery
+        `code`; ask with a network JWT or an API key),
+        `deposit_coldkey_mismatch` (every hotkey of the account belongs to
+        another coldkey), `rate_limited` or `start_failed`.
 
         Gift codes (a year of Pro each) are bought from the same deposit with
         /pay/gift/gamma-intent.
@@ -8961,10 +9094,9 @@ paths:
       tags: [Account]
       summary: Account Revoke API Key
       description: |
-        One-switch revoke of an agent key (sidecar DESIGN-MCP.md §51.5): the
-        key signs in nowhere from now on, its OAuth tokens end at the hosted
-        MCP within a minute, and every client and proxy it opened is removed
-        now. The key's row stays, revoked, so its usage keeps its name. A key
+        One-switch revoke of an agent key: the key signs in nowhere from now
+        on, its OAuth tokens end at the hosted MCP within a minute, and every
+        client and proxy it opened is removed now. The key's row stays, revoked, so its usage keeps its name. A key
         may revoke itself and no other. A key that expires, or is removed, ends
         its clients and proxies too, within a minute.
       operationId: accountRevokeApiKey
@@ -8993,9 +9125,9 @@ paths:
       description: |
         An agent key's caps, set by the network signed in (never by a key):
         spend caps in dollars and transfer caps in GiB, a day and a month,
-        allowed locations (two-letter country codes or location ids), an
-        expiry, and its x402 payment cap, at most $100 a payment (sidecar
-        DESIGN-MCP.md §51.5). A revoke already set stays set.
+        the locations its proxies may use (two-letter country codes or
+        location ids), an expiry, and its x402 payment cap, at most $100 a
+        payment. A revoke already set stays set.
       operationId: accountSetApiKeyPolicy
       security:
         - BearerAuth: []
@@ -9020,9 +9152,9 @@ paths:
       tags: [Account]
       summary: Account Agent Key Usage
       description: |
-        Usage per agent key per UTC day, counts only (sidecar DESIGN-MCP.md
-        §51.12): bytes, enclave hours, model calls, compute charges, searches
-        and x402 purchases with their settlement ids. Never a site, a
+        Usage per agent key per UTC day, counts only: bytes, enclave hours,
+        model calls, compute charges, searches and x402 purchases with their
+        settlement ids. Never a site, a
         destination, content, a DNS query or an address. A caller signed in
         with a key, or a token minted for one, sees that key's alone; the
         network signed in sees every key's. Rows are kept 400 days.
@@ -11148,8 +11280,9 @@ paths:
         Buy gift codes with Gamma: makes the order and a Gamma purchase for
         its total, paid from the signed-in account's SN25 gamma deposit,
         exactly as /pay/gamma/intent sells a plan or a data pack. It takes
-        the same bearer (a network JWT or an API key; an Embed network's
-        client JWT is refused with 403, as there). The request is that of
+        a network JWT or an API key. An Embed network's client JWT is refused
+        with 403, as there, and any other client JWT with `sign_in_required`,
+        as there for a balance code. The request is that of
         /pay/gift/crypto-intent without `asset`: the order's fields, and
         `bittensor_footer`, which adds a "Made with Bittensor" line to the
         cards and the friend emails; plus `coldkey`, as /pay/gamma/intent
@@ -11222,7 +11355,8 @@ paths:
         minting is off while the deposit cannot already pay:
         `mint_unavailable_reason` says why), `item_unavailable` (gift orders
         cannot be paid with Gamma now, or the order is over the cap),
-        `deposit_coldkey_mismatch` (every hotkey of the account belongs to
+        `sign_in_required` (a client JWT; ask with a network JWT or an API
+        key), `deposit_coldkey_mismatch` (every hotkey of the account belongs to
         another coldkey; ask again with `coldkey`), `rate_limited` (too many
         attempts from this address or this account, or too many open Gamma
         purchases), `payment_in_progress` (without an idempotency key, or with
@@ -13133,7 +13267,10 @@ paths:
         them, and `claim_prompt` is the board's claim prompt, the one the
         Earnings tile shows Claim your spot on. The live estimate knows no
         measurability, so before the first snapshot no network is eligible.
-        `bound`/`hotkey`/`uid` reflect an active head binding. `chain_id`,
+        `bound`/`hotkey`/`uid` reflect an active head binding. A binding
+        that is on record and starts with a later epoch is not `bound` yet:
+        `bound_from_epoch` names its first epoch, `bound_from_time` when that
+        epoch starts, and `claim_prompt` is false from then on. `chain_id`,
         `netuid` and `coordinator` name the deployment a fleet manifest
         binds to. `source` is "server" until validators publish consensus
         scores on chain; a chain outage degrades to the estimate, never an
@@ -13162,6 +13299,15 @@ paths:
         When both signatures verify the response carries the
         `bindFleetMember` calldata for the operator to submit from their own
         key. The server never submits on chain.
+        `valid_from_epoch` has to be the next epoch, or for a client with
+        bindings the epoch after them; shortly before an epoch starts, the
+        one after it is taken too. Another first epoch is refused with
+        `error.message`, which names the epoch to sign and when it begins.
+        `GET /sn/head` lists these epochs in `bind_from_epochs`. They are the
+        contract's epochs (`epoch`), not the chain's own epoch numbers.
+        While the client has a binding on record that starts later than these,
+        every binding is refused, and `error.message` says to revoke the one
+        on record first.
       operationId: snHeadBinding
       security:
         - BearerAuth: []
@@ -14839,7 +14985,8 @@ paths:
         forgets the report and does not send it again. A report says what
         happened with at least one of an exception type, code, name or class, a
         signal, a termination reason, a hang duration, or a frame with its
-        `binary_name` or `binary_uuid`; the app, os and device alone do not.
+        `binary_name`, `binary_uuid` or `function`; the app, os and device
+        alone do not.
         Budgeted per caller address (30 calls an hour): over budget
         the response is 429 with a Retry-After header. On a 429, a 503 or no
         answer the client tries the report three times, 15 s apart, and then
@@ -15277,7 +15424,8 @@ paths:
         payment sheet start it with. It is 0 for none: the purchase is then
         charged at once. The monthly plan has none, and nor has a network with
         Pro it already paid for (`paid_time_end` in the balance), whose year
-        starts where that ends.
+        starts where that ends. Each account gets one free trial, at any store:
+        after it, `yearly_trial_used` is true and the number is 0.
         For clients that build their own Stripe flow and for the plan cards
         of every Stripe-billed app, which promise that trial.
       operationId: stripePrices
@@ -15315,476 +15463,6 @@ paths:
           description: Missing or invalid bearer token.
         "403":
           $ref: "#/components/responses/AgentKeyRefused"
-
-  # ----- optimization loop results (mmm/onboarding/PLAN.md, implemented by S3) -----
-
-  /admin/onboarding/results:
-    get:
-      tags: [Other]
-      x-internal: true
-      summary: Aggregated onboarding experiment results
-      description: |
-        The nightly aggregate the analysis script (mmm/onboarding/analyze.mjs)
-        reads: `onboarding_results_daily`, recomputed at 02:00 UTC by the
-        `OnboardingResultsRollup` task for the last `onboarding.results.rollup_days`
-        cohort days. One row per cohort day
-        (the network's sign-up day, UTC), experiment, variant, surface,
-        platform, price tier and path. Counts are networks, never events.
-
-        Exposure is the registry assignment (hash of network id and
-        experiment id), so holdout rows exist without any stamped event; for
-        the email sequence it is the variant the campaign row was served, and
-        only networks with an email address are exposed to an email
-        experiment. The pseudo-experiment `_all` (variant `all`, surface
-        `all`) counts every network of the cohort so the funnel per platform,
-        tier and path is readable without an experiment. The cohort is the
-        campaign's real population: a network enters (its cohort time is the
-        enrollment time) when its login is an email address, otherwise on
-        its first device client within 30 days of creation; a network with
-        neither an email login nor a device is never a cohort member.
-
-        Column definitions, measured from each network's cohort time:
-        `sent`, `delivered`, `opened`, `clicked`, `unsubscribe`, `complaint` =
-        at least one `email.*` event of that name, any step;
-        `landing_clicked` = a `landing.clicked`; `app_open_48h` = an
-        `app.opened` (the auth-client attribution within 48 h of a landing
-        click); `connect_7d` = a `connect.day` (server-written on each UTC day the
-        network had a connection) or a `connect.first` within 7 days; `widget_7d` = `widget.added` within 7 days; `feedback_7d` =
-        `feedback.submitted` or an account feedback within 7 days;
-        `purchase_started_7d` = a `purchase.started` (the app started a
-        store, card or crypto purchase of any plan, from the offer screen or
-        the regular plan picker, so a holdout that never sees the offer
-        screen counts too) within 7 days;
-        `pro_start_14d` = a `purchase.completed` or the first subscription
-        renewal (trial included) within 14 days; `trial_to_paid_35d` =
-        `trial.converted` within 35 days; `refund_60d` = a `refund` within
-        60 days; `retention_d7` = a `connect.day` on day 6 or 7;
-        `retention_d30` = a `connect.day` on day 28, 29 or 30. Connection
-        days are the analytics events, never the connection table (which
-        is pruned hours after disconnect), so they exist from the day the
-        server started writing `connect.day`. A window that has
-        not matured reports 0: read `matured_days` (the cohort's age at
-        `computed_at`) to tell "not yet" from "did not".
-
-        Volume floor: a variant whose rows total fewer than
-        `onboarding.results.min_exposures` exposures (default 10) over the
-        requested days and filters is suppressed whole, and no identifier of
-        any kind is returned. The floor holds on these totals, the sums the
-        readout compares, not on each row, and every page applies it to the
-        whole selection. Ordered by the dimension tuple; keyset paged by
-        `cursor`.
-
-        Auth: `Authorization: Bearer <token>` where the token is one of the
-        deployment's configured admin bearers (compared in constant time). A
-        missing or unknown token is 401; a network JWT is 403. Without an
-        admin bearer configured the endpoint is closed.
-      operationId: adminOnboardingResults
-      security:
-        - AdminBearerAuth: []
-      parameters:
-        - name: experiment
-          in: query
-          required: true
-          description: The experiment id from the registry.
-          schema:
-            type: string
-        - name: from
-          in: query
-          required: true
-          description: First cohort day, inclusive (YYYY-MM-DD).
-          schema:
-            type: string
-            format: date
-        - name: to
-          in: query
-          required: true
-          description: Last cohort day, inclusive (YYYY-MM-DD).
-          schema:
-            type: string
-            format: date
-        - name: surface
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: platform
-          in: query
-          required: false
-          schema:
-            $ref: "#/components/schemas/EventPlatform"
-        - name: tier
-          in: query
-          required: false
-          schema:
-            $ref: "#/components/schemas/PriceTierName"
-        - name: path
-          in: query
-          required: false
-          description: The campaign path, A (saw the in-app offer) or B.
-          schema:
-            type: string
-            enum: [A, B]
-        - name: cursor
-          in: query
-          required: false
-          description: The `next_cursor` of the previous page.
-          schema:
-            type: string
-        - name: limit
-          in: query
-          required: false
-          description: Rows per page, 1-1000 (default 500).
-          schema:
-            type: integer
-      responses:
-        "200":
-          description: A page of aggregated rows.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OnboardingResultsPage"
-              examples:
-                page:
-                  value:
-                    rows:
-                      - cohort_day: "2026-09-15"
-                        experiment: e1_subject_2026w38
-                        variant: control
-                        surface: email.e1
-                        platform: android
-                        tier: standard
-                        path: A
-                        exposures: 412
-                        sent: 412
-                        delivered: 401
-                        opened: 190
-                        clicked: 31
-                        landing_clicked: 31
-                        app_open_48h: 24
-                        connect_7d: 19
-                        widget_7d: 6
-                        feedback_7d: 9
-                        purchase_started_7d: 8
-                        pro_start_14d: 5
-                        trial_to_paid_35d: 3
-                        refund_60d: 0
-                        retention_d7: 41
-                        retention_d30: 22
-                        unsubscribe: 1
-                        complaint: 0
-                        matured_days: 61
-                        computed_at: "2026-11-16T02:00:12Z"
-                    next_cursor: null
-                    min_exposures: 10
-        "400":
-          description: Missing experiment, a date not YYYY-MM-DD, `to` before `from`, or an invalid cursor.
-        "401":
-          description: Missing or invalid bearer token.
-        "403":
-          description: The token is a network token, not an admin bearer.
-
-  /admin/onboarding/email-tracker:
-    get:
-      tags: [Other]
-      x-internal: true
-      summary: Per-flow-step email send and engagement aggregate
-      description: |
-        The durable per-flow-step send and engagement aggregate of the
-        onboarding email campaign, one row per send day and dimension tuple
-        (step, template, variant, experiment, experiment variant, platform,
-        path). Counts are DISTINCT NETWORKS, never events, and no network,
-        address, message or session identifier is ever returned; rows below
-        the configured minimum-exposure floor (`min_networks`) are suppressed.
-
-        `engaged` is the union of `email.clicked`, `landing.clicked`,
-        `app.opened`, `connected`, `widget.added`, `feedback.submitted` and
-        `pro.started`, deliberately excluding `email.opened` (open tracking is
-        too unreliable to count as engagement). `attribution_ambiguous` counts
-        events that could only be attributed to a template shared by more than
-        one flow step. The `definitions` block returns these rules with the
-        data, so a reader never has to assume them.
-
-        Same auth as `/admin/onboarding/results`: one of the deployment's
-        configured admin bearers, compared in constant time. Keyset paged by
-        `cursor`.
-      operationId: adminOnboardingEmailTracker
-      security:
-        - AdminBearerAuth: []
-      parameters:
-        - name: from
-          in: query
-          required: true
-          description: First send day, inclusive (YYYY-MM-DD).
-          schema:
-            type: string
-            format: date
-        - name: to
-          in: query
-          required: true
-          description: Last send day, inclusive (YYYY-MM-DD). Must not precede `from`, and the range is bounded.
-          schema:
-            type: string
-            format: date
-        - name: step
-          in: query
-          required: false
-          description: A flow step; e1, e2, e3, e4 or e5.
-          schema:
-            type: string
-        - name: experiment
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: platform
-          in: query
-          required: false
-          schema:
-            type: string
-        - name: path
-          in: query
-          required: false
-          description: The campaign path, A or B.
-          schema:
-            type: string
-            enum: [A, B]
-        - name: cursor
-          in: query
-          required: false
-          description: The `next_cursor` of the previous page.
-          schema:
-            type: string
-        - name: limit
-          in: query
-          required: false
-          schema:
-            type: integer
-      responses:
-        "200":
-          description: A page of aggregated rows with the definitions they were computed under.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OnboardingEmailTrackerPage"
-        "400":
-          description: A date is not YYYY-MM-DD, `to` precedes `from`, the range is too long, or a step, path or cursor is invalid.
-        "401":
-          description: Missing or invalid bearer token.
-        "403":
-          description: The token is a network token, not an admin bearer.
-
-  /admin/onboarding/experiments:
-    get:
-      tags: [Other]
-      x-internal: true
-      summary: The experiment registry as loaded
-      description: |
-        The onboarding experiment registry (`onboarding.experiments`) as the
-        server loaded it, so the analysis script judges results against the
-        same allocation, primary metric,
-        guardrails and minimum exposures the server applied, plus each
-        experiment's live variant states from the pause overlay
-        (`network_onboarding_experiment_state`: a variant the nightly
-        guardrail check or `bringyourctl onboarding experiments --pause`
-        paused is served as `control` until resumed) and the results
-        configuration (`min_exposures`, `rollup_days`, `guardrail_days`).
-        Same auth as /admin/onboarding/results.
-      operationId: adminOnboardingExperiments
-      security:
-        - AdminBearerAuth: []
-      responses:
-        "200":
-          description: The loaded registry.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/OnboardingExperimentsResult"
-              examples:
-                registry:
-                  value:
-                    experiments:
-                      - id: offer_screen
-                        surface: offer.in_app
-                        status: running
-                        start: "2026-09-15"
-                        stop: "2026-10-27"
-                        allocation:
-                          control: 80
-                          holdout: 20
-                        variants:
-                          control: {}
-                          holdout: {}
-                        primary_metric: pro_start_14d
-                        secondary: [trial_to_paid_35d, refund_rate]
-                        guardrails:
-                          refund_rate: 0.06
-                        min_exposures: 3000
-                        active: true
-                        variant_states: []
-                    results:
-                      min_exposures: 3000
-                      rollup_days: 35
-                      guardrail_days: 7
-        "401":
-          description: Missing or invalid bearer token.
-        "403":
-          description: The token is not an admin token.
-
-  /admin/reengagement/results:
-    get:
-      tags: [Other]
-      x-internal: true
-      summary: Aggregated re-engagement experiment results
-      description: |
-        The nightly aggregate the re-engagement experiments are read from
-        (mmm/reengagement/PLAN.md "MEASUREMENT"):
-        `reengagement_results_daily`, recomputed at 02:45 UTC by the
-        `ReengagementResultsRollup` task for the last
-        `reengagement.results.rollup_days` cohort days (120 by default), so
-        the 90-day window matures in place. One row per cohort day,
-        experiment, variant, stream, platform and price tier. Counts are
-        episodes, never events or networks: a network counts once per
-        episode, in the cohort day of that episode.
-
-        The cohort of a day is the episodes whose first step, a real send
-        (`reengage.email.sent`) or a virtual send (`reengage.virtual_send`,
-        the holdout's step logged at the moment it would have been mailed),
-        fell on it (UTC). An episode begins at its `reengage.episode.started`
-        (or its network's current re-engagement row, should that event be
-        missing); a send is the first step when no other send of the network
-        falls between that start and it. `experiment` and `variant` are the
-        first step's, which the step copies from the network's re-engagement
-        row (both empty when no experiment covered the episode); `stream` is
-        the episode's (lapsed, never_activated, fix, winback); `platform` the
-        step's; `tier` the price tier of the network's country, as in the
-        onboarding results. A dimension nothing recorded is `unknown`.
-
-        Column definitions. The episode's own events are the ones from its
-        first step (less a minute: Brevo's webhook times are whole seconds)
-        to the next episode's start: `exposures` = episodes;
-        `virtual_exposures` = those whose first step was virtual (the
-        holdout); `sent`, `delivered`, `landing_clicked`, `reason_answers`,
-        `keeps`, `unsubscribe`, `complaint`, `hard_bounce` = at least one
-        `reengage.email.sent`, `reengage.email.delivered`,
-        `reengage.landing.clicked`, `reengage.reason`, `reengage.keep`,
-        `reengage.email.unsubscribed`, `reengage.email.complained`,
-        `reengage.email.bounced`. The webhook records Brevo's `hard_bounce`,
-        `blocked`, `invalid_email` and `error` as `reengage.email.bounced` and
-        drops `soft_bounce`, so `hard_bounce` counts permanent failures and
-        never a soft bounce. The windows are the network's, from the first
-        step on, whatever came after (intent to treat), each open at the
-        step: `reactivation_7d`, `reactivation_30d` = a `connect.day` (one
-        server event per network per UTC day with a connection, at its first
-        connection) in (step, step + 7 days], (step, step + 30 days];
-        `retention_90d` = a `connect.day` in (step + 60 days, step + 90 days],
-        days 61 through 90; `pro_restart_30d` = a supporter subscription
-        renewal with positive net revenue starting in (step, step + 30 days].
-        A window that has not closed reports 0: `matured_days` is the cohort
-        day's age in whole days at `computed_at`, and since the first steps
-        fall anywhere in the day, a window of W days has closed for every
-        episode of the day once `matured_days` is more than W.
-
-        Volume floor: an experiment's variant whose rows total fewer than
-        `onboarding.results.min_exposures` exposures (default 10) over the
-        requested days and filters is suppressed whole, as in
-        /admin/onboarding/results, and no identifier of any kind is
-        returned. Ordered by the dimension tuple; keyset paged by `cursor`.
-
-        Auth: the same admin bearers as /admin/onboarding/results, compared
-        in constant time. A missing or unknown token is 401; a network JWT is
-        403. Without an admin bearer configured the endpoint is closed.
-      operationId: adminReengagementResults
-      security:
-        - AdminBearerAuth: []
-      parameters:
-        - name: experiment
-          in: query
-          required: false
-          description: An experiment id from the re-engagement registry (`reengagement.experiments`). Omitted or empty, every row is returned, the episodes no experiment covered (empty `experiment` and `variant`) included.
-          schema:
-            type: string
-        - name: from
-          in: query
-          required: true
-          description: First cohort day, inclusive (YYYY-MM-DD).
-          schema:
-            type: string
-            format: date
-        - name: to
-          in: query
-          required: true
-          description: Last cohort day, inclusive (YYYY-MM-DD).
-          schema:
-            type: string
-            format: date
-        - name: stream
-          in: query
-          required: false
-          schema:
-            $ref: "#/components/schemas/ReengagementStream"
-        - name: platform
-          in: query
-          required: false
-          schema:
-            $ref: "#/components/schemas/EventPlatform"
-        - name: tier
-          in: query
-          required: false
-          schema:
-            $ref: "#/components/schemas/PriceTierName"
-        - name: cursor
-          in: query
-          required: false
-          description: The `next_cursor` of the previous page.
-          schema:
-            type: string
-        - name: limit
-          in: query
-          required: false
-          description: Rows per page, 1-1000 (default 500).
-          schema:
-            type: integer
-      responses:
-        "200":
-          description: A page of aggregated rows.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ReengagementResultsPage"
-              examples:
-                page:
-                  value:
-                    rows:
-                      - cohort_day: "2026-11-20"
-                        experiment: reengage_lapsed_1
-                        variant: holdout
-                        stream: lapsed
-                        platform: android
-                        tier: standard
-                        exposures: 212
-                        virtual_exposures: 212
-                        sent: 0
-                        delivered: 0
-                        landing_clicked: 0
-                        reason_answers: 0
-                        keeps: 0
-                        reactivation_7d: 9
-                        reactivation_30d: 21
-                        retention_90d: 0
-                        pro_restart_30d: 0
-                        unsubscribe: 0
-                        complaint: 0
-                        hard_bounce: 0
-                        matured_days: 41
-                        computed_at: "2026-12-31T02:45:09Z"
-                    next_cursor: null
-                    min_exposures: 10
-        "400":
-          description: A date not YYYY-MM-DD, `to` before `from`, or an invalid cursor.
-        "401":
-          description: Missing or invalid bearer token.
-        "403":
-          description: The token is a network token, not an admin bearer.
 
   /updates/brevo:
     post:
@@ -16399,7 +16077,9 @@ components:
         has failed with its outcome unknown, so report it as failed and stop
         sending its key; trying again is a new operation, with a new key. Do
         not send one key with two different requests, or two copies of a
-        request with one key at once.
+        request with one key at once. A server that answers with
+        `X-UR-Idempotency: 1` runs a request once for each key even when a
+        second copy arrives while the first runs.
 
         A key is 16 to 255 printable ASCII characters (`!` to `~`); a random
         UUID is a good key. The server also takes the key in
@@ -16708,13 +16388,6 @@ components:
         header. The same user is also accepted as a Bearer token
         (`Authorization: Bearer <user>`), which Brevo sends from a webhook's
         `auth` bearer. Not a URnetwork JWT.
-    AdminBearerAuth:
-      type: http
-      scheme: bearer
-      description: |
-        An admin bearer configured for the deployment, compared in constant
-        time. It is not a URnetwork JWT: a network JWT here is a 403, and a
-        deployment without an admin bearer keeps these routes closed.
     OperatorSecret:
       type: apiKey
       in: header
@@ -17142,6 +16815,9 @@ components:
         - config
       properties:
         wg_proxy_port:
+          description: |
+            0 in `/network/proxies` when the proxy's host no longer serves
+            proxies.
           type: integer
         client_private_key:
           description: |
@@ -17546,6 +17222,18 @@ components:
               - apple
               - microsoft
               - x
+        "off":
+          description: |
+            The providers that are switched off for now, in the same order.
+            None of them is in `methods`. Missing when none is off.
+          type: array
+          items:
+            type: string
+            enum:
+              - google
+              - apple
+              - microsoft
+              - x
     AuthLoginResult:
       type: object
       required: []
@@ -17915,9 +17603,9 @@ components:
           $ref: "#/components/schemas/NetworkAcquisition"
         agent:
           description: |
-            An agent's own sign-up, with no person (sidecar DESIGN-MCP.md
-            §51.5): by `wallet_auth` or a seedphrase only. The network is
-            agent_only until a person attaches. Free sign-ups are under the
+            An agent's own sign-up, with no person: by `wallet_auth` or a
+            seedphrase only. The network is agent_only until a person
+            attaches. Free sign-ups are under the
             per-source limit, unchanged.
           type: boolean
         agent_payment:
@@ -17925,9 +17613,8 @@ components:
 
     NetworkCreateAgentPayment:
       description: |
-        A paid agent sign-up (Q-AG-3: "free under the limit, paid skips it"):
-        an x402 payment for `sku_id`, a Team month, a data pack or compute
-        credit (never the Pro month). Without `payment` the sign-up is
+        A paid agent sign-up: an x402 payment for `sku_id`, one of the skus
+        `GET /x402/skus` lists for agents. Without `payment` the sign-up is
         answered 402 with the sku's terms in its body (`x402`, the v1 terms;
         `payment_required`, the v2 terms). With it, once the sign-up's
         credentials are proven, the payment settles in place of the
@@ -18393,9 +18080,9 @@ components:
             initial_device_state:
               description: |
                 Required when the call creates the client (`client_id`
-                omitted): without a `location`, or a `country_code` that
-                names a country, the call is refused with
-                "Invalid location" (see the endpoint).
+                omitted): without a `location` or a `country_code` whose
+                place is found, the call is refused with "Invalid location"
+                (see the endpoint).
 
                 Whenever the device is created, it will be set up with this initial state.
                 To configure the device beyond the initial state, the SDK ProxyDevice must be used.
@@ -18411,10 +18098,25 @@ components:
                     "Invalid location" (see the endpoint) unless
                     `country_code` names a country.
                   type: string
+                strict_location:
+                  description: |
+                    Optional. True keeps the proxy in its `location`. Without
+                    it, when a city or a region has no provider available for
+                    the proxy, the proxy connects through one in the same
+                    region, then the same country, and never in another
+                    country.
+                  type: boolean
                 location:
                   description: |
                     Optional. Use one of `country_code` or `location`. A
-                    location is used as given, ahead of `country_code`. For
+                    location that names a place goes ahead of the
+                    `country_code` beside it. It names its place by its
+                    `connect_location_id`. Without one, the place is the one
+                    of its `city_location_id`, `region_location_id` or
+                    `country_location_id`, as its `location_type` says, or
+                    else the country of the `country_code` inside it. A city
+                    or a region needs its id. A place that isn't found is
+                    refused with "Invalid location" (see the endpoint). For
                     no particular location, set
                     `connect_location_id.best_available` to true.
                   type: object
@@ -18665,8 +18367,20 @@ components:
             - message
           properties:
             client_limit_exceeded:
-              description: A hard cap or a rate limit was hit.
+              description: |
+                A hard cap or a rate limit was hit. False when `reason` is
+                `proxy_pro_required`.
               type: boolean
+            reason:
+              description: |
+                Which plan rule refused, for the refusals a client tells
+                apart. Decide on it first, then on `upgrade_required`.
+                - `proxy_pro_required`: hosted proxies are part of Pro, and
+                  the network has neither Pro nor an Embed plan's allowance.
+                  Offer Pro, and keep the network's proxies: they work again
+                  once it has Pro.
+                Absent for every other refusal. More values may follow.
+              type: string
             upgrade_required:
               description: |
                 A plan limit that UR Pro lifts refused the request: the free
@@ -20275,6 +19989,11 @@ components:
             one-device answer (`client_id`), from the whole list and from
             `/network/proxies`.
           type: string
+        newest_devices_only:
+          description: |
+            `/network/clients` only: true on a first page that holds only the
+            network's newest devices. Absent otherwise.
+          type: boolean
         plan:
           description: |
             `/network/proxies` only: the network's plan beside its proxies.
@@ -20296,6 +20015,22 @@ components:
                 issued, and the credentials a proxy already holds stop
                 working at the proxy. While false, every plan uses them.
               type: boolean
+            hosted_proxies:
+              description: |
+                - `pro_required`: the network's plan has no hosted proxies.
+                  Its proxies are refused, and so is a new one, until it has
+                  Pro or an Embed plan's allowance. This removes none.
+                - `grace`: the network keeps the free plan's hosted proxy
+                  until `hosted_proxies_end_time`.
+                - `included`: the network's plan has hosted proxies.
+
+                More values may follow.
+              type: string
+            hosted_proxies_end_time:
+              description: |
+                When a `grace` ends, in UTC. Absent for the other values.
+              type: string
+              format: date-time
         smtp_warning:
           description: |
             `/network/proxies` only, and only while the network has a live
@@ -20881,10 +20616,6 @@ components:
       properties:
         query:
           type: string
-        max_distance_fraction:
-          type: number
-        enable_max_distance_fraction:
-          type: boolean
         rank_mode:
           description: |
             The bucket whose supply decides whether a location is listed as
@@ -21139,14 +20870,17 @@ components:
           type: boolean
         strict:
           description: |
-            Answer the requested targets only. Unset, as a client before the
-            field sends it, a `location_id` target that is a city or a region
-            the platform holds no admitted provider for is answered from its
-            region, then from its country if the region has none either, and
-            never from another country. Every other filter of the request
-            applies there, and each provider found that way carries `match`.
-            A target whose admitted providers the request's own exclusions
-            removed is not widened.
+            Answer the requested targets only: the one opt-out of nearby
+            locations. Unset, as a client before the field sends it, a
+            `location_id` target that is a city or a region is answered from
+            its region, then from its country if the region has none either,
+            and never from another country, in two cases: the platform holds
+            no admitted provider for it, or the request's
+            `exclude_client_ids` rules out every one it holds. Every filter
+            of the request applies there, `exclude_client_ids` included, and
+            each provider found that way carries `match`. A target with a
+            provider that `exclude_destinations` removed is not widened,
+            since the client may be using that provider.
           type: boolean
         exit_class:
           description: |
@@ -21729,10 +21463,10 @@ components:
           description: |
             The caller's variant per experiment surface, keyed by surface
             (`offer.in_app`, `email.sequence`, `offer.intro_step`,
-            `offer.final_screen`, `offer.email`, `offer.account`,
-            `email.<step>`, `cadence`). Only running experiments appear. A
-            network keeps its variant for the life of an experiment
-            (hash(network_id, experiment_id), server-side). The variant
+            `offer.final_screen`, `offer.email`, `email.<step>`). Only
+            running experiments appear. A network keeps its variant for the
+            life of an experiment (hash(network_id, experiment_id),
+            server-side). The variant
             `holdout` on `offer.in_app` means: show the regular plan picker,
             no offer screen, do not issue the offer in-app. Stamp the
             surface's experiment_id/variant on `offer.screen.shown`.
@@ -22197,6 +21931,8 @@ components:
         /solana/payment-intent, /pay/data/checkout, /pay/data/solana-intent,
         /pay/crypto/quote, /pay/crypto/intent, /pay/data/crypto-intent,
         /pay/crypto/requote, /pay/gift/checkout and /pay/gift/crypto-intent),
+        or why the answer to a trial question did not start a plan
+        (/subscription/stripe/trial-answer),
         or why a crypto invoice's status needs attention (/pay/crypto/status),
         or why /pay/gift/gamma-cancel did not cancel, or why a reported card
         purchase will never credit (/subscription/verify-stripe-checkout).
@@ -22278,6 +22014,13 @@ components:
             (/subscription/verify-stripe-checkout) answers it, with status
             `invalid`. The buyer checks the card details and tries again with
             a new payment sheet or checkout session.
+            `trial_used`: the trial did not start because its card or its
+            account already had one; nothing was charged. Only the purchase
+            report answers it, with status `invalid`, and with `trial_question`
+            while the customer can still say yes.
+            `trial_needs_card`: the trial did not start because the payment
+            method is not a card; nothing was charged. It is answered like
+            `trial_used`. With a card the trial still starts.
             Absent from older servers; clients fall back to `message` for an
             absent or unknown code.
           type: string
@@ -23457,7 +23200,11 @@ components:
           enum: [ios, macos, android, windows, linux]
         source:
           type: string
-          enum: [metrickit]
+          enum: [metrickit, go, java, native]
+          description: |
+            What the report was made from: `metrickit`, Apple's own report;
+            `go`, the crash output of the Go runtime; `java`, an uncaught Java
+            or Kotlin exception; `native`, a crash of the app's native code.
         kind:
           type: string
           enum: [crash, hang]
@@ -23540,7 +23287,21 @@ components:
         offset:
           type: integer
           minimum: 0
-          description: the frame's offset into its binary's text segment
+          description: the frame's offset into its binary's text segment, 0 for a frame that names its function
+        function:
+          type: string
+          description: |
+            The function's name, in place of a binary and an offset, such as
+            `example.com/app.(*Client).run`. Never a path: one that starts with
+            a slash is left out.
+        file:
+          type: string
+          description: the name of the function's source file, never a path; kept only with `function`
+        line:
+          type: integer
+          minimum: 1
+          maximum: 10000000
+          description: the line in `file`; kept only with it
         sample_count:
           type: integer
         sub_frames:
@@ -23671,6 +23432,14 @@ components:
         stripe_version:
           type: string
           description: the Stripe API version the mobile SDK requires for its ephemeral key
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripePaymentSheetResult:
       type: object
@@ -23764,6 +23533,16 @@ components:
             network; 0 is no trial, and the purchase is charged at once.
             While `paid_time_end` is set in the balance it is 0. The monthly
             plan has none.
+        yearly_trial_used:
+          type: boolean
+          description: |
+            true once the account had its free trial, at any store. Say so on
+            the plan card in place of the trial. Absent from older servers.
+        yearly_skip_trial:
+          type: boolean
+          description: |
+            True when Checkout and the payment sheet accept skip_trial. Absent
+            from older servers.
         onboarding_coupon_id:
           type: string
           description: the welcome-offer coupon, when the caller's offer is redeemable (yearly only)
@@ -23773,344 +23552,6 @@ components:
           oneOf:
             - $ref: "#/components/schemas/ErrorMessage"
             - type: "null"
-
-    OnboardingResultsRow:
-      type: object
-      description: |
-        One aggregated row of the onboarding results. Counts are networks,
-        not events; the fixed-window outcomes are measured from each
-        network's cohort time (see GET /admin/onboarding/results for every
-        column's definition).
-      required:
-        - cohort_day
-        - experiment
-        - variant
-        - surface
-        - platform
-        - tier
-        - path
-        - exposures
-        - sent
-        - delivered
-        - opened
-        - clicked
-        - landing_clicked
-        - app_open_48h
-        - connect_7d
-        - widget_7d
-        - feedback_7d
-        - purchase_started_7d
-        - pro_start_14d
-        - trial_to_paid_35d
-        - refund_60d
-        - retention_d7
-        - retention_d30
-        - unsubscribe
-        - complaint
-        - matured_days
-        - computed_at
-      properties:
-        cohort_day:
-          type: string
-          format: date
-        experiment:
-          type: string
-        variant:
-          type: string
-        surface:
-          type: string
-        platform:
-          type: string
-          description: An EventPlatform, or `unknown` when the sign-up did not say.
-        tier:
-          type: string
-          description: A PriceTierName, or `unknown` when the sign-up country is unknown.
-        path:
-          type: string
-          description: The campaign path A or B, or `unknown`.
-        exposures:
-          type: integer
-        sent:
-          type: integer
-        delivered:
-          type: integer
-        opened:
-          type: integer
-        clicked:
-          type: integer
-        landing_clicked:
-          type: integer
-        app_open_48h:
-          type: integer
-        connect_7d:
-          type: integer
-        widget_7d:
-          type: integer
-        feedback_7d:
-          type: integer
-        purchase_started_7d:
-          type: integer
-          description: |
-            Exposed networks with a `purchase.started` within 7 days: the
-            in-app offer experiments' leading metric, which a holdout that
-            never sees the offer screen can reach too.
-        pro_start_14d:
-          type: integer
-        trial_to_paid_35d:
-          type: integer
-        refund_60d:
-          type: integer
-        retention_d7:
-          type: integer
-        retention_d30:
-          type: integer
-        unsubscribe:
-          type: integer
-        complaint:
-          type: integer
-        matured_days:
-          type: integer
-          description: The cohort's age in whole days at `computed_at`; a window longer than this has not been measured yet.
-        computed_at:
-          type: string
-          format: date-time
-
-    OnboardingResultsPage:
-      type: object
-      required:
-        - rows
-        - next_cursor
-        - min_exposures
-      properties:
-        rows:
-          type: array
-          items:
-            $ref: "#/components/schemas/OnboardingResultsRow"
-        next_cursor:
-          description: The cursor for the next page; null on the last page.
-          type: [string, "null"]
-        min_exposures:
-          type: integer
-          description: The volume floor applied to this page, to each variant's total exposures over the requested days and filters.
-
-    ReengagementStream:
-      type: string
-      description: A re-engagement stream (mmm/reengagement/PLAN.md "AUDIENCES AND STREAMS").
-      enum:
-        - lapsed
-        - never_activated
-        - fix
-        - winback
-
-    ReengagementResultsRow:
-      type: object
-      description: |
-        One aggregated row of the re-engagement results. Counts are
-        episodes, not networks or events; the windows are measured from each
-        episode's first step (see GET /admin/reengagement/results for every
-        column's definition).
-      required:
-        - cohort_day
-        - experiment
-        - variant
-        - stream
-        - platform
-        - tier
-        - exposures
-        - virtual_exposures
-        - sent
-        - delivered
-        - landing_clicked
-        - reason_answers
-        - keeps
-        - reactivation_7d
-        - reactivation_30d
-        - retention_90d
-        - pro_restart_30d
-        - unsubscribe
-        - complaint
-        - hard_bounce
-        - matured_days
-        - computed_at
-      properties:
-        cohort_day:
-          type: string
-          format: date
-          description: The UTC day of the episodes' first step.
-        experiment:
-          type: string
-          description: The registry experiment, or empty when none covered the episodes.
-        variant:
-          type: string
-          description: The experiment variant the episodes were served, or empty.
-        stream:
-          type: string
-          description: A ReengagementStream, or `unknown` when the episode did not record one.
-        platform:
-          type: string
-          description: An EventPlatform, or `unknown` when the episode did not record one.
-        tier:
-          type: string
-          description: A PriceTierName, or `unknown` when the network's country is unknown.
-        exposures:
-          type: integer
-        virtual_exposures:
-          type: integer
-          description: Exposures whose first step was a virtual send (the holdout).
-        sent:
-          type: integer
-        delivered:
-          type: integer
-        landing_clicked:
-          type: integer
-        reason_answers:
-          type: integer
-        keeps:
-          type: integer
-        reactivation_7d:
-          type: integer
-        reactivation_30d:
-          type: integer
-        retention_90d:
-          type: integer
-        pro_restart_30d:
-          type: integer
-        unsubscribe:
-          type: integer
-        complaint:
-          type: integer
-        hard_bounce:
-          type: integer
-          description: Permanent failures (Brevo hard_bounce, blocked, invalid_email, error); soft bounces are not recorded.
-        matured_days:
-          type: integer
-          description: The cohort day's age in whole days at `computed_at`; a window of W days has closed for every episode of the day once this is more than W.
-        computed_at:
-          type: string
-          format: date-time
-
-    ReengagementResultsPage:
-      type: object
-      required:
-        - rows
-        - next_cursor
-        - min_exposures
-      properties:
-        rows:
-          type: array
-          items:
-            $ref: "#/components/schemas/ReengagementResultsRow"
-        next_cursor:
-          description: The cursor for the next page; null on the last page.
-          type: [string, "null"]
-        min_exposures:
-          type: integer
-          description: The volume floor applied to this page, to each variant's total exposures over the requested days and filters.
-
-    OnboardingExperiment:
-      type: object
-      description: One entry of the onboarding experiment registry (`onboarding.experiments`).
-      required:
-        - id
-        - surface
-        - status
-        - allocation
-        - variants
-        - active
-        - variant_states
-      properties:
-        id:
-          type: string
-        surface:
-          type: string
-          description: "`email.<step>` | `offer.in_app` | `offer.email` | `cadence`"
-        status:
-          type: string
-          enum: [draft, running, paused, done]
-        start:
-          type: string
-          format: date
-        stop:
-          type: string
-          format: date
-        allocation:
-          type: [object, "null"]
-          description: percent per variant name, by hash(network_id, id)
-          additionalProperties:
-            type: number
-        variants:
-          type: [object, "null"]
-          description: per variant, the Brevo template name or the store copy key set and layout id
-          additionalProperties:
-            type: object
-        primary_metric:
-          type: string
-        secondary:
-          type: array
-          items:
-            type: string
-        guardrails:
-          type: object
-          additionalProperties:
-            type: number
-        min_exposures:
-          type: integer
-        active:
-          type: boolean
-          description: Whether the experiment assigns right now (status running, within start/stop).
-        variant_states:
-          type: array
-          description: The pause overlay rows of this experiment (empty when nothing was ever paused).
-          items:
-            $ref: "#/components/schemas/OnboardingExperimentVariantState"
-
-    OnboardingExperimentVariantState:
-      type: object
-      required:
-        - experiment_id
-        - variant
-        - status
-        - reason
-        - updated_at
-      properties:
-        experiment_id:
-          type: string
-        variant:
-          type: string
-        status:
-          type: string
-          enum: [paused, running]
-          description: paused = served as control; running = resumed.
-        reason:
-          type: string
-        updated_at:
-          type: string
-          format: date-time
-
-    OnboardingExperimentsResult:
-      type: object
-      required:
-        - experiments
-        - results
-      properties:
-        experiments:
-          type: array
-          items:
-            $ref: "#/components/schemas/OnboardingExperiment"
-        results:
-          type: object
-          description: The results configuration the rollup and the results endpoint apply.
-          required:
-            - min_exposures
-            - rollup_days
-            - guardrail_days
-          properties:
-            min_exposures:
-              type: integer
-            rollup_days:
-              type: integer
-            guardrail_days:
-              type: integer
 
     BrevoWebhookArgs:
       type: object
@@ -26272,6 +25713,7 @@ components:
           type: string
           enum:
             - not_providing
+            - client_limit
             - not_connected
             - location_invalid
             - network_only
@@ -26299,8 +25741,8 @@ components:
             The numbers find-providers2 admits and orders the provider by, in
             display order. The mode-level numbers (`weight_*`, `tier_*`) are
             left out when the provider is in no pool (not_providing,
-            not_connected, location_invalid, not_eligible, egress_no_success,
-            egress_low_success).
+            client_limit, not_connected, location_invalid, not_eligible,
+            egress_no_success, egress_low_success).
           type: array
           items:
             $ref: "#/components/schemas/ProviderRankingNumber"
@@ -26314,6 +25756,43 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
+
+    ProviderCheckTrial:
+      description: |
+        The provider's latest network check trial. A device that comes to
+        provide has one: while it runs, and once it passed, the device takes
+        no place of the account's client limit. After a failed trial it can
+        take one, until a later trial passes. Decided with the admission and
+        cached with it. Absent while the provider has no trial.
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - running
+            - passed
+            - failed
+        next_trial_time:
+          description: |
+            after a failed trial only: from when on the next one may start. It
+            starts while the device is connected, or as it connects, so a time
+            in the past means with its next connection.
+          type: string
+          format: date-time
+        cause:
+          description: |
+            after a failed trial only: what it failed on. `network_checks`: no
+            network check of the trial passed. `reliability`: the device wasn't
+            connected steadily enough; `ranking` has its reliability. Absent
+            when the cause isn't known.
+          type: string
+          enum:
+            - network_checks
+            - reliability
 
     ProviderStatusProvided:
       description: |
@@ -26388,7 +25867,9 @@ components:
 
         - `not_providing`: providing is off on the device; turn it on
           (`not_providing`).
-        - `not_connected`: the device isn't connected (`not_connected`).
+        - `not_connected`: the device isn't connected (`not_connected`), or
+          the client limit closed its connection because it failed its network
+          checks and the account had no free client slot (`client_limit`).
         - `location_invalid`: the device connects from more than one
           address, or its location is unknown (`location_invalid`).
         - `network_only`: the device provides only to the network's own
@@ -26592,6 +26073,7 @@ components:
           type: string
           enum:
             - not_providing
+            - client_limit
             - not_connected
             - location_invalid
             - network_only
@@ -26626,6 +26108,8 @@ components:
           $ref: "#/components/schemas/ProviderAppearanceHistogram"
         provided:
           $ref: "#/components/schemas/ProviderStatusProvided"
+        check_trial:
+          $ref: "#/components/schemas/ProviderCheckTrial"
 
     ProviderRankingNumberCompact:
       description: |
@@ -26874,8 +26358,8 @@ components:
     AgentKeyPolicyArgs:
       type: object
       description: |
-        An agent key's policy (sidecar DESIGN-MCP.md §51.5). Every field is
-        optional; an absent cap is no cap.
+        An agent key's policy. Every field is optional; an absent cap is no
+        cap.
       properties:
         spend_cap_day_usd:
           type: number
@@ -27966,6 +27450,8 @@ components:
           description: |
             The network qualifies for a head spot: `in_head` and `measurable`.
             Until 2026-11-17 it meant `in_head` alone.
+            False too while a head binding that starts with a later epoch is
+            on record (`bound_from_epoch`).
           type: boolean
         in_head:
           description: |
@@ -27989,7 +27475,8 @@ components:
         claim_prompt:
           description: |
             The board's claim prompt: measurable, inside the cutoff and not
-            claimed yet. The Earnings tile shows Claim your spot on it.
+            claimed yet, also not by a binding that starts with a later
+            epoch. The Earnings tile shows Claim your spot on it.
           type: boolean
         score:
           description: |
@@ -28026,6 +27513,27 @@ components:
         epoch:
           description: The current contract epoch.
           type: integer
+        bound_from_epoch:
+          description: |
+            The first epoch of the network's head binding while it has not
+            started; absent when `bound`, and when no binding is on record.
+          type: integer
+        bound_from_time:
+          description: |
+            When `bound_from_epoch` starts, estimated at 12 seconds a block.
+            Absent without that field, while the estimate is not known, and
+            past the year 9999.
+          type: string
+          format: date-time
+        bind_from_epochs:
+          description: |
+            The first epochs a new binding of the network's clients can have,
+            ascending: the next epoch, the one after it shortly before the
+            next starts, and for each client with bindings the epoch after
+            them. Absent while the current epoch is not known.
+          type: array
+          items:
+            type: integer
         netuid:
           type: integer
         chain_id:
@@ -28902,8 +28410,21 @@ components:
             The apps prompt the network to claim a head seat: it is
             `measurable`, its `position` is 200 or better, and it has no
             active claimed fleet. A network that already claimed is not
-            prompted. Apps use this flag rather than computing it.
+            prompted, also when its binding starts with a later epoch. Apps
+            use this flag rather than computing it.
           type: boolean
+        bound_from_epoch:
+          description: |
+            On the caller's own row: the first epoch of the network's head
+            binding while it has not started; absent otherwise.
+          type: integer
+        bound_from_time:
+          description: |
+            When `bound_from_epoch` starts, estimated at 12 seconds a block.
+            Absent without that field, while the estimate is not known, and
+            past the year 9999.
+          type: string
+          format: date-time
         is_me:
           description: The row is the caller's own network; false without a bearer token.
           type: boolean
@@ -31005,6 +30526,85 @@ components:
             The second the amount was worked out for. Send it back unchanged.
         error:
           $ref: "#/components/schemas/StripePlanChangeError"
+    StripeTrialQuestion:
+      type: object
+      description: |
+        What to ask the customer after a trial that didn't start: subscribe now,
+        for `amount_due`? The answer goes to /subscription/stripe/trial-answer.
+      required:
+        - subscription_id
+        - reason
+        - plan
+        - amount_due
+        - renew_price
+        - answer_before
+      properties:
+        subscription_id:
+          type: string
+          description: Send it back with the answer.
+        reason:
+          type: string
+          description: |
+            `card`: the card already had a free trial. `account`: the account
+            already had one. `no_card`: the payment method is not a card.
+          enum:
+            - card
+            - account
+            - no_card
+        plan:
+          type: string
+          description: The plan the customer chose.
+        amount_due:
+          description: |
+            What a yes charges now, with the welcome offer if the trial had it.
+            Send it back unchanged.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        renew_price:
+          description: What each later period costs.
+          $ref: "#/components/schemas/SubscriptionPrice"
+        answer_before:
+          type: string
+          format: date-time
+          description: Until when the question can be answered.
+    StripeTrialAnswerArgs:
+      type: object
+      required:
+        - subscription_id
+        - subscribe
+      properties:
+        subscription_id:
+          type: string
+          description: As the question named it.
+        subscribe:
+          type: boolean
+          description: "true: the customer said yes to `amount_due`."
+        amount_due:
+          description: As the question named it. Required to subscribe.
+          $ref: "#/components/schemas/SubscriptionPrice"
+    StripeTrialAnswerResult:
+      type: object
+      description: What became of the answer, or `error`.
+      properties:
+        status:
+          type: string
+          description: |
+            `subscribed`: it is paid, and the plan runs. `confirm`: the bank
+            wants to confirm the payment at `confirm_url`. `closed`: no plan,
+            and nothing was charged.
+          enum:
+            - subscribed
+            - confirm
+            - closed
+        confirm_url:
+          type: string
+          description: Stripe's page for the plan's invoice, with `confirm`.
+        error:
+          description: |
+            Nothing was charged, except with `payment_unknown`: a payment was
+            started, and Stripe has not said how it ended; read the plan again
+            before another attempt. `quote_expired`: the amount is no longer the
+            one shown; report the purchase again for the new one.
+          $ref: "#/components/schemas/PurchaseError"
     StripePlanChangeArgs:
       type: object
       required:
@@ -31634,6 +31234,14 @@ components:
             the customer is on never navigates. Only valid with `ui_mode`
             "embedded". Empty means the embedded flow redirects to the
             configured return url, and hosted behaves as always.
+        skip_trial:
+          type: boolean
+          description: |
+            Start the yearly plan without its free trial: the first year is
+            charged at once. The customer can then use any way to pay that
+            Stripe offers them, not only a card. The account keeps its free
+            trial for later. The monthly plan has no trial, so this changes
+            nothing there.
 
     StripeCreateCheckoutSessionResult:
       type: object
@@ -32978,9 +32586,17 @@ components:
             /subscription/verify-stripe-checkout sets it: `incorrect_cvc`, a
             Stripe trial whose card failed its CVC check when it was
             attached; show `message` and offer a new payment sheet or
-            checkout. Absent otherwise, and from older servers; a client that
-            does not read it stops at `invalid`.
+            checkout. `trial_used`, a Stripe trial whose card or account already
+            had one, and `trial_needs_card`, one whose payment method is not a
+            card; ask `trial_question`, or show `message` when there is none.
+            Absent otherwise, and from older servers; a client that does
+            not read it stops at `invalid`.
           $ref: "#/components/schemas/PurchaseError"
+        trial_question:
+          description: |
+            Beside `error.code` `trial_used` or `trial_needs_card`: what to ask
+            the customer. Absent when it can no longer be answered.
+          $ref: "#/components/schemas/StripeTrialQuestion"
         invoice_id:
           description: |
             The invoice a card purchase stands on, on a
@@ -33026,6 +32642,13 @@ components:
           type: boolean
         byte_count:
           type: integer
+        note:
+          description: |
+            What the sku leaves out that its buyer may expect: a data pack or
+            compute credit adds no hosted proxy, and what does. The terms of
+            these skus say the same in `error` before anything is paid.
+            Absent otherwise.
+          type: string
 
     X402SkusResult:
       type: object
@@ -33117,6 +32740,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/X402Accept"
+        reason:
+          description: |
+            Which plan rule asks for the payment, as `error.reason` names it
+            in the JSON refusal (`proxy_pro_required`). Absent for a limit.
+          type: string
 
     X402ResourceInfo:
       type: object
@@ -34096,144 +33724,6 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ClientKeyHistoryResponse"
-
-    # ----- onboarding email tracker -----
-
-    OnboardingEmailTrackerRow:
-      type: object
-      description: |
-        One send day and dimension tuple. Every count is DISTINCT NETWORKS,
-        never events.
-      required:
-        - send_day
-        - step
-        - template
-        - variant
-        - experiment
-        - experiment_variant
-        - platform
-        - path
-        - sent
-        - delivered
-        - opened
-        - clicked
-        - landing_clicked
-        - app_opened
-        - connected
-        - widget_added
-        - feedback_submitted
-        - pro_started
-        - engaged
-        - bounced
-        - unsubscribed
-        - complained
-        - attribution_ambiguous
-        - computed_at
-      properties:
-        send_day:
-          type: string
-          format: date
-        step:
-          type: string
-        template:
-          type: string
-        variant:
-          type: string
-        experiment:
-          type: string
-        experiment_variant:
-          type: string
-        platform:
-          type: string
-        path:
-          type: string
-        sent:
-          type: integer
-        delivered:
-          type: integer
-        opened:
-          type: integer
-        clicked:
-          type: integer
-        landing_clicked:
-          type: integer
-        app_opened:
-          type: integer
-        connected:
-          type: integer
-        widget_added:
-          type: integer
-        feedback_submitted:
-          type: integer
-        pro_started:
-          type: integer
-        engaged:
-          description: The union of the engagement events named in `definitions.engaged_includes`.
-          type: integer
-        bounced:
-          type: integer
-        unsubscribed:
-          type: integer
-        complained:
-          type: integer
-        attribution_ambiguous:
-          description: Events attributable only to a template shared by more than one flow step.
-          type: integer
-        computed_at:
-          type: string
-          format: date-time
-
-    OnboardingEmailTrackerDefinitions:
-      type: object
-      description: The rules the page was computed under, returned with the data.
-      required:
-        - counts
-        - dashboard_window_days
-        - engagement_window_days
-        - delivery_correction_days
-        - engaged_includes
-        - engaged_excludes
-        - legacy_attribution
-      properties:
-        counts:
-          type: string
-        dashboard_window_days:
-          type: integer
-        engagement_window_days:
-          type: integer
-        delivery_correction_days:
-          type: integer
-        engaged_includes:
-          type: array
-          items:
-            type: string
-        engaged_excludes:
-          type: array
-          items:
-            type: string
-        legacy_attribution:
-          type: string
-
-    OnboardingEmailTrackerPage:
-      type: object
-      required:
-        - rows
-        - next_cursor
-        - min_networks
-        - definitions
-      properties:
-        rows:
-          type: array
-          items:
-            $ref: "#/components/schemas/OnboardingEmailTrackerRow"
-        next_cursor:
-          description: The cursor for the next page; null on the last page.
-          type: [string, "null"]
-        min_networks:
-          description: The volume floor applied to this page.
-          type: integer
-        definitions:
-          $ref: "#/components/schemas/OnboardingEmailTrackerDefinitions"
 
     # ----- oauth authorization server -----
 
@@ -35570,6 +35060,9 @@ components:
             to `mint_liquidity_exceeded`, `SlippageTooHigh` (less than the
             mint's minimum) to `mint_slippage`, `TaoUsdPriceUnavailable` and
             `GammaDisabled` to `asset_unavailable`.
+            /pay/gamma/intent for delivery `code`, and /pay/gift/gamma-intent:
+            `sign_in_required`, a device's client JWT buys no codes and no
+            gifts; ask with a network JWT or an API key.
             /pay/gamma/status, and /pay/gift/gamma-intent for a gift asked for
             again: `payment_in_progress`, an earlier Gamma payment of the
             account is still being processed. In a status, this purchase
@@ -35578,6 +35071,6 @@ components:
             describes each: `gift_sales_closed`, `invalid_quantity`,
             `invalid_recipients`, `invalid_send_on`, `message_too_long`,
             `gift_note_has_link` and `gift_daily_limit`.
-          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress]
+          enum: [invalid_request, asset_unavailable, plan_unavailable, item_unavailable, offer_unavailable, guest_sign_in_required, invalid_email, rate_limited, start_failed, quote_expired, already_subscribed, insufficient_gamma, daily_cap_exceeded, daily_cap_too_low, no_deposit, invalid_amount, deposit_coldkey_mismatch, deposit_hotkey, nothing_to_claim, signature_invalid, claim_expired, mint_too_small, mint_liquidity_exceeded, mint_slippage, gift_sales_closed, invalid_quantity, invalid_recipients, invalid_send_on, message_too_long, gift_note_has_link, gift_daily_limit, payment_in_progress, sign_in_required]
         message:
           type: string

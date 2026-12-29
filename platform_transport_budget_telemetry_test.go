@@ -123,11 +123,12 @@ func TestPlatformTransportBudgetStatsWithRootIndependentFamilyHandoffs(t *testin
 	settings := testingDefaultPlatformTransportSettingsWithMemoryTarget(mib(20))
 	// R20's phone-sized claim takes more H1 to fill the child, so the
 	// hierarchy keeps slots for them: bytes, not slots, decide every loan
-	root := NewPlatformTransportBudget(mib(8), 32)
+	const rootByteCount = 8*1024*1024 - 32*1024
+	root := NewPlatformTransportBudget(rootByteCount, 32)
 	child := newPlatformTransportBudget(mib(5), 32, root)
 	settings.PlatformTransportBudget = child
 	t.Cleanup(func() { requirePlatformHierarchyBalanced(t, root, child) })
-	if settings.H1BudgetByteCount != kib(256) || settings.H3BudgetByteCount != ByteCount(923532) {
+	if settings.H1BudgetByteCount != kib(256) || settings.H3BudgetByteCount != testPhoneH3ClaimByteCount {
 		t.Fatal("regression requires the actual 20/32-MiB carrier profile")
 	}
 	stopObserver, observerDone := make(chan struct{}), make(chan struct{})
@@ -175,8 +176,8 @@ func TestPlatformTransportBudgetStatsWithRootIndependentFamilyHandoffs(t *testin
 	requirePlatformHierarchyAcquire(t, oldA.h1BudgetReservation)
 	requirePlatformHierarchyAcquire(t, oldB.h1BudgetReservation)
 	// enough H1 that the first H3 replacement fits the child only on its
-	// loan: 17 H1 claims and the 923,532-byte claim are 133.9 KiB over the
-	// 5 MiB, less than the 256-KiB H1 it replaces
+	// loan: 17 H1 claims and its own are over the 5 MiB, by less than the
+	// 256-KiB H1 it replaces
 	fillers := make([]*PlatformTransport, 15)
 	for i := range fillers {
 		fillers[i] = newH1()
@@ -199,8 +200,10 @@ func TestPlatformTransportBudgetStatsWithRootIndependentFamilyHandoffs(t *testin
 	}
 	// These are the actual standalone API/feed QUIC policy claims, not fake
 	// unowned H1 transports: each is 1,328 KiB and never borrows itself.
-	// With the child's 4,069,260 bytes they leave the root 239,732, less
-	// than the H1 the second replacement needs.
+	// With the child's bytes they leave the root less than the H1 the second
+	// replacement needs.
+	const childByteCount = 12*256*1024 + testPhoneH3ClaimByteCount
+	const usedByteCount = childByteCount + 3*1328*1024
 	ownerlessContext := context.WithValue(t.Context(), platformTransportNestedBudgetContextKey{}, root)
 	policy := newExtenderQuicMemoryPolicy(ownerlessContext, DefaultConnectSettings())
 	for range 3 {
@@ -210,7 +213,7 @@ func TestPlatformTransportBudgetStatsWithRootIndependentFamilyHandoffs(t *testin
 		}
 		t.Cleanup(claim.Release)
 	}
-	if policy.byteCount != kib(1328) || root.Stats().UsedByteCount != mib(8)-239732 {
+	if policy.byteCount != kib(1328) || root.Stats().UsedByteCount != usedByteCount || kib(256) <= rootByteCount-usedByteCount {
 		t.Fatalf("ordinary ownerless pressure did not fill the root: claim %d, %+v", policy.byteCount, root.Stats())
 	}
 	newB := newH1()
@@ -226,7 +229,7 @@ func TestPlatformTransportBudgetStatsWithRootIndependentFamilyHandoffs(t *testin
 		snapshot.RootAdditionalHandoff != snapshot.BudgetHandoff ||
 		snapshot.BudgetAdditionalHandoff != snapshot.RootHandoff ||
 		snapshot.RootHandoff.Owner != "device" || snapshot.BudgetHandoff.Owner != "device" ||
-		snapshot.Root.UsedByteCount != mib(8)-239732+kib(256) || snapshot.Budget.UsedByteCount != 4069260+kib(256) {
+		snapshot.Root.UsedByteCount != usedByteCount+kib(256) || snapshot.Budget.UsedByteCount != childByteCount+kib(256) {
 		t.Fatalf("overlapping manager loans lost identity or changed capacity: %+v", snapshot)
 	}
 	select {

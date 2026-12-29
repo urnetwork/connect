@@ -157,3 +157,29 @@ func TestProtocolClassLegacyMixedAndUnknownFrames(t *testing.T) {
 		}
 	}
 }
+
+// Every kind of message is decided: it is protocol, which no memory limit
+// refuses, or it is data, named here with what makes it so. A kind added to the
+// protocol and to neither fails by its name: undecided, its messages would wait
+// for room while memory is short.
+func TestProtocolClassDecidesEveryMessageType(t *testing.T) {
+	dataReasons := map[protocol.MessageType]string{
+		protocol.MessageType_TransferPack:                 "carries other frames",
+		protocol.MessageType_TestSimpleMessage:            "an application's",
+		protocol.MessageType_IpIpPacketToProvider:         "decided by its packet",
+		protocol.MessageType_IpIpPacketFromProvider:       "decided by its packet",
+		protocol.MessageType_Subprotocol:                  "an application's",
+		protocol.MessageType_MessageMessageServerRequest:  "an application's",
+		protocol.MessageType_MessageMessageServerResponse: "an application's",
+		protocol.MessageType_MessageMessageServerPush:     "an application's",
+		protocol.MessageType_MessageMessageServerFragment: "an application's",
+	}
+	for number, name := range protocol.MessageType_name {
+		reason, data := dataReasons[protocol.MessageType(number)]
+		if protocolOnly := protocolOnlyFrame(protocol.MessageType(number), false, nil); protocolOnly && data {
+			t.Errorf("%s (%d) is protocol, and data here: %s", name, number, reason)
+		} else if !protocolOnly && !data {
+			t.Errorf("%s (%d) is undecided: add it to protocolOnlyFrame, or here with what makes it data", name, number)
+		}
+	}
+}

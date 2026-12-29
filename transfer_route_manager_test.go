@@ -649,6 +649,7 @@ func TestMultiRouteWriterH1AckPriorityBypassesFullOrdinaryRoute(t *testing.T) {
 	success, disposition := selector.tryWriteH1AckPriorityWithCarrierPreference(
 		ack,
 		TransportTypeH1,
+		0,
 	)
 	if !success || disposition.route != h1Route ||
 		disposition.transportType != TransportTypeH1 || !disposition.reliable {
@@ -670,6 +671,7 @@ func TestMultiRouteWriterH1AckPriorityBypassesFullOrdinaryRoute(t *testing.T) {
 	if success, _ := selector.tryWriteH1AckPriorityWithCarrierPreference(
 		ack,
 		TransportTypeH1,
+		0,
 	); success {
 		MessagePoolReturn(<-priorityRoute)
 		t.Fatal("unregistered priority route accepted an ACK")
@@ -704,6 +706,7 @@ func TestMultiRouteWriterFullH1AckPriorityFallsThroughWithoutOwnership(t *testin
 	if success, _ := selector.tryWriteH1AckPriorityWithCarrierPreference(
 		ack,
 		TransportTypeH1,
+		0,
 	); success {
 		MessagePoolReturn(<-priorityRoute)
 		t.Fatal("full priority route unexpectedly accepted an ACK")

@@ -32,12 +32,17 @@ func requireSendLiveSample(t *testing.T, client *Client, destination Id) SendSeq
 // changes delivery progress without freeing its original; the cumulative prefix
 // frees both originals and their lifetime reservations.
 func TestSendLiveSnapshotActualSelectiveAndCumulativeOwnership(t *testing.T) {
+	withBothAckForms(t, testSendLiveSnapshotActualSelectiveAndCumulativeOwnership)
+}
+
+func testSendLiveSnapshotActualSelectiveAndCumulativeOwnership(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
 		var senderBudget *TransferMemoryBudget
 		fixture, _, _ := newAckRetirementFixture(t, TransportTypeH1, 2, NewNoopLogger(), func(settings *ClientSettings) {
 			settings.SendBufferSettings.LiveDiagnostics = true
 			settings.ReceiveBufferSettings.AdvertiseReceiveWindow = true
+			settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 			settings.SendBufferSettings.ResendQueueRetainedByteAccounting = true
 			budget := NewTransferMemoryBudget(1024 * 1024)
 			settings.SendBufferSettings.ResendQueueBudget = budget
@@ -72,7 +77,7 @@ func TestSendLiveSnapshotActualSelectiveAndCumulativeOwnership(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 		selective := fixture.receive(third)
-		if !selective.ack.Selective {
+		if !ackHolds(t, selective.ack, third.pack) {
 			t.Fatal("out-of-order original must produce selective feedback")
 		}
 		fixture.forward(selective, fixture.senderIn)
