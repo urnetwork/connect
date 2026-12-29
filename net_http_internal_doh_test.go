@@ -118,16 +118,16 @@ func testInternalDohBypassesPoisonedDefaultResolution(t *testing.T, ipVersion in
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
 
-	newSettings := func() *ClientStrategySettings {
+	newSettings := func(timeout time.Duration) *ClientStrategySettings {
 		settings := DefaultClientStrategySettings()
 		settings.EnableResilient = false
-		settings.RequestTimeout = 200 * time.Millisecond
-		settings.ConnectTimeout = 200 * time.Millisecond
-		settings.TlsTimeout = time.Second
+		settings.RequestTimeout = timeout
+		settings.ConnectTimeout = timeout
+		settings.TlsTimeout = timeout
 		settings.TlsConfig = &tls.Config{RootCAs: roots}
 		settings.DialContextSettings = &DialContextSettings{DialContext: poisonedDefaultDial}
 		dohSettings := DefaultDohSettings()
-		dohSettings.RequestTimeout = time.Second
+		dohSettings.RequestTimeout = timeout
 		dohSettings.DnsResolverSettings = &DnsResolverSettings{
 			EnableRemoteDoh:   true,
 			RemoteDohUrlsIpv4: []string{dohServer.URL},
@@ -138,7 +138,7 @@ func testInternalDohBypassesPoisonedDefaultResolution(t *testing.T, ipVersion in
 
 	// First pin the failure without the policy. The transport reaches the
 	// poisoned/default name path and cannot connect.
-	baseline := NewClientStrategy(t.Context(), newSettings())
+	baseline := NewClientStrategy(t.Context(), newSettings(200*time.Millisecond))
 	baselineClient := onlyClientStrategyHttpClient(t, baseline)
 	_, err = baselineClient.Get(requestUrl)
 	baseline.Close()
@@ -150,7 +150,8 @@ func testInternalDohBypassesPoisonedDefaultResolution(t *testing.T, ipVersion in
 	}
 
 	poisonedNameDials.Store(0)
-	settings := newSettings()
+	// this one succeeds, however busy the computer is
+	settings := newSettings(30 * time.Second)
 	settings.InternalDohDomains = []string{domain}
 	strategy := NewClientStrategy(t.Context(), settings)
 	defer strategy.Close()
