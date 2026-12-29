@@ -314,6 +314,32 @@ func (self *exitPageFixture) upload(flow *natScriptedTcpFlow, site *natGapUpstre
 	}
 }
 
+// The flow's app uploads without an end and has at most packetCount packets under way.
+// Behind each one it sends an acknowledgement alone.
+func (self *exitPageFixture) uploadUnderWay(flow *natScriptedTcpFlow, site *natGapUpstream, packetCount int) {
+	go func() {
+		const payloadByteCount = 1200
+		start := site.byteCount()
+		for sent := 0; ; {
+			select {
+			case <-self.ctx.Done():
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if packetCount*payloadByteCount <= start+sent-site.byteCount() {
+				continue
+			}
+			for _, payload := range [][]byte{make([]byte, payloadByteCount), nil} {
+				self.stateLock.Lock()
+				packet := flow.packet(tcpFlagAck, 101+uint32(start+sent), flow.receiveNext, payload)
+				self.stateLock.Unlock()
+				self.send(packet)
+				sent += len(payload)
+			}
+		}
+	}()
+}
+
 // The flow's site sends without an end.
 func (self *exitPageFixture) download(flow *natScriptedTcpFlow) {
 	go func() {

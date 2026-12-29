@@ -150,8 +150,11 @@ func TestReceiveDeliveryPacketCreditMoveKeepsCommonRootCounters(t *testing.T) {
 		}
 	}()
 	charge, prepaid := item.queueByteCount, item.deliveryPrepaid
-	rootBytes := MessagePoolRootByteCount(packet)
 	transferBytes := ByteCount(320) + natPacketMemoryByteCount(packet)
+	// the callback has returned, and who goes on with the packet has its own hold
+	kept := MessagePoolShareReadOnly(packet)
+	defer MessagePoolReturn(kept)
+	item.returnPackets()
 	reserved, released := root.reservedByteCount.Load(), root.releasedByteCount.Load()
 	if memory, _, ok := receipt.takePacketCredit(target, transferBytes); ok {
 		memory.release()
@@ -167,8 +170,8 @@ func TestReceiveDeliveryPacketCreditMoveKeepsCommonRootCounters(t *testing.T) {
 	moved, prepaidMove, accepted = receipt.takePacketCredit(target, transferBytes)
 	if !accepted || !prepaidMove || moved.budget != target || moved.bytes != transferBytes ||
 		item.queueByteCount != charge-transferBytes || item.deliveryPrepaid != prepaid-transferBytes ||
-		item.queueByteCount < rootBytes || source.UsedByteCount() != item.queueByteCount || target.UsedByteCount() != transferBytes ||
+		source.UsedByteCount() != item.queueByteCount || target.UsedByteCount() != transferBytes ||
 		root.UsedByteCount() != root.TotalByteCount() || root.reservedByteCount.Load() != reserved || root.releasedByteCount.Load() != released {
-		t.Fatal("packet-credit move changed the common root or released a still-live receive root")
+		t.Fatal("packet-credit move changed the common root or another charge than its own")
 	}
 }

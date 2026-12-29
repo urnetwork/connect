@@ -6,6 +6,7 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -81,13 +82,16 @@ type returningClientFixture struct {
 	log    *returningClientLogger
 	// as an app's window has it by default; a hosted proxy's has it off
 	postQuantumEncryption bool
+	exitId                Id
 	exit                  *Client
-	exitIn                chan []byte
-	received              chan string
-	workers               sync.WaitGroup
+	// ends the exit's link, before the exit when its program is killed
+	exitCancel context.CancelFunc
+	exitIn     chan []byte
+	received   chan string
+	workers    sync.WaitGroup
 
 	stateLock sync.Mutex
-	// each client's keys as the platform last took them
+	// each client's keys as the platform last took them, the exit's too
 	provideSecretKeys map[Id]map[protocol.ProvideMode][]byte
 	publicKeys        map[Id][]byte
 	// the clients the platform was asked to remove, in order
@@ -96,6 +100,18 @@ type returningClientFixture struct {
 	clientContractCount, exitContractCount int
 	// where the exit's frames go
 	clientIn chan []byte
+	// where those to a client beside that one go
+	besideIn map[Id]chan []byte
+	// how often a client gave each of its contracts back
+	closedContracts map[Id]int
+	// what no frame of a client may say in the clear
+	sealed string
+	// the clients that gave a message up, which ends a window's client, and a
+	// wake for each time one is added
+	failed     map[*Client]bool
+	failedWake chan struct{}
+	// takes a frame of the exit off its link, to be delivered late or never
+	holdFromExit func(frame []byte) bool
 }
 
 func newReturningClientFixture(t *testing.T, postQuantumEncryption bool) *returningClientFixture {
@@ -108,42 +124,92 @@ func newReturningClientFixture(t *testing.T, postQuantumEncryption bool) *return
 		log:                   &returningClientLogger{},
 		postQuantumEncryption: postQuantumEncryption,
 		exitIn:                make(chan []byte),
-		received:              make(chan string, 64),
+		received:              make(chan string, 1024),
 		provideSecretKeys:     map[Id]map[protocol.ProvideMode][]byte{},
 		publicKeys:            map[Id][]byte{},
+		closedContracts:       map[Id]int{},
+		besideIn:              map[Id]chan []byte{},
+		failed:                map[*Client]bool{},
+		failedWake:            make(chan struct{}, 1),
 	}
+	self.exitId = NewId()
+	self.startExit(nil)
+	return self
+}
+
+// Starts the exit's program and joins it to its link. A program started again
+// has the keys and the certificate the one before it stored.
+func (self *returningClientFixture) startExit(before *Client) {
 	settings := self.clientSettings()
+	if before != nil {
+		settings.ClientKeySeed = before.ClientKeyManager().Seed()
+		settings.EncryptionSettings.ProvideTlsCertificatePem = before.encryptionSessionManager.ProvideTlsCertificatePem()
+		settings.EncryptionSettings.ProvideTlsPrivateKeyPem = before.encryptionSessionManager.ProvideTlsPrivateKeyPem()
+	}
 	settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
 	settings.EncryptionSettings.NewPeerClientPublicKeyFetcher = func(peerId Id) func(context.Context) ([]byte, error) {
 		return func(context.Context) ([]byte, error) { return self.publicKey(peerId), nil }
 	}
-	exitId := NewId()
-	self.exit = NewClient(ctx, exitId, &returningClientExitOob{fixture: self, exitId: exitId}, settings)
-	self.exit.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{
+	exit := NewClient(self.ctx, self.exitId, &returningClientExitOob{fixture: self, exitId: self.exitId}, settings)
+	if before != nil {
+		exit.ContractManager().LoadProvideSecretKeys(before.ContractManager().GetProvideSecretKeys())
+	}
+	exit.ContractManager().SetProvideModes(map[protocol.ProvideMode]bool{
 		protocol.ProvideMode_Network: true,
 		protocol.ProvideMode_Public:  true,
 	})
-	exitOut := make(chan []byte)
-	self.exit.RouteManager().UpdateTransport(newDataGatewayTransport(), []Route{exitOut})
-	self.exit.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{self.exitIn})
-	blackholeControlId(ctx, self.exit.RouteManager())
-	self.exit.AddReceiveCallback(self.answer)
+	self.stateLock.Lock()
+	self.provideSecretKeys[self.exitId] = exit.ContractManager().GetProvideSecretKeys()
+	self.publicKeys[self.exitId] = exit.ClientKeyManager().PublicKey()
+	self.stateLock.Unlock()
+	linkCtx, linkCancel := context.WithCancel(self.ctx)
+	self.exit, self.exitCancel = exit, linkCancel
+	exitIn, exitOut := make(chan []byte), make(chan []byte)
+	exit.RouteManager().UpdateTransport(newDataGatewayTransport(), []Route{exitOut})
+	exit.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{exitIn})
+	blackholeControlId(self.ctx, exit.RouteManager())
+	exit.AddReceiveCallback(func(source TransferPath, frames []*protocol.Frame, peer Peer) {
+		self.answer(exit, source, frames, peer)
+	})
 	delayed := make(chan []byte)
-	self.workers.Add(2)
+	self.workers.Add(3)
 	go func() {
 		defer self.workers.Done()
-		runFreshRouteDelayLine(ctx, returningClientOneWay, exitOut, delayed)
+		for {
+			select {
+			case <-linkCtx.Done():
+				return
+			case frame := <-self.exitIn:
+				self.requireSealed(frame)
+				select {
+				case <-linkCtx.Done():
+					MessagePoolReturn(frame)
+					return
+				case exitIn <- frame:
+				}
+			}
+		}
+	}()
+	go func() {
+		defer self.workers.Done()
+		runFreshRouteDelayLine(linkCtx, returningClientOneWay, exitOut, delayed)
 	}()
 	go func() {
 		defer self.workers.Done()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-linkCtx.Done():
 				return
 			case frame := <-delayed:
 				self.stateLock.Lock()
-				clientIn := self.clientIn
+				clientIn, hold := self.clientIn, self.holdFromExit
+				if besideIn := self.besideIn[destinationOfFrame(frame)]; besideIn != nil {
+					clientIn = besideIn
+				}
 				self.stateLock.Unlock()
+				if hold != nil && hold(frame) {
+					continue
+				}
 				select {
 				case clientIn <- frame:
 				case <-time.After(returningClientOneWay):
@@ -153,7 +219,28 @@ func newReturningClientFixture(t *testing.T, postQuantumEncryption bool) *return
 			}
 		}
 	}()
-	return self
+}
+
+// Kills the exit's program and starts it again. It has no time to tell anybody,
+// and what is sent to it in the meantime is lost.
+func (self *returningClientFixture) restartExit(away time.Duration) {
+	self.t.Helper()
+	exit := self.exit
+	self.exitCancel()
+	if err := exit.CloseAndWait(self.ctx); err != nil {
+		self.t.Fatal(err)
+	}
+	back := time.After(away)
+	for {
+		select {
+		case frame := <-self.exitIn:
+			self.requireSealed(frame)
+			MessagePoolReturn(frame)
+		case <-back:
+			self.startExit(exit)
+			return
+		}
+	}
 }
 
 // Both ends need a contract for everything they send, as in production. The
@@ -173,7 +260,7 @@ func (self *returningClientFixture) windowClientSettings() *ClientSettings {
 		settings.EncryptionSettings.Mode = EncryptionModeRequired
 		settings.EncryptionSettings.EncryptionControlUseCompanion = false
 		settings.EncryptionSettings.NewPeerClientPublicKeyFetcher = func(Id) func(context.Context) ([]byte, error) {
-			return func(context.Context) ([]byte, error) { return self.exit.ClientKeyManager().PublicKey(), nil }
+			return func(context.Context) ([]byte, error) { return self.publicKey(self.exitId), nil }
 		}
 	}
 	return settings
@@ -181,7 +268,7 @@ func (self *returningClientFixture) windowClientSettings() *ClientSettings {
 
 // The exit's answer to each page a client asks for, in the session it was
 // asked in, as a provider answers.
-func (self *returningClientFixture) answer(source TransferPath, frames []*protocol.Frame, peer Peer) {
+func (self *returningClientFixture) answer(exit *Client, source TransferPath, frames []*protocol.Frame, peer Peer) {
 	for _, frame := range frames {
 		message, err := FromFrame(frame)
 		if err != nil {
@@ -195,7 +282,7 @@ func (self *returningClientFixture) answer(source TransferPath, frames []*protoc
 		go func() {
 			defer self.workers.Done()
 			answer := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: page.Content})
-			if !self.exit.SendWithTimeout(answer, source.SourceId, func(error) {}, time.Minute, providerReplyTransferKey(peer.TransferKey, peer.ProvideMode)) {
+			if !exit.SendWithTimeout(answer, source.SourceId, func(error) {}, time.Minute, providerReplyTransferKey(peer.TransferKey, peer.ProvideMode)) {
 				MessagePoolReturn(answer.MessageBytes)
 			}
 		}()
@@ -219,15 +306,9 @@ func (self *returningClientFixture) contract(sourceId Id, createContract *protoc
 	if createContract.Companion {
 		provideMode = protocol.ProvideMode_Stream
 	}
-	var secretKey, publicKey []byte
-	if destinationId == self.exit.ClientId() {
-		secretKey, _ = self.exit.ContractManager().GetProvideSecretKey(provideMode)
-		publicKey = self.exit.ClientKeyManager().PublicKey()
-	} else {
-		self.stateLock.Lock()
-		secretKey, publicKey = self.provideSecretKeys[destinationId][provideMode], self.publicKeys[destinationId]
-		self.stateLock.Unlock()
-	}
+	self.stateLock.Lock()
+	secretKey, publicKey := self.provideSecretKeys[destinationId][provideMode], self.publicKeys[destinationId]
+	self.stateLock.Unlock()
 	if len(secretKey) == 0 {
 		return nil
 	}
@@ -252,7 +333,7 @@ func (self *returningClientFixture) contract(sourceId Id, createContract *protoc
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
-	if destinationId == self.exit.ClientId() {
+	if destinationId == self.exitId {
 		self.clientContractCount += 1
 	} else {
 		self.exitContractCount += 1
@@ -320,6 +401,12 @@ func (self *returningClientFixture) ConnectControl(_ context.Context, byJwt stri
 			self.stateLock.Lock()
 			self.publicKeys[client.ClientId] = slices.Clone(message.PublicKey)
 			self.stateLock.Unlock()
+		case *protocol.CloseContract:
+			if contractId, err := IdFromBytes(message.ContractId); err == nil && !message.Checkpoint {
+				self.stateLock.Lock()
+				self.closedContracts[contractId] += 1
+				self.stateLock.Unlock()
+			}
 		case *protocol.CreateContract:
 			if result := self.contract(client.ClientId, message); result != nil {
 				results.Frames = append(results.Frames, result)
@@ -381,6 +468,22 @@ func (self *returningClientFixture) attach(client *Client) {
 		defer self.workers.Done()
 		runFreshRouteDelayLine(self.ctx, returningClientOneWay, clientOut, self.exitIn)
 	}()
+}
+
+// Leaves the client that is attached now joined when another one is attached.
+func (self *returningClientFixture) keepAttached(client *Client) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.besideIn[client.ClientId()] = self.clientIn
+}
+
+func destinationOfFrame(frame []byte) Id {
+	transferFrame := &protocol.TransferFrame{}
+	if err := ProtoUnmarshal(frame, transferFrame); err != nil {
+		return Id{}
+	}
+	destinationId, _ := IdFromBytes(transferFrame.GetTransferPath().GetDestinationId())
+	return destinationId
 }
 
 // Dials the exit for one run of the app. The client's ctx is the run's.
@@ -451,7 +554,80 @@ func (self *returningClientFixture) loadPage(client *Client, name string) {
 	}
 }
 
-// Ends the exit. Every page needed a contract in both directions.
+func (self *returningClientFixture) setHoldFromExit(hold func(frame []byte) bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.holdFromExit = hold
+}
+
+// Delivers a frame of the exit to the client that is attached now.
+func (self *returningClientFixture) sendToClient(frame []byte) {
+	self.stateLock.Lock()
+	clientIn := self.clientIn
+	self.stateLock.Unlock()
+	clientIn <- frame
+}
+
+// How many contracts the platform gave the clients so far.
+func (self *returningClientFixture) contractCount() int {
+	synctest.Wait()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.clientContractCount
+}
+
+// Fails the test when a client's frame says `sealed` in the clear.
+func (self *returningClientFixture) requireSealed(frame []byte) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.sealed != "" && bytes.Contains(frame, []byte(self.sealed)) {
+		self.t.Error("a page went out in the clear")
+	}
+}
+
+// Fails the test when a client did not give each of its contracts back once.
+func (self *returningClientFixture) requireContractsClosed() {
+	self.t.Helper()
+	synctest.Wait()
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if len(self.closedContracts) != self.clientContractCount {
+		self.t.Errorf("%d of %d contracts given back", len(self.closedContracts), self.clientContractCount)
+	}
+	for _, count := range self.closedContracts {
+		if count != 1 {
+			self.t.Errorf("a contract given back %d times, want once", count)
+		}
+	}
+}
+
+// Asks the exit for a page and does not wait for it. A client that has no
+// encryption yet has `timeout` to get it.
+func (self *returningClientFixture) askForPage(client *Client, name string, timeout time.Duration) {
+	frame := RequireToFrameWithDefaultProtocolVersion(&protocol.SimpleMessage{Content: name})
+	ackCallback := func(err error) {
+		if err != nil {
+			self.stateLock.Lock()
+			self.failed[client] = true
+			self.stateLock.Unlock()
+			select {
+			case self.failedWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if !client.SendWithTimeout(frame, self.exitId, ackCallback, timeout) {
+		MessagePoolReturn(frame.MessageBytes)
+	}
+}
+
+// Whether the client gave a message up.
+func (self *returningClientFixture) hasFailed(client *Client) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.failed[client]
+}
+
 func (self *returningClientFixture) close() {
 	self.t.Helper()
 	self.cancel()
