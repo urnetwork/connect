@@ -143,13 +143,15 @@ func (self *sendSequenceEnvelopes) laneDeclined(lane *SendSequence) {
 
 // Since when this sequence has been idle, in unix nanoseconds, as an idle
 // reclaim may ask it to close. Zero while it has work, and after it declined
-// with no Pack since (reclaimDeclinedModId).
+// (reclaimDeclinedModId) while what held it open then still does: an open Pack,
+// or the data lanes of a lane zero.
 func (self *SendSequence) reclaimableSince() int64 {
 	idleSince := self.reclaimIdleSince.Load()
 	if idleSince == 0 {
 		return 0
 	}
-	if declined := self.reclaimDeclinedModId.Load(); declined != 0 && declined == self.idleCondition.Checkpoint()+1 {
+	if declined := self.reclaimDeclinedModId.Load(); declined != 0 && declined == self.idleCondition.Checkpoint()+1 &&
+		self.idleCondition.HasOpenUpdate() {
 		return 0
 	}
 	return idleSince

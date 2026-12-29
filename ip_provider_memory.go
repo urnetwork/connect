@@ -49,7 +49,8 @@ const natProviderReturnPlaceLimit = int(natProviderTcpReturnBytes / natProviderT
 // 64 KiB precharged synchronous TCP callback/item workspace (two 32-KiB slots);
 // 32 KiB ingress ACK/RST decoding/grouping workspace (one nonblocking slot);
 // 32 KiB ordinary ingress decoding/grouping workspace (one nonblocking slot);
-// 64 KiB allocator/map growth slack. The per-source row covers lifecycle,
+// 64 KiB allocator/map growth slack, with the evidence that is in use without
+// a lifecycle (sourceAckEvidenceWithLock). The per-source row covers lifecycle,
 // evidence, diagnostics, mode/priority maps and six leaf tombstones, of an
 // active source and of a tombstone beside it (sourcePlacesTakenWithLock). The
 // sources that returns bring with their slots (natProviderReturnPlaceLimit) are
@@ -408,6 +409,10 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 		return self.ctx.Err() != nil || flowCtx != nil && flowCtx.Err() != nil
 	}
 	if reserved, waiter := self.tcpReturnMemory.tryReserveOrQueue(natProviderTcpReturnSlotBytes); !reserved {
+		// while the returns before it wait for room, its source does too
+		if sourceId != (Id{}) {
+			self.client.returnTurnWaitChanged(sourceId, true)
+		}
 		select {
 		case <-self.ctx.Done():
 		case <-flowDone:
@@ -415,6 +420,9 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 			if self.afterReturnMemoryGrantForTest != nil {
 				self.afterReturnMemoryGrantForTest()
 			}
+		}
+		if sourceId != (Id{}) {
+			self.client.returnTurnWaitChanged(sourceId, false)
 		}
 		// A closed ready channel owns real bytes, even if cancellation won
 		// the select. Abandon returns a grant or removes the queued waiter.

@@ -498,7 +498,8 @@ func TestNativeSynRetryWarnedExitExcluded(t *testing.T) {
 	})
 }
 
-func TestNativeSynRetryRemovalReleasesResetCache(t *testing.T) {
+// A page that is opened while the exit changes loads with the exit that is there.
+func TestNativeSynRetryRemovalGoesOnWithTheNextExit(t *testing.T) {
 	GetMessagePoolAggregateStats()
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -508,13 +509,14 @@ func TestNativeSynRetryRemovalReleasesResetCache(t *testing.T) {
 		}
 		update := harness.update(path)
 		owner := synRetryControlOwner(t, update)
-		// Removal alone must release a cache which has no queued retry reference.
-		harness.multiClient.removeClient(harness.channel("a"))
-		harness.settle()
-		synRetryControlReleased(t, owner)
-		if !update.sourceReset.Load() || update.synRetry != nil || len(harness.exit("b").syns(path)) != 0 {
-			t.Fatal("removal retained or replayed the reset source's SYN")
+		harness.endExit("a")
+		// a connection that is busy at that moment gets its turn a little later
+		harness.sleep(harness.multiClient.settings.SynRetryPublicationRetryDelay)
+		if update.sourceReset.Load() || len(harness.exit("b").syns(path)) != 1 || harness.boundTo(path) != harness.channel("b") {
+			t.Fatal("removal did not hand the unanswered SYN to the healthy exit once")
 		}
+		harness.inject("b", reraceSynAck(path))
+		synRetryControlReleased(t, owner)
 	})
 }
 

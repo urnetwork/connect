@@ -8452,14 +8452,16 @@ type RemoteUserNatProviderSettings struct {
 	// bound, for when the source's silence costs other clients: the shared
 	// resend budget of the provider's client alone holds a send sequence to
 	// a destination that is not silent itself, one with room in its window
-	// and none in the pool (ClientSendRecoveryStatsSnapshot
-	// .ResendBudgetRefusalCount counts those waits). Then a source with
-	// socket-owned returns outstanding that has left what was written to it
-	// unanswered this long is released and readmitted as above, parked or not,
-	// since a client that vanished holds its share of the budget until it is
-	// released. Any acknowledgement restarts the clock, so a slow client that
-	// acknowledges is never released, and nor is one whose returns all still
-	// wait for the budget. A source contending only with itself or with other silent
+	// and none in the pool, or a sender to such a destination waits for its
+	// sequence to open (ClientSendRecoveryStatsSnapshot
+	// .ResendBudgetRefusalCount counts those waits), or for its turn while
+	// another waits for either. Then a source with socket-owned returns
+	// outstanding that has left what was written to it unanswered this long is
+	// released and readmitted as above, parked or not, since a client that
+	// vanished holds its share of the budget until it is released. Any
+	// acknowledgement restarts the clock, so a slow client that acknowledges
+	// is never released, and nor is one whose returns all still wait for the
+	// budget. A source contending only with itself or with other silent
 	// sources, and every source while nothing contends, keeps
 	// ReturnSendAbandonTimeout. Time without a transport is not counted, and
 	// nothing is released while the backend is degraded. The client's notice
@@ -8871,8 +8873,8 @@ type providerSourceLifecycle struct {
 // provider's own record that its socket-owned returns to that client are
 // deliverable. It outlives the source's lifecycles, which are reclaimed
 // whenever the source has no admitted producer, so an acknowledgement that
-// arrives between a flow's items still lands on the source. Bounded with the
-// provider's other per-source maps. All times are monotonicNanos, and every
+// arrives between a flow's items still lands on the source. The records in use
+// are kept (sourceAckEvidenceWithLock). All times are monotonicNanos, and every
 // field is atomic: the acknowledgement path is the send sequence goroutine,
 // the readers are parked return producers.
 type sourceAckEvidence struct {
@@ -8883,10 +8885,6 @@ type sourceAckEvidence struct {
 	// restarts it.
 	outstanding           atomic.Int64
 	outstandingSinceNanos atomic.Int64
-	// when a producer first found its return unadmitted with nothing
-	// outstanding, which is the only silence there is then; cleared by an
-	// admission
-	parkedSinceNanos atomic.Int64
 	// when the destination last acknowledged one of the source's returns, or
 	// a chunk of one
 	lastAckNanos atomic.Int64
@@ -8902,18 +8900,15 @@ type sourceAckEvidence struct {
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
-// outstanding, and on success the destination is reachable now. One clock
-// read and two atomic operations per acknowledged item.
+// outstanding, and on success the destination is reachable now. Every admitted
+// return has one result, in either order with `admitted`, so the count may be
+// below zero in between. One clock read and two atomic operations per
+// acknowledged item.
 func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 	if self == nil {
 		return
 	}
-	for {
-		count := self.outstanding.Load()
-		if count <= 0 || self.outstanding.CompareAndSwap(count, count-1) {
-			break
-		}
-	}
+	self.outstanding.Add(-1)
 	if err == nil {
 		self.lastAckNanos.Store(self.nowNanos())
 	}
@@ -8954,31 +8949,19 @@ func (self *sourceAckEvidence) admitted(nowNanos int64) {
 	if self.afterAdmittedCountForTest != nil {
 		self.afterAdmittedCountForTest()
 	}
-	self.parkedSinceNanos.Store(0)
-}
-
-// A producer found its return unadmitted. With nothing outstanding the start
-// of that stall is the clock's floor, recorded once.
-func (self *sourceAckEvidence) parked(nowNanos int64) {
-	if self.outstanding.Load() <= 0 {
-		self.parkedSinceNanos.CompareAndSwap(0, nowNanos)
-	}
 }
 
 // How long the destination has acknowledged nothing while the provider had a
 // return outstanding or parked for it and a carrier to deliver on: since the
 // latest of the last acknowledgement, the outstanding count last rising from
-// zero (or, with nothing outstanding, the stall's start), and the last
-// observed carrier absence.
-func (self *sourceAckEvidence) silence(nowNanos int64) time.Duration {
-	var sinceNanos int64
-	if 0 < self.outstanding.Load() {
-		sinceNanos = self.outstandingSinceNanos.Load()
-	} else {
-		sinceNanos = self.parkedSinceNanos.Load()
-		if sinceNanos == 0 {
-			return 0
-		}
+// zero, with nothing outstanding the start of the parked return that asks, and
+// the last observed carrier absence.
+func (self *sourceAckEvidence) silence(nowNanos int64, parkedSinceNanos int64) time.Duration {
+	// The count first: a rise stores its stamp before it (admitted).
+	idle := self.outstanding.Load() <= 0
+	sinceNanos := self.outstandingSinceNanos.Load()
+	if idle {
+		sinceNanos = max(sinceNanos, parkedSinceNanos)
 	}
 	floorNanos := max(
 		sinceNanos,
@@ -9056,8 +9039,8 @@ type RemoteUserNatProvider struct {
 	sourceP2pPriorityRefresh map[Id]time.Time
 	// sourceAckEvidences is the per-source acknowledgement evidence behind
 	// the abandon decision (THROUGHPUTFIX §10): created with a source's first
-	// lifecycle, bounded by MaxSourceCount with the same arbitrary eviction,
-	// removed on an authoritative disconnect
+	// lifecycle, kept while in use (sourceAckEvidenceWithLock), removed on an
+	// authoritative disconnect
 	sourceAckEvidences map[Id]*sourceAckEvidence
 	// sourceLifecycles contains only active healthy sources and the terminal
 	// notes of sources that are gone. Healthy entries disappear at their final
@@ -9862,12 +9845,12 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 	})
 }
 
-// Applies ReturnSendContendedAbandonTimeout. While the client's shared resend
-// budget alone holds some send sequence, it checks when the next silent
-// source would reach the bound, and on the client's notice of a sequence
-// starting such a wait if a silent source is only waiting for a live client
-// to be refused; nothing else wakes it, so a provider whose budget refuses no
-// one does no work here. Each check returns a later time to check again, so
+// Applies ReturnSendContendedAbandonTimeout. While some destination waits for
+// room (Client.resendBudgetBoundChanged), it checks when the next silent
+// source would reach the bound, and on the client's notice of such a wait
+// starting if a silent source is only waiting for a live client to be
+// refused; nothing else wakes it, so a provider that refuses no one room
+// does no work here. Each check returns a later time to check again, so
 // the timer cannot spin, and a notice checks at most once per wake. Started
 // by the constructor when the bound is positive; Close joins it.
 func (self *RemoteUserNatProvider) runContendedSourceRelease() {
@@ -9899,12 +9882,13 @@ func (self *RemoteUserNatProvider) runContendedSourceRelease() {
 
 // Releases every source with socket-owned returns outstanding whose
 // acknowledgements have been silent for ReturnSendContendedAbandonTimeout,
-// while the shared resend budget alone holds a destination that is not silent
-// itself, under abandonSilentSource's guards. A silent source is one with
-// returns outstanding that has left what was written to it unanswered for the
-// bound; one whose returns all still wait for room is starved, not silent, and
-// silence starts anew with the next write to it. When every held destination
-// is silent, releasing one frees the budget for no one, so
+// while a destination that is not silent itself waits for room, for a message
+// or to open its sequence, or for its turn behind returns that do, under
+// abandonSilentSource's guards. A silent source is one with returns
+// outstanding that has left what was written to it unanswered for the bound;
+// one whose returns all still wait for room is starved, not silent, and
+// silence starts anew with the next write to it. When every waiting
+// destination is silent, releasing one frees room for no one, so
 // ReturnSendAbandonTimeout governs. A source with no live generation, whose
 // returns were all admitted and none is parked, gets one to release, so its
 // flows and sequences retire as a parked source's do. Returns when to check
@@ -9926,7 +9910,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 	if self.backendDegraded() {
 		return
 	}
-	boundDestinationIds := self.client.resendBudgetBoundDestinationIds()
+	waitingDestinationIds := self.client.resendBudgetWaitingDestinationIds()
 	unanswered := self.client.sendBuffer.unansweredDurations()
 	var releaseSourceIds []Id
 	var releaseLifecycles []*providerSourceLifecycle
@@ -9936,10 +9920,10 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		if evidence == nil || evidence.outstanding.Load() <= 0 {
 			return 0
 		}
-		return min(evidence.silence(nowNanos), unanswered[sourceId])
+		return min(evidence.silence(nowNanos, nowNanos), unanswered[sourceId])
 	}
 	liveContender := false
-	for _, destinationId := range boundDestinationIds {
+	for _, destinationId := range waitingDestinationIds {
 		if silence(destinationId) < abandonTimeout {
 			liveContender = true
 			break
@@ -10004,9 +9988,9 @@ func (self *RemoteUserNatProvider) returnSendNowNanos() int64 {
 }
 
 // The source's acknowledgement evidence, created on first use. Called with
-// stateLock held. At the cap an arbitrary entry is evicted; a source whose
-// evidence is evicted starts a fresh record with its next lifecycle, which
-// reads as nothing outstanding until its next admission.
+// stateLock held. The records in use are kept: a new one takes the room of
+// those with nothing outstanding and no lifecycle, which say no more than a
+// fresh one.
 func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourceAckEvidence {
 	if self.sourceAckEvidences == nil {
 		self.sourceAckEvidences = map[Id]*sourceAckEvidence{}
@@ -10015,9 +9999,13 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 		return evidence
 	}
 	if maxCount := self.settings.MaxSourceCount; 0 < maxCount && maxCount <= len(self.sourceAckEvidences) {
-		for evictSourceId := range self.sourceAckEvidences {
-			delete(self.sourceAckEvidences, evictSourceId)
-			break
+		for otherSourceId, other := range self.sourceAckEvidences {
+			if len(self.sourceAckEvidences) < maxCount {
+				break
+			}
+			if self.sourceLifecycles[otherSourceId] == nil && other.outstanding.Load() <= 0 {
+				delete(self.sourceAckEvidences, otherSourceId)
+			}
 		}
 	}
 	evidence := &sourceAckEvidence{
@@ -10064,7 +10052,7 @@ func (self *RemoteUserNatProvider) returnSendAckTarget(item *providerReturnItem)
 // has no transport nothing can be acknowledged, so that time is not counted
 // against the client; while the backend is degraded the return may have no
 // contract, likewise. Reports whether the source was released.
-func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem) bool {
+func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem, parkedSinceNanos *int64) bool {
 	abandonTimeout := self.settings.ReturnSendAbandonTimeout
 	evidence := self.returnSendAckEvidence(item)
 	if abandonTimeout <= 0 || evidence == nil {
@@ -10075,8 +10063,10 @@ func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem)
 		evidence.carrierAbsentNanos.Store(nowNanos)
 		return false
 	}
-	evidence.parked(nowNanos)
-	if evidence.silence(nowNanos) < abandonTimeout || self.backendDegraded() {
+	if *parkedSinceNanos == 0 {
+		*parkedSinceNanos = nowNanos
+	}
+	if evidence.silence(nowNanos, *parkedSinceNanos) < abandonTimeout || self.backendDegraded() {
 		return false
 	}
 	self.releaseUnreachableSource(item.source.SourceId, item.sourceLifecycle)
@@ -10832,6 +10822,8 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 		retryTimeout = 10 * time.Millisecond
 	}
 	sendCtx := item.sendContext(self.ctx)
+	// this return's first check with a carrier, zero until then
+	var parkedSinceNanos int64
 	for {
 		// A parent's Done closes before cancellation reaches its children.
 		// Observe every owner directly so a still-live child cannot hand
@@ -10842,7 +10834,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 				item.flowContext != nil && item.flowContext.Err() != nil {
 			return false
 		}
-		if self.abandonSilentSource(item) {
+		if self.abandonSilentSource(item, &parkedSinceNanos) {
 			return false
 		}
 		retry := NewPacedReconnect(retryTimeout)
@@ -10867,7 +10859,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 			// the attempt failed because the source or provider closed
 			return false
 		}
-		if self.abandonSilentSource(item) {
+		if self.abandonSilentSource(item, &parkedSinceNanos) {
 			return false
 		}
 		if self.beforeTcpReturnSendRetryForTest != nil {
