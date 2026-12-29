@@ -208,13 +208,19 @@ func TestClassifyLogHasNoAppAndNoDestination(t *testing.T) {
 	throttle := classifyLogThrottle
 	defer func() { classifyLogThrottle = throttle }()
 
-	for _, appId := range []string{"", "example.private.app"} {
+	for _, c := range []struct {
+		appId  string
+		pinned string
+	}{
+		{appId: "", pinned: " pinned=0 "},
+		{appId: "example.private.app", pinned: " pinned=1 "},
+	} {
 		classifyLogThrottle = newLogThrottle(classifyLogInterval)
-		parent.scoredPlacementReorder(clients, testLightIpPath(IpProtocolTcp, "203.0.113.77", 48123), appId)
+		parent.scoredPlacementReorder(clients, testLightIpPath(IpProtocolTcp, "203.0.113.77", 48123), c.appId)
 		lines := log.until(t, relPrefix, 1)
 		line := lines[len(lines)-1]
-		if !strings.Contains(line, "event=classify") || !strings.Contains(line, fmt.Sprintf(" pinned=%t", appId != "")) {
-			t.Errorf("the line for the app %q is %q", appId, line)
+		if !strings.Contains(line, "event=classify") || !strings.Contains(line, c.pinned) {
+			t.Errorf("the line for the app %q is %q", c.appId, line)
 		}
 		for _, secret := range []string{"203.0.113.77", "48123", "private.app"} {
 			if strings.Contains(line, secret) {
