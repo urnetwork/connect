@@ -535,11 +535,13 @@ on the host cannot read as a silent client:
   count last rose from zero. While something is outstanding, silence
   accrues from there or from the last acknowledgement, whichever is later,
   so a further admission never restarts it.
-- `parkedSinceNanos`: when a producer first found its return unadmitted
-  with nothing outstanding, recorded once and cleared by an admission. With
-  nothing outstanding that stall is the only silence there is; it covers
-  the source whose sequence refuses every Pack (a session that never
-  establishes), which is the reporter's fixture and a real zombie shape.
+- The start of a parked return is no part of the evidence. Each producer
+  takes it at its first check with a carrier (`retryReturnSend`) and brings
+  it to every later one, and it ends with that return. With nothing
+  outstanding, silence accrues from there or from the last admission,
+  whichever is later; it covers the source whose sequence refuses every Pack
+  (a session that never establishes), which is the reporter's fixture and a
+  real zombie shape.
 - `lastAckNanos`: when the destination last acknowledged one of the
   source's returns.
 - `carrierAbsentNanos`: when a parked producer last found the provider
@@ -570,12 +572,12 @@ evidence evaluates:
    `hasActiveTransportForTest` seam): store the time into
    `carrierAbsentNanos` and decide nothing. The provider cannot have
    delivered anything, so the silence is its own.
-2. Record the stall (`parked`), then silence = now minus the latest of
-   `lastAckNanos`, `outstandingSinceNanos` (or `parkedSinceNanos` when
-   nothing is outstanding; zero silence when neither is set) and
-   `carrierAbsentNanos`. If `0 < ReturnSendAbandonTimeout`, silence is at
-   least it and `!backendDegraded()`, call `releaseUnreachableSource` and
-   return false, exactly as today.
+2. Silence = now minus the latest of `lastAckNanos`,
+   `outstandingSinceNanos`, `carrierAbsentNanos` and, when nothing is
+   outstanding, the start of the return that asks. If
+   `0 < ReturnSendAbandonTimeout`, silence is at least it and
+   `!backendDegraded()`, call `releaseUnreachableSource` and return false,
+   exactly as today.
 
 The release path, the readmission, the terminal-during-release handling,
 the backend-degraded guard and the Close join are the reporter's and are

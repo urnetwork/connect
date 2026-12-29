@@ -8883,10 +8883,6 @@ type sourceAckEvidence struct {
 	// restarts it.
 	outstanding           atomic.Int64
 	outstandingSinceNanos atomic.Int64
-	// when a producer first found its return unadmitted with nothing
-	// outstanding, which is the only silence there is then; cleared by an
-	// admission
-	parkedSinceNanos atomic.Int64
 	// when the destination last acknowledged one of the source's returns, or
 	// a chunk of one
 	lastAckNanos atomic.Int64
@@ -8954,31 +8950,19 @@ func (self *sourceAckEvidence) admitted(nowNanos int64) {
 	if self.afterAdmittedCountForTest != nil {
 		self.afterAdmittedCountForTest()
 	}
-	self.parkedSinceNanos.Store(0)
-}
-
-// A producer found its return unadmitted. With nothing outstanding the start
-// of that stall is the clock's floor, recorded once.
-func (self *sourceAckEvidence) parked(nowNanos int64) {
-	if self.outstanding.Load() <= 0 {
-		self.parkedSinceNanos.CompareAndSwap(0, nowNanos)
-	}
 }
 
 // How long the destination has acknowledged nothing while the provider had a
 // return outstanding or parked for it and a carrier to deliver on: since the
 // latest of the last acknowledgement, the outstanding count last rising from
-// zero (or, with nothing outstanding, the stall's start), and the last
-// observed carrier absence.
-func (self *sourceAckEvidence) silence(nowNanos int64) time.Duration {
-	var sinceNanos int64
-	if 0 < self.outstanding.Load() {
-		sinceNanos = self.outstandingSinceNanos.Load()
-	} else {
-		sinceNanos = self.parkedSinceNanos.Load()
-		if sinceNanos == 0 {
-			return 0
-		}
+// zero, with nothing outstanding the start of the parked return that asks, and
+// the last observed carrier absence.
+func (self *sourceAckEvidence) silence(nowNanos int64, parkedSinceNanos int64) time.Duration {
+	// The count first: a rise stores its stamp before it (admitted).
+	idle := self.outstanding.Load() <= 0
+	sinceNanos := self.outstandingSinceNanos.Load()
+	if idle {
+		sinceNanos = max(sinceNanos, parkedSinceNanos)
 	}
 	floorNanos := max(
 		sinceNanos,
@@ -9936,7 +9920,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		if evidence == nil || evidence.outstanding.Load() <= 0 {
 			return 0
 		}
-		return min(evidence.silence(nowNanos), unanswered[sourceId])
+		return min(evidence.silence(nowNanos, nowNanos), unanswered[sourceId])
 	}
 	liveContender := false
 	for _, destinationId := range boundDestinationIds {
@@ -10064,7 +10048,7 @@ func (self *RemoteUserNatProvider) returnSendAckTarget(item *providerReturnItem)
 // has no transport nothing can be acknowledged, so that time is not counted
 // against the client; while the backend is degraded the return may have no
 // contract, likewise. Reports whether the source was released.
-func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem) bool {
+func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem, parkedSinceNanos *int64) bool {
 	abandonTimeout := self.settings.ReturnSendAbandonTimeout
 	evidence := self.returnSendAckEvidence(item)
 	if abandonTimeout <= 0 || evidence == nil {
@@ -10075,8 +10059,10 @@ func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem)
 		evidence.carrierAbsentNanos.Store(nowNanos)
 		return false
 	}
-	evidence.parked(nowNanos)
-	if evidence.silence(nowNanos) < abandonTimeout || self.backendDegraded() {
+	if *parkedSinceNanos == 0 {
+		*parkedSinceNanos = nowNanos
+	}
+	if evidence.silence(nowNanos, *parkedSinceNanos) < abandonTimeout || self.backendDegraded() {
 		return false
 	}
 	self.releaseUnreachableSource(item.source.SourceId, item.sourceLifecycle)
@@ -10832,6 +10818,8 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 		retryTimeout = 10 * time.Millisecond
 	}
 	sendCtx := item.sendContext(self.ctx)
+	// this return's first check with a carrier, zero until then
+	var parkedSinceNanos int64
 	for {
 		// A parent's Done closes before cancellation reaches its children.
 		// Observe every owner directly so a still-live child cannot hand
@@ -10842,7 +10830,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 				item.flowContext != nil && item.flowContext.Err() != nil {
 			return false
 		}
-		if self.abandonSilentSource(item) {
+		if self.abandonSilentSource(item, &parkedSinceNanos) {
 			return false
 		}
 		retry := NewPacedReconnect(retryTimeout)
@@ -10867,7 +10855,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 			// the attempt failed because the source or provider closed
 			return false
 		}
-		if self.abandonSilentSource(item) {
+		if self.abandonSilentSource(item, &parkedSinceNanos) {
 			return false
 		}
 		if self.beforeTcpReturnSendRetryForTest != nil {
