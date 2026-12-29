@@ -24,7 +24,7 @@ func testDohHostedBounds(settings *DohSettings) {
 	settings.NamedTlsTimeout = 1500 * time.Millisecond
 	settings.NamedTlsConnectMultiple = 1.5
 	settings.DialTlsTimeout = 8 * time.Second
-	settings.DialTlsConnectMultiple = 4.5
+	settings.DialTlsConnectMultiple = 5.5
 }
 
 // One lookup over the servers at dohUrls, each across its own streams of a link
@@ -163,7 +163,7 @@ func TestDohDialNamedWaitFollowsTheConnect(t *testing.T) {
 	}{
 		{connectTime: 100 * time.Millisecond, dialTimes: []time.Duration{0, 1600 * time.Millisecond}, endTime: 8 * time.Second},
 		{connectTime: time.Second, dialTimes: []time.Duration{0, 2500 * time.Millisecond}, endTime: 8 * time.Second},
-		{connectTime: 2 * time.Second, dialTimes: []time.Duration{0, 5 * time.Second}, endTime: 9 * time.Second},
+		{connectTime: 2 * time.Second, dialTimes: []time.Duration{0, 5 * time.Second}, endTime: 11 * time.Second},
 		{connectTime: 2 * time.Second, noMultiples: true, dialTimes: []time.Duration{0, 3500 * time.Millisecond}, endTime: 8 * time.Second},
 		{connectTime: time.Hour, dialTimes: []time.Duration{0}, endTime: 8 * time.Second},
 	} {
