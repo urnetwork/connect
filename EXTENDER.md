@@ -4066,6 +4066,11 @@ an answer costs no further allocation, and what is kept is bounded by
 `DnsMaxPumpHosts`. Tests: `transport_pt_answer_shape_test.go`, with frozen
 readers of the first release and of the last one before this change.
 
+Q8. A client reads an answer under the question's own name as well as under the
+name of the paired header (`decodeDnsResponse`). No server writes the first:
+the clients from before Q8 refuse it, so a server may write it only to a client
+that says it reads it, which is a change of its own.
+
 ### R. Directory tiers: the sacrificial open tier, the gated tier, canaries (2026-10-07)
 
 The three discovery channels of D and E each hand an observer most of the

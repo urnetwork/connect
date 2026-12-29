@@ -604,3 +604,84 @@ func TestDnsAnswerNumbersWithoutARequestAreRandom(t *testing.T) {
 		t.Errorf("%d answers in a row are numbered in order", answerCount)
 	}
 }
+
+// A response whose answers are under the question's own name reads, for the
+// question of a request with data and of a header-only one. The readers of the
+// releases before refuse the first, so no server may write it to them. An
+// answer under any other name is still refused.
+func TestDnsAnswerUnderTheQuestionsNameReads(t *testing.T) {
+	tld := []byte("pt.example.")
+	tlds := [][]byte{tld}
+	pumpHeader, header := dnsCarrierTestHeader(0x51, 1, 0), dnsCarrierTestHeader(0x52, 1, 0)
+	packet := dnsCarrierTestPacket(300, 0x53)
+	for _, requestPacket := range [][]byte{dnsCarrierTestPacket(100, 0x54), nil} {
+		_, request, err := encodeDnsRequest(9, pumpHeader, requestPacket, make([]byte, dnsCarrierCodecByteCount), tld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		question := parseDnsQueryFacts(t, "request", request).firstQuestion
+		_, answer, err := encodeDnsResponse(9, &question, pumpHeader, header, packet, make([]byte, dnsCarrierCodecByteCount), tld, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// the same response with its answers under `name`
+		under := func(name dnsmessage.Name) []byte {
+			var msg dnsmessage.Message
+			if err := msg.Unpack(answer); err != nil {
+				t.Fatal(err)
+			}
+			for i := range msg.Answers {
+				msg.Answers[i].Header.Name = name
+			}
+			renamed, err := msg.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return renamed
+		}
+
+		id, readPumpHeader, readHeader, out, err := decodeDnsResponse(under(question.Name), make([]byte, dnsCarrierCodecByteCount), tlds)
+		if err != nil || id != 9 || readPumpHeader != pumpHeader || readHeader != header || !slices.Equal(out, packet) {
+			t.Errorf("request of %d bytes: number %d, pump header %x, header %x, %d bytes, err %v", len(requestPacket), id, readPumpHeader, readHeader, len(out), err)
+		}
+		if 0 < len(requestPacket) {
+			if _, _, _, _, err := headerNameDecodeDnsResponse(under(question.Name), make([]byte, dnsCarrierCodecByteCount), tlds); err == nil {
+				t.Error("the frozen reader is not the one that refuses such an answer")
+			}
+		}
+		if _, _, _, _, err := decodeDnsResponse(under(dnsmessage.MustNewName("other.pt.example.")), make([]byte, dnsCarrierCodecByteCount), tlds); err == nil {
+			t.Errorf("request of %d bytes: an answer under another name is read", len(requestPacket))
+		}
+	}
+}
+
+// Reading the question costs the read loop no allocation.
+func TestDnsAnswerQuestionReadsWithoutAllocation(t *testing.T) {
+	tld := []byte("pt.example.")
+	tlds := [][]byte{tld}
+	header := dnsCarrierTestHeader(0x55, 1, 0)
+	packet := dnsCarrierTestPacket(300, 0x56)
+	_, request, err := encodeDnsRequest(1, header, packet, make([]byte, dnsCarrierCodecByteCount), tld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := parseDnsQueryFacts(t, "request", request).firstQuestion
+	_, answer, err := encodeDnsResponse(1, &question, header, header, packet, make([]byte, dnsCarrierCodecByteCount), tld, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, dnsCarrierCodecByteCount)
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, _, _, _, err := decodeDnsResponse(answer, buf, tlds); err != nil {
+			t.Fatal(err)
+		}
+	})
+	earlierAllocs := testing.AllocsPerRun(100, func() {
+		if _, _, _, _, err := headerNameDecodeDnsResponse(answer, buf, tlds); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if earlierAllocs < allocs {
+		t.Errorf("%.0f allocations an answer read, %.0f before", allocs, earlierAllocs)
+	}
+}

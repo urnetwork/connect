@@ -34,7 +34,9 @@ import (
 // the capability signal: a request that carries one is answered with one.
 // Until 2026-12-29 a response repeated no question and had a ttl of 0. Every
 // client skips the question section and never read the ttl, so a response
-// decodes on each of them as before.
+// decodes on each of them as before. Since then a client also reads an answer
+// under the question's own name, as a name server writes it. No server writes
+// that yet, since the clients from before refuse it.
 
 // the edns0 udp payload size a request advertises and a response repeats.
 // 1232 is the fragmentation-safe size the dns community settled on (dns flag
@@ -452,9 +454,11 @@ func encodeDnsResponse(id uint16, question *dnsmessage.Question, pumpHeader [18]
 	return
 }
 
-// The client decoder reads the answers only, so a response with or without
-// the opt record decodes the same; a server from before the single-question
-// shape answers without one.
+// The client decoder reads the answers, so a response with or without the
+// opt record decodes the same; a server from before the single-question
+// shape answers without one. An answer is under the name of the paired
+// request's header, or under the name of the question the response repeats,
+// whose first label starts with that header.
 // out is a slice of buf, valid until the caller reuses buf.
 func decodeDnsResponse(packet []byte, buf []byte, tlds [][]byte) (id uint16, pumpHeader [18]byte, header [18]byte, out []byte, err error) {
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -478,6 +482,12 @@ func decodeDnsResponse(packet []byte, buf []byte, tlds [][]byte) (id uint16, pum
 	}
 	id = h.ID
 
+	// a server from before responses repeated their question sends none
+	question, questionErr := p.Question()
+	if questionErr != nil && questionErr != dnsmessage.ErrSectionDone {
+		err = questionErr
+		return
+	}
 	if err = p.SkipAllQuestions(); err != nil {
 		return
 	}
@@ -514,13 +524,29 @@ func decodeDnsResponse(packet []byte, buf []byte, tlds [][]byte) (id uint16, pum
 			}
 		}
 
-		if j != enc.EncodedLen(len(pumpHeader)) {
-			err = errors.New("invalid DNS response pump header length")
-			return
-		}
-		_, err = enc.Decode(pumpHeader[:], a.Header.Name.Data[:j])
-		if err != nil {
-			return
+		if questionErr == nil && a.Header.Name == question.Name {
+			// the most bytes a label of 63 characters holds
+			var label [39]byte
+			qEnc := base32.HexEncoding.WithPadding(base32.NoPadding)
+			var m int
+			m, err = qEnc.Decode(label[:], a.Header.Name.Data[:j])
+			if err != nil {
+				return
+			}
+			if m < len(pumpHeader) {
+				err = errors.New("invalid DNS response question header length")
+				return
+			}
+			pumpHeader = [18]byte(label[:len(pumpHeader)])
+		} else {
+			if j != enc.EncodedLen(len(pumpHeader)) {
+				err = errors.New("invalid DNS response pump header length")
+				return
+			}
+			_, err = enc.Decode(pumpHeader[:], a.Header.Name.Data[:j])
+			if err != nil {
+				return
+			}
 		}
 
 		for _, txt := range a.Body.(*dnsmessage.TXTResource).TXT {
