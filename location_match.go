@@ -5,8 +5,9 @@ import (
 )
 
 // location_match.go — the find-providers2 location fallback as the window sees
-// it. When the city or region a client asks for holds no admitted provider,
-// the platform answers from the target's region, then its country (never
+// it. When the city or region a client asks for holds no admitted provider, or
+// none the client has not ruled out itself (`ExcludeClientIds`), the platform
+// answers from the target's region, then its country (never
 // another country), and marks each provider found there with
 // `FindProvidersProvider.Match`. Discovery normalizes the marker into
 // `DestinationStats.LocationMatch`, every provider event of a window client
@@ -28,8 +29,8 @@ const (
 	// The zero value: the provider is in the requested location, or no level
 	// was reported.
 	LocationMatchExact LocationMatch = ""
-	// Found in the requested city's region because the city had no admitted
-	// provider.
+	// Found in the requested city's region because the city had no provider
+	// for the client.
 	LocationMatchRegion LocationMatch = "region"
 	// Found in the requested city's or region's country because the region
 	// had none either.
