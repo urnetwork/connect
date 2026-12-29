@@ -63,7 +63,7 @@ func TestProviderKeepsASourceThatHasNothingInFlight(t *testing.T) {
 const starvedContendedTimeout = 10 * time.Second
 const starvedDownloadByteCount = 128 * 1024
 
-// Up to the moment A leaves.
+// Up to the moment A is gone.
 func newStarvedSourceFixture(t *testing.T) (f *contendedProviderFixture, a *contendedSource, b *contendedSource, bFlow *contendedFlow) {
 	t.Helper()
 	assertMessagePoolOwnership(t)
@@ -83,38 +83,42 @@ func newStarvedSourceFixture(t *testing.T) (f *contendedProviderFixture, a *cont
 		flow.start()
 	}
 	synctest.Wait()
+	// others are ahead of B when A answers for the last time
+	f.budget.TryReserve(f.budget.Available())
+	for range 16 {
+		f.budget.tryReserveOrQueue(kib(4))
+	}
 
 	b = f.addSource(contendedRouteDeliver)
 	bFlow = b.open(40002, 8002, starvedDownloadByteCount)
 	synctest.Wait()
+	outstanding := func() bool {
+		f.provider.stateLock.Lock()
+		defer f.provider.stateLock.Unlock()
+		evidence := f.provider.sourceAckEvidences[b.id]
+		return evidence != nil && 0 < evidence.outstanding.Load()
+	}
 	// B's sequence begins only when it has the first packet, so that one is always
 	// taken in. The other way round it would still wait outside.
 	inside := make(chan struct{})
+	begin := sync.OnceFunc(func() { close(inside) })
+	t.Cleanup(begin)
 	f.client.sendBuffer.beforeRunSendSequenceForTest = func(id sendSequenceId) {
 		if id.Destination == b.id {
 			<-inside
 		}
 	}
-	accept := sync.OnceFunc(func() { close(inside) })
-	f.provider.afterReturnSendAttemptForTest = func(result providerReturnSendResult) {
-		if result.sent {
-			accept()
-		}
-	}
-	t.Cleanup(accept)
 	bFlow.start()
+	waitInBubble(t, "B's first packet is not taken in", outstanding)
+	begin()
 	time.Sleep(time.Second)
 	synctest.Wait()
 	starved := func() bool {
-		f.provider.stateLock.Lock()
-		evidence := f.provider.sourceAckEvidences[b.id]
-		f.provider.stateLock.Unlock()
-		return evidence != nil && 0 < evidence.outstanding.Load() && f.laneItemCount(b) == 0 && b.receivedByteCount(bFlow) == 0
+		return outstanding() && f.laneItemCount(b) == 0 && b.receivedByteCount(bFlow) == 0
 	}
 	if !starved() {
 		t.Fatalf("premise: B has %d messages in flight and received %d bytes, want returns that only wait", f.laneItemCount(b), b.receivedByteCount(bFlow))
 	}
-	// A's last answer makes room for what A waits with, which came first
 	time.Sleep(time.Second)
 	if !a.deliverOneHeld() {
 		t.Fatal("premise: nothing is on its way to A")
@@ -124,5 +128,21 @@ func newStarvedSourceFixture(t *testing.T) (f *contendedProviderFixture, a *cont
 		t.Fatalf("premise: B has %d messages in flight and received %d bytes after A's last answer", f.laneItemCount(b), b.receivedByteCount(bFlow))
 	}
 	a.route.Store(contendedRouteDrop)
+	waitInBubble(t, "nothing more is written to A", func() bool {
+		return 0 < f.client.sendBuffer.unansweredDurations()[a.id]
+	})
 	return
+}
+
+// Lets the bubble's time pass until reached, for at most half a minute.
+func waitInBubble(t *testing.T, otherwise string, reached func() bool) {
+	t.Helper()
+	for range 3000 {
+		synctest.Wait()
+		if reached() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("premise: %s", otherwise)
 }
