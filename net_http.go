@@ -85,9 +85,11 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ResponseBodyReserveByteCount: 64 * 1024,
 		ResponseBodyLedgerFraction:   0.5,
 		// measured on the iOS settings (see the fields)
-		ApiRequestMemoryByteCount:      64 * 1024,
-		ApiRequestCopyMemoryByteCount:  16 * 1024,
-		ApiTlsHandshakeMemoryByteCount: 176 * 1024,
+		ApiRequestMemoryByteCount:       64 * 1024,
+		ApiRequestWaitingStackByteCount: 8 * 1024,
+		ApiRequestWaitingHeapByteCount:  4 * 1024,
+		ApiRequestCopyMemoryByteCount:   16 * 1024,
+		ApiTlsHandshakeMemoryByteCount:  176 * 1024,
 		// 32 requests at the iOS 1-MiB connect ledger (see the field)
 		ApiRequestConcurrencyLedgerMultiple: 2,
 		SmallApiAnswerByteCount:             8 * 1024,
@@ -469,6 +471,14 @@ type ClientStrategySettings struct {
 	// (ApiRequestConcurrencyLedgerMultiple). Non-positive counts no request,
 	// and sets no limit.
 	ApiRequestMemoryByteCount ByteCount
+	// What a request that has a goroutine of its own, a contract's, counts from
+	// its start until it has its slot (net_http_api_memory.go): that goroutine's
+	// stack, and what the request has built by then, its JSON, its contexts and
+	// its callback. Counted, never refused. 8 KiB, the stack such a goroutine had
+	// in every measure, and 4 KiB for the 2.6 KB measured, the same at 16, 64 and
+	// 128 waiting (2026-12-29). Non-positive counts none.
+	ApiRequestWaitingStackByteCount ByteCount
+	ApiRequestWaitingHeapByteCount  ByteCount
 	// What each further attempt of an API request counts while it runs beside
 	// the attempt that holds the request's own count (net_http_api_memory.go):
 	// a copy on another route or a hello, with its cloned request, HTTP/2

@@ -134,6 +134,83 @@ func TestApiRequestCountsItsMemoryAndWaitsForASlot(t *testing.T) {
 	})
 }
 
+// A contract request that waits for its slot runs on a goroutine of its own, and
+// the ledger counts that goroutine's stack and what the request has built: each
+// one that waits, and nothing more once it has given up or its request ran.
+// Before, however many waited, the ledger showed only those that ran.
+func TestApiCountsTheContractRequestsThatWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		route := newApiMemoryTestRoute()
+		strategy := newBodyLedgerTestStrategy(t.Context(), func(request *http.Request) *http.Response {
+			route.answer(request)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Status:        "200 OK",
+				Header:        http.Header{},
+				ContentLength: -1,
+				Body:          io.NopCloser(bytes.NewBufferString(`{"pack":""}`)),
+			}
+		})
+		ledger := NewTransferMemoryBudget(1024 * 1024)
+		strategy.SetResponseBodyBudget(ledger)
+		api := NewBringYourApi(t.Context(), strategy, "https://api.example")
+		slotCount := strategy.settings.apiRequestMaxCount(ledger.TotalByteCount())
+		runningByteCount := ByteCount(slotCount) * strategy.settings.ApiRequestMemoryByteCount
+		waitingByteCount := strategy.settings.ApiRequestWaitingStackByteCount + strategy.settings.ApiRequestWaitingHeapByteCount
+		if waitingByteCount <= 0 {
+			t.Fatal("a request that waits counts nothing")
+		}
+
+		open := sync.OnceFunc(route.open)
+		defer open()
+
+		var answered, gaveUp atomic.Int64
+		start := func(ctx context.Context, count int) {
+			for range count {
+				api.ConnectControlWithCtx(ctx, &ConnectControlArgs{}, NewApiCallback(func(_ *ConnectControlResult, err error) {
+					if err == nil {
+						answered.Add(1)
+					} else if ctx.Err() != nil {
+						gaveUp.Add(1)
+					} else {
+						t.Errorf("a request failed: %v", err)
+					}
+				}))
+			}
+			synctest.Wait()
+		}
+		check := func(when string, runningByteCount ByteCount, waitingCount int) {
+			t.Helper()
+			if got, want := ledger.CountedByteCount(), runningByteCount+ByteCount(waitingCount)*waitingByteCount; got != want {
+				t.Fatalf("%s the ledger counts %d, want %d", when, got, want)
+			}
+		}
+
+		start(t.Context(), slotCount)
+		check("with every slot taken", runningByteCount, 0)
+		start(t.Context(), 40)
+		givingUpCtx, giveUp := context.WithCancel(t.Context())
+		defer giveUp()
+		start(givingUpCtx, 24)
+		check("with 64 requests waiting", runningByteCount, 64)
+		giveUp()
+		synctest.Wait()
+		if got := gaveUp.Load(); got != 24 {
+			t.Fatalf("%d requests gave up, want 24", got)
+		}
+		check("after 24 gave up", runningByteCount, 40)
+		route.answerWaiting()
+		synctest.Wait()
+		check("with the next in the slots", runningByteCount, 40-slotCount)
+		open()
+		synctest.Wait()
+		if got := answered.Load(); got != int64(slotCount+40) {
+			t.Fatalf("%d requests were answered, want %d", got, slotCount+40)
+		}
+		check("after the last", 0, 0)
+	})
+}
+
 // While the strategy's memory backstop is over its line, API requests go one
 // at a time: a second request waits, holding nothing, until the first ends,
 // and then goes on. Under the line both run at once. Before the backstop

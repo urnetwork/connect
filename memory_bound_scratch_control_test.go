@@ -293,14 +293,16 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 		waitQueued:       device.waitQueued,
 		// the caller hands its request to the api's goroutine, which waits
 		// in admission in its place
-		start: func(i int, ready <-chan struct{}, _ <-chan struct{}) {
+		waitingGoroutineCount: 1,
+		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			contractKey := memoryBoundContractKey()
 			contractKeys = append(contractKeys, contractKey)
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				memoryBoundScratchControlParkCaller(ready)
-				manager.CreateContract(contractKey, 0, 0)
+				memoryBoundScratchControlCall(ready, measured, func() {
+					manager.CreateContract(contractKey, 0, 0)
+				})
 			}()
 		},
 		join: func() {
@@ -668,5 +670,5 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 		})
 		return
 	}
-	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
+	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), 0, measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
 }

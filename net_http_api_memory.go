@@ -28,6 +28,11 @@ package connect
 //     (the next item): the owner's ledger times
 //     ApiRequestConcurrencyLedgerMultiple over ApiRequestMemoryByteCount, 32
 //     requests at the iOS 1-MiB connect ledger.
+//     A control request (BringYourApi.ConnectControlWithCtx, a contract's) runs
+//     on a goroutine of its own, so from its start until it has its slot, or
+//     gives up, it counts that goroutine's stack and what the request has built
+//     by then (ApiRequestWaitingStackByteCount, ApiRequestWaitingHeapByteCount;
+//     countWaitingApiRequest).
 //     The retries of one call are one request at a time: between them the
 //     call holds nothing (apiRequestScope.pause), neither its slot nor its
 //     count, through the retry's pause and its turn after a refusal of its
@@ -108,6 +113,8 @@ import (
 type apiRequestMemoryKey struct{}
 
 type apiRequestScopeKey struct{}
+
+type apiRequestWaitingKey struct{}
 
 // What an API operation holds beside its count in the API share
 // (beginApiOperation).
@@ -302,6 +309,23 @@ func (self *ClientStrategy) newApiRequestMemory(
 	}, nil
 }
 
+// Counts a request that is about to run on a goroutine of its own, until it has
+// its slot (beginApiRequest), from where on its ApiRequestMemoryByteCount covers
+// that goroutine. Returns ctx for the request, and the end, which the goroutine
+// calls as it ends, for a request that gave up. Nothing for a strategy without a
+// share, and for a request an operation covers.
+func (self *ClientStrategy) countWaitingApiRequest(ctx context.Context) (context.Context, func()) {
+	if self.apiMemoryShare() == nil || apiRequestMemoryFrom(ctx) != nil {
+		return ctx, func() {}
+	}
+	byteCount := max(0, self.settings.ApiRequestWaitingStackByteCount) + max(0, self.settings.ApiRequestWaitingHeapByteCount)
+	self.responseBodyBudget.count(byteCount)
+	end := sync.OnceFunc(func() {
+		self.responseBodyBudget.uncount(byteCount)
+	})
+	return context.WithValue(ctx, apiRequestWaitingKey{}, end), end
+}
+
 // Begins one API request of the strategy (httpPostWithStrategyRaw,
 // HttpGetWithStrategyRaw) for target, whose own timeout is the strategy's
 // RequestTimeout or the longer requestTimeout (httpSerial): its memory in the
@@ -338,6 +362,9 @@ func (self *ClientStrategy) beginApiRequest(ctx context.Context, target *url.URL
 	memory, err := self.newApiRequestMemory(ctx, share, self.settings.ApiRequestMemoryByteCount, false, answerPlaceTimeout, true, 0)
 	if err != nil {
 		return ctx, nil, err
+	}
+	if endWaiting, ok := ctx.Value(apiRequestWaitingKey{}).(func()); ok {
+		endWaiting()
 	}
 	ctx = withApiRequestWait(ctx, ownTimeout, memory.answerPlaceWaitTime)
 	if scope.hold(memory) {
