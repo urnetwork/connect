@@ -45,14 +45,14 @@ func (s *receiveCapacitySignal) notify() {
 // A denied security policy is an intentional consume/reset, not congestion.
 //
 // Decode workspace is transient and shared by every source: the data budget,
-// then one prepaid fallback slot per kind. No workspace now is not a failure
-// of this frame, whose receipt would cancel this source's whole sequence
-// because another source was decoding. The frame is deferred on its receipt
-// instead, and this sequence's worker retries it on either workspace's
-// capacity edge. Later data of the sequence queues behind deferred data, so
-// each flow reaches the NAT in arrival order. A small control never queues:
-// as at final admission it may pass pending data, which it can release. A
-// frame of a source that finds every place taken
+// then one prepaid fallback slot per kind, one after the other
+// (awaitIngressSlot). A frame that only the data budget can hold, which has no
+// room now, does not fail: its receipt would cancel this source's whole
+// sequence. It is deferred on its receipt instead, and this sequence's worker
+// retries it on the budget's capacity edge. Later data of the sequence queues
+// behind deferred data, so each flow reaches the NAT in arrival order. A small
+// control never queues behind it: as at final admission it may pass pending
+// data, which it can release. A frame of a source that finds every place taken
 // (acquireSourceLifecycleOrFull) is deferred the same way.
 func (self *RemoteUserNatProvider) receiveReliableFrames(source TransferPath, frames []*protocol.Frame, peer Peer) {
 	for _, frame := range frames {
@@ -119,10 +119,10 @@ func (self *RemoteUserNatProvider) receiveReliableFrame(source TransferPath, fra
 			}
 			return receiveDeliveryWaiting
 		}
-		memory, admitted = reserveNatMemory(fallback, fallbackBytes)
+		memory, admitted = self.awaitIngressSlot(fallback, fallbackBytes)
 		if !admitted {
 			self.memoryOperations.finish()
-			return receiveDeliveryWaiting
+			return receiveDeliveryRejected
 		}
 	}
 	defer self.finishMemoryOperation(&memory)
