@@ -25,7 +25,8 @@ import (
 // worth abusing: one in-flight query per source address, a per-source rate with
 // a burst, a total rate, a bounded pool of workers and a bounded answer. A
 // query over any of those bounds is dropped without an answer, which is what a
-// rate-limited resolver looks like from outside.
+// rate-limited resolver looks like from outside. An answer over what its query
+// takes, or over DnsMaxResponseByteCount, is truncated.
 //
 // Nothing here may block the translation's read loop, which is the one
 // goroutine that drains the socket for the carrier as well. The handler
@@ -37,6 +38,11 @@ import (
 // Sources whose limiter state is kept. Over this, states that are neither in
 // flight nor rate limited are dropped, which is what a missing state means.
 const extenderDnsMaxSourceCount = 4096
+
+// The udp payload every DNS client takes: the bound of an answer to a query
+// without an OPT record (RFC 1035 §4.2.1), and the least an OPT record can
+// advertise, a smaller size counting as this one (RFC 6891 §6.2.3).
+const extenderDnsMinUdpPayloadByteCount = 512
 
 // One admitted query on its way to a worker.
 type extenderDnsQuery struct {
@@ -225,7 +231,7 @@ func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) []byte {
 		self.server.reportError("dns query", err)
 		return nil
 	}
-	edns := connect.DnsQueryHasOpt(&parser)
+	payloadByteCount, edns := connect.DnsQueryUdpPayloadByteCount(&parser)
 
 	if question.Type == dnsmessage.TypeALL {
 		// ANY is a reflection amplifier and answers nothing useful (A6)
@@ -268,8 +274,11 @@ func (self *extenderDnsForwarder) resolveQuery(query *extenderDnsQuery) []byte {
 		return nil
 	}
 
-	maxByteCount := self.server.settings.DnsMaxResponseByteCount
-	if 0 < maxByteCount && maxByteCount < len(answerBytes) {
+	maxByteCount := max(extenderDnsMinUdpPayloadByteCount, payloadByteCount)
+	if settingByteCount := self.server.settings.DnsMaxResponseByteCount; 0 < settingByteCount {
+		maxByteCount = min(maxByteCount, settingByteCount)
+	}
+	if maxByteCount < len(answerBytes) {
 		// over what the datagram may carry: answer the header with TC set and
 		// no sections, which is what tells the client to ask again over tcp
 		return self.statusAnswer(header, question, dnsmessage.RCodeSuccess, true)

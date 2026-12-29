@@ -197,6 +197,38 @@ func TestDnsQueryHasOpt(t *testing.T) {
 	}
 }
 
+// The size a query's OPT record advertises, any the field holds, behind
+// another additional record, and none for a query without the record.
+func TestDnsQueryUdpPayloadByteCount(t *testing.T) {
+	for _, byteCount := range []int{-1, 0, 512, 1232, 65535} {
+		message := dnsmessage.Message{
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("edns.example."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+			Additionals: []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("other.example."), Class: dnsmessage.ClassINET},
+				Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}},
+			}},
+		}
+		if 0 <= byteCount {
+			var optHeader dnsmessage.ResourceHeader
+			if err := optHeader.SetEDNS0(byteCount, dnsmessage.RCodeSuccess, false); err != nil {
+				t.Fatal(err)
+			}
+			message.Additionals = append(message.Additionals, dnsmessage.Resource{Header: optHeader, Body: &dnsmessage.OPTResource{}})
+		}
+		query, err := message.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p dnsmessage.Parser
+		if _, err := p.Start(query); err != nil {
+			t.Fatal(err)
+		}
+		if read, hasOpt := DnsQueryUdpPayloadByteCount(&p); read != max(0, byteCount) || hasOpt != (0 <= byteCount) {
+			t.Errorf("a query that advertises %d reads as %d, opt %t", byteCount, read, hasOpt)
+		}
+	}
+}
+
 // The raw forwarding path over UDP (HTTPS) and over the mux's TCP/53 (A): a
 // client that sent no OPT gets the response without the upstream's OPT, its
 // answer intact; a client that sent one gets the OPT.

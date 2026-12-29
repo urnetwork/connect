@@ -171,7 +171,8 @@ type PacketTranslationSettings struct {
 	SequenceBufferSize    int
 
 	// DnsOtherHandler, when set, receives every well-formed query on a decode53
-	// socket that is not part of the translation (EXTENDER.md A6). The query
+	// socket that is not part of the translation (EXTENDER.md A6), a TXT query
+	// under one of DnsTlds that encodes no carrier header included. The query
 	// bytes are a copy the handler may retain, and the address is the datagram
 	// source to answer on. It runs on the decoder's read loop and must not
 	// block: the extender's forwarder admits the query and hands it to its own
@@ -1065,11 +1066,11 @@ func (self *packetTranslation) decodeDns() {
 				buf,
 				self.settings.DnsTlds,
 			)
-			if err != nil {
+			if err != nil && !errors.Is(err, errDnsRequestNotCarrier) {
 				continue
 			}
-			if otherData {
-				// a normal non-pt dns request
+			if err != nil || otherData {
+				// a normal non-pt dns request, under a carrier tld or not
 				self.handleDnsOther(packetData[:n], addr)
 				continue
 			}

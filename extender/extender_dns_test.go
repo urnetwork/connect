@@ -339,6 +339,107 @@ func TestExtenderTruncatesAnOversizedAnswer(t *testing.T) {
 	}
 }
 
+// Under the default bound an answer is whole when it fits what its query takes,
+// and truncated when it does not: 512 bytes without an OPT record, or with one
+// that advertises less, else what the record advertises, and at most 1232 (A6).
+func TestExtenderAnswerIsWithinWhatItsQueryTakes(t *testing.T) {
+	// an answer of n addresses is 33+16n bytes
+	const baseByteCount, recordByteCount = 33, 16
+	cases := []struct {
+		payloadByteCount int
+		answerCount      int
+		whole            bool
+	}{
+		{payloadByteCount: 0, answerCount: 29, whole: true},
+		{payloadByteCount: 0, answerCount: 30, whole: false},
+		{payloadByteCount: 0, answerCount: 120, whole: false},
+		{payloadByteCount: 100, answerCount: 29, whole: true},
+		{payloadByteCount: 100, answerCount: 30, whole: false},
+		{payloadByteCount: 800, answerCount: 47, whole: true},
+		{payloadByteCount: 800, answerCount: 48, whole: false},
+		{payloadByteCount: 1232, answerCount: 74, whole: true},
+		{payloadByteCount: 1232, answerCount: 75, whole: false},
+		{payloadByteCount: 4096, answerCount: 74, whole: true},
+		{payloadByteCount: 4096, answerCount: 75, whole: false},
+	}
+	answers := make(chan []byte, 1)
+	fixture := newExtenderFixture(t, "127.0.0.1", func(settings *ExtenderSettings) {
+		settings.DnsForward = func(context.Context, dnsmessage.Type, string) ([]byte, bool) {
+			return <-answers, true
+		}
+	})
+	conn := newTestDnsClient(t, fixture)
+	for i, c := range cases {
+		answerBytes := newTestDnsAnswer(t, testForwardName, dnsmessage.TypeA, netip.MustParseAddr("192.0.2.13"), c.answerCount)
+		if len(answerBytes) != baseByteCount+recordByteCount*c.answerCount {
+			t.Fatalf("an answer of %d addresses is %d bytes", c.answerCount, len(answerBytes))
+		}
+		answers <- answerBytes
+		id := uint16(0x3400 + i)
+		responseBytes := exchangeTestDnsQuery(t, conn, newTestDnsQueryWithUdpPayload(t, id, testForwardName, dnsmessage.TypeA, c.payloadByteCount))
+		var message dnsmessage.Message
+		if err := message.Unpack(responseBytes); err != nil {
+			t.Fatal(err)
+		}
+		if message.Header.ID != id || len(message.Questions) != 1 {
+			t.Errorf("a query that takes %d bytes: header %v, %d questions", c.payloadByteCount, message.Header, len(message.Questions))
+		}
+		expectedCount := 0
+		if c.whole {
+			expectedCount = c.answerCount
+		}
+		if message.Header.Truncated == c.whole || len(message.Answers) != expectedCount {
+			t.Errorf("a query that takes %d bytes, an answer of %d: truncated %t with %d of %d records", c.payloadByteCount, len(answerBytes), message.Header.Truncated, len(message.Answers), c.answerCount)
+		}
+	}
+}
+
+// A TXT query for a name under the carrier's tld that encodes no carrier header
+// is answered as any other name is, once, and under the same limits (A6).
+func TestExtenderForwardsATxtQueryUnderTheCarrierTld(t *testing.T) {
+	for _, label := range []string{"mail", "AA"} {
+		name := label + "." + testDnsTld
+		answerBytes := newTestDnsAnswer(t, name, dnsmessage.TypeTXT, netip.MustParseAddr("192.0.2.14"), 1)
+		forwarded := make(chan string, 4)
+		fixture := newExtenderFixture(t, "127.0.0.1", func(settings *ExtenderSettings) {
+			// one query, and the next token is a thousand seconds away
+			settings.DnsMaxQueryBurstPerSource = 1
+			settings.DnsMaxQueryRatePerSource = 0.001
+			settings.DnsForward = func(_ context.Context, qType dnsmessage.Type, name string) ([]byte, bool) {
+				if qType != dnsmessage.TypeTXT {
+					return nil, false
+				}
+				forwarded <- name
+				return answerBytes, true
+			}
+		})
+		conn := newTestDnsClient(t, fixture)
+		responseBytes := exchangeTestDnsQuery(t, conn, newTestDnsQuery(t, 0x3500, name, dnsmessage.TypeTXT))
+		var parser dnsmessage.Parser
+		header, err := parser.Start(responseBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.ID != 0x3500 || header.Truncated {
+			t.Errorf("%s: answer header %v", name, header)
+		}
+		if forwardedName := <-forwarded; forwardedName+"." != name {
+			t.Errorf("%s: resolved %q", name, forwardedName)
+		}
+
+		if _, err := conn.Write(newTestDnsQuery(t, 0x3501, name, dnsmessage.TypeTXT)); err != nil {
+			t.Fatal(err)
+		}
+		extenderErr, ok := fixture.nextError()
+		if !ok || !strings.Contains(extenderErr.Error(), "the source is over its query rate") {
+			t.Errorf("%s: a query over the rate ended with %v", name, extenderErr)
+		}
+		if len(forwarded) != 0 {
+			t.Errorf("%s: a query over the rate was resolved", name)
+		}
+	}
+}
+
 // A second query from a source whose first is still resolving is dropped, and
 // the source is served again once the first answer is written (A6).
 func TestExtenderForwarderAllowsOneQueryInFlightPerSource(t *testing.T) {

@@ -164,6 +164,13 @@ func decodeDnsCarrierFragment(dst, src []byte, decodedLen func(int) int, decode 
 	return decode(dst, src)
 }
 
+// A well-formed request with a TXT question under a carrier tld whose name
+// encodes no complete pt header. It is an ordinary query for that name, which
+// no carrier client sends.
+var errDnsRequestNotCarrier = errors.New("DNS request name encodes no carrier header")
+
+// errDnsRequestNotCarrier is the error of a request that is an ordinary query
+// under a carrier tld; any other error is of a malformed one.
 // edns reports whether the request carried an opt record, which marks a
 // client that expects one in the paired response. A request from before
 // the single-question shape carries none.
@@ -232,6 +239,7 @@ func decodeDnsRequest(packet []byte, buf []byte, tlds [][]byte) (id uint16, head
 				var m int
 				m, err = decodeDnsCarrierFragment(buf[n:], q.Name.Data[i:j], enc.DecodedLen, enc.Decode)
 				if err != nil {
+					err = errDnsRequestNotCarrier
 					return
 				}
 				if 0 < n && i == 0 && m <= 18 {
@@ -258,7 +266,7 @@ func decodeDnsRequest(packet []byte, buf []byte, tlds [][]byte) (id uint16, head
 
 	if !otherData {
 		if n < len(header) {
-			err = errors.New("incomplete DNS request carrier header")
+			err = errDnsRequestNotCarrier
 			return
 		}
 		header = [18]byte(buf[:len(header)])
