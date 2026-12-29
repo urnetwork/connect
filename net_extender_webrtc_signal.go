@@ -236,7 +236,7 @@ func (self *webRtcExtenderSignaling) receiveOffer(
 		self.droppedOfferCount.Add(1)
 		return
 	}
-	go func() {
+	go HandleError(func() {
 		defer func() {
 			func() {
 				self.stateLock.Lock()
@@ -248,7 +248,10 @@ func (self *webRtcExtenderSignaling) receiveOffer(
 			}
 		}()
 		self.answer(answerer, source, transferKey, streamId, signal)
-	}()
+	}, func() {
+		// a failure costs this offer its answer and nothing else
+		self.failedAnswerCount.Add(1)
+	})
 }
 
 // answer runs one offer through the answerer and sends the answer back to
