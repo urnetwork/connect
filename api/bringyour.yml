@@ -19980,9 +19980,16 @@ paths:
         - `compute_resume` {network_id}: reviewer. Ends the network's compute
           suspension; nothing restarts on its own, and the person starts
           their computers again. A network not held is answered as it
-          stands.
+          stands. With `chargeback` true and `review`, the review's
+          reference, it ends instead the suspension that a card's chargeback
+          left, and not the hold: the network can use credit it gets from
+          then on, and what the bank took back stays owed. The reviewer's
+          id, the time and the reference are kept. Answers how many
+          chargebacks it ended (`reviewed`, 0 on a retry) and the network's
+          `state` after it.
         - `compute_hold` {network_id}: reviewer. Reads the network's compute
-          suspension, whether it is held, for which reason and since when;
+          suspension, whether it is held, for which reason and since when,
+          and whether a chargeback suspends it (`chargeback_suspended`);
           changes nothing. The reason is for staff, and a takedown's is never
           said to the person.
         - `names_queue` {}, `names_case` {case_id}: reviewer or names_agent.
