@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -390,4 +391,90 @@ func TestTheDefaultFillLetsNoAckTrafficCarryContractsPastTheFillToTheirSignedSiz
 		t.Errorf("at 1.0, %d no-ack Packs were charged to a headroom that does not exist", withoutHeadroom.headroom)
 	}
 	t.Logf("the same traffic: %d contracts, %d held, %d in the headroom at 0.9; %d contracts, %d held at 1.0", atDefault.contracts, atDefault.holds, atDefault.headroom, withoutHeadroom.contracts, withoutHeadroom.holds)
+}
+
+// The same loss while the window is full: acknowledged messages that the
+// network lost fill it, and nothing opens it before their retry. The held Pack
+// is still dropped at its deadline. When only an open window took it, the
+// deadline it had passed ended every wait of the owner at once, and the owner
+// went round without a pause until an acknowledgement came.
+func TestAHeldBoundaryPackExpiresAtItsDeadlineBehindAFullWindow(t *testing.T) {
+	assertMessagePoolOwnership(t)
+	synctest.Test(t, func(t *testing.T) {
+		const mostPassCount = 1000
+		var passTime, passCount atomic.Int64
+		var cancel atomic.Pointer[context.CancelFunc]
+		f := newNoAckAdvanceFixture(t, func(settings *ClientSettings) {
+			settings.SendBufferSettings.ResendQueueMaxByteCount = kib(16)
+			// time stands still while the owner doesn't wait, so its passes at
+			// one instant are counted, and the test ends with too many
+			settings.SendBufferSettings.afterDeadlineTimerArmForTest = func(sendSequenceId) {
+				if now := time.Now().UnixNano(); passTime.Swap(now) != now {
+					passCount.Store(0)
+				}
+				if passCount.Add(1) == mostPassCount {
+					t.Error("the owner went round without waiting")
+					if stop := cancel.Load(); stop != nil {
+						(*stop)()
+					}
+				}
+			}
+		})
+		cancel.Store(&f.cancel)
+		defer f.close()
+		f.dropAnnouncements = 1
+		f.finishSend(f.startSend("opening"))
+
+		payload := strings.Repeat("x", 4000)
+		announced := func() bool {
+			f.stateLock.Lock()
+			defer f.stateLock.Unlock()
+			return f.droppedAnnouncements != 0
+		}
+		for i := 0; !announced() && i < 64; i++ {
+			f.finishSend(f.startSendWithTimeout(fmt.Sprintf("noack-%03d-%s", i, payload), 10*time.Second, NoAck()))
+		}
+		if !announced() {
+			t.Fatal("the sender announced no contract")
+		}
+		const lostCount = 4
+		f.stateLock.Lock()
+		f.dropLost = lostCount
+		f.stateLock.Unlock()
+		lost := []<-chan error{}
+		for i := range lostCount {
+			lost = append(lost, f.startSend(fmt.Sprintf("lost-%d-%s", i, payload)))
+			synctest.Wait()
+		}
+		const timeout = 500 * time.Millisecond
+		held := false
+		for i := 0; !held && i < 16; i++ {
+			begun := time.Now()
+			err := f.waitSend(f.startSendWithTimeout(fmt.Sprintf("after-%03d-%s", i, payload), timeout, NoAck()))
+			held = f.sender.SendRecoveryStats().NoAckContractHoldCount != 0
+			if !held {
+				if err != nil {
+					t.Fatal("a pack before the boundary failed", err)
+				}
+				continue
+			}
+			if err == nil {
+				t.Error("the held pack was written")
+			}
+			if waited := time.Since(begun); waited < timeout || timeout+10*time.Millisecond < waited {
+				t.Errorf("the held pack ended after %s, want its budget of %s", waited, timeout)
+			}
+		}
+		if !held {
+			t.Fatal("no pack was held at the boundary")
+		}
+		if count := f.sender.SendRecoveryStats().NoAckContractExpiredCount; count != 1 {
+			t.Errorf("%d held packs were counted as expired, want one", count)
+		}
+		if !t.Failed() {
+			for _, ack := range lost {
+				f.finishSend(ack)
+			}
+		}
+	})
 }

@@ -144,6 +144,7 @@ A held Pack is unwritten and uncharged. The scheduler passes over it (`noAckPack
 - `TestAFastPathReservationAtTheAnnounceThresholdWakesTheOwner`;
 - `TestALostAnnouncementHoldsTheBoundaryPackUntilItsRetry`;
 - `TestAHeldBoundaryPackExpiresUnchargedAtItsDeadline`;
+- `TestAHeldBoundaryPackExpiresAtItsDeadlineBehindAFullWindow`;
 - `TestMixedTrafficKeepsOrderAndAccountingAcrossContractBoundaries`. At 0.9 this row first exposed the announced successor left unused at sequence close, which closed one byte apart from its receiver (§4);
 - `TestTheOpeningIsTheOnlyPromotion`;
 - `TestTheDefaultFillLetsNoAckTrafficCarryContractsPastTheFillToTheirSignedSize`.

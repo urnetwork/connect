@@ -1788,8 +1788,6 @@ type MultiRouteSelector struct {
 	// sender goroutine, read by watchdogs and stats.
 	routeAckProgress sync.Map
 
-	transportUpdate *Monitor
-
 	mutex sync.Mutex
 	// How long each packet waited in this shared writer before a route took
 	// it, accumulated under `mutex` beside the send counters so a reader
@@ -1934,8 +1932,8 @@ type routeSnapshot struct {
 	// selector does not use weighted routes.
 	weight map[Route]float32
 	// notify is the transport-update channel valid for this snapshot
-	// generation. it is closed when the routes change, waking blocked readers
-	// so they reload the next snapshot.
+	// generation. it is closed when the routes change, once the next snapshot
+	// is published, waking blocked readers so they reload it.
 	notify chan struct{}
 
 	// writerState uses the value above MaxInt64 as its closed flag and the lower
@@ -2452,8 +2450,7 @@ func (self *MultiRouteSelector) preferH3IfTied() bool {
 		if self.directAffinity != nil {
 			self.directAffinity.routeChangeCount.Add(1)
 		}
-		self.transportUpdate.NotifyAll()
-		self.updateActiveRoutesWithLock()
+		self.updateActiveRoutesWithLock(true)
 		return true
 	}
 	return false
@@ -2482,7 +2479,6 @@ func NewMultiRouteSelector(ctx context.Context, clientTag string, log Logger, de
 		log:                 loggerOrDefault(log),
 		destination:         destination,
 		weightedRoutes:      weightedRoutes,
-		transportUpdate:     NewMonitor(),
 		transportRoutes:     map[Transport][]Route{},
 		transportProperties: map[Transport]TransferCarrierProperties{},
 		routeStats:          map[Route]*RouteStats{},
@@ -2492,15 +2488,24 @@ func NewMultiRouteSelector(ctx context.Context, clientTag string, log Logger, de
 	}
 	// publish the initial (empty) snapshot so the hot path always has a non-nil
 	// snapshot to read
-	multiRouteSelector.updateActiveRoutesWithLock()
+	multiRouteSelector.updateActiveRoutesWithLock(true)
 	return multiRouteSelector
 }
 
 // rebuilds the immutable active-routes snapshot from the current route state
 // and publishes it for the lock-free hot path. must be called with `mutex`
-// (it reads the route maps and captures the current transport-update channel).
-func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
+// (it reads the route maps). notifyWaiting wakes whoever waits on the previous
+// snapshot. The new snapshot is published before the previous one's channel is
+// closed: who wakes finds a newer snapshot, so a loop that reads the snapshot
+// again on each wake waits on an open channel, however long the rebuild takes.
+func (self *MultiRouteSelector) updateActiveRoutesWithLock(notifyWaiting bool) {
 	previousSnapshot := self.activeRoutesSnapshot.Load()
+	var notify chan struct{}
+	if previousSnapshot == nil || notifyWaiting {
+		notify = make(chan struct{})
+	} else {
+		notify = previousSnapshot.notify
+	}
 	activeRoutes := []Route{}
 	activeTransports := []Transport{}
 	routeTransportTypes := map[Route]TransportType{}
@@ -2737,9 +2742,12 @@ func (self *MultiRouteSelector) updateActiveRoutesWithLock() {
 		hasForwardingRoute:             hasForwardingRoute,
 		preferDirectRoute:              preferDirectRoute,
 		weight:                         weight,
-		notify:                         self.transportUpdate.NotifyChannel(),
+		notify:                         notify,
 		writerDone:                     make(chan struct{}),
 	})
+	if previousSnapshot != nil && notifyWaiting {
+		close(previousSnapshot.notify)
+	}
 	if retiredSnapshot != nil && retiredSnapshot.retireWriter() {
 		self.retiredWriterSnapshots = append(
 			self.retiredWriterSnapshots,
@@ -3050,11 +3058,7 @@ func (self *MultiRouteSelector) updateTransportWithProperties(
 		self.updateRouteWeights()
 	}
 
-	// notify first so the rebuilt snapshot captures the new transport-update
-	// channel; readers on the old snapshot wake on the old (now closed) channel
-	// and reload
-	self.transportUpdate.NotifyAll()
-	self.updateActiveRoutesWithLock()
+	self.updateActiveRoutesWithLock(true)
 }
 
 func (self *MultiRouteSelector) updateRouteWeights() {
@@ -3179,7 +3183,7 @@ func (self *MultiRouteSelector) setActive(route Route, active bool) {
 		self.routeActive[route] = active
 		// the active set changed, so republish the snapshot. the hot path that
 		// deactivated a closed route reloads on its next loop iteration.
-		self.updateActiveRoutesWithLock()
+		self.updateActiveRoutesWithLock(false)
 	}
 }
 
@@ -3994,8 +3998,7 @@ func (self *MultiRouteSelector) closeAndTakeRetiredWriterSnapshots() (
 		for route := range self.routeActive {
 			self.routeActive[route] = false
 		}
-		self.transportUpdate.NotifyAll()
-		self.updateActiveRoutesWithLock()
+		self.updateActiveRoutesWithLock(true)
 		retiredSnapshots = self.retiredWriterSnapshots
 		self.retiredWriterSnapshots = nil
 		self.mutex.Unlock()

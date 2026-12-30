@@ -19,6 +19,91 @@ func (self *tlsHandshakeTimeoutError) Error() string {
 	return fmt.Sprintf("tls handshake timeout after %s", self.timeout)
 }
 
+// How an attempt ends that its peer never answered, or not to its end, though another session verified the peer meanwhile
+// (`awaitAnswer`).
+type tlsHandshakeUnansweredError struct{}
+
+func (self *tlsHandshakeUnansweredError) Error() string {
+	return "the peer verified in another session and left this handshake unanswered"
+}
+
+// Waits for the end of the attempt e, and says whether it was TlsTimeout that ended the wait.
+//
+// A peer that restarted after it acknowledged an initiator's ClientHello has nothing of the attempt, and nothing sends it
+// again. The new process shows itself as another session with it verifies. An attempt that is still unanswered a while after
+// both (`answerWait`) is given up then, and the next one follows at once (`awaitWordWithLock`): under `EncryptionModeRequired`
+// every message to that peer waits for it. So is one that the peer answered, and that lacks the peer's identity proof: a peer
+// that is there sends it again by itself. A ClientHello with no acknowledgement still goes again too, to whichever process is
+// there.
+func (self *peerEncryptionSession) awaitAnswer(e *tlsHandshakeEpoch) (timedOut bool) {
+	timeout := time.After(self.settings.TlsTimeout)
+	peerVerified := e.peerVerified
+	wait := self.answerWait()
+	var look <-chan time.Time
+	acknowledged, answered := false, false
+	for {
+		select {
+		case <-e.ctx.Done():
+			return false
+		case <-e.establishmentDone:
+			return false
+		case <-timeout:
+			return true
+		case <-peerVerified:
+			peerVerified = nil
+		case <-look:
+			if acknowledged {
+				if self.settings.beforeGivingUpForTest != nil {
+					self.settings.beforeGivingUpForTest(self.peerId, self.role)
+				}
+				// an attempt that has its answer by now goes on, and so does this wait
+				self.completeHandshake(e, &tlsHandshakeUnansweredError{})
+			}
+			if answered {
+				self.endWithoutProof(e, &tlsHandshakeUnansweredError{})
+			}
+		}
+		acknowledged, answered = e.helloAcknowledged.Load(), isClosed(e.handshakeDone)
+		if wait < self.settings.TlsTimeout {
+			look = time.After(wait)
+		}
+	}
+}
+
+// How long the current attempt may lack an answer once the peer has acknowledged it and verified elsewhere: a sixteenth of
+// TlsTimeout, and twice as long after each attempt in a row that was given up. A peer that restarted answers the next one.
+// One that only takes its time, and that verifies elsewhere again and again meanwhile, loses the first few attempts and not
+// every one. The fifth in a row has all of TlsTimeout, so a peer that never answers here is told as a failure then.
+func (self *peerEncryptionSession) answerWait() time.Duration {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.settings.TlsTimeout / 16 << min(self.unansweredAttemptCount, 4)
+}
+
+// How the attempt e ends that TlsTimeout cut off. An answer that its initiator never took up is no failure where another session
+// verified the peer meanwhile: the initiator's process ended, and a new one of the peer has nothing of the attempt. No message
+// waits for a responder's handshake. An initiator that is there and has lost the answer tells of it itself.
+func (self *peerEncryptionSession) handshakeTimeoutError(e *tlsHandshakeEpoch) error {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if self.role == sequenceTlsRoleServer && self.epoch == e && self.verifiedInAttempt {
+		return &tlsHandshakeUnansweredError{}
+	}
+	return &tlsHandshakeTimeoutError{timeout: self.settings.TlsTimeout}
+}
+
+// Whether e is an initial attempt of an initiator that no server flight has reached yet. Caller holds stateLock.
+func (self *peerEncryptionSession) unansweredWithLock(e *tlsHandshakeEpoch) bool {
+	return self.role == sequenceTlsRoleClient && self.epoch == e && self.establishedEpoch == nil && len(e.serverFlightDigests) == 0
+}
+
+// Whether e is an initial attempt of an initiator that completed TLS and has nothing of the peer's identity proof. Caller holds
+// stateLock.
+func (self *peerEncryptionSession) unprovenWithLock(e *tlsHandshakeEpoch) bool {
+	return self.role == sequenceTlsRoleClient && self.epoch == e && self.establishedEpoch == nil &&
+		isClosed(e.handshakeDone) && e.handshakeErr == nil && len(e.pendingPeerIdentityProof) == 0
+}
+
 // When the next initial attempt may start: zero for at once. A carrier that came up only after the attempt that found no
 // answer had begun says that this client was away for a part of it, and the silence then says nothing of the peer. An
 // attempt that the peer answered and that failed keeps its whole wait, or a line that drops every few seconds would ask a
@@ -69,7 +154,7 @@ func (self *peerEncryptionSession) endInitialRetryWaitWithLock() {
 // words start one attempt in TlsTimeout at most.
 //
 // A peer that another session verified during the attempt is there and answers handshakes. This one it never had, as one
-// that restarted after it took the ClientHello, so there is nothing to wait for. Caller holds stateLock.
+// that restarted after it took the ClientHello (`awaitAnswer`), so there is nothing to wait for. Caller holds stateLock.
 func (self *peerEncryptionSession) awaitWordWithLock() {
 	if self.role != sequenceTlsRoleClient || self.manager == nil || self.nextInitialHandshakeRetryTime.IsZero() {
 		return
@@ -185,7 +270,9 @@ func (self *EncryptionSessionManager) notePeerWord(peerId Id) {
 }
 
 // A session with the peer has just verified it, so it is there and seals: its other sessions wait no longer, and one whose
-// attempt is still open does not wait after it (awaitWordWithLock). Called outside the manager and session locks.
+// attempt is still open waits for its answer a while longer only (awaitAnswer), and not after it (awaitWordWithLock). A
+// responder's open attempt is known for one that may have lost its initiator (handshakeTimeoutError). Called outside the
+// manager and session locks.
 func (self *EncryptionSessionManager) endInitialRetryWaits(verified *peerEncryptionSession) {
 	for _, other := range self.sessionsForPeerRole(verified.peerId, sequenceTlsRoleClient) {
 		if other == verified {
@@ -196,9 +283,22 @@ func (self *EncryptionSessionManager) endInitialRetryWaits(verified *peerEncrypt
 			defer other.stateLock.Unlock()
 			if other.handshakeInFlightLocked() {
 				other.verifiedInAttempt = true
+				if verified := other.epoch.peerVerified; verified != nil && !isClosed(verified) {
+					close(verified)
+				}
 			} else if other.failedOnSilence {
 				other.endInitialRetryWaitWithLock()
 			}
 		}()
+	}
+	for _, other := range self.sessionsForPeerRole(verified.peerId, sequenceTlsRoleServer) {
+		if other == verified {
+			continue
+		}
+		other.stateLock.Lock()
+		if other.handshakeInFlightLocked() {
+			other.verifiedInAttempt = true
+		}
+		other.stateLock.Unlock()
 	}
 }

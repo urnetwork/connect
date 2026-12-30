@@ -5,8 +5,11 @@ package connect
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -271,10 +274,14 @@ func TestPeerWhoseReceiptWasItsLastWordEndsTheRetryWait(t *testing.T) {
 }
 
 // The peer took the ClientHello and restarted before it answered. Its new process speaks first, and a session verifies it
-// while the attempt is still open, which nobody answers any more. The next one follows as soon as that one has run out.
+// while the attempt is still open, which nobody answers any more. The next one does not wait for that one to run out.
 func TestAttemptThatARestartedPeerTookIsFollowedAtOnce(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		defaults := DefaultClientSettings().EncryptionSettings
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+			settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
+		})
 		defer pair.close()
 		taken := false
 		pair.setWirePolicy(func(side int, wire []byte) bool {
@@ -282,7 +289,6 @@ func TestAttemptThatARestartedPeerTookIsFollowedAtOnce(t *testing.T) {
 			taken = taken || side == 0 && handshake
 			return side == 0 || !handshake
 		})
-		start := time.Now()
 		pair.send("to the restarted peer")
 		pair.await("the ClientHello", func() bool { return taken })
 		// the peer has acknowledged it by then
@@ -295,11 +301,333 @@ func TestAttemptThatARestartedPeerTookIsFollowedAtOnce(t *testing.T) {
 		pair.setWirePolicy(nil)
 		pair.start(1)
 		pair.requireReaches(1, "I am back")
-		time.Sleep(time.Until(start.Add(pair.clients[0].settings.EncryptionSettings.TlsTimeout)))
 		pair.awaitWithin("the message to the restarted peer", retryWaitReachBound, func() bool {
 			return slices.Contains(pair.deliveries(1), "to the restarted peer")
 		})
 	})
+}
+
+// The peer asked for a session of its replies and ended before it had the answer. Its new process speaks, and never asks for that
+// session again. The answer runs out on side 0, for which nothing has failed. A peer that does not come back is told as before.
+func TestAnswerToAPeerThatRestartedIsNoFailure(t *testing.T) {
+	for _, returns := range []bool{true, false} {
+		t.Run(fmt.Sprintf("returns=%t", returns), func(t *testing.T) {
+			ownedTestWireSynctest(t, func(t *testing.T) {
+				defaults := DefaultClientSettings().EncryptionSettings
+				pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+					settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+					settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
+				})
+				defer pair.close()
+				failures := make(chan string, 16)
+				defer pair.clients[0].EncryptionSessionManager().AddEncryptionEventCallback(func(event *EncryptionEvent) {
+					if event.Type == EncryptionEventEstablishFailed {
+						failures <- event.Reason
+					}
+				})()
+				answered := false
+				pair.setWirePolicy(func(side int, wire []byte) bool {
+					handshake := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake)
+					answered = answered || side == 0 && handshake != nil && isServerHelloRecord(handshake.Payload)
+					return side == 1
+				})
+				pair.sendFrom(1, "a reply", CompanionContract())
+				pair.await("the answer", func() bool { return answered })
+				if err := pair.clients[1].CloseAndWait(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				pair.setWirePolicy(nil)
+				want := []string{"tls handshake timeout after 1m0s"}
+				if returns {
+					pair.start(1)
+					pair.requireReaches(1, "I am back")
+					want = nil
+				}
+				time.Sleep(defaults.TlsTimeout + time.Second)
+				synctest.Wait()
+				reasons := []string(nil)
+				for 0 < len(failures) {
+					reasons = append(reasons, <-failures)
+				}
+				if !slices.Equal(reasons, want) {
+					t.Fatalf("side 0 tells of failures %q, want %q", reasons, want)
+				}
+			})
+		})
+	}
+}
+
+// The peer answered the ClientHello and restarted before its identity proof was sent. Its new process speaks first. The message
+// that waits for the attempt does not wait for all of TlsTimeout.
+func TestAttemptThatARestartedPeerAnsweredIsFollowedAtOnce(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		defaults := DefaultClientSettings().EncryptionSettings
+		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+			settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
+		})
+		defer pair.close()
+		proved := false
+		pair.setWirePolicy(func(side int, wire []byte) bool {
+			proof := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof) != nil
+			proved = proved || side == 1 && proof
+			return side == 0 || !proof
+		})
+		pair.send("to the restarted peer")
+		pair.await("the proof", func() bool { return proved })
+		if err := pair.clients[1].CloseAndWait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		pair.setWirePolicy(nil)
+		pair.start(1)
+		pair.requireReaches(1, "I am back")
+		pair.awaitWithin("the message to the restarted peer", retryWaitReachBound, func() bool {
+			return slices.Contains(pair.deliveries(1), "to the restarted peer")
+		})
+	})
+}
+
+// The answer comes shortly before side 0 looks for it, and the peer's identity proof a while after that. The attempt is not given
+// up in between: the proof has as long as the answer had.
+func TestProofSoonAfterASlowAnswerKeepsTheAttempt(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		defaults := DefaultClientSettings().EncryptionSettings
+		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+		})
+		defer pair.close()
+		delay := defaults.TlsTimeout/16 - time.Second
+		pair.setWirePolicy(func(side int, wire []byte) bool {
+			handshake := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake)
+			proof := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof)
+			if side == 0 || (handshake == nil || handshake.SessionRole != protocol.SequenceRole_SequenceRoleServer) &&
+				(proof == nil || proof.SessionRole != protocol.SequenceRole_SequenceRoleServer) {
+				return true
+			}
+			late := MessagePoolCopy(wire)
+			go func() {
+				select {
+				case <-time.After(delay):
+				case <-pair.ctx.Done():
+				}
+				forwardOwnedTestWire(pair.ctx, pair.in[0], late)
+			}()
+			return false
+		})
+		pair.send("to the slow peer")
+		synctest.Wait()
+		pair.requireReaches(1, "I am here")
+		session := pair.clients[0].EncryptionSessionManager().Lookup(pair.ids[1], sequenceTlsRoleClient, false)
+		attempt := session.currentEpoch()
+		time.Sleep(3 * delay)
+		synctest.Wait()
+		if session.currentEpoch() != attempt || !slices.Contains(pair.deliveries(1), "to the slow peer") {
+			t.Fatal("the attempt was given up while the peer's proof was on its way")
+		}
+	})
+}
+
+// A peer that another session verified and that is slow with its answer still gets the attempt for a while. Its answer comes
+// before that is over, and side 0 does not begin another attempt.
+func TestSlowAnswerOfAVerifiedPeerKeepsTheAttempt(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		defaults := DefaultClientSettings().EncryptionSettings
+		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+			settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
+		})
+		defer pair.close()
+		attemptIds := map[string]bool{}
+		answers := func(accept bool) func(side int, wire []byte) bool {
+			return func(side int, wire []byte) bool {
+				handshake := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake)
+				if handshake == nil {
+					return true
+				}
+				if side == 0 && isClientHelloRecord(handshake.Payload) {
+					attemptIds[string(handshake.EpochId)] = true
+				}
+				return accept || side == 0 || !isServerHelloRecord(handshake.Payload)
+			}
+		}
+		pair.setWirePolicy(answers(false))
+		pair.send("to the slow peer")
+		pair.requireReaches(1, "I am here")
+		time.Sleep(defaults.TlsTimeout / 32)
+		synctest.Wait()
+		pair.setWirePolicy(answers(true))
+		pair.awaitWithin("the message to the slow peer", retryWaitReachBound, func() bool {
+			return slices.Contains(pair.deliveries(1), "to the slow peer")
+		})
+		if len(attemptIds) != 1 {
+			t.Fatalf("side 0 began %d attempts, want the one", len(attemptIds))
+		}
+	})
+}
+
+// A peer takes ten seconds for each answer, and a session of its own verifies every three. Each attempt that was given up makes
+// the next one wait longer, so one lasts until its answer. Where no answer ever comes, or no proof, that is told as a failure.
+func TestPeerThatVerifiesAgainAndAgainIsNotGivenUpEachTime(t *testing.T) {
+	for _, c := range []struct {
+		answers bool
+		proves  bool
+		// of TlsTimeout, for all attempts up to the one that has all of it. The answer and the proof each have a wait
+		halves time.Duration
+	}{{answers: true, proves: true, halves: 5}, {answers: false, halves: 5}, {answers: true, proves: false, halves: 7}} {
+		t.Run(fmt.Sprintf("answers=%t/proves=%t", c.answers, c.proves), func(t *testing.T) {
+			ownedTestWireSynctest(t, func(t *testing.T) {
+				defaults := DefaultClientSettings().EncryptionSettings
+				pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+					settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+					settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
+				})
+				defer pair.close()
+				var failureCount atomic.Int64
+				defer pair.clients[0].EncryptionSessionManager().AddEncryptionEventCallback(func(event *EncryptionEvent) {
+					if event.Type == EncryptionEventEstablishFailed {
+						failureCount.Add(1)
+					}
+				})()
+				pair.setWirePolicy(func(side int, wire []byte) bool {
+					proof := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof)
+					if side == 1 && !c.proves && proof != nil && proof.SessionRole == protocol.SequenceRole_SequenceRoleServer {
+						return false
+					}
+					handshake := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake)
+					if side == 0 || handshake == nil || !isServerHelloRecord(handshake.Payload) {
+						return true
+					}
+					if c.answers {
+						late := MessagePoolCopy(wire)
+						go func() {
+							select {
+							case <-time.After(10 * time.Second):
+							case <-pair.ctx.Done():
+							}
+							forwardOwnedTestWire(pair.ctx, pair.in[0], late)
+						}()
+					}
+					return false
+				})
+				pair.send("to the slow peer")
+				pair.requireReaches(1, "I am here")
+				verifying := pair.clients[1].EncryptionSessionManager().Lookup(pair.ids[0], sequenceTlsRoleClient, false)
+				reached := false
+				for start := time.Now(); !reached && failureCount.Load() == 0 && time.Since(start) < c.halves*defaults.TlsTimeout/2; {
+					verifying.restartHandshake()
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+					reached = slices.Contains(pair.deliveries(1), "to the slow peer")
+				}
+				if failed := failureCount.Load() != 0; reached != c.proves || failed == c.proves {
+					t.Fatalf("the message arrived: %t, a failure was told: %t", reached, failed)
+				}
+			})
+		})
+	}
+}
+
+// The peer verified in another session during an attempt, so whoever sends begins the next one as soon as that has failed. The
+// failure is told all the same, also where the next attempt has begun by then.
+func TestFailureThatTheNextAttemptFollowsAtOnceIsTold(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			settings.EncryptionSettings.TlsTimeout = DefaultClientSettings().EncryptionSettings.TlsTimeout
+		})
+		defer pair.close()
+		var failureCount atomic.Int64
+		defer pair.clients[0].EncryptionSessionManager().AddEncryptionEventCallback(func(event *EncryptionEvent) {
+			if event.Type == EncryptionEventEstablishFailed {
+				failureCount.Add(1)
+			}
+		})()
+		pair.setWirePolicy(func(side int, wire []byte) bool {
+			handshake := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake)
+			return side == 0 || handshake == nil || !isServerHelloRecord(handshake.Payload)
+		})
+		session := pair.clients[0].EncryptionSessionManager().AcquireForSend(pair.ids[1], sequenceTlsRoleClient, false, false, false)
+		defer session.Release()
+		// the attempt has begun, so that the peer verifies during it
+		synctest.Wait()
+		pair.requireReaches(1, "I am here")
+		attempt := session.currentEpoch()
+		// no sender waits here, so the next attempt begins at this point of the failed one's end and nowhere else
+		followed := false
+		cancel := attempt.cancel
+		attempt.cancel = func() {
+			cancel()
+			if !followed {
+				followed = true
+				session.restartHandshake()
+			}
+		}
+		session.completeHandshake(attempt, session.handshakeTimeoutError(attempt))
+		if session.currentEpoch() == attempt {
+			t.Fatal("no attempt followed the failed one")
+		}
+		if count := failureCount.Load(); count != 1 {
+			t.Fatalf("the failure was told %d times, want once", count)
+		}
+	})
+}
+
+// The answer arrives as side 0 is about to give the attempt up, at TlsTimeout or, where the peer verified elsewhere, before it,
+// and the peer's proof never does. The attempt ends with TlsTimeout as any other, and the next one brings the message.
+func TestAnswerAsItsAttemptIsGivenUpKeepsTheAttemptBounded(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
+			ownedTestWireSynctest(t, func(t *testing.T) {
+				defaults := DefaultClientSettings().EncryptionSettings
+				var pair *tlsWirePair
+				held, answered := make(chan []byte, 1), make(chan struct{})
+				answer := sync.OnceFunc(func() {
+					attempt := pair.clients[0].EncryptionSessionManager().Lookup(pair.ids[1], sequenceTlsRoleClient, false).currentEpoch()
+					pair.setWirePolicy(func(side int, wire []byte) bool {
+						return side == 0 || tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlIdentityProof) == nil
+					})
+					forwardOwnedTestWire(pair.ctx, pair.in[0], <-held)
+					<-attempt.handshakeDone
+					close(answered)
+				})
+				pair = newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+					settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
+					settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
+					if side == 0 {
+						settings.EncryptionSettings.beforeGivingUpForTest = func(Id, sequenceTlsRole) { answer() }
+					}
+				})
+				defer pair.close()
+				pair.setWirePolicy(func(side int, wire []byte) bool {
+					handshake := tlsWireControl(wire, protocol.EncryptedControlType_EncryptedControlHandshake)
+					if side == 0 || handshake == nil || !isServerHelloRecord(handshake.Payload) {
+						return true
+					}
+					if len(held) == 0 {
+						held <- MessagePoolCopy(wire)
+					}
+					return false
+				})
+				pair.send("to the peer that answered late")
+				if verified {
+					pair.requireReaches(1, "I am here")
+				}
+				<-answered
+				// the peer sends its proof again for TlsTimeout, and not after it
+				time.Sleep(defaults.TlsTimeout + 10*time.Second)
+				pair.setWirePolicy(nil)
+				// an attempt that began meanwhile lacked its proof too, and the one after it waits its time
+				for start := time.Now(); time.Since(start) < 2*defaults.TlsInitialRetryMaxInterval && !slices.Contains(pair.deliveries(1), "to the peer that answered late"); {
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				if !slices.Contains(pair.deliveries(1), "to the peer that answered late") {
+					t.Fatal("the message to the peer never arrived")
+				}
+			})
+		})
+	}
 }
 
 // Side 0's clock was an hour ahead when its carrier came up, and was put right before its attempt. The carrier never went,
