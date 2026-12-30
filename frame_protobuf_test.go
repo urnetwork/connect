@@ -38,6 +38,7 @@ func buildEquivalentTransferFrame(m *sendPackFrame) *protocol.TransferFrame {
 		CompanionContract: m.companionContract,
 		LogicalLane:       m.logicalLane,
 		ContractAhead:     m.contractAhead,
+		GroupedAck:        m.groupedAck,
 		PlaintextHeard:    m.plaintextHeard,
 	}
 	if m.contractId != nil {
@@ -268,6 +269,7 @@ func TestFrameCodecRandomized(t *testing.T) {
 		if mathrandv2.IntN(2) == 0 {
 			m.plaintextHeard = mathrandv2.Uint32()
 		}
+		m.groupedAck = mathrandv2.IntN(2) == 0
 
 		assertCodecMatches(t, m)
 	}
@@ -407,7 +409,7 @@ func TestAckCodecEdgeCases(t *testing.T) {
 			logicalLaneVersion: transferLogicalLaneVersion,
 			contractAhead:      true,
 		},
-		// field 18, which a receiver restarted in place sets on the selective
+		// field 21, which a receiver restarted in place sets on the selective
 		// ack of the first Pack it holds (QD-1232)
 		"nothing delivered": {
 			path:             TransferPath{DestinationId: idA, SourceId: idB},
@@ -649,6 +651,9 @@ func TestAckCodecRandomized(t *testing.T) {
 		m.receiverAckDelaySet = mathrandv2.IntN(2) == 0
 		m.receiverAckDelayMicros = mathrandv2.Uint32()
 		m.nothingDelivered = mathrandv2.IntN(2) == 0
+		if mathrandv2.IntN(2) == 0 {
+			m.held = &heldMessages{receiver: mathrandv2.Uint32(), order: mathrandv2.Uint64(), ranges: []byte{2, 1}}
+		}
 		assertAckCodecMatches(t, m)
 	}
 }
