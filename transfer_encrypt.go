@@ -476,7 +476,7 @@ const (
 	// frames are held back (returned as a write error, so the reliable resend
 	// loop keeps retrying) until the cipher establishes or the sequence times
 	// out — never emitted in the clear. On receive, a plaintext application
-	// pack from such a peer is dropped and audited, closing the downgrade
+	// pack from such a peer is dropped, closing the downgrade
 	// vector where an attacker strips encryption and sends plaintext.
 	//
 	// Handshake control frames (ForceUnwrapped), acks, and control-plane /

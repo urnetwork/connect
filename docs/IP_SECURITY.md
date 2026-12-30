@@ -96,7 +96,7 @@ For each egress packet, in order:
    nothing changes: the packet goes on to the next step, which refuses it as an
    Incident, and the reason is counted beside the one that decides it (§2.5),
    which is the shadow release that comes before the drop. The drop exists so
-   that reaching carrier and overlay addresses refuses without reporting anyone.
+   that reaching carrier and overlay addresses refuses without counting as abuse.
 4. **Public-unicast** — destination not globally reachable (§2.2.1) →
    **Incident** (`not-public`), except TCP to the synthetic speed server and a
    destination inside one of `CfaaSecurityPolicySettings.PublicUnicastPrefixes`,

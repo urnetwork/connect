@@ -63,9 +63,9 @@ type CfaaSecurityPolicySettings struct {
 	// Drops a public-rule egress to 100.64.0.0/10 (RFC 6598) with
 	// `SecurityPolicyReasonSharedAddressSpace`, ahead of the public-unicast
 	// rule, the static rules and DPI. The public-unicast rule refuses the range
-	// as not public, an Incident that reports the source for abuse; this refuses
-	// it as a Drop instead, so nobody is reported for reaching a carrier's or an
-	// overlay's address. Network sources keep their bypass.
+	// as not public, an Incident that counts as abuse by the source; this refuses
+	// it as a Drop instead, so reaching a carrier's or an overlay's address
+	// counts against nobody. Network sources keep their bypass.
 	//
 	// False, the default, changes no verdict: the packet is the not-public
 	// Incident, and the reason is counted beside it, so a release can measure
