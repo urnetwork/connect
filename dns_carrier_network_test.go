@@ -554,6 +554,8 @@ type carrierTestH1Front struct {
 
 	stateLock sync.Mutex
 	conns     []*websocket.Conn
+	// how many of them neither side has ended
+	openCount int
 }
 
 // One connection to it.
@@ -597,6 +599,12 @@ func (self *carrierTestH1Front) serve(conn net.Conn) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		self.conns = append(self.conns, ws)
+		self.openCount += 1
+	}()
+	defer func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		self.openCount -= 1
 	}()
 	readDone := make(chan struct{})
 	defer close(readDone)
@@ -629,6 +637,13 @@ func (self *carrierTestH1Front) connectCount() int {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	return len(self.conns)
+}
+
+// The connections upgraded and still open.
+func (self *carrierTestH1Front) openConnectCount() int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	return self.openCount
 }
 
 // Ends every connection, as a front that drains does, and takes the next.

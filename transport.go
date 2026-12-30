@@ -3868,20 +3868,23 @@ func (self *PlatformTransport) runH1(ctx context.Context, initialTimeout time.Du
 			// a replacement's prepared socket is connected already
 			h1DialObserver(TunDialTcpConnected)
 		}
-		ws, err := func() (H1MessageConn, error) {
-			// the kick watch ends when the dial returns, and also when it
-			// panics
+		claimed := false
+		ws, err := func() (ws H1MessageConn, err error) {
+			// the kick watch ends when the dial returns and the connection has
+			// its claim, and also when the dial panics
 			defer self.cancelOnKick(kickGeneration, cancelDial)()
 			if self.log.V(2).Enabled() {
-				return TraceWithReturnError(fmt.Sprintf("[t]connect %s", clientId), func() (H1MessageConn, error) {
+				ws, err = TraceWithReturnError(fmt.Sprintf("[t]connect %s", clientId), func() (H1MessageConn, error) {
 					return connect(dialCtx)
 				})
+			} else {
+				ws, err = connect(dialCtx)
 			}
-			return connect(dialCtx)
+			// the connection runs with the transport's claim. In the place of its h3
+			// connection it takes it once it has its routes, and has the dial's memory until then
+			claimed = err == nil && (h1Claim.acquireForConnection(dialCtx) || h1Claim.isCarriedByH3())
+			return ws, err
 		}()
-		// the connection runs with the transport's claim. In the place of its h3
-		// connection it takes it once it has its routes, and has the dial's memory until then
-		claimed := err == nil && (h1Claim.acquireForConnection(dialCtx) || h1Claim.isCarriedByH3())
 		self.noteH1DialEnd(h1DialGeneration, claimed)
 		if prepared != nil {
 			prepared.close()

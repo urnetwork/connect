@@ -298,3 +298,32 @@ func TestH3StaysConnectedWhileH1DoesNotConnect(t *testing.T) {
 		})
 	}
 }
+
+// An h1 connection that is up waits for the memory of the h3 lease that its claim revoked. A
+// change of the network meanwhile ends the wait and the connection, which is of the network
+// before. h1 dials on the new one once there is memory.
+func TestANetworkChangeEndsTheWaitForAConnectionsMemory(t *testing.T) {
+	works := func(device *leaseTestDevice) { device.tcpWorks.Store(true) }
+	runLeaseTestDevice(t, leaseTestDeviceOptions{transportCount: 1, heldCount: 1, noExtender: true, start: works}, func(t *testing.T, device *leaseTestDevice) {
+		stats := device.budget.Stats()
+		lease := device.budget.registerWithPriority(platformTransportBudgetH3Auto, stats.TotalByteCount-stats.UsedByteCount, false, 0)
+		defer lease.Release()
+		if !lease.TryAcquire() {
+			t.Fatalf("the lease does not have its memory: %+v", stats)
+		}
+		device.transports[0].SetEnabled(true)
+		device.wait(t, "the connection that waits for memory", time.Minute, func() bool {
+			return device.h1Front.openConnectCount() == 1 && device.budget.Stats().PreemptedH3Count != device.startPreemptedCount
+		})
+		time.Sleep(time.Minute)
+		device.waitConnected(t, 0, 0)
+		if openCount, dialCount := device.h1Front.openConnectCount(), device.h1Front.connectCount(); openCount != 1 || dialCount != 1 {
+			t.Fatalf("%d connections, %d open, while the first waits for memory, want 1", dialCount, openCount)
+		}
+
+		device.changeNetwork()
+		device.wait(t, "the end of the connection of the network before", time.Second, func() bool { return device.h1Front.openConnectCount() == 0 })
+		lease.Yield()
+		device.waitConnected(t, 1, time.Minute)
+	})
+}
