@@ -160,6 +160,20 @@ type NodeSettings struct {
 	// list restricts inbound connections by authenticated libp2p identity.
 	AllowedInboundPeers []peer.ID
 
+	// The longest time since its signature at which a record or a revocation is
+	// still relayed (node_relay.go). The operator publishes what it signs within
+	// seconds, so the default of 10 minutes leaves room for a slow mesh and for
+	// clocks that are apart. A node whose clock is ahead by more relays nothing,
+	// and learns from what it hears all the same. Non-positive takes the role
+	// default.
+	MaxRelayAge time.Duration
+	// How long a node remembers what it judged, and relays no copy of it, and the
+	// most messages it remembers. The default of an hour is several times
+	// MaxRelayAge, so a node whose clock is behind does not relay twice either.
+	// Non-positive takes the role default.
+	RelayMemoryTimeout time.Duration
+	RelayMemoryCount   int
+
 	// The operator's mesh addresses, each carrying `/p2p/<id>` (D3). Empty
 	// means no operator link, which is what a space whose operator has not
 	// published its identity yet has.
@@ -213,6 +227,12 @@ type NodeSettings struct {
 	// Test seam only, nil otherwise: called on pubsub's event loop each time
 	// the peer exchange of an incoming prune is dropped (`Node.inspectRpc`).
 	peerExchangeStrippedHook func(from peer.ID, peerCount int)
+	// Test seam only, nil otherwise: called for each valid message of a peer with
+	// whether the node relays it, from gossipsub's validation.
+	relayJudgedHook func(message *pubsub.Message, relays bool)
+	// Test seam only, 0 otherwise: how long gossipsub remembers a message id in
+	// place of its two minutes. It forgets once a minute.
+	seenMessagesTimeout time.Duration
 }
 
 // The defaults of one role (D1, D3).
@@ -225,6 +245,9 @@ func DefaultNodeSettings(role string) *NodeSettings {
 		MaxInboundStreamCountPerConn: 32,
 		MaxStreamWindowByteCount:     1024 * 1024,
 		NegotiationTimeout:           10 * time.Second,
+		MaxRelayAge:                  10 * time.Minute,
+		RelayMemoryTimeout:           1 * time.Hour,
+		RelayMemoryCount:             connect.MemoryLowTierCount(16384, 2048),
 		PeerTimeout:                  60 * time.Second,
 		PeerCoalesceTimeout:          1 * time.Second,
 		DialTimeout:                  30 * time.Second,
@@ -444,6 +467,11 @@ type Node struct {
 	// takes the status lock.
 	dialCount atomic.Int64
 
+	// what this node judged lately, by message id and by what the root key
+	// signed (node_relay.go)
+	relayedMessageIds *relayMemory
+	relayedBodies     *relayMemory
+
 	stateLock     sync.Mutex
 	operatorAddrs []ma.Multiaddr
 	// the addresses the current peering round chose, per peer: the only ones
@@ -498,6 +526,15 @@ func NewNode(ctx context.Context, settings *NodeSettings) (*Node, error) {
 	if copied.NegotiationTimeout <= 0 {
 		copied.NegotiationTimeout = roleDefaults.NegotiationTimeout
 	}
+	if copied.MaxRelayAge <= 0 {
+		copied.MaxRelayAge = roleDefaults.MaxRelayAge
+	}
+	if copied.RelayMemoryTimeout <= 0 {
+		copied.RelayMemoryTimeout = roleDefaults.RelayMemoryTimeout
+	}
+	if copied.RelayMemoryCount <= 0 {
+		copied.RelayMemoryCount = roleDefaults.RelayMemoryCount
+	}
 	copied.ResourceLimits = copied.ResourceLimits.withDefaults(copied.ConnManagerHighWater)
 	if copied.TlsSessionCache == nil {
 		copied.TlsSessionCache = processTlsSessionCache()
@@ -543,6 +580,10 @@ func NewNode(ctx context.Context, settings *NodeSettings) (*Node, error) {
 		statusDone:      make(chan struct{}),
 		rand:            random,
 		operatorAddrs:   slices.Clone(settings.OperatorAddrs),
+		relayedMessageIds: newRelayMemory(
+			settings.RelayMemoryTimeout, settings.RelayMemoryCount, settings.Now()),
+		relayedBodies: newRelayMemory(
+			settings.RelayMemoryTimeout, settings.RelayMemoryCount, settings.Now()),
 	}
 
 	// the host closes the resource manager it is built on, so the manager is
@@ -762,9 +803,14 @@ func (self *Node) newHost(
 // relay it did not get; the root signature on every message is what bounds a
 // hostile member, not a score.
 func (self *Node) joinTopic() error {
+	seenMessagesTimeout := pubsub.TimeCacheDuration
+	if 0 < self.settings.seenMessagesTimeout {
+		seenMessagesTimeout = self.settings.seenMessagesTimeout
+	}
 	pubSub, err := pubsub.NewGossipSub(
 		self.ctx,
 		self.host,
+		pubsub.WithSeenMessagesTTL(seenMessagesTimeout),
 		// the defaults, taking no peer exchange (node_gater.go)
 		pubsub.WithGossipSubParams(nodeGossipSubParams()),
 		// and every prune's peer exchange is dropped before gossipsub reads it,
@@ -784,7 +830,7 @@ func (self *Node) joinTopic() error {
 	self.pubsub = pubSub
 
 	topicName := Topic(self.settings.NetworkHost)
-	if err := pubSub.RegisterTopicValidator(topicName, self.validate); err != nil {
+	if err := pubSub.RegisterTopicValidator(topicName, self.validateRelay); err != nil {
 		return err
 	}
 	if self.topic, err = pubSub.Join(topicName); err != nil {
@@ -801,7 +847,8 @@ func (self *Node) joinTopic() error {
 
 // The topic validator (D1). A message that is not a signed record or
 // revocation of this network space is rejected outright: there is nothing else
-// this topic carries, and accepting it would relay it.
+// this topic carries, and accepting it would relay it. What it accepts is
+// relayed once, while it is new (`validateRelay`).
 func (self *Node) validate(ctx context.Context, from peer.ID, message *pubsub.Message) pubsub.ValidationResult {
 	gossipMessage := &protocol.ExtenderGossipMessage{}
 	if err := proto.Unmarshal(message.GetData(), gossipMessage); err != nil {

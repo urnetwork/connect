@@ -99,14 +99,21 @@ func (self *Node) dialChosen(peerId peer.ID, addr ma.Multiaddr) bool {
 }
 
 // The pubsub rpc inspector of this node: takes the peer exchange out of every
-// prune of an incoming rpc before gossipsub reads it, and the ids of this
-// identity's own messages out of every announcement (`dropOwnMessageIds`), and
-// keeps the rest. A prune still ends the mesh link and sets its backoff; only
-// the records of other peers to connect to are dropped. It runs on pubsub's
-// event loop, which owns the rpc, so the change is seen by nothing else.
+// prune of an incoming rpc before gossipsub reads it, and out of every
+// announcement the ids of this identity's own messages (`dropOwnMessageIds`) and
+// of those the node judged lately (node_relay.go), and keeps the rest. A prune
+// still ends the mesh link and sets its backoff; only the records of other peers
+// to connect to are dropped. It runs on pubsub's event loop, which owns the rpc,
+// so the change is seen by nothing else.
 func (self *Node) inspectRpc(from peer.ID, rpc *pubsub.RPC) error {
 	for _, ihave := range rpc.GetControl().GetIhave() {
 		ihave.MessageIDs = dropOwnMessageIds(self.host.ID(), ihave.MessageIDs)
+		if 0 < len(ihave.MessageIDs) {
+			now := self.settings.Now()
+			ihave.MessageIDs = slices.DeleteFunc(ihave.MessageIDs, func(messageId string) bool {
+				return self.relayedMessageIds.contains([]byte(messageId), now)
+			})
+		}
 	}
 	strippedCount := 0
 	for _, prune := range rpc.GetControl().GetPrune() {
