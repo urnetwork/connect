@@ -606,6 +606,12 @@ func (self receiveAckMessage) of(messageId Id, sequenceNumber uint64, selective 
 // last one: after one that is missing, it can have arrived long ago. Naming it again does
 // nothing.
 func (self *SendSequence) acceptHeld(ackWindow *sequenceAckWindow, ack receiveAckMessage, follows bool) {
+	// Ack.nothing_delivered is to be read also where the receiver before this one held
+	// the same message
+	number, lost := uint64(0), false
+	if ack.selective && ack.nothingDelivered {
+		number, lost = self.retainedAckSequenceNumber(ack.messageId)
+	}
 	named := readHeldRanges(ack.held.Ranges)
 	for news, ok := ackWindow.nextNews(&named); ok; news, ok = ackWindow.nextNews(&named) {
 		for one, ok := self.holdNext(ackWindow, news); ok; one, ok = self.holdNext(ackWindow, news) {
@@ -615,8 +621,15 @@ func (self *SendSequence) acceptHeld(ackWindow *sequenceAckWindow, ack receiveAc
 			}
 			oneAck, receiverTiming := ack.of(one.messageId, one.sequenceNumber, true, one.tag)
 			oneAck.connectedRaceReset, oneAck.details, oneAck.held = 0, nil, nil
-			self.acceptDeliveryAck(ackWindow, oneAck, one.sequenceNumber, receiverTiming)
+			self.acceptDeliveryAck(ackWindow, oneAck, one.sequenceNumber, receiverTiming, true)
+			lost = lost && one.sequenceNumber != number
 		}
+	}
+	if lost {
+		ack.tag, ack.connectedRaceReset, ack.details = sequenceTag{}, 0, nil
+		update := self.sequenceAckOf(ack, number, true)
+		update.grouped = true
+		ackWindow.Update(update)
 	}
 }
 

@@ -91,7 +91,6 @@ func newServiceModeSettings(serviceSubprotocolIds []SubprotocolId) *ClientSettin
 	settings.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 	settings.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
 	settings.ForwardBufferSettings.IdleTimeout = 300 * time.Second
-	settings.ContractManagerSettings.LegacyCreateContract = true
 	settings.ServiceSubprotocolIds = serviceSubprotocolIds
 	applyTestEncryptionSettings(settings, encryptionModeOff)
 	return settings
@@ -118,9 +117,15 @@ func joinServiceModeClients(ctx context.Context, aSettings *ClientSettings, bSet
 // platform would.
 func feedServiceModeContracts(t *testing.T, from *Client, to *Client, mode protocol.ProvideMode) {
 	t.Helper()
+	feedServiceModeRoleContracts(t, from, to, mode, sequenceTlsRoleClient)
+}
+
+// The same for what from sends in this role of a session with to.
+func feedServiceModeRoleContracts(t *testing.T, from *Client, to *Client, mode protocol.ProvideMode, role sequenceTlsRole) {
+	t.Helper()
 	for range 2 {
 		err := from.ContractManager().HandleControlFrame(
-			ContractKey{Destination: DestinationId(to.ClientId())},
+			ContractKey{Destination: DestinationId(to.ClientId()), EncryptionRole: role},
 			requireContractResult(
 				mode,
 				to.ContractManager().RequireProvideSecretKey(mode),
@@ -487,6 +492,9 @@ func TestServiceModeCarriesARequiredSessionBothWays(t *testing.T) {
 	b.ContractManager().SetProvideModes(provideModes)
 	feedServiceModeContracts(t, a, b, protocol.ProvideMode_Service)
 	feedServiceModeContracts(t, b, a, protocol.ProvideMode_Service)
+	// each answers the other's handshake
+	feedServiceModeRoleContracts(t, a, b, protocol.ProvideMode_Service, sequenceTlsRoleServer)
+	feedServiceModeRoleContracts(t, b, a, protocol.ProvideMode_Service, sequenceTlsRoleServer)
 
 	receives := map[*Client]chan Peer{a: make(chan Peer, 4), b: make(chan Peer, 4)}
 	for client, receive := range receives {

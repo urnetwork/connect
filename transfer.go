@@ -10535,7 +10535,7 @@ func (self *SendSequence) coalesceReceivedAck(
 	}
 	if ok {
 		one, receiverTiming := ack.of(ack.messageId, sequenceNumber, ack.selective, sequenceTag{})
-		self.acceptDeliveryAck(ackWindow, one, sequenceNumber, receiverTiming)
+		self.acceptDeliveryAck(ackWindow, one, sequenceNumber, receiverTiming, false)
 	}
 	if newest {
 		self.acceptHeld(ackWindow, ack, follows)
@@ -10583,8 +10583,9 @@ func (self *SendSequence) sequenceAckOf(ack receiveAckMessage, sequenceNumber ui
 }
 
 // Publishes the delivery of one message kept here, or with a cumulative ack of all
-// through it. receiverTiming: the ack must not be taken as a round trip of its own.
-func (self *SendSequence) acceptDeliveryAck(ackWindow *sequenceAckWindow, ack receiveAckMessage, sequenceNumber uint64, receiverTiming bool) {
+// through it. receiverTiming: the ack must not be taken as a round trip of its own. held: it
+// is part of one that names all that is held there (acceptHeld).
+func (self *SendSequence) acceptDeliveryAck(ackWindow *sequenceAckWindow, ack receiveAckMessage, sequenceNumber uint64, receiverTiming bool, held bool) {
 	timing := self.observeReceiverAckRtt(ack)
 	if service := self.windowPacer.service; service != nil {
 		at := self.client.feedbackTime(time.Now())
@@ -10595,7 +10596,9 @@ func (self *SendSequence) acceptDeliveryAck(ackWindow *sequenceAckWindow, ack re
 		self.observeReceiverHold(ack, at)
 		self.publishAckServiceCreditWithTiming(ack.messageId, ack.selective, at, timing)
 	}
-	ackWindow.Update(self.sequenceAckOf(ack, sequenceNumber, receiverTiming))
+	update := self.sequenceAckOf(ack, sequenceNumber, receiverTiming)
+	update.grouped = held
+	ackWindow.Update(update)
 }
 
 // processLogicalGroupChunk materializes at most one transport-safe wire Pack.
@@ -12195,14 +12198,14 @@ sendSequenceLoop:
 		// (Ack.nothing_delivered): what it has not acknowledged below the newest
 		// such selective ack is written again at once. Like a recovery request,
 		// it is the run loop's alone, never close's.
-		nothingDeliveredBelow := uint64(0)
+		nothingDeliveredBelow, namesHeld := uint64(0), false
 		for _, ack := range ackSnapshot.selectiveAcks {
-			if ack.nothingDelivered {
-				nothingDeliveredBelow = max(nothingDeliveredBelow, ack.sequenceNumber)
+			if ack.nothingDelivered && nothingDeliveredBelow < ack.sequenceNumber {
+				nothingDeliveredBelow, namesHeld = ack.sequenceNumber, ack.grouped
 			}
 		}
 		if 0 < nothingDeliveredBelow {
-			self.rewriteForLostReceiver(nothingDeliveredBelow, time.Now())
+			self.rewriteLostBelow(nothingDeliveredBelow, namesHeld, time.Now())
 		}
 		// A recovery request is not delivery and is never processed by close.
 		for messageId, ack := range ackSnapshot.contractMissingAcks {
@@ -15537,7 +15540,15 @@ func (self *SendSequence) receiveContractMissingAck(messageId Id, ack sequenceAc
 // its timer: the head's is backed off, a dropped Pack's is SelectiveAckTimeout,
 // and where the head's lifetime ends first the sequence takes the answer to the
 // restarted client's ClientHello with it, for which that client's dial waits.
+//
+// An acknowledgement that names all that is held there (Ack.held) says that of its own
+// receiver, so what it names stays also then, and the marks of what it lacks are gone
+// (observeEvictions).
 func (self *SendSequence) rewriteForLostReceiver(below uint64, at time.Time) {
+	self.rewriteLostBelow(below, false, at)
+}
+
+func (self *SendSequence) rewriteLostBelow(below uint64, namesHeld bool, at time.Time) {
 	self.receiverLostContract = true
 	from := self.receiverLostRewrittenBelow
 	// a request for a contract bounds with the next number, which no Pack has
@@ -15557,7 +15568,7 @@ func (self *SendSequence) rewriteForLostReceiver(below uint64, at time.Time) {
 		if below <= item.sequenceNumber {
 			break
 		}
-		if item.selectiveAcked && !again {
+		if item.selectiveAcked && (!again || namesHeld) {
 			continue
 		}
 		if item.resendTime.After(at) {
