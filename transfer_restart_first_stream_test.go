@@ -1910,11 +1910,22 @@ func TestListenerBringsItsBacklogToARestartedClientThatNeverNacks(t *testing.T) 
 	})
 	defer pair.close()
 	listenerId.Store(&pair.listenerId)
+	var former atomic.Pointer[Client]
 	pair.setDropTowardEdge(func(message []byte) bool {
-		return dropping.Load() && restartRaceWrapped(message)
+		if !dropping.Load() || !restartRaceWrapped(message) {
+			return false
+		}
+		// The edge can seal before the hook above has run, and the listener answers with its reseal.
+		edge := pair.currentEdge()
+		if edge == nil || edge == former.Load() {
+			return true
+		}
+		session := edge.EncryptionSessionManager().Lookup(pair.listenerId, sequenceTlsRoleClient, false)
+		return session == nil || session.Cipher() == nil
 	})
 
 	kept, key := pair.runToRestart()
+	former.Store(pair.currentEdge())
 	dropping.Store(true)
 	watching.Store(true)
 	// the old process never acknowledges it
