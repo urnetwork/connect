@@ -30,12 +30,6 @@ type providerLocalEntryRig struct {
 }
 
 func newProviderLocalEntryRig(t *testing.T, cidrs ...string) *providerLocalEntryRig {
-	return newProviderLocalEntryRigWithClient(t, NewNoContractClientOob(), nil, cidrs...)
-}
-
-// newProviderLocalEntryRig with the provider client's out-of-band control
-// `oob`, and `configure`, when set, applied to its settings.
-func newProviderLocalEntryRigWithClient(t *testing.T, oob OutOfBandControl, configure func(*ClientSettings), cidrs ...string) *providerLocalEntryRig {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -50,10 +44,7 @@ func newProviderLocalEntryRigWithClient(t *testing.T, oob OutOfBandControl, conf
 	clientSettings.SendBufferSettings.AckBufferSize = 0
 	clientSettings.ReceiveBufferSettings.SequenceBufferSize = 0
 	clientSettings.ForwardBufferSettings.SequenceBufferSize = 0
-	if configure != nil {
-		configure(clientSettings)
-	}
-	providerClient := NewClient(ctx, NewId(), oob, clientSettings)
+	providerClient := NewClient(ctx, NewId(), NewNoContractClientOob(), clientSettings)
 	t.Cleanup(func() {
 		cancel()
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -232,19 +223,13 @@ func TestRemoteUserNatProviderRefusesProviderHostAtClientReceive(t *testing.T) {
 	}
 }
 
-// With audits on, a provider-local or service anycast destination at the
-// provider's real entry point is still a drop that reports no one: a consumer
-// cannot know the provider's addresses or the network in front of it, so the
-// refusal sends no abuse audit of its source. A non-public destination stays
-// an incident, one abuse audit of its source. Every refused packet is counted
-// in the source's diagnostics either way.
-func TestRemoteUserNatProviderProviderLocalDropReportsNoAbuse(t *testing.T) {
-	oob := &peerAuditRecordingOob{}
-	rig := newProviderLocalEntryRigWithClient(t, oob, func(settings *ClientSettings) {
-		settings.SendPeerAudits = true
-		// keep the client key registration out of the recorded control
-		settings.beforeClientKeyPublishForTest = func() { <-t.Context().Done() }
-	}, "2001:20:0:1234::10/64", "203.0.113.10/32")
+// A provider-local or service anycast destination at the provider's real entry
+// point is a drop and not an incident: a consumer cannot know the provider's
+// addresses or the network in front of it. A non-public destination stays an
+// incident. Every refused packet is counted in the source's diagnostics either
+// way.
+func TestRemoteUserNatProviderProviderLocalDropIsNoIncident(t *testing.T) {
+	rig := newProviderLocalEntryRig(t, "2001:20:0:1234::10/64", "203.0.113.10/32")
 	source := SourceId(NewId())
 
 	blocked := []*IpPath{
@@ -262,9 +247,6 @@ func TestRemoteUserNatProviderProviderLocalDropReportsNoAbuse(t *testing.T) {
 		if rig.admittedTo(flow.DestinationIp.String()) {
 			t.Fatalf("%s %s: reached the exit LocalUserNat", flow.Protocol, flow.DestinationHostPort())
 		}
-	}
-	if packs := oob.recordedPacks(); len(packs) != 0 {
-		t.Fatalf("provider-local refusals sent %d abuse audit packs, want none: %+v", len(packs), packs)
 	}
 	stats := rig.provider.SecurityPolicyStats(false)
 	reasons := rig.provider.SecurityPolicyReasons(false)
@@ -286,14 +268,6 @@ func TestRemoteUserNatProviderProviderLocalDropReportsNoAbuse(t *testing.T) {
 	rig.receive(t, source, private)
 	if rig.admittedTo("10.0.0.5") {
 		t.Fatal("a private destination reached the exit LocalUserNat")
-	}
-	packs := oob.recordedPacks()
-	if len(packs) != 1 || packs[0].frameCount != 1 || len(packs[0].audits) != 1 {
-		t.Fatalf("a not-public incident sent %+v, want one abuse audit alone", packs)
-	}
-	audit := packs[0].audits[0]
-	if reportedId, err := IdFromBytes(audit.PeerId); err != nil || !audit.Abuse || reportedId != source.SourceId {
-		t.Fatalf("not-public audit = %v, want an abuse audit of the source", audit)
 	}
 	if count := rig.provider.SecurityPolicyStats(false)[SecurityPolicyResultIncident][newSecurityDestinationPort(private)]; count == 0 {
 		t.Errorf("no incident for the private destination")

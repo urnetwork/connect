@@ -682,43 +682,6 @@ func (self *armList) Set(value string) error {
 	return nil
 }
 
-// armSpec is one arm of a series: a build to install and, optionally, a
-// runtime setting to apply before the run. Two arms may share a build and
-// differ only by the setting.
-type armSpec struct {
-	label    string
-	apk      string
-	laneRule string
-}
-
-func parseArmSpec(value string) (armSpec, error) {
-	label, rest, ok := strings.Cut(value, "=")
-	if !ok {
-		return armSpec{}, fmt.Errorf("bad --arm %q, want label=apk[:lane=on|off]", value)
-	}
-	spec := armSpec{label: label}
-	apk, settings, hasSettings := strings.Cut(rest, ":")
-	spec.apk = apk
-	if hasSettings {
-		for _, setting := range strings.Split(settings, ";") {
-			key, v, ok := strings.Cut(setting, "=")
-			if !ok {
-				return armSpec{}, fmt.Errorf("bad --arm setting %q", setting)
-			}
-			switch key {
-			case "lane":
-				if v != "on" && v != "off" {
-					return armSpec{}, fmt.Errorf("lane must be on or off, got %q", v)
-				}
-				spec.laneRule = v
-			default:
-				return armSpec{}, fmt.Errorf("unknown --arm setting %q", key)
-			}
-		}
-	}
-	return spec, nil
-}
-
 func runSeries(args []string) error {
 	fs := flag.NewFlagSet("campaign", flag.ExitOnError)
 	client := fs.String("client", "", "client device serial")
@@ -736,21 +699,20 @@ func runSeries(args []string) error {
 	buildLabel := fs.String("build", "", "build label recorded on every run when not alternating")
 	relayOnly := fs.Bool("relay-only", false, "force direct mode off for every run, so the series measures the exchange path alone")
 	var armValues armList
-	fs.Var(&armValues, "arm", "repeatable: label=apk[:lane=on|off]; arms rotate run by run and --runs counts each arm")
+	fs.Var(&armValues, "arm", "repeatable: label=apk; arms rotate run by run and --runs counts each arm")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	type arm struct{ label, apk string }
 	arms := []arm{}
-	specs := []armSpec{}
 	for _, value := range armValues {
-		spec, err := parseArmSpec(value)
-		if err != nil {
-			return err
+		label, apk, ok := strings.Cut(value, "=")
+		if !ok {
+			return fmt.Errorf("bad --arm %q, want label=apk", value)
 		}
-		specs = append(specs, spec)
+		arms = append(arms, arm{label, apk})
 	}
-	if len(specs) != 0 && *alternateApk != "" {
+	if len(arms) != 0 && *alternateApk != "" {
 		return errors.New("--arm and --alternate-apk do not combine")
 	}
 	if *alternateApk != "" {
@@ -779,9 +741,6 @@ func runSeries(args []string) error {
 	}
 	if err := os.MkdirAll(*out, 0o755); err != nil {
 		return err
-	}
-	for _, spec := range specs {
-		arms = append(arms, arm{spec.label, spec.apk})
 	}
 	total := *runs
 	if *interleaveRelay {
@@ -813,19 +772,6 @@ func runSeries(args []string) error {
 				// the provider re-registers after its restart; connect-peer
 				// below retries until it is visible again
 				time.Sleep(20 * time.Second)
-			}
-			if index := i % len(arms); index < len(specs) && specs[index].laneRule != "" {
-				for _, serial := range []string{*client, *provider} {
-					if err := laneRule([]string{"--serial", serial, "--mode", specs[index].laneRule}); err != nil {
-						return fmt.Errorf("%s: lane-rule: %w", runTag, err)
-					}
-				}
-			} else if 0 < len(specs) {
-				// an arm without the setting must not inherit the previous
-				// arm's override
-				for _, serial := range []string{*client, *provider} {
-					_ = laneRule([]string{"--serial", serial, "--mode", "off"})
-				}
 			}
 		}
 		if *interleaveRelay {

@@ -138,6 +138,17 @@ type restartedResponderPair struct {
 	receives         chan string
 }
 
+// A pair whose clients keep what waits when their peer loses its session with them, as a sidecar's do.
+func newKeptBacklogWirePair(t *testing.T, ids [2]Id, oob [2]OutOfBandControl, configure func(int, *ClientSettings)) *tlsWirePair {
+	t.Helper()
+	return newTlsWirePair(t, ids, oob, func(side int, settings *ClientSettings) {
+		settings.EncryptionSettings.KeepBacklogOnPeerSessionLoss = true
+		if configure != nil {
+			configure(side, settings)
+		}
+	})
+}
+
 func restartedResponderClientSettings(settings *restartedResponderTestSettings) *ClientSettings {
 	s := DefaultClientSettingsWithBufferSize(64)
 	s.SendBufferSettings.AckTimeout = 60 * time.Second
@@ -148,6 +159,7 @@ func restartedResponderClientSettings(settings *restartedResponderTestSettings) 
 	s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
 	s.ContractManagerSettings.LegacyCreateContract = false
 	s.EncryptionSettings.Mode = EncryptionModeRequired
+	s.EncryptionSettings.KeepBacklogOnPeerSessionLoss = true
 	s.EncryptionSettings.TlsTimeout = settings.TlsTimeout
 	return s
 }

@@ -26,7 +26,8 @@ import (
 //   - a flow's SYN retry and its readiness, the pure TCP control state its
 //     source's queue does not charge, counted at their computed backing-class
 //     size when the retry is kept and given back with its credit
-//     (reserveFlowControlMemory);
+//     (reserveFlowControlMemory), also for a first SYN that waits for an exit
+//     (countFlowControlMemory);
 //   - a flow's newest acknowledgement that its exit's full lane refused
 //     (nativeAckRetryByteCount), counted when it is kept and given back with
 //     its credit when it has left, was replaced, or its flow ended
@@ -146,13 +147,25 @@ func (self *RemoteUserNatMultiClient) reserveFlowControlMemory(source *SendSeque
 	if !reserved || self == nil {
 		return credit, reserved
 	}
+	self.countFlowControlCredit(credit, requiredBytes)
+	return credit, true
+}
+
+// The same count for a control that no source has yet: a flow's first SYN that
+// found no exit.
+func (self *RemoteUserNatMultiClient) countFlowControlMemory(requiredBytes ByteCount) *transferRetainedControlCredit {
+	credit := &transferRetainedControlCredit{noBudget: true}
+	self.countFlowControlCredit(credit, requiredBytes)
+	return credit
+}
+
+func (self *RemoteUserNatMultiClient) countFlowControlCredit(credit *transferRetainedControlCredit, requiredBytes ByteCount) {
 	budget := self.flowMemoryBudget()
 	if budget == nil || requiredBytes <= 0 {
-		return credit, true
+		return
 	}
 	budget.countGivingWay(requiredBytes)
 	credit.budget, credit.byteCount, credit.counted = budget, requiredBytes, true
-	return credit, true
 }
 
 // Hands a generation the bytes counted for it, before it is published.

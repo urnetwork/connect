@@ -55,6 +55,37 @@ func TestRestoredIdentityShowsItsSavedLocation(t *testing.T) {
 	})
 }
 
+// After an update of the app an exit an earlier version stored is still the
+// one the window dials, and it still shows where it is.
+func TestExitAndItsLocationStayAfterAnUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	stored := testingRestoredIdentity(RequireMultiHopId(NewId()), "synthetic-restored-token")
+	stored.ProvideSecretKeys = nil
+	stored.Location = testingProviderLocation("Savedville")
+	fixture := newModernConfirmFixture(t, ctx, []*ProviderSpec{{BestAvailable: true}}, []*WindowClientIdentity{stored}, func(args *FindProviders2Args) (*FindProviders2Result, error) {
+		return &FindProviders2Result{Providers: []*FindProvidersProvider{}}, nil
+	})
+	destinations, err := fixture.generator.NextDestinationsContext(ctx, 1, nil, "quality")
+	AssertEqual(t, err, nil)
+	AssertEqual(t, destinations, map[MultiHopId]DestinationStats{
+		stored.Destination: {Location: stored.Location, undiscovered: true},
+	})
+	args, err := fixture.generator.NewClientArgsForDestinationContext(ctx, stored.Destination)
+	AssertEqual(t, err, nil)
+
+	state := fixture.generator.identityState
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
+	identities := state.snapshotWithLock()
+	if len(identities) != 1 || identities[0].ClientId != args.ClientId {
+		t.Fatalf("%d clients recorded, want the one dialed", len(identities))
+	}
+	AssertEqual(t, identities[0].Destination, stored.Destination)
+	AssertEqual(t, identities[0].Location, stored.Location)
+}
+
 // With post-quantum encryption the platform's confirmation answers each
 // restored and fixed provider's location, fresher than a saved one, and the
 // destinations take it.

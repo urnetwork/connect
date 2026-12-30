@@ -141,7 +141,6 @@ func TestSendReceiveParallelLanes(t *testing.T) {
 		clientSettings.SendBufferSettings.IdleTimeout = 300 * time.Second
 		clientSettings.ReceiveBufferSettings.GapTimeout = 300 * time.Second
 		clientSettings.ReceiveBufferSettings.IdleTimeout = 300 * time.Second
-		clientSettings.ContractManagerSettings.LegacyCreateContract = true
 		applyTestEncryptionSettings(clientSettings, encryptionModeOff)
 		return clientSettings
 	}
@@ -208,9 +207,10 @@ func TestSendReceiveParallelLanes(t *testing.T) {
 		for range 4 {
 			err := a.ContractManager().HandleControlFrame(
 				ContractKey{
-					Destination:       DestinationId(bClientId),
-					ForceStream:       l.fs,
-					CompanionContract: l.cc,
+					Destination:         DestinationId(bClientId),
+					ForceStream:         l.fs,
+					CompanionContract:   l.cc,
+					EncryptionCompanion: l.cc,
 				},
 				requireContractResult(
 					protocol.ProvideMode_Network,

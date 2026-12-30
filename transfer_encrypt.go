@@ -612,6 +612,13 @@ type EncryptionSettings struct {
 	// Required (never expose application data in plaintext to/from a peer for
 	// which a session is expected). See EncryptionMode.
 	Mode EncryptionMode
+	// KeepBacklogOnPeerSessionLoss, under EncryptionModeRequired, keeps what waits
+	// to be sent to a peer that lost its session with this client, as one that
+	// restarted: the handshake starts again at once, and the backlog goes out
+	// sealed under the new epoch. Unset, the backlog fails at once and the next
+	// send starts anew, which is sooner for a sender that asks again by itself.
+	// The other modes always keep it.
+	KeepBacklogOnPeerSessionLoss bool
 	// KeyExchangeGroups, when non-empty, are the TLS key-exchange groups this
 	// client's per-peer sessions offer and accept, in preference order, in both
 	// roles, in place of the configured list (connect's own,
@@ -648,7 +655,7 @@ type EncryptionSettings struct {
 	// Ends the plaintext fallback, under EncryptionModeOpportunistic, for a peer
 	// that has sealed. Once a session with the peer seals, the peer acts as under
 	// EncryptionModeRequired: an application send waits for a cipher or is
-	// refused, and a plaintext application pack from it is dropped and audited.
+	// refused, and a plaintext application pack from it is dropped.
 	// Handshake frames, acks and no-session peers stay exempt, as Required
 	// exempts them. A peer that has not sealed keeps Opportunistic's plaintext,
 	// so a peer that never forms a session is still served.
@@ -3976,6 +3983,13 @@ func (self *peerEncryptionSession) RequireEncryption() bool {
 	return self.stickyRequired != nil && self.stickyRequired.latched()
 }
 
+// Whether what waits to be sent ends, with an error, together with the epochs of
+// a peer that lost its session with this side (`handleUnknownWrapNack`).
+func (self *peerEncryptionSession) endsBacklogWithPeerSession() bool {
+	return self.settings != nil && self.settings.Mode == EncryptionModeRequired &&
+		!self.settings.KeepBacklogOnPeerSessionLoss
+}
+
 // Tells the latch that a sequence of this session took a contract: a seal reaches
 // it, and if this session is sealed now the latch does. A contract taken unsealed
 // waits for a seal, so a peer that has stopped sealing cannot stretch the latch by
@@ -4462,6 +4476,9 @@ func (self *peerEncryptionSession) markEstablishedWithLock(e *tlsHandshakeEpoch)
 	self.peerSealsEstablished.Store(false)
 	if self.stickyRequired != nil {
 		self.stickyRequired.seal()
+	}
+	if self.endsBacklogWithPeerSession() {
+		self.nextUnknownWrapNackRestartTime = time.Now().Add(self.unknownWrapNackRestartCooldown())
 	}
 	self.clearInitialHandshakeFailureWithLock()
 	self.notifyRequiredCipherChangedWithLock()
@@ -6591,12 +6608,15 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 //     active-injection resistance — Required exists for that.
 //   - Required: the entry gate holds new application packs at cipher-nil and
 //     the write backstop refuses sequenced backlog, so nothing is ever
-//     plaintext; the handshake controls lead the recovery and application
-//     flow resumes sealed under the fresh epoch. A forged nack costs a
-//     rate-limited re-handshake, never a downgrade.
+//     plaintext. Where it ends its backlog with the peer's session
+//     (`endsBacklogWithPeerSession`), the backlog fails at once, and the next
+//     send opens a sequence and a handshake of its own. One nack is honoured
+//     per cooldown. Otherwise the handshake controls lead the recovery and
+//     application flow resumes sealed under the fresh epoch, the backlog with
+//     it. A nack never leads to a downgrade.
 //   - Opportunistic with `EncryptionSettings.StickyRequired`: this session's
-//     peer has sealed, so it is latched and the Required case holds. The nack
-//     wins no plaintext.
+//     peer has sealed, so it is latched and the second Required case holds. The
+//     nack wins no plaintext.
 //
 // Restarting the handshake WITHOUT demoting cannot work here: rekey
 // continuity would keep sealing the backlog under the dead epoch, the
@@ -6606,7 +6626,7 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 // that never fills (the §8.1 head-of-line shape; both observed directly).
 // Client-role only: in TLS only the client can initiate.
 //
-// Under Required the demoted backlog cannot fill that gap either, since it is
+// Under Required a backlog that is kept cannot fill that gap either, since it is
 // never resent in plaintext, and a restarted peer never saw the sequence's
 // head. The recovery reaches such a peer anyway (QD-1176): its responder takes
 // the recovery ClientHello from the receive loop
@@ -6640,6 +6660,14 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 	}
 	self.oweResealForNack(nackEpochId)
 	demoted := func() bool {
+		var backlog *SendBuffer
+		if self.endsBacklogWithPeerSession() && self.client != nil && self.client.sendBuffer != nil {
+			// the backlog ends with its epochs in one step: no send finds or
+			// opens a sequence in between
+			backlog = self.client.sendBuffer
+			backlog.mutex.Lock()
+			defer backlog.mutex.Unlock()
+		}
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		if self.role != sequenceTlsRoleClient {
@@ -6697,6 +6725,14 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 		self.establishedEpoch = nil
 		self.establishedSealGeneration.Store(0)
 		self.peerSealsEstablished.Store(false)
+		if self.endsBacklogWithPeerSession() {
+			self.epoch = nil
+			self.notifyRequiredCipherChangedWithLock()
+			if backlog != nil {
+				backlog.cancelSessionSendSequencesWithLock(self)
+			}
+			return true
+		}
 		self.buildAndStartEpochWithLock()
 		// Every attempt minted before the new one is dropped, so are its handshake
 		// records still queued or retransmittable: a peer that lost its session

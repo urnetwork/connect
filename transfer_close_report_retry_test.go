@@ -193,12 +193,10 @@ func (self closeReportOutcomeVerbose) Infof(format string, args ...any) {
 	}
 }
 
-// Transfer-only lifecycle settings whose contract manager keeps its provide
-// ping parked and logs through log.
+// Transfer-only lifecycle settings whose contract manager logs through log.
 func closeReportRetryClientSettings(log Logger) *ClientSettings {
 	settings := closeWaitClientSettings()
 	settings.ContractManagerSettings = DefaultContractManagerSettingsNoNetworkEvents()
-	settings.ContractManagerSettings.ProvidePingTimeout = time.Hour
 	settings.Log = log
 	return settings
 }

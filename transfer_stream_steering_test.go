@@ -193,7 +193,6 @@ func TestReceiveTransferKeySurvivesBufferedBatch(t *testing.T) {
 		key,
 		DefaultReceiveBufferSettings(),
 	)
-	receiveSequence.peerAudit = NewSequencePeerAudit(client, expectedSource, 0)
 
 	callbackCount := 0
 	callback := func(source TransferPath, frames []*protocol.Frame, peer Peer) {
@@ -303,7 +302,6 @@ func TestReceiveFirstStreamedContractRoutesAckAndRemovesAlias(t *testing.T) {
 		false,
 		settings.ReceiveBufferSettings,
 	)
-	receiveSequence.peerAudit = NewSequencePeerAudit(client, source, 0)
 	contract := streamManagerVerifiedContract(
 		t,
 		client,
@@ -566,11 +564,6 @@ func TestVerifiedReceiveContractAliasSurvivesSequenceAndStreamGenerations(t *tes
 		sequenceTlsRoleServer,
 		false,
 		settings.ReceiveBufferSettings,
-	)
-	receiveSequence.peerAudit = NewSequencePeerAudit(
-		client,
-		SourceId(finalSourceId),
-		0,
 	)
 	contract := streamManagerVerifiedContract(
 		t,
@@ -1094,7 +1087,7 @@ func TestContractResponseAfterRoutePromotionDoesNotReopenDirectQueue(t *testing.
 		t.Fatal("in-flight request did not retain its queue generation")
 	}
 
-	client.ContractManager().FlushContractQueue(directKey, true)
+	client.ContractManager().FlushContractQueue(directKey, false)
 	if !directQueue.Drained() {
 		t.Fatal("route promotion did not drain the request's queue generation")
 	}

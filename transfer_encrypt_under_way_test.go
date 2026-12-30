@@ -94,7 +94,7 @@ func TestAttemptTakenEarlyOutlivesTheClientHelloBeforeIt(t *testing.T) {
 			// what the peer waits for, and whether its own proof does
 			goOn := make(chan struct{})
 			var ownProofWaits atomic.Bool
-			pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
 				// one sequence carries both attempts, and the second follows the first at once
 				settings.SendBufferSettings.AckTimeout = 10 * time.Minute
 				settings.SendBufferSettings.IdleTimeout = 10 * time.Minute

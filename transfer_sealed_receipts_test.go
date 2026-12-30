@@ -22,7 +22,7 @@ import (
 
 func newSealedReceiptsPair(t *testing.T, sealReceipts [2]bool, configure func(int, *ClientSettings)) *tlsWirePair {
 	t.Helper()
-	return newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, s *ClientSettings) {
+	return newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, s *ClientSettings) {
 		s.EncryptionSettings.SealReceipts = sealReceipts[side]
 		if configure != nil {
 			configure(side, s)
@@ -135,10 +135,10 @@ func (self *sealedReceiptsLog) note(side int, wire []byte) (*protocol.TransferFr
 			if !sealed {
 				self.readable = append(self.readable, messageId)
 			} else if !ack.Selective && RequireIdFromBytes(ack.SequenceId) == self.sequenceId {
-				self.lists = append(self.lists, ack.PlaintextSequenceRanges)
+				self.lists = append(self.lists, ack.PlaintextSequenceRanges.GetNumbers())
 			}
 		}
-		self.lines = append(self.lines, fmt.Sprintf("%s from %d: receipt of %s sealed %t selective %t for sealed %t lists %v", time.Since(self.startTime), side, messageId, sealed, ack.Selective, self.sealedIds[messageId], ack.PlaintextSequenceRanges))
+		self.lines = append(self.lines, fmt.Sprintf("%s from %d: receipt of %s sealed %t selective %t for sealed %t lists %v", time.Since(self.startTime), side, messageId, sealed, ack.Selective, self.sealedIds[messageId], ack.PlaintextSequenceRanges.GetNumbers()))
 	}
 	return frame, sealed
 }
@@ -278,6 +278,46 @@ func TestSealedMessageIsAcknowledgedBySealedReceiptsOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A receipt in plaintext that says a sealed message is held there marks nothing. The message is written again as if there had
+// been none, and arrives.
+func TestGroupedReceiptInPlaintextHoldsNoSealedMessage(t *testing.T) {
+	ownedTestWireSynctest(t, func(t *testing.T) {
+		p := newSealedReceiptsPair(t, [2]bool{true, true}, nil)
+		defer p.close()
+		p.requireReaches(0, "first")
+		receipt, messageId, sequenceId, number := p.sendLost("waits")
+		ranges := varints(0, number+2)
+		for order, named := range []Id{NewId(), messageId} {
+			p.write(0, &protocol.TransferFrame{
+				TransferPath: sendTransferPath(p.ids[1], DestinationId(p.ids[0])).ToProtobuf(),
+				Ack: &protocol.Ack{MessageId: named.Bytes(), SequenceId: sequenceId.Bytes(), Selective: order == 1,
+					Held: &protocol.HeldMessages{Receiver: 7, Order: uint64(order + 1), Ranges: ranges}},
+			})
+			requireNoResult(t, "waits", receipt)
+			sequences := p.clients[0].sendBuffer
+			unmarked := false
+			sequences.mutex.Lock()
+			for _, sequence := range sequences.sendSequences {
+				sequence.resendQueue.stateLock.Lock()
+				item := sequence.resendQueue.messageIdItems[messageId]
+				unmarked = unmarked || item != nil && !item.selectiveAcked
+				sequence.resendQueue.stateLock.Unlock()
+			}
+			sequences.mutex.Unlock()
+			if !unmarked {
+				t.Fatal("the sealed message is marked as held there")
+			}
+		}
+		p.setWirePolicy(nil)
+		if err := p.waitResult("the receipt of the message that waited", receipt); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(p.deliveries(1), "waits") {
+			t.Fatal("the message was not delivered")
+		}
+	})
 }
 
 // Every receipt that follows the first sealed Pack of a sequence is sealed. A Pack in plaintext beside it has one of its own,

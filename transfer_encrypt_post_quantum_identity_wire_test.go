@@ -357,7 +357,7 @@ func TestRequiredSessionBegunBeforeThePeerPublishedItsKey(t *testing.T) {
 		ids := [2]Id{NewId(), NewId()}
 		var published atomic.Bool
 		listings := tlsWirePostQuantumListings(t, ids)
-		p := newTlsWirePair(t, ids, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+		p := newKeptBacklogWirePair(t, ids, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
 			listings(side, settings)
 			if side != 0 {
 				return

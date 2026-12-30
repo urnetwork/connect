@@ -9,7 +9,6 @@ import "testing"
 func newWindowPhysicalH1PolicyContract() (*Client, Id, *SendSequence) {
 	settings := DefaultSendBufferSettings()
 	settings.WindowSizing = WindowSizingFromDelivery
-	settings.ReliableAdmissionBoundedByDelivery = false
 	settings.ApplyWindowSizing()
 	settings.ResendQueueBudget = NewTransferMemoryBudget(8 * 1024 * 1024)
 	destination := NewId()
@@ -67,13 +66,12 @@ func TestWindowPhysicalH1PolicyGateRejectsWrongArmWithFreshEvidence(t *testing.T
 	}
 }
 
-// The enum alone cannot certify a rule disabled by scale, budget, or competing
-// admission. These are configuration failures regardless of current evidence.
+// The enum alone cannot certify a rule disabled by scale or budget. These are
+// configuration failures regardless of current evidence.
 func TestWindowPhysicalH1PolicyGateRejectsDisabledConstructor(t *testing.T) {
 	for _, disable := range []func(*SendBufferSettings){
 		func(settings *SendBufferSettings) { settings.DeliverySizedWindowScale = 0 },
 		func(settings *SendBufferSettings) { settings.ResendQueueBudget = nil },
-		func(settings *SendBufferSettings) { settings.ReliableAdmissionBoundedByDelivery = true },
 	} {
 		client, destination, _ := newWindowPhysicalH1PolicyContract()
 		disable(client.sendBuffer.sendBufferSettings)
@@ -95,7 +93,6 @@ func TestWindowPhysicalH1PolicyGateRejectsWrongSequenceConfiguration(t *testing.
 		func(sequence *SendSequence) { sequence.sendBufferSettings.DeliverySizedWindowScale++ },
 		func(sequence *SendSequence) { sequence.deliveredBytes = nil },
 		func(sequence *SendSequence) { sequence.resendQueue = newResendQueue(nil, 0) },
-		func(sequence *SendSequence) { sequence.sendBufferSettings.ReliableAdmissionBoundedByDelivery = true },
 	} {
 		client, destination, sequence := newWindowPhysicalH1PolicyContract()
 		change(sequence)

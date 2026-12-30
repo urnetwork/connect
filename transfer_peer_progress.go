@@ -66,6 +66,13 @@ func unknownWrapReport(pack *protocol.Pack) bool {
 	})
 }
 
+// Whether a grouped acknowledgement answers no message for the first time: an answer
+// returns the message's tag. One may tell of a delivery whose first answer was lost. That
+// advances the head, and the lifetime counts from that by itself.
+func namesNoArrival(ack *protocol.Ack) bool {
+	return ack != nil && ack.Held != nil && ack.Tag == nil
+}
+
 // Records that a frame from peer arrived. Runs on the receive pump; a stamp is
 // rewritten at most once per uplinkStampCoarseness. A client that does not
 // follow peer progress stamps nothing.

@@ -17,7 +17,7 @@ import (
 // it comes back.
 func TestClientHelloGoesAgainWhenItsSequenceEnds(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			settings.SendBufferSettings.AckTimeout = 10 * time.Second
 		})
 		defer pair.close()
@@ -60,7 +60,7 @@ func TestClientHelloGoesAgainWhenItsSequenceEnds(t *testing.T) {
 // still open then, and comes about with the answer on the next one.
 func TestAnswerToAClientHelloGoesAgainWhenItsSequenceEnds(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			settings.SendBufferSettings.AckTimeout = 10 * time.Second
 		})
 		defer pair.close()
@@ -131,7 +131,7 @@ func TestWholeAnswerRecordIsNoHelloRetryRequest(t *testing.T) {
 func TestClientHelloBehindWhatMayNoLongerGoReachesThePeer(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
 		const ackTimeout = 30 * time.Second
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
 			settings.EncryptionSettings.StickyRequired = true
 			settings.EncryptionSettings.TlsTimeout = 20 * time.Second

@@ -236,7 +236,7 @@ func TestSealedLanesStayWithinTheirBound(t *testing.T) {
 func TestEndedSealedSequenceIsDeliveredOnce(t *testing.T) {
 	for _, laneCount := range []int{DefaultReceiveBufferSettings().SupersededSequenceLaneCount, 0} {
 		ownedTestWireSynctest(t, func(t *testing.T) {
-			p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
+			p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
 				// the sessions outlast the receive sequences
 				s.SendBufferSettings.IdleTimeout = time.Hour
 				s.ReceiveBufferSettings.SupersededSequenceLaneCount = laneCount

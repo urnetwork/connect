@@ -459,7 +459,7 @@ func TestEarlyClientHellosOfASourceTakeABurstThenOneAnInterval(t *testing.T) {
 // not wait until that sequence has ended.
 func TestRestartedOpportunisticResponderTakesTheClientHelloEarly(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
 			if side == 1 {
 				settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
 			}
@@ -489,7 +489,7 @@ func TestRestartedOpportunisticResponderTakesTheClientHelloEarly(t *testing.T) {
 // both ways, the one that waited sealed for the new process.
 func TestRestartedClientTakesTheAnswerToItsHandshakeEarly(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
 		defer pair.close()
 		pair.requireReaches(0, "before")
 		pair.setWirePolicy(func(int, []byte) bool { return false })

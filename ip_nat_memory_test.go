@@ -947,7 +947,7 @@ func TestNatMemoryProtocolQueueFullRefusalKeepsOwnerAndRecovers(t *testing.T) {
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	var held atomic.Bool
-	processed := make(chan struct{}, providerReturnBatchMaxFrames+2)
+	processed := make(chan struct{}, natMemoryQueueCount+2)
 	nat.beforeSendPacketForTest = func(*SendPacket) {
 		if held.CompareAndSwap(false, true) {
 			close(entered)
@@ -972,8 +972,8 @@ func TestNatMemoryProtocolQueueFullRefusalKeepsOwnerAndRecovers(t *testing.T) {
 		t.Fatal("could not fill DATA before protocol admission")
 	}
 	fill = available
-	if cap(nat.sendPackets) != providerReturnBatchMaxFrames || budget.Available() != 0 {
-		t.Fatal("fixture lost the real16-entry ingress queue or full DATA budget")
+	if cap(nat.sendPackets) != natMemoryQueueCount || budget.Available() != 0 {
+		t.Fatal("fixture lost the full ingress queue or full DATA budget")
 	}
 	path := &IpPath{Version: 4, Protocol: IpProtocolTcp, SourceIp: net.IPv4(10, 0, 0, 1), SourcePort: 40000,
 		DestinationIp: net.IPv4(203, 0, 113, 1), DestinationPort: 443}
@@ -992,10 +992,10 @@ func TestNatMemoryProtocolQueueFullRefusalKeepsOwnerAndRecovers(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first actual shard owner did not reach its barrier")
 	}
-	for range providerReturnBatchMaxFrames {
+	for range natMemoryQueueCount {
 		offer()
 	}
-	if len(nat.sendPackets) != providerReturnBatchMaxFrames {
+	if len(nat.sendPackets) != natMemoryQueueCount {
 		t.Fatal("real shard barrier did not saturate exact ingress count")
 	}
 	refused := MessagePoolCopy(template)
@@ -1010,11 +1010,11 @@ func TestNatMemoryProtocolQueueFullRefusalKeepsOwnerAndRecovers(t *testing.T) {
 		refused = nil
 		t.Fatal("zero-wait protocol send bypassed the full ingress queue")
 	}
-	if !bytes.Equal(refused, template) || budget.Stats() != before || len(nat.sendPackets) != providerReturnBatchMaxFrames {
+	if !bytes.Equal(refused, template) || budget.Stats() != before || len(nat.sendPackets) != natMemoryQueueCount {
 		t.Fatal("count refusal consumed caller ownership or modified byte admission")
 	}
 	unblock()
-	for range providerReturnBatchMaxFrames + 1 {
+	for range natMemoryQueueCount + 1 {
 		select {
 		case <-processed:
 		case <-ctx.Done():
@@ -1030,7 +1030,10 @@ func TestNatMemoryProtocolQueueFullRefusalKeepsOwnerAndRecovers(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("recovered exact ACK owner did not reach final NAT disposition")
 	}
-	if budget.Stats() != before || budget.Available() != 0 {
+	after := budget.Stats()
+	// only counted, and only while they wait
+	after.CountedByteCount = before.CountedByteCount
+	if after != before || budget.Available() != 0 {
 		t.Fatal("protocol count recovery required DATA capacity or a byte reserve")
 	}
 	t.Logf("queue_count_cap=%d forced_zero_wait_refusals=1 same_owner_recovered=true packet_byte_claim=0", cap(nat.sendPackets))

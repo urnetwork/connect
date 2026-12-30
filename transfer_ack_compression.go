@@ -3,6 +3,7 @@ package connect
 import (
 	"cmp"
 	"maps"
+	mathrand "math/rand/v2"
 	"slices"
 	"sync"
 	"time"
@@ -51,16 +52,22 @@ type sequenceAckWindow struct {
 	plaintextHeadAck     *sequenceAck
 	plaintextHeadPending bool
 	selectiveAcks        map[Id]sequenceAck
+	// The map of the last Snapshot(true), which its consumer can still read.
+	takenSelectiveAcks map[Id]sequenceAck
 	// Recovery requests never acknowledge delivery and therefore remain
 	// separate from both cumulative and selective acknowledgement windows.
 	contractMissingAcks map[Id]sequenceAck
-	// The ledger that counts what the two maps hold (countAcksWithLock): nil
-	// for a window without one, and once the sequence is done with it. The
-	// other three are the most entries each map has held, and what is counted.
-	memoryBudget            *TransferMemoryBudget
-	maxSelectiveAckCount    int
-	maxContractMissingCount int
-	countedByteCount        ByteCount
+	// (transfer_ack_grouped.go)
+	group ackGroup
+	// The ledger that counts what the maps hold (countAcksWithLock): nil for a
+	// window without one, and once the sequence is done with it. The others
+	// are the most entries each map has held, and what is counted.
+	memoryBudget              *TransferMemoryBudget
+	maxSelectiveAckCount      int
+	maxTakenSelectiveAckCount int
+	maxContractMissingCount   int
+	countedByteCount          ByteCount
+	countedHeldByteCount      ByteCount
 	// A gap is proved once per cumulative head, independently of snapshots.
 	// Retain a bounded set of distinct evidence across compression intervals;
 	// repeating the same proof must not disable compression under sustained loss.
@@ -91,8 +98,10 @@ func newSequenceAckWindowWithGapWake(gapWakeSelectiveCount int) *sequenceAckWind
 		headQuietNotify:       make(chan struct{}, 1),
 		ackUpdateCount:        0,
 		selectiveAcks:         map[Id]sequenceAck{},
+		takenSelectiveAcks:    map[Id]sequenceAck{},
 		contractMissingAcks:   map[Id]sequenceAck{},
 		gapNotify:             make(chan struct{}, 1),
+		group:                 ackGroup{receiver: mathrand.Uint32()},
 		gapWakeSelectiveCount: min(gapWakeSelectiveCount, ackResponseMaxCount),
 	}
 }
@@ -101,15 +110,18 @@ func newSequenceAckWindowWithGapWake(gapWakeSelectiveCount int) *sequenceAckWind
 // small work is (TransferMemoryBudget.Count). A map keeps its slots when its
 // entries are sent, so the count follows the most each has held, until close.
 func (self *sequenceAckWindow) countAcksWithLock() {
+	heldByteCount := self.group.retainedByteCount()
 	if self.memoryBudget == nil || len(self.selectiveAcks) <= self.maxSelectiveAckCount &&
-		len(self.contractMissingAcks) <= self.maxContractMissingCount {
+		len(self.contractMissingAcks) <= self.maxContractMissingCount && heldByteCount == self.countedHeldByteCount {
 		return
 	}
+	self.countedHeldByteCount = heldByteCount
 	self.maxSelectiveAckCount = max(self.maxSelectiveAckCount, len(self.selectiveAcks))
 	self.maxContractMissingCount = max(self.maxContractMissingCount, len(self.contractMissingAcks))
 	entryByteCount := ByteCount(unsafe.Sizeof(Id{}) + unsafe.Sizeof(sequenceAck{}))
 	byteCount := mapByteCount(self.maxSelectiveAckCount, entryByteCount) +
-		mapByteCount(self.maxContractMissingCount, entryByteCount)
+		mapByteCount(self.maxTakenSelectiveAckCount, entryByteCount) +
+		mapByteCount(self.maxContractMissingCount, entryByteCount) + heldByteCount
 	self.memoryBudget.Count(byteCount - self.countedByteCount)
 	self.countedByteCount = byteCount
 }
@@ -155,6 +167,7 @@ func (self *sequenceAckWindow) Pending() bool {
 	self.ackLock.Lock()
 	defer self.ackLock.Unlock()
 	return 0 < self.ackUpdateCount ||
+		self.group.pending ||
 		0 < len(self.selectiveAcks) ||
 		0 < len(self.contractMissingAcks) ||
 		self.plaintextHeadPending
@@ -167,6 +180,7 @@ func (self *sequenceAckWindow) sealReceipts() {
 	self.ackLock.Lock()
 	defer self.ackLock.Unlock()
 	self.sealed = true
+	self.group.sealWithLock()
 	if !self.hasHeadAck || !self.headAck.unwrapped {
 		return
 	}
@@ -296,6 +310,7 @@ func (self *sequenceAckWindow) Update(ack sequenceAck) {
 	func() {
 		self.ackLock.Lock()
 		defer self.ackLock.Unlock()
+		self.holdWithLock(ack)
 		self.updateWithLock(ack, 0)
 	}()
 	if self.afterUpdateForTest != nil {
@@ -354,6 +369,14 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 	self.ackLock.Lock()
 	defer self.ackLock.Unlock()
 	for _, ack := range acks {
+		if ack.grouped && ack.answersNewest() {
+			// what is held may have changed since: only the answer is due again
+			if !self.group.pending {
+				self.group.answerWithLock(ack)
+			}
+			self.Wake()
+			continue
+		}
 		var newer sequenceAck
 		var exists bool
 		if ack.contractMissing {
@@ -581,27 +604,25 @@ func (self *sequenceAckWindow) updateWithLock(ack sequenceAck, deliveredByteCoun
 }
 
 // Snapshot is returned by value: it is consumed immediately by the caller and
-// never retained, so a heap allocation per snapshot is pure waste. The caller
-// always receives a copy of (or nil for) the selective acks, never the live
-// map, so the live map can be cleared and reused on reset.
+// never retained, so a heap allocation per snapshot is pure waste. With reset
+// the one draining consumer receives the map of the selective acks itself. It
+// is the consumer's until it calls Snapshot(true) again, which takes it back,
+// clears it and hands over the other one. Without reset it is a copy.
 func (self *sequenceAckWindow) Snapshot(reset bool) sequenceAckWindowSnapshot {
 	self.ackLock.Lock()
 	defer self.ackLock.Unlock()
 
-	// build the selective-ack copy lazily so the common in-order case (a
-	// cumulative head ack with no selective acks) allocates no map.
-	var selectiveAcksAfterHead map[Id]sequenceAck
+	// the two maps change places. A copy would have the slots of the largest
+	// burst each time, however few are new.
+	selectiveAcks := self.selectiveAcks
+	if reset {
+		self.selectiveAcks, self.takenSelectiveAcks = self.takenSelectiveAcks, self.selectiveAcks
+		self.maxSelectiveAckCount, self.maxTakenSelectiveAckCount = self.maxTakenSelectiveAckCount, self.maxSelectiveAckCount
+	} else {
+		selectiveAcks = maps.Clone(selectiveAcks)
+	}
 	if 0 < self.ackUpdateCount {
-		for messageId, ack := range self.selectiveAcks {
-			if self.headAck.sequenceNumber < ack.sequenceNumber {
-				if selectiveAcksAfterHead == nil {
-					selectiveAcksAfterHead = map[Id]sequenceAck{}
-				}
-				selectiveAcksAfterHead[messageId] = ack
-			}
-		}
-	} else if 0 < len(self.selectiveAcks) {
-		selectiveAcksAfterHead = maps.Clone(self.selectiveAcks)
+		maps.DeleteFunc(selectiveAcks, func(_ Id, ack sequenceAck) bool { return ack.sequenceNumber <= self.headAck.sequenceNumber })
 	}
 
 	var contractMissingAcks map[Id]sequenceAck
@@ -613,13 +634,13 @@ func (self *sequenceAckWindow) Snapshot(reset bool) sequenceAckWindowSnapshot {
 		ackNotify:           self.ackNotify,
 		headAck:             self.headAck,
 		ackUpdateCount:      self.ackUpdateCount,
-		selectiveAcks:       selectiveAcksAfterHead,
+		selectiveAcks:       selectiveAcks,
 		contractMissingAcks: contractMissingAcks,
 	}
 
 	if reset {
-		// keep the head ack in place. clear() reuses the live map's storage
-		// instead of allocating a fresh map; the caller holds only a copy.
+		// keep the head ack in place. clear() reuses the storage of the map
+		// that the caller had before.
 		self.consumeHeadConnectedRaceResetWithLock()
 		self.ackUpdateCount = 0
 		self.cumulativeProgressPending = false
@@ -663,11 +684,16 @@ func (self *sequenceAckWindow) takeResponseKeepingBurstCredit(scratch []sequence
 	defer self.ackLock.Unlock()
 	limit = min(limit, ackResponseMaxCount)
 	if limit <= 0 {
-		return scratch[:0], self.ackUpdateCount != 0 || len(self.selectiveAcks) != 0 || len(self.contractMissingAcks) != 0
+		return scratch[:0], self.ackUpdateCount != 0 || self.group.pending || len(self.selectiveAcks) != 0 || len(self.contractMissingAcks) != 0
 	}
 	acks := scratch[:0]
-	if self.ackUpdateCount != 0 {
+	if self.group.pending || self.group.on && self.ackUpdateCount != 0 {
+		acks = append(acks, self.takeGroupedWithLock(self.ackUpdateCount != 0))
+		limit = max(1, limit-ackResponseHeldEntryCount)
+	} else if self.ackUpdateCount != 0 {
 		acks = append(acks, self.headAck)
+	}
+	if self.ackUpdateCount != 0 {
 		self.consumeHeadConnectedRaceResetWithLock()
 		self.ackUpdateCount = 0
 		self.cumulativeProgressPending = false
@@ -682,7 +708,8 @@ func (self *sequenceAckWindow) takeResponseKeepingBurstCredit(scratch []sequence
 	}
 	headCount := len(acks)
 	for id, ack := range self.selectiveAcks {
-		if self.hasHeadAck && ack.sequenceNumber <= self.headAck.sequenceNumber {
+		if self.hasHeadAck && ack.sequenceNumber <= self.headAck.sequenceNumber ||
+			self.group.on && !ack.deliveredImmediately && !(self.sealed && ack.unwrapped) {
 			delete(self.selectiveAcks, id)
 			continue
 		}
@@ -749,6 +776,9 @@ func (self *sequenceAckWindow) takeQuietHead(now time.Time, quiet time.Duration)
 		return sequenceAck{}, false, deadline
 	}
 	ack := self.headAck
+	if self.group.on {
+		ack = self.takeGroupedWithLock(true)
+	}
 	self.consumeHeadConnectedRaceResetWithLock()
 	self.ackUpdateCount = 0
 	self.cumulativeProgressPending = false

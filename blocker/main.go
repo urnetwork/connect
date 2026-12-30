@@ -480,7 +480,7 @@ func makePepper(pepperHex string) (string, error) {
 	if pepperHex != "" {
 		raw, err := hex.DecodeString(pepperHex)
 		if err != nil {
-			return "", fmt.Errorf("-pepper-hex: %w", err)
+			return "", errors.New("-pepper-hex is not hex")
 		}
 		if len(raw) != 32 {
 			return "", fmt.Errorf("-pepper-hex must decode to 32 bytes, got %d", len(raw))

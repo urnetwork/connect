@@ -13,6 +13,7 @@
 # <package directory, relative to connect> <test>
 . TestExtenderDirectoryScaleAMillionGossipRecords
 . TestExtenderPeerPingerScaleAHundredThousandPeers
+. TestGroupedAckTakesNoMemoryAtTheClient
 . TestIcmpBudgetItemIsAdditive
 . TestIcmpFlowMemoryFootprint
 . TestIpAssocKeptWorkTakesNoMoreMemory

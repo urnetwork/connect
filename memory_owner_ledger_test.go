@@ -32,7 +32,6 @@ func TestTransferMemoryOwnerLedgerJoinedLifecycle(t *testing.T) {
 			settings.SendBufferSettings.AckBufferSize = 11
 			settings.ReceiveBufferSettings.SequenceBufferSize = 7
 			settings.ReceiveBufferSettings.H1SequenceBufferSize = 7
-			settings.ReceiveBufferSettings.H1SequenceBufferAdaptiveMaxSize = 0
 			settings.ForwardBufferSettings.SequenceBufferSize = 13
 			switch kind {
 			case "send":

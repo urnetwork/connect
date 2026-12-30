@@ -45,7 +45,7 @@ func TestProviderUdpReturnContractResearchGate(t *testing.T) {
 				}
 			}
 		}
-		if ipPacketTransferAckRequired(&IpPath{Protocol: IpProtocolUdp}, true, false, true) {
+		if ipPacketTransferAckRequired(&IpPath{Protocol: IpProtocolUdp}, true, true) {
 			t.Error("provider return policy changed normal client UDP outbound")
 		}
 	})

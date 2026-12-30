@@ -80,7 +80,8 @@ func (self *mtuUdpReadConsumer) abort() {
 	self.released()
 }
 
-// Real sockets exercise both pre-read peeking and the non-SyscallConn fallback.
+// Real sockets exercise both the peek before the read and, without a SyscallConn, the
+// read before the credit. Neither asks for credit that a refused datagram would need.
 // A final valid datagram is the delivery barrier, including under the old bug.
 func TestUdpPortableReaderRejectsOversizedDatagram(t *testing.T) {
 	assertMessagePoolOwnership(t)
@@ -162,11 +163,8 @@ func TestUdpPortableReaderRejectsOversizedDatagram(t *testing.T) {
 						t.Fatalf("opaque=%t admitted=%t payload %d changed", opaque, admitted, i)
 					}
 				}
-				if admitted && !opaque && (len(collector.prepared) != 2 || collector.prepared[0] != maximum || collector.prepared[1] != len(wanted[1]) || collector.aborted != 0) {
-					t.Fatalf("peek prepared oversized credit: sizes=%v aborts=%d", collector.prepared, collector.aborted)
-				}
-				if admitted && opaque && collector.aborted < 2 {
-					t.Fatal("opaque oversized reads did not abort their admitted leases")
+				if admitted && (len(collector.prepared) != 2 || collector.prepared[0] != maximum || collector.prepared[1] != len(wanted[1]) || collector.aborted != 0) {
+					t.Fatalf("opaque=%t prepared credit for another size: sizes=%v aborts=%d", opaque, collector.prepared, collector.aborted)
 				}
 				if sequence.returnReadPending.Load() || settings.MemoryBudget.UsedByteCount() != 0 {
 					t.Fatal("joined portable reader retained a lease or flow budget")

@@ -48,7 +48,6 @@ func TestUdpTransferMatchedWirePolicy(t *testing.T) {
 							channel.ctx, channel.client = fixture.ctx, fixture.sender
 							if !policy.defaults {
 								channel.settings.UdpTransferNoAck = noAck
-								channel.settings.UdpCollapsePrevention = false
 							}
 							channel.performanceProfile = &PerformanceProfile{AllowDirect: true}
 							destination, err := NewMultiHopId(fixture.receiver.ClientId())
@@ -109,7 +108,7 @@ func TestUdpTransferDefaultPolicyInvariants(t *testing.T) {
 		DefaultRemoteUserNatProviderSettingsWithMemoryTarget(mib(3)),
 		DefaultRemoteUserNatProviderSettingsWithMemoryTarget(mib(24)),
 	} {
-		if !client.UdpTransferNoAck || !provider.UdpTransferNoAck || client.UdpCollapsePrevention {
+		if !client.UdpTransferNoAck || !provider.UdpTransferNoAck {
 			t.Fatal("default UDP policies are not symmetric established NoAck")
 		}
 	}

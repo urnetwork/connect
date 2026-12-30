@@ -298,7 +298,6 @@ func TestDefaultClientBatchesWrappedAndPlaintextTogether(t *testing.T) {
 	defer client.Cancel()
 	source := SourceId(NewId())
 	sequence := NewReceiveSequence(ctx, client, source, NewId(), sequenceTlsRoleServer, false, DefaultReceiveBufferSettings())
-	sequence.peerAudit = NewSequencePeerAudit(client, source, 0)
 
 	var callbacks []int
 	callback := func(_ TransferPath, frames []*protocol.Frame, _ Peer) {

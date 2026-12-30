@@ -23,7 +23,7 @@ const retryWaitReachBound = 5 * time.Second
 // that side 0 wrote for its first attempt: the exchange still holds it when side 1 comes back.
 func newAwayWirePair(t *testing.T) (*tlsWirePair, *[]byte) {
 	defaults := DefaultClientSettings().EncryptionSettings
-	pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+	pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 		settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
 		settings.EncryptionSettings.IdentityProofResendInterval = defaults.IdentityProofResendInterval
 	})
@@ -274,7 +274,7 @@ func TestPeerWhoseReceiptWasItsLastWordEndsTheRetryWait(t *testing.T) {
 // while the attempt is still open, which nobody answers any more. The next one follows as soon as that one has run out.
 func TestAttemptThatARestartedPeerTookIsFollowedAtOnce(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
 		defer pair.close()
 		taken := false
 		pair.setWirePolicy(func(side int, wire []byte) bool {
@@ -332,7 +332,7 @@ func TestClockPutBackKeepsTheInitialRetryWait(t *testing.T) {
 func TestReturnedCarrierKeepsTheWaitAfterAnAnswer(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
 		defaults := DefaultClientSettings().EncryptionSettings
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
 			settings.EncryptionSettings.TlsTimeout = defaults.TlsTimeout
 			if side == 0 {
 				settings.EncryptionSettings.NewPeerClientPublicKeyFetcher = func(Id) func(context.Context) ([]byte, error) {
@@ -387,7 +387,7 @@ func sendProofsAlone(settings *ClientSettings) {
 func TestClientGoesBackToTheEpochOfAPeerThatNeverTookTheRenewal(t *testing.T) {
 	for _, mode := range []EncryptionMode{EncryptionModeRequired, EncryptionModeOpportunistic} {
 		ownedTestWireSynctest(t, func(t *testing.T) {
-			pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 				settings.EncryptionSettings.Mode = mode
 				sendProofsAlone(settings)
 			})
@@ -428,7 +428,7 @@ func TestClientGoesBackToTheEpochOfAPeerThatNeverTookTheRenewal(t *testing.T) {
 func TestRenewalLostInAnOutageIsMadeGoodInEachMode(t *testing.T) {
 	for _, mode := range []EncryptionMode{EncryptionModeRequired, EncryptionModeOpportunistic} {
 		ownedTestWireSynctest(t, func(t *testing.T) {
-			pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+			pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 				settings.EncryptionSettings.Mode = mode
 				sendProofsAlone(settings)
 			})
@@ -472,7 +472,7 @@ func TestRenewalLostInAnOutageIsMadeGoodInEachMode(t *testing.T) {
 // renewal, also while nothing answers the next one.
 func TestClientThatWentBackReadsAPeerThatTookTheRenewal(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
 		defer pair.close()
 		pair.requireReaches(0, "before")
 		session := pair.clients[0].EncryptionSessionManager().Lookup(pair.ids[1], sequenceTlsRoleClient, false)
@@ -570,7 +570,7 @@ func TestClientStartsAnewForAPeerThatNamesARenewalItGaveUp(t *testing.T) {
 // sequence that is sealed under the new epoch has ended and a handshake leads the next one.
 func TestRestartedClientReachesAPeerThatNeverTookItsEpoch(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			sendProofsAlone(settings)
 		})
 		defer pair.close()

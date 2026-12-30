@@ -171,10 +171,11 @@ type sendPackFrame struct {
 	contractAhead         bool
 	connectRace           bool
 	queuedOpeningFeedback bool
-	// plaintextHeard is Pack field 17, zero for none: the sender has read
+	// plaintextHeard is Pack field 18, zero for none: the sender has read
 	// the receiver's Ack.plaintext_sequence_ranges below this number.
 	plaintextHeard     uint32
 	deliverImmediately bool
+	groupedAck         bool
 }
 
 // sizePack returns the encoded size of the Pack submessage body.
@@ -230,8 +231,11 @@ func (m *sendPackFrame) sizePack() int {
 	if m.queuedOpeningFeedback {
 		n += protoSizeTag(16) + 1
 	}
+	if m.groupedAck {
+		n += protoSizeTag(17) + 1
+	}
 	if m.plaintextHeard != 0 {
-		n += protoSizeTag(17) + protoSizeVarint(uint64(m.plaintextHeard))
+		n += protoSizeTag(18) + protoSizeVarint(uint64(m.plaintextHeard))
 	}
 	return n
 }
@@ -303,8 +307,12 @@ func (m *sendPackFrame) appendPack(b []byte) []byte {
 		b = protoAppendTag(b, 16, protoWireVarint)
 		b = append(b, 1)
 	}
-	if m.plaintextHeard != 0 {
+	if m.groupedAck {
 		b = protoAppendTag(b, 17, protoWireVarint)
+		b = append(b, 1)
+	}
+	if m.plaintextHeard != 0 {
+		b = protoAppendTag(b, 18, protoWireVarint)
 		b = protoAppendVarint(b, uint64(m.plaintextHeard))
 	}
 	return b
@@ -407,7 +415,7 @@ type sendAckFrame struct {
 
 	connectedRaceResetPredecessors []byte
 	queuedOpeningCancellation      []byte
-	// nothingDelivered is Ack field 19: on a selective acknowledgement or a
+	// nothingDelivered is Ack field 21: on a selective acknowledgement or a
 	// request for a missing contract, the receiver has delivered no frame of
 	// the sequence (QD-1232). Emitted only when true; absent is every other
 	// acknowledgement.
@@ -415,6 +423,8 @@ type sendAckFrame struct {
 	// plaintextSequenceRanges is Ack field 20: pairs of a first number and a
 	// count of what the receiver went past without a sealed Pack.
 	plaintextSequenceRanges []uint64
+	// nil for a sender that does not read it
+	held *heldMessages
 }
 
 func (m *sendAckFrame) sizeAck() int {
@@ -476,11 +486,14 @@ func (m *sendAckFrame) sizeAck() int {
 		n += protoSizeTag(18) + protowire.SizeBytes(count)
 	}
 	if m.nothingDelivered {
-		n += protoSizeTag(19) + 1
+		n += protoSizeTag(21) + 1
 	}
 	if 0 < len(m.plaintextSequenceRanges) {
-		body := sizeVarints(m.plaintextSequenceRanges)
+		body := sizeSequenceNumberRanges(m.plaintextSequenceRanges)
 		n += protoSizeTag(20) + protoSizeVarint(uint64(body)) + body
+	}
+	if m.held != nil {
+		n += m.held.fieldByteCount()
 	}
 	return n
 }
@@ -562,18 +575,39 @@ func (m *sendAckFrame) appendAck(b []byte) []byte {
 		b = protoAppendTag(b, 18, protoWireBytes)
 		b = protowire.AppendBytes(b, m.queuedOpeningCancellation)
 	}
-	if m.nothingDelivered {
-		b = protoAppendTag(b, 19, protoWireVarint)
-		b = append(b, 1)
+	if m.held != nil {
+		b = protoAppendTag(b, 19, protoWireBytes)
+		b = protoAppendVarint(b, uint64(m.held.byteCount()))
+		b = m.held.append(b)
 	}
 	if 0 < len(m.plaintextSequenceRanges) {
 		b = protoAppendTag(b, 20, protoWireBytes)
+		b = protoAppendVarint(b, uint64(sizeSequenceNumberRanges(m.plaintextSequenceRanges)))
+		b = protoAppendTag(b, 1, protoWireBytes)
 		b = protoAppendVarint(b, uint64(sizeVarints(m.plaintextSequenceRanges)))
 		for _, value := range m.plaintextSequenceRanges {
 			b = protoAppendVarint(b, value)
 		}
 	}
+	if m.nothingDelivered {
+		b = protoAppendTag(b, 21, protoWireVarint)
+		b = append(b, 1)
+	}
 	return b
+}
+
+// The encoded body of a SequenceNumberRanges.
+func sizeSequenceNumberRanges(numbers []uint64) int {
+	body := sizeVarints(numbers)
+	return protoSizeTag(1) + protoSizeVarint(uint64(body)) + body
+}
+
+// Nil for no numbers.
+func sequenceNumberRangesToProtocol(numbers []uint64) *protocol.SequenceNumberRanges {
+	if len(numbers) == 0 {
+		return nil
+	}
+	return &protocol.SequenceNumberRanges{Numbers: numbers}
 }
 
 // The encoded body of a packed repeated varint field.
@@ -960,6 +994,9 @@ type decodedTransferFrame struct {
 	sessionRole                protocol.SequenceRole
 	companion                  bool
 	queuedCancellationSeen     bool
+	// Where an Ack's held part goes, from a reader of one frame at a time (Client.run). The
+	// Ack is only good until that reads another.
+	ackHeld *decodedHeldMessages
 }
 
 // decodedTransferFrame itself contains pointer-bearing protobuf views into its
@@ -1420,18 +1457,21 @@ func decodePack(b []byte) (pack *protocol.Pack, success bool) {
 				return nil, false
 			}
 			pack.Tag = tg
-		case 15, 16:
+		case 15, 16, 17:
 			value, n := consumeConnectRaceField(num, typ, b)
 			if n < 0 {
 				return nil, false
 			}
 			b = b[n:]
-			if num == 15 {
+			switch num {
+			case 15:
 				pack.ConnectRace = value == 1
-			} else {
+			case 16:
 				pack.QueuedOpeningFeedback = value == 1
+			case 17:
+				pack.GroupedAck = value == 1
 			}
-		case 17: // plaintext_heard
+		case 18: // plaintext_heard
 			if typ != protowire.VarintType {
 				return nil, false
 			}
@@ -1593,18 +1633,21 @@ func decodePackOwned(b []byte, prepaid ...*decodedPackOwner) (owner *decodedPack
 				return nil, false
 			}
 			pack.Tag = &owner.tag
-		case 15, 16:
+		case 15, 16, 17:
 			value, n := consumeConnectRaceField(num, typ, b)
 			if n < 0 {
 				return nil, false
 			}
 			b = b[n:]
-			if num == 15 {
+			switch num {
+			case 15:
 				pack.ConnectRace = value == 1
-			} else {
+			case 16:
 				pack.QueuedOpeningFeedback = value == 1
+			case 17:
+				pack.GroupedAck = value == 1
 			}
-		case 17: // plaintext_heard
+		case 18: // plaintext_heard
 			if typ != protowire.VarintType {
 				return nil, false
 			}
@@ -1636,6 +1679,19 @@ func consumeConnectedRaceResetPredecessors(typ protowire.Type, b []byte) ([]byte
 		return nil, n
 	}
 	return value, n
+}
+
+// Reads a SequenceNumberRanges. A negative length means that it is malformed.
+func consumeSequenceNumberRanges(typ protowire.Type, b []byte) (*protocol.SequenceNumberRanges, int) {
+	body, n := protowire.ConsumeBytes(b)
+	if typ != protowire.BytesType || n < 0 {
+		return nil, -1
+	}
+	ranges := &protocol.SequenceNumberRanges{}
+	if ProtoUnmarshal(body, ranges) != nil {
+		return nil, -1
+	}
+	return ranges, n
 }
 
 // An invalid optional result does not interfere with ordinary ACK handling.
@@ -1881,6 +1937,14 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			}
 			b = b[n:]
 			ack.QueuedOpeningCancellation = value
+		case 19:
+			held := &decodedHeldMessages{}
+			n := held.consume(typ, b)
+			if n < 0 {
+				return nil, false
+			}
+			b = b[n:]
+			ack.Held = &held.message
 		case 15:
 			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
 			if vn < 0 {
@@ -1890,7 +1954,7 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			if typ == protowire.BytesType {
 				record, recordSeen = value, true
 			}
-		case 19: // nothing_delivered
+		case 21: // nothing_delivered
 			if typ != protowire.VarintType {
 				return nil, false
 			}
@@ -1900,23 +1964,13 @@ func decodeAck(b []byte) (*protocol.Ack, bool) {
 			}
 			b = b[vn:]
 			ack.NothingDelivered = protowire.DecodeBool(v)
-		case 20: // plaintext_sequence_ranges, packed varints
-			if typ != protowire.BytesType {
+		case 20: // plaintext_sequence_ranges
+			ranges, n := consumeSequenceNumberRanges(typ, b)
+			if n < 0 {
 				return nil, false
 			}
-			body, bn := protowire.ConsumeBytes(b)
-			if bn < 0 {
-				return nil, false
-			}
-			b = b[bn:]
-			for 0 < len(body) {
-				v, vn := protowire.ConsumeVarint(body)
-				if vn < 0 {
-					return nil, false
-				}
-				body = body[vn:]
-				ack.PlaintextSequenceRanges = append(ack.PlaintextSequenceRanges, v)
-			}
+			b = b[n:]
+			ack.PlaintextSequenceRanges = ranges
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -2122,6 +2176,17 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			}
 			b = b[n:]
 			ack.QueuedOpeningCancellation = value
+		case 19:
+			held := decoded.ackHeld
+			if held == nil {
+				held = &decodedHeldMessages{}
+			}
+			n := held.consume(typ, b)
+			if n < 0 {
+				return false
+			}
+			b = b[n:]
+			ack.Held = &held.message
 		case 15:
 			value, vn := consumeStreamForwardingRecord(b, typ, streamForwardingAnswerByteCount)
 			if vn < 0 {
@@ -2131,7 +2196,7 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			if typ == protowire.BytesType {
 				record, recordSeen = value, true
 			}
-		case 19: // nothing_delivered
+		case 21: // nothing_delivered
 			if typ != protowire.VarintType {
 				return false
 			}
@@ -2141,23 +2206,13 @@ func decodeAckOwned(b []byte, decoded *decodedTransferFrame) bool {
 			}
 			b = b[vn:]
 			ack.NothingDelivered = protowire.DecodeBool(v)
-		case 20: // plaintext_sequence_ranges, packed varints
-			if typ != protowire.BytesType {
+		case 20: // plaintext_sequence_ranges
+			ranges, n := consumeSequenceNumberRanges(typ, b)
+			if n < 0 {
 				return false
 			}
-			body, bn := protowire.ConsumeBytes(b)
-			if bn < 0 {
-				return false
-			}
-			b = b[bn:]
-			for 0 < len(body) {
-				v, vn := protowire.ConsumeVarint(body)
-				if vn < 0 {
-					return false
-				}
-				body = body[vn:]
-				ack.PlaintextSequenceRanges = append(ack.PlaintextSequenceRanges, v)
-			}
+			b = b[n:]
+			ack.PlaintextSequenceRanges = ranges
 		default:
 			fn := protowire.ConsumeFieldValue(num, typ, b)
 			if fn < 0 {
@@ -2196,7 +2251,7 @@ func unmarshalTransferFrame(b []byte, tf *protocol.TransferFrame, decodePath boo
 
 func unmarshalOwnedTransferFrame(b []byte, decoded *decodedTransferFrame, decodePath bool) bool {
 	decoded.release()
-	*decoded = decodedTransferFrame{}
+	*decoded = decodedTransferFrame{ackHeld: decoded.ackHeld}
 	return unmarshalTransferFrameInto(b, &decoded.frame, decodePath, decoded)
 }
 

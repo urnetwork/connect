@@ -174,7 +174,8 @@ func TestATransportInItsPacingLeavesTheExtendersRoomAfterANetworkChange(t *testi
 func TestANetworkChangeAsAClaimIsAdmittedIsNotMissed(t *testing.T) {
 	var device *leaseTestDevice
 	changed := atomic.Bool{}
-	options := leaseTestDeviceOptions{transportCount: 1, noExtender: true, withheldCount: 12, h1Claimed: func() {
+	// the memory and the place of every claim are withheld
+	options := leaseTestDeviceOptions{transportCount: 1, noExtender: true, withheldCount: 16, h1Claimed: func() {
 		if changed.CompareAndSwap(false, true) {
 			device.changeNetwork()
 		}
@@ -183,6 +184,13 @@ func TestANetworkChangeAsAClaimIsAdmittedIsNotMissed(t *testing.T) {
 		device = testDevice
 		device.h3Blocked.Store(true)
 		device.tcpWorks.Store(true)
+		// a connection without memory for it ends, and its transport waits for that
+		device.wait(t, "the claim is waited for", time.Minute, func() bool {
+			claim := device.transports[0].h1BudgetReservation
+			device.budget.root.mutex.Lock()
+			defer device.budget.root.mutex.Unlock()
+			return claim.waiting && !claim.deferred
+		})
 		for _, strategy := range device.strategies {
 			for range 100 {
 				strategy.NextConnectTime()

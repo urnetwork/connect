@@ -52,7 +52,7 @@ func TestReceiveBufferAcknowledgesAnImmediatePackInPlaintext(t *testing.T) {
 // drops any other, reads the ClientHello behind it, and the next message is delivered, sealed.
 func TestRestartedClientHandshakesBehindAnImmediatePackInPlaintext(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
 			settings.EncryptionSettings.StickyRequired = true
 		})

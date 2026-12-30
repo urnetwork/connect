@@ -1117,6 +1117,13 @@ type dohCacheLifecycle struct {
 	// dial until it closes (connDialContext, dohConnReserveByteCount). nil
 	// charges nothing.
 	memoryTarget *MemoryTarget
+	// A connection that no request used for idleTimeout is closed
+	// (closeIdleConns), but for the idleConnLimit that answered last. Zero of
+	// either closes none.
+	idleTimeout   time.Duration
+	idleConnLimit int
+	// the next closeIdleConns, nil when none is due
+	idleTimer *time.Timer
 	// the dial paths the lifecycle's dials go through (holdDial), until
 	// shutdown lets go of them
 	heldDials []*dohHeldDial
@@ -1207,7 +1214,8 @@ func (self *dohCacheLifecycle) admit(ctx context.Context) (context.Context, func
 		return nil, nil, 0, false
 	}
 	self.workers.Add(1)
-	cancelCtx, linkedCancel := context.WithCancelCause(ctx)
+	// a lookup a transport's dial waits for opens sockets of its own
+	cancelCtx, linkedCancel := context.WithCancelCause(withTcpSocketBuffer(ctx, TcpSocketBufferSettings{}))
 	self.lastAdmissionId += 1
 	admissionId := self.lastAdmissionId
 	self.pathCancels[admissionId] = linkedCancel
@@ -1291,6 +1299,7 @@ func (self *dohCacheLifecycle) connDialContext(dialContext DialContextFunction) 
 				return false
 			}
 			self.pathConns[pathConn] = true
+			self.armIdleWithLock()
 			return true
 		}()
 		if !tracked {
@@ -1339,6 +1348,87 @@ func (self *dohCacheLifecycle) networkChanged(cause error) {
 	self.pathConns = map[*dohPathConn]bool{}
 }
 
+// A request was handed the connection.
+func (self *dohCacheLifecycle) requestStarted(pathConn *dohPathConn) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	pathConn.requestCount += 1
+}
+
+// A request that was handed the connection ended, with an answer or without.
+func (self *dohCacheLifecycle) requestEnded(pathConn *dohPathConn, answered bool) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	pathConn.requestCount -= 1
+	pathConn.usedTime = time.Now()
+	if answered {
+		pathConn.answeredTime = pathConn.usedTime
+	}
+	self.armIdleWithLock()
+}
+
+// The connections that no request holds, but for the idleConnLimit that answered
+// last.
+func (self *dohCacheLifecycle) spareConnsWithLock() []*dohPathConn {
+	if self.idleTimeout <= 0 || self.idleConnLimit <= 0 || len(self.pathConns) <= self.idleConnLimit {
+		return nil
+	}
+	pathConns := slices.SortedFunc(maps.Keys(self.pathConns), func(a *dohPathConn, b *dohPathConn) int {
+		return b.answeredTime.Compare(a.answeredTime)
+	})
+	return slices.DeleteFunc(pathConns[self.idleConnLimit:], func(pathConn *dohPathConn) bool {
+		return 0 < pathConn.requestCount
+	})
+}
+
+// Looks again when the first of the spare connections was not used for
+// idleTimeout.
+func (self *dohCacheLifecycle) armIdleWithLock() {
+	if self.idleTimer != nil {
+		self.idleTimer.Stop()
+		self.idleTimer = nil
+	}
+	if self.closing {
+		return
+	}
+	spareConns := self.spareConnsWithLock()
+	if len(spareConns) == 0 {
+		return
+	}
+	first := slices.MinFunc(spareConns, func(a *dohPathConn, b *dohPathConn) int {
+		return a.usedTime.Compare(b.usedTime)
+	})
+	self.idleTimer = time.AfterFunc(time.Until(first.usedTime.Add(self.idleTimeout)), self.closeIdleConns)
+}
+
+// Closes the spare connections that no request used for idleTimeout, which the
+// health check would keep open. Pages load sooner without them where several
+// people share one phone's connection.
+func (self *dohCacheLifecycle) closeIdleConns() {
+	var idleConns []*dohPathConn
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		if self.closing {
+			return
+		}
+		for _, pathConn := range self.spareConnsWithLock() {
+			if self.idleTimeout <= time.Since(pathConn.usedTime) {
+				// a request that the pool hands it from now on asks again
+				// (dohClient.queryWireRawDetailedWithRoute)
+				pathConn.withdrawn.Store(true)
+				delete(self.pathConns, pathConn)
+				idleConns = append(idleConns, pathConn)
+			}
+		}
+		self.armIdleWithLock()
+	}()
+	// under the pool, which then closes its own end and gives back the charge
+	for _, pathConn := range idleConns {
+		pathConn.closeConn()
+	}
+}
+
 func (self *dohCacheLifecycle) shutdown() {
 	// Fast-path gate for public cache operations. Store before taking the
 	// admission lock: an operation already inside context() is still joined,
@@ -1351,6 +1441,10 @@ func (self *dohCacheLifecycle) shutdown() {
 		defer self.stateLock.Unlock()
 		if !self.closing {
 			self.closing = true
+			if self.idleTimer != nil {
+				self.idleTimer.Stop()
+				self.idleTimer = nil
+			}
 			self.cancel()
 			pathCancels = self.pathCancels
 			self.pathCancels = map[uint64]context.CancelCauseFunc{}
@@ -1468,6 +1562,11 @@ type dohPathConn struct {
 	// many names gives up several dials a second then, and the app's memory
 	// grew by all of them. Once opened, it closes as any connection does.
 	opened atomic.Bool
+	// under the lifecycle's stateLock: the requests on it, when the last of them
+	// ended (or its dial), and when the last answer came in on it
+	requestCount int
+	usedTime     time.Time
+	answeredTime time.Time
 	// closed when the owner closed the connection
 	ownerClosed    chan struct{}
 	ownerCloseOnce sync.Once
@@ -1477,6 +1576,7 @@ func newDohPathConn(conn net.Conn, lifecycle *dohCacheLifecycle) *dohPathConn {
 	pathConn := &dohPathConn{
 		Conn:        conn,
 		lifecycle:   lifecycle,
+		usedTime:    time.Now(),
 		ownerClosed: make(chan struct{}),
 	}
 	pathConn.heardTime.Store(time.Now())
@@ -1841,6 +1941,7 @@ func authoritativeDnsMiss(err error) bool {
 func NewDohCache(settings *DohSettings) *DohCache {
 	lifecycle := newDohCacheLifecycle(settings.NetworkChangeRecoverySlots)
 	lifecycle.memoryTarget = settings.MemoryTarget
+	lifecycle.idleTimeout, lifecycle.idleConnLimit = settings.Http2ReadIdleTimeout, settings.MaxServersPerQuery
 	// whether this cache's remote path rides the egress-bound host dialer
 	// (DefaultDohSettings) or an owner-supplied dial context (the mux's
 	// in-tunnel path) — carried into the control-dial evidence lines
@@ -5110,7 +5211,7 @@ func (self *dohClient) queryWireRawDnssec(ctx context.Context, dohUrl string, qT
 // queryWireRawEdns is queryWireRawDetailedWithRoute with the query's OPT
 // record chosen: dnssecOk sets its DO bit, with the response read cap as its
 // payload size, where every other query's asks only for extended dns errors.
-func (self *dohClient) queryWireRawEdns(ctx context.Context, dohUrl string, qType dnsmessage.Type, name string, dnssecOk bool) ([]byte, *DohRoute, error) {
+func (self *dohClient) queryWireRawEdns(ctx context.Context, dohUrl string, qType dnsmessage.Type, name string, dnssecOk bool) (answer []byte, answerRoute *DohRoute, answerErr error) {
 	if self.lifecycle != nil {
 		linkedCtx, done, ok := self.lifecycle.requestContext(ctx)
 		if !ok {
@@ -5147,7 +5248,10 @@ func (self *dohClient) queryWireRawEdns(ctx context.Context, dohUrl string, qTyp
 	requestCtx := httptrace.WithClientTrace(&dohRequestContext{Context: untracedContext(ctx)}, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			if pathConn := dohPathConnOf(info.Conn); pathConn != nil {
-				usedConn.Store(pathConn)
+				pathConn.lifecycle.requestStarted(pathConn)
+				if previousConn := usedConn.Swap(pathConn); previousConn != nil {
+					previousConn.lifecycle.requestEnded(previousConn, false)
+				}
 				pathConn.closeSilent(time.Now())
 			}
 			if !self.captureRoute {
@@ -5183,8 +5287,15 @@ func (self *dohClient) queryWireRawEdns(ctx context.Context, dohUrl string, qTyp
 	// are only as many as the old path, or the sleep, left.
 	var response *http.Response
 	var withdrawnConns []*dohPathConn
+	defer func() {
+		if pathConn := usedConn.Load(); pathConn != nil {
+			pathConn.lifecycle.requestEnded(pathConn, answerErr == nil)
+		}
+	}()
 	for {
-		usedConn.Store(nil)
+		if previousConn := usedConn.Swap(nil); previousConn != nil {
+			previousConn.lifecycle.requestEnded(previousConn, false)
+		}
 		response, err = sendDohRequest(httpClient, request)
 		if err == nil || ctx.Err() != nil {
 			break

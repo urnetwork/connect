@@ -36,7 +36,7 @@ func BenchmarkRouteSelectorH1RetainedReadyWrite(b *testing.B) {
 				}
 				b.Fatalf("ready write: success=%t err=%v", success, err)
 			}
-			fixture.consumeWrite(b, disposition.route, fixture.propertiesKVs[disposition.route].h1SendRetained)
+			fixture.consumeWrite(b, disposition.route, fixture.propertiesKVs[disposition.route].sendPlaces)
 		}
 		b.StopTimer()
 	})
@@ -59,7 +59,7 @@ func BenchmarkRouteSelectorH1RetainedReadyRead(b *testing.B) {
 			select {
 			case route <- message:
 			default:
-				returnH1RetainedMessage(message, lane)
+				returnLaneMessage(message, lane)
 				b.Fatal("receive route was not drained by the previous read")
 			}
 			received, err := fixture.selector.Read(fixture.ctx, 0)
@@ -110,7 +110,7 @@ func BenchmarkRouteSelectorH1RetainedPriorityReadySynthetic8(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			message := MessagePoolShareReadOnly(fixture.frame)
-			success, disposition := fixture.selector.tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1)
+			success, disposition := fixture.selector.tryWriteH1AckPriorityWithCarrierPreference(message, TransportTypeH1, 0)
 			if !success {
 				MessagePoolReturn(message)
 				b.Fatal("ready priority route refused behind full ordinary routes")
@@ -166,18 +166,18 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						if fixture.selector.readTimer != nil || fixture.selector.writeTimer != nil {
 							b.Error("timer entered a no-timer selector benchmark")
 						}
-						drain := func(route Route, lane *platformH1RetainedLane) {
+						drain := func(route Route, lane messageRoom) {
 							for len(route) > 0 {
-								returnH1RetainedMessage(<-route, lane)
+								returnLaneMessage(<-route, lane)
 							}
 						}
 						for _, route := range fixture.routes {
 							properties := fixture.propertiesKVs[route]
-							lane := properties.h1SendRetained
 							if receive {
-								lane = properties.h1ReceiveRetained
+								drain(route, properties.h1ReceiveRetained)
+							} else {
+								drain(route, properties.sendPlaces)
 							}
-							drain(route, lane)
 							if priorityRoute := fixture.priorityRouteKVs[route]; priorityRoute != nil {
 								unregisterH1AckPriorityRoute(route)
 								drain(priorityRoute, properties.h1PriorityRetained)
@@ -185,7 +185,7 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						}
 						for _, owner := range owners {
 							if owner != nil {
-								for _, lane := range []*platformH1RetainedLane{&owner.send, &owner.receive, &owner.control, &owner.priority} {
+								for _, lane := range []*platformH1RetainedLane{&owner.receive, &owner.control, &owner.priority} {
 									lane.stateLock.Lock()
 									used := lane.usedByteCount
 									lane.stateLock.Unlock()
@@ -226,12 +226,12 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 						}
 						properties := TransferCarrierProperties{ReceiveReliability: CarrierReliabilityReliable}
 						if owner != nil {
-							properties.h1SendRetained = &owner.send
+							properties.sendPlaces = newSendPlaces(settings.smallSendPlaceCount())
 							properties.h1PriorityRetained = &owner.priority
 							properties.h1ReceiveRetained = &owner.receive
 							properties.h1ReceiveDone = ctx.Done()
-							if owner.send.byteLimit != settings.h1RetainedQueueByteCount(settings.TransportBufferSize) ||
-								owner.receive.byteLimit != owner.send.byteLimit || owner.control.byteLimit != owner.send.byteLimit {
+							queueByteCount := settings.h1RetainedQueueByteCount(settings.TransportBufferSize)
+							if owner.receive.byteLimit != queueByteCount || owner.control.byteLimit != queueByteCount {
 								b.Fatal("lane ceilings are not derived from the actual profile")
 							}
 							expectedPriorityBytes := ByteCount(0)
@@ -243,6 +243,9 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 							}
 						}
 						route := make(Route, settings.TransportBufferSize)
+						if !receive && accounted {
+							route = properties.sendPlaces.newQueue()
+						}
 						fixture.routes = append(fixture.routes, route)
 						fixture.propertiesKVs[route] = properties
 						var transport Transport = NewSendGatewayTransportWithType(TransportTypeH1)
@@ -265,7 +268,7 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 					for _, route := range fixture.routes {
 						actual := snapshot.routeCarrierProperties[route]
 						expected := fixture.propertiesKVs[route]
-						if actual.h1SendRetained != expected.h1SendRetained || actual.h1ReceiveRetained != expected.h1ReceiveRetained ||
+						if actual.sendPlaces != expected.sendPlaces || actual.h1ReceiveRetained != expected.h1ReceiveRetained ||
 							actual.h1PriorityRetained != expected.h1PriorityRetained {
 							b.Fatal("selector does not use the admitted helper's exact lanes")
 						}
@@ -279,28 +282,31 @@ func benchmarkH1RetainedSelectorCases(b *testing.B, receive bool, priority bool,
 	}
 }
 
-// Seed complete ordinary queues before timing; each admitted share keeps its
-// own conservative lane permission even though the immutable root is shared.
+// Fills the ordinary queues before timing; each admitted share keeps its
+// own place even though the immutable root is shared.
 func (self *h1RetainedSelectorBenchmark) fillOrdinaryRoutes(b *testing.B) {
 	for _, route := range self.routes {
-		lane := self.propertiesKVs[route].h1SendRetained
-		for range cap(route) {
+		snapshot := self.selector.activeRoutesSnapshot.Load()
+		for {
 			message := MessagePoolShareReadOnly(self.frame)
-			if !tryWriteH1RetainedRoute(route, lane, message) {
+			if !snapshot.tryWrite(route, message) {
 				MessagePoolReturn(message)
-				b.Fatal("profile cannot prefill an ordinary route with 1200-byte shares")
+				break
 			}
+		}
+		if len(route) == 0 {
+			b.Fatal("an ordinary route took no 1200-byte share")
 		}
 	}
 }
 
 // Takes one selector-published share and returns it through the physical
 // writer's accounting helper. A missing publication fails instead of waiting.
-func (self *h1RetainedSelectorBenchmark) consumeWrite(b *testing.B, route Route, lane *platformH1RetainedLane) {
+func (self *h1RetainedSelectorBenchmark) consumeWrite(b *testing.B, route Route, lane messageRoom) {
 	select {
 	case message := <-route:
 		matches := len(message) == len(self.frame) && &message[0] == &self.frame[0]
-		returnH1RetainedMessage(message, lane)
+		returnLaneMessage(message, lane)
 		if !matches {
 			b.Fatal("ready write changed the owned share")
 		}

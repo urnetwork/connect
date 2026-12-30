@@ -143,7 +143,7 @@ func TestHandshakeIsReadWhateverNumbersCameBefore(t *testing.T) {
 func requireHandshakeBehindNumbersInPlaintext(t *testing.T, ahead []uint64) {
 	t.Helper()
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			settings.SendBufferSettings.IdleTimeout = 5 * time.Minute
 		})
 		defer pair.close()

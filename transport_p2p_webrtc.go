@@ -1105,11 +1105,8 @@ type WebRtcSettings struct {
 	// message reaches P2pReceiveTransport. NewClient aligns this pointer with
 	// the stream transport settings; direct WebRTC users may leave it nil.
 	DataPlaneStats *P2pDataPlaneStats
-	// SCTP congestion controls are byte counts. Zero retains Pion's RFC-style
-	// default. CwndCAStep changes only additive recovery; MinCwnd is a hard
-	// floor and FastRtxWnd is the loss-retransmit burst cap.
-	SctpMinCwnd    uint32
-	SctpFastRtxWnd uint32
+	// SctpCwndCAStep is the byte count of one additive recovery step of SCTP
+	// congestion avoidance. Zero retains Pion's RFC-style default.
 	SctpCwndCAStep uint32
 	// SctpNoProgressTimeout bounds a half-open data plane after outbound
 	// activity. Zero disables the watchdog. It observes forward
@@ -1117,12 +1114,6 @@ type WebRtcSettings struct {
 	// window, so transfer send/receive/forward callbacks retain their
 	// intentional synchronous backpressure semantics.
 	SctpNoProgressTimeout time.Duration
-	// FastPathNoProgressTimeout bounds a native RTP/SRTP fast path that
-	// accepts writes but delivers nothing. The RTP lane has no
-	// acknowledgements of its own, so the bound needs a receiver progress
-	// report; until candidate L1 (FLIGHTGATEFIX §7) supplies one this value
-	// is recorded and not acted on. Zero disables it.
-	FastPathNoProgressTimeout time.Duration
 	// UseEgressOnlyIceInterfaces gathers host/server-reflexive candidates
 	// only from the current default-route IPv4/IPv6 addresses. Device VPN
 	// clients enable this to exclude their own tunnel, stale utun, bridge,
@@ -1216,6 +1207,13 @@ type WebRtcSettings struct {
 	// channel to open once the SDP exchange is done, on both sides
 	// (net_extender_webrtc.go). <= 0 takes the default of 30 s.
 	ExtenderCarrierOpenTimeout time.Duration
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	FastPathNoProgressTimeout time.Duration
+	// Deprecated: has no effect any more. Removed with the next module path.
+	SctpMinCwnd uint32
+	// Deprecated: has no effect any more. Removed with the next module path.
+	SctpFastRtxWnd uint32
 }
 
 func webRtcDataChannelInit(settings *WebRtcSettings) *webrtc.DataChannelInit {

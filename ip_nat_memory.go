@@ -102,39 +102,59 @@ func natReturnChunkByteCount(mtu int) ByteCount {
 		ByteCount(tcpReturnChunkFirstRowCount)*ByteCount(unsafe.Sizeof(tcpReturnChunk{}))
 }
 
-// The bytes of one flow's uploads charged to its nat's ledger, from their
-// admission until the flow's upstream or socket takes them (owner 2026-12-21:
-// keep a return chunk free, a flow's first upload exempt). A flow that holds
-// none may take the ledger's last room with its next upload, so a request at
-// the ledger's edge goes through (TestNatProviderMemoryTcpRequestProgressWithIngressHeadroom,
-// 7,000 bytes free). A flow that holds some takes more only when the ledger
-// keeps a reader's whole return chunk free after it (natReturnChunkByteCount);
-// else the upload is refused, dropped for its sender to resend or, on provider
-// reliable ingress, waiting for the ledger holding none of it, as a TCP sender
-// backs off. An upstream that stops reading keeps its flow's uploads until the
-// flow's write timeout (TcpBufferSettings.WriteTimeout, 60 s by default); when
-// they could take the ledger's last room, one such flow held 9,904 bytes of a
-// 14,136-byte progress room and no other flow got a byte back. Now it holds one
-// upload. The chunk is the ledger's, not a flow's: a reader's chunk goes back
-// as its callback returns and its source acknowledges it, none of which waits
-// for the ledger, so one chunk's room serves every flow's downloads in turn.
-// A nat's batches of packets are charged only until its send shard hands them
-// to their flows, and are not counted here.
-type natFlowUploads struct {
-	byteCount atomic.Int64
+// A client's returns leave the other clients of the nat this part of what they hold
+// (newNatClientReturnBudget).
+const natClientReturnLeaveDivisor = 8
+
+// The part of a nat's ledger for what is returned to one client, by all its TCP
+// flows together. It leaves the others at least one packet of the mtu, as a provider
+// takes it (providerReliablePacket.takeNatMemory). Nil without a ledger.
+func newNatClientReturnBudget(settings *TcpBufferSettings) *TransferMemoryBudget {
+	if settings.MemoryBudget == nil {
+		return nil
+	}
+	uploadByteCount := providerReliablePacketByteCount + natTcpReturnPacketChargeByteCount(settings) + natPacketMemoryByteCount(nil)
+	return newTransferMemoryBudgetLeavingWithParent(natClientReturnLeaveDivisor, uploadByteCount, settings.MemoryBudget)
 }
 
-// Reserves an upload's bytes on budget and counts them in the flow's uploads:
-// as reserveNatMemory when the flow holds none, else only when the ledger keeps
-// a return chunk at mtu free after them.
-func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCount, mtu int) (natMemoryReservation, bool) {
+// The bytes of one flow's uploads charged to its nat's ledger, from their
+// admission until the flow's upstream or socket takes them (owner 2026-12-21:
+// keep a return chunk free, a flow's first upload exempt). A flow that has
+// none on its way to the upstream may take the ledger's last room with its
+// next upload, so a request at the ledger's edge goes through
+// (TestNatProviderMemoryTcpRequestProgressWithIngressHeadroom, 7,000 bytes
+// free). What a TCP flow holds behind a missing segment is not on its way: it
+// waits for that segment, which is therefore the flow's next upload and may
+// take the last room, while a segment behind the gap never may
+// (TcpSequence.isNextUpload). It is spare besides (holdSpare): the flow keeps
+// it only while a return chunk is free, and its source, which has no
+// acknowledgement of it, sends again what the flow dropped. Any other upload
+// is taken only when the ledger keeps a reader's whole return chunk free after
+// it (natReturnChunkByteCount); else the upload is refused, dropped for its
+// sender to resend or, on provider reliable ingress, waiting for the ledger
+// holding none of it, as a TCP sender backs off. An upstream that stops
+// reading keeps its flow's uploads until the flow's write timeout
+// (TcpBufferSettings.WriteTimeout, 60 s by default); when they could take the
+// ledger's last room, one such flow held 9,904 bytes of a 14,136-byte progress
+// room and no other flow got a byte back. Now it holds one upload. The chunk
+// is the ledger's, not a flow's: a reader's chunk goes back as its callback
+// returns and its source acknowledges it, none of which waits for the ledger,
+// so one chunk's room serves every flow's downloads in turn. A nat's batches
+// of packets are charged only until its send shard hands them to their flows,
+// and are not counted here.
+type natFlowUploads struct {
+	byteCount atomic.Int64
+	// those of them that wait behind a missing segment
+	gapByteCount atomic.Int64
+}
+
+// Reserves an upload's bytes on budget and counts them in the flow's uploads,
+// only when the ledger keeps leaveByteCount free after them.
+func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCount, leaveByteCount ByteCount) (natMemoryReservation, bool) {
 	if budget == nil {
 		return natMemoryReservation{}, true
 	}
-	leaveByteCount := ByteCount(0)
-	if 0 < self.byteCount.Add(bytes)-bytes {
-		leaveByteCount = natReturnChunkByteCount(mtu)
-	}
+	self.byteCount.Add(bytes)
 	if !budget.tryReserveLeaving(bytes, leaveByteCount) {
 		self.byteCount.Add(-bytes)
 		return natMemoryReservation{}, false
@@ -144,17 +164,31 @@ func (self *natFlowUploads) reserve(budget *TransferMemoryBudget, bytes ByteCoun
 
 // Counts an upload the ledger already charged in the flow's uploads: a
 // charge taken before the flow was known, such as a SYN's or a datagram's, or
-// a provider's packet credit. As reserve, false, counting nothing, when the
-// flow holds uploads and the ledger has no return chunk at mtu free beside it.
+// a provider's packet credit. False, counting nothing, when uploads of the
+// flow are on their way and the ledger has no return chunk at mtu free beside
+// it.
 func (self *natFlowUploads) hold(memory natMemoryReservation, mtu int) bool {
 	if memory.budget == nil || memory.bytes <= 0 {
 		return true
 	}
-	if 0 < self.byteCount.Add(memory.bytes)-memory.bytes && memory.budget.Available() < natReturnChunkByteCount(mtu) {
+	if self.gapByteCount.Load() < self.byteCount.Add(memory.bytes)-memory.bytes && memory.budget.Available() < natReturnChunkByteCount(mtu) {
 		self.byteCount.Add(-memory.bytes)
 		return false
 	}
 	return true
+}
+
+// Whether uploads of the flow are on their way to the upstream.
+func (self *natFlowUploads) onTheirWay() bool {
+	return self.gapByteCount.Load() < self.byteCount.Load()
+}
+
+// Counts bytes of the flow's uploads that now wait behind a missing segment,
+// or, negative, that no longer do. Nil counts nothing.
+func (self *natFlowUploads) addBehindGap(bytes ByteCount) {
+	if self != nil {
+		self.gapByteCount.Add(bytes)
+	}
 }
 
 // Uncounts bytes of the flow's uploads whose charge is released. Nil counts
@@ -352,6 +386,9 @@ const (
 	natMemoryFragmentBytes = 16 * 1024
 	natMemoryReadBytes     = 4 * 1024
 	natMemoryBatchCount    = 2
+	// How many sends wait for the nat's worker, each counted in the nat's ledger
+	// while it waits. A call comes through beside a dozen downloads.
+	natMemoryQueueCount = 96
 )
 
 // Fixed ledger, held for the nat's life: 64 KiB shared maps/channel backing,
@@ -449,7 +486,7 @@ func boundedNatMemorySettings(settings *LocalUserNatSettings) *LocalUserNatSetti
 	}
 	copy := *settings
 	copy.SendShardCount = 1
-	copy.SequenceBufferSize = min(max(1, copy.SequenceBufferSize), 16)
+	copy.SequenceBufferSize = min(max(1, copy.SequenceBufferSize), natMemoryQueueCount)
 	flowDataRoomByteCount := natFlowDataRoomBytes
 	if copy.FlowMemoryBudget != nil {
 		// no data in the flows' own ledger
@@ -571,7 +608,6 @@ func natTcpFundedFlowMemoryByteCount(s *TcpBufferSettings) ByteCount {
 // independently regenerable controls retain their original ownership.
 type tcpReturnBatchWorkspace struct {
 	ctx            context.Context
-	budget         *TransferMemoryBudget
 	incrementBytes ByteCount
 	maximumBatch   int
 	funded         atomic.Bool
@@ -597,7 +633,7 @@ func newTcpReturnBatchWorkspace(ctx context.Context, settings *TcpBufferSettings
 		return nil
 	}
 	// the packets of a larger batch are charged each, as they are built
-	return &tcpReturnBatchWorkspace{ctx: ctx, budget: settings.MemoryBudget, maximumBatch: settings.WriteBatchSize,
+	return &tcpReturnBatchWorkspace{ctx: ctx, maximumBatch: settings.WriteBatchSize,
 		incrementBytes: natTcpReturnBatchWorkspaceByteCount(settings)}
 }
 

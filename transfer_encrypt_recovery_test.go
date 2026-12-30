@@ -21,7 +21,11 @@ package connect
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +140,301 @@ func TestEncryptedPeerSessionLossRecovery(t *testing.T) {
 	}
 }
 
+// A sender whose encryption is optional keeps what it has under way when its
+// peer restarts: none of it ends, and a new encryption starts beside it.
+func TestPeerSessionLossFailsNoMessageOfAnOptionalSender(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	a, b, _, bClientId, _, _ := requiredGatePair(ctx, EncryptionModeOpportunistic, EncryptionModeOpportunistic, nil, true)
+	defer a.Cancel()
+	defer b.Cancel()
+	if !a.SendWithTimeout(requiredGateFrame(t, "before"), bClientId, func(error) {}, 30*time.Second) {
+		t.Fatal("send refused")
+	}
+	waitForSealedSession(t, ctx, a)
+	session := a.encryptionSessionManager.Lookup(bClientId, sequenceTlsRoleClient, false)
+	admitNackRestart(session)
+	ended := sessionEstablishedEpochId(session)
+
+	session.handleUnknownWrapNack(Id{})
+
+	func() {
+		session.stateLock.Lock()
+		defer session.stateLock.Unlock()
+		if session.epoch == nil || session.epoch.epochId == ended {
+			t.Error("no new encryption started")
+		}
+	}()
+	a.sendBuffer.mutex.Lock()
+	defer a.sendBuffer.mutex.Unlock()
+	sequenceCount := 0
+	for sequence := range a.sendBuffer.activeSendSequences {
+		if sequence.session == session {
+			sequenceCount += 1
+			if sequence.ctx.Err() != nil {
+				t.Error("a sequence ended")
+			}
+		}
+	}
+	if sequenceCount == 0 {
+		t.Error("the sender has no sequence")
+	}
+}
+
+// Many senders write while their peer restarts. Every message arrives or fails
+// within seconds, and so does the next one.
+func TestManySendersGoOnWhenTheirPeerRestarts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	a, b, aClientId, bClientId, _, _ := requiredGatePair(ctx, EncryptionModeRequired, EncryptionModeRequired, nil, true)
+	defer a.Cancel()
+	defer b.Cancel()
+
+	var arrivedLock sync.Mutex
+	arrivedMessages := map[string]bool{}
+	arrival := make(chan struct{}, 1)
+	b.AddReceiveCallback(func(_ TransferPath, frames []*protocol.Frame, _ Peer) {
+		arrivedLock.Lock()
+		defer arrivedLock.Unlock()
+		for _, frame := range frames {
+			if message, err := FromFrame(frame); err == nil {
+				if message, ok := message.(*protocol.SimpleMessage); ok {
+					arrivedMessages[message.Content] = true
+				}
+			}
+		}
+		select {
+		case arrival <- struct{}{}:
+		default:
+		}
+	})
+	arrived := func(message string) bool {
+		arrivedLock.Lock()
+		defer arrivedLock.Unlock()
+		return arrivedMessages[message]
+	}
+
+	type answer struct {
+		message string
+		err     error
+	}
+	const waitTimeout = 6 * time.Second
+	answers := make(chan answer, 1024)
+	send := func(message string) {
+		frame := requiredGateFrame(t, message)
+		if !a.SendWithTimeout(frame, bClientId, func(err error) { answers <- answer{message, err} }, 30*time.Second) {
+			MessagePoolReturn(frame.MessageBytes)
+			answers <- answer{message, errors.New("not taken")}
+		}
+	}
+	acked := []string{}
+	answeredCount, failedCount := 0, 0
+	// takes what comes until done, which can also turn true without anything coming
+	receive := func(what string, timeout time.Duration, done func() bool) {
+		t.Helper()
+		for end := time.After(timeout); !done(); {
+			select {
+			case <-arrival:
+			case <-time.After(10 * time.Millisecond):
+			case answered := <-answers:
+				answeredCount += 1
+				if answered.err == nil {
+					acked = append(acked, answered.message)
+				} else {
+					failedCount += 1
+				}
+			case <-end:
+				t.Fatalf("%s within %s", what, timeout)
+			}
+		}
+	}
+	send("before")
+	receive("the first message did not arrive", 30*time.Second, func() bool { return arrived("before") })
+	admitNackRestart(a.encryptionSessionManager.Lookup(bClientId, sequenceTlsRoleClient, false))
+
+	sendCtx, sendCancel := context.WithCancel(ctx)
+	defer sendCancel()
+	var senders sync.WaitGroup
+	var sentCount atomic.Int64
+	sentCount.Add(1)
+	for i := range 40 {
+		senders.Add(1)
+		go func() {
+			defer senders.Done()
+			for n := 0; sendCtx.Err() == nil; n += 1 {
+				sentCount.Add(1)
+				send(fmt.Sprintf("sender %d message %d", i, n))
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+	receive("the senders did not get going", waitTimeout, func() bool { return 200 <= answeredCount })
+	func() {
+		// the peer restarts: its encryption ends, and its own streams with it
+		b.sendBuffer.mutex.Lock()
+		defer b.sendBuffer.mutex.Unlock()
+		b.encryptionSessionManager.Testing_DropSessions(aClientId)
+		for sequence := range b.sendBuffer.activeSendSequences {
+			sequence.Cancel()
+		}
+	}()
+	receive("no message failed", waitTimeout, func() bool { return 0 < failedCount })
+	ended := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		sendCancel()
+		senders.Wait()
+		close(ended)
+	}()
+	receive("a message was not answered", waitTimeout, func() bool {
+		select {
+		case <-ended:
+			return int64(answeredCount) == sentCount.Load()
+		default:
+			return false
+		}
+	})
+	sentCount.Add(1)
+	send("next")
+	receive("the next message did not arrive", waitTimeout, func() bool { return arrived("next") })
+	receive("a message was answered and did not arrive", waitTimeout, func() bool {
+		return !slices.ContainsFunc(acked, func(message string) bool { return !arrived(message) })
+	})
+	t.Logf("%d messages, %d failed", sentCount.Load(), failedCount)
+}
+
+// When a peer restarts, the encryption with it and what was sent under it end in
+// one step: a sender that holds the send buffer sees both or neither.
+func TestPeerSessionLossEndsEpochAndSequencesTogether(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	a, b, _, bClientId, _, receivesB := requiredGatePair(ctx, EncryptionModeRequired, EncryptionModeRequired, nil, true)
+	defer a.Cancel()
+	defer b.Cancel()
+	if !a.SendWithTimeout(requiredGateFrame(t, "before"), bClientId, func(error) {}, 30*time.Second) {
+		t.Fatal("send refused")
+	}
+	select {
+	case <-receivesB:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the message did not arrive")
+	}
+	session := a.encryptionSessionManager.Lookup(bClientId, sequenceTlsRoleClient, false)
+	admitNackRestart(session)
+
+	handled := make(chan struct{})
+	func() {
+		a.sendBuffer.mutex.Lock()
+		defer a.sendBuffer.mutex.Unlock()
+		go func() {
+			defer close(handled)
+			session.handleUnknownWrapNack(Id{})
+		}()
+		time.Sleep(200 * time.Millisecond)
+		if sessionEstablishedEpochId(session) == (Id{}) {
+			t.Error("the encryption ended before what was sent under it")
+		}
+	}()
+	select {
+	case <-handled:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the answer was not taken")
+	}
+	if sessionEstablishedEpochId(session) != (Id{}) {
+		t.Error("the encryption did not end")
+	}
+	a.sendBuffer.mutex.Lock()
+	defer a.sendBuffer.mutex.Unlock()
+	for sequence := range a.sendBuffer.activeSendSequences {
+		if sequence.session == session && sequence.ctx.Err() == nil {
+			t.Error("a sequence goes on without its encryption")
+		}
+	}
+}
+
+// Only the peer itself speaks for the peer. The same word from another client
+// changes nothing, in its own name or, over its direct connection, in the
+// peer's.
+func TestUnknownWrapNackOfAnotherClientChangesNothing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	a, b, aClientId, bClientId, _, receivesB := requiredGatePair(ctx, EncryptionModeRequired, EncryptionModeRequired, nil, true)
+	defer a.Cancel()
+	defer b.Cancel()
+	send := func(message string) {
+		t.Helper()
+		if !a.SendWithTimeout(requiredGateFrame(t, message), bClientId, func(error) {}, 30*time.Second) {
+			t.Fatal("send refused")
+		}
+		select {
+		case <-receivesB:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the message did not arrive")
+		}
+	}
+	send("before")
+	session := a.encryptionSessionManager.Lookup(bClientId, sequenceTlsRoleClient, false)
+	epochId := sessionEstablishedEpochId(session)
+	if epochId == (Id{}) {
+		t.Fatal("no established epoch")
+	}
+	admitNackRestart(session)
+
+	// the most that another client can have: its messages need no contract
+	otherId := NewId()
+	for _, clientId := range []Id{otherId, bClientId} {
+		a.ContractManager().AddNoContractPeer(clientId)
+	}
+	platform, direct := make(Route, 8), make(Route, 8)
+	a.RouteManager().UpdateTransport(NewReceiveGatewayTransportWithType(TransportTypeH1), []Route{platform})
+	publishP2pAssociationReceiveRoute(ctx, a, otherId, direct)
+	nackFrom := func(sourceId Id) []byte {
+		ecBytes, err := ProtoMarshal(&protocol.EncryptedControl{
+			ControlType: protocol.EncryptedControlType_EncryptedControlUnknownWrapNack,
+			SessionRole: sequenceTlsRoleServer.toProtobuf(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pack := newReceiveLoopTestPack(t, NewId(), false, "")
+		pack.Frames = []*protocol.Frame{{MessageType: protocol.MessageType_TransferEncryptedControl, MessageBytes: ecBytes}}
+		frame, err := ProtoMarshal(&protocol.TransferFrame{
+			TransferPath: TransferPath{SourceId: sourceId, DestinationId: aClientId}.ToProtobuf(),
+			Pack:         pack,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	await := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); !done(); time.Sleep(10 * time.Millisecond) {
+			if deadline.Before(time.Now()) {
+				t.Fatal(what)
+			}
+		}
+	}
+
+	platform <- nackFrom(otherId)
+	await("the other client's word was not taken as its own", func() bool {
+		return a.encryptionSessionManager.Lookup(otherId, sequenceTlsRoleClient, false) != nil
+	})
+	direct <- nackFrom(bClientId)
+	await("the word in the peer's name was not refused", func() bool {
+		return a.ReceiveStats().ForgedSourceDropCount == 1
+	})
+	send("after")
+	if sessionEstablishedEpochId(session) != epochId {
+		t.Fatal("another client ended the encryption with the peer")
+	}
+
+	platform <- nackFrom(bClientId)
+	await("the peer's own word changed nothing", func() bool {
+		return sessionEstablishedEpochId(session) != epochId
+	})
+}
+
 // sessionEstablishedEpochId reads a session's established epoch id under its
 // lock, zero when none.
 func sessionEstablishedEpochId(s *peerEncryptionSession) Id {
@@ -228,6 +527,7 @@ func TestForgedNackCausesNoOutage(t *testing.T) {
 	if session == nil {
 		t.Fatal("no client session")
 	}
+	admitNackRestart(session)
 	// the forgery: no epoch named (the strongest desync claim)
 	session.handleUnknownWrapNack(Id{})
 
@@ -247,6 +547,13 @@ func TestForgedNackCausesNoOutage(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("no delivery after a forged nack: the forgery caused an outage")
 	}
+}
+
+// admitNackRestart ends the cooldown that the session's establishment started.
+func admitNackRestart(s *peerEncryptionSession) {
+	s.stateLock.Lock()
+	defer s.stateLock.Unlock()
+	s.nextUnknownWrapNackRestartTime = time.Time{}
 }
 
 // sessionNackRestartStamp reads the nack-restart cooldown stamp under the
@@ -407,6 +714,7 @@ func TestNackDemoteChurnIsBounded(t *testing.T) {
 		t.Fatal("no established epoch")
 	}
 
+	admitNackRestart(session)
 	// flood: 100 forged nacks over ~1s, all admissible on their face
 	// (unknown epoch), against the default 5s cooldown
 	for i := 0; i < 100; i += 1 {

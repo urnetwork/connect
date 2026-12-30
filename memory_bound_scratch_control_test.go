@@ -126,12 +126,12 @@ func TestMemoryBoundScratchControlDiscoveryInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlDiscoveryBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
-		start: func(i int, ready <-chan struct{}) {
+		goroutineCount:   1,
+		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				memoryBoundScratchControlParkCaller(ready)
-				discover()
+				memoryBoundScratchControlCall(ready, measured, discover)
 			}()
 		},
 		join: waitGroup.Wait,
@@ -177,12 +177,12 @@ func TestMemoryBoundScratchControlMintInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
-		start: func(i int, ready <-chan struct{}) {
+		goroutineCount:   1,
+		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				memoryBoundScratchControlParkCaller(ready)
-				mint()
+				memoryBoundScratchControlCall(ready, measured, mint)
 			}()
 		},
 		join: waitGroup.Wait,
@@ -211,7 +211,8 @@ func TestMemoryBoundScratchControlExitSetupPerOperation(t *testing.T) {
 // The window mints ahead and pools the args as candidates, and the mint is a
 // request of its own (the mint tests), so each exit's caller mints before the
 // baseline and the measure is the setups' (NewClientContext,
-// ExitSetupMemoryByteCount).
+// ExitSetupMemoryByteCount). It sees 192 KiB of heap or 128 KiB of stacks that a
+// setup holds outside its ledger; less can pass within the allowance.
 func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 	remote := memoryBoundScratchControlInChild(t, memoryBoundScratchControlPlatformSettings{})
 	if remote == nil {
@@ -229,15 +230,17 @@ func TestMemoryBoundScratchControlExitSetupInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlExitSetupBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
-		start: func(i int, ready <-chan struct{}) {
+		goroutineCount:   11,
+		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			args := exits.mint()
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				memoryBoundScratchControlParkCaller(ready)
-				if args != nil {
-					exits.setupMinted(args)
-				}
+				memoryBoundScratchControlCall(ready, measured, func() {
+					if args != nil {
+						exits.setupMinted(args)
+					}
+				})
 			}()
 		},
 		join: waitGroup.Wait,
@@ -291,16 +294,19 @@ func TestMemoryBoundScratchControlContractCreateInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
+		goroutineCount:   2,
 		// the caller hands its request to the api's goroutine, which waits
 		// in admission in its place
-		start: func(i int, ready <-chan struct{}) {
+		waitingGoroutineCount: 1,
+		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			contractKey := memoryBoundContractKey()
 			contractKeys = append(contractKeys, contractKey)
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				memoryBoundScratchControlParkCaller(ready)
-				manager.CreateContract(contractKey, 0, 0)
+				memoryBoundScratchControlCall(ready, measured, func() {
+					manager.CreateContract(contractKey, 0, 0)
+				})
 			}()
 		},
 		join: func() {
@@ -424,12 +430,12 @@ func TestMemoryBoundScratchControlPeerKeyLookupInFlight(t *testing.T) {
 		admittedCount:    memoryBoundScratchControlRequestBound(),
 		charged:          device.usedByteCount,
 		waitQueued:       device.waitQueued,
-		start: func(i int, ready <-chan struct{}) {
+		goroutineCount:   1,
+		start: func(i int, ready <-chan struct{}, measured <-chan struct{}) {
 			waitGroup.Add(1)
 			go func() {
 				defer waitGroup.Done()
-				memoryBoundScratchControlParkCaller(ready)
-				lookup()
+				memoryBoundScratchControlCall(ready, measured, lookup)
 			}()
 		},
 		join: waitGroup.Wait,
@@ -669,5 +675,5 @@ func TestMemoryBoundScratchControlContractCloseInFlight(t *testing.T) {
 		})
 		return
 	}
-	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
+	memoryBoundScratchControlCheckInFlight(t, "contract close", memoryBoundScratchControlInFlightBound(), 2, 0, measure(1), measure(memoryBoundScratchControlCloseInFlightCount))
 }

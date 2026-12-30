@@ -29,37 +29,21 @@ func metricArms() []laneRecoveryArm { return laneRecoveryArms() }
 // delivered however much is rewritten. merged rewrites its window each
 // interval.
 //
-// The row carries two different kinds of number, and a later reader must
-// not confuse them.
+// The figure is a CEILING, a ratchet on behaviour that is already known to be
+// wrong: the default writes hundreds of duplicates into a lossless stall,
+// which is not correct and is not claimed to be. The assertion exists only so
+// that a future change cannot raise it without failing. Nothing about it says
+// the current number is right.
 //
-// The landed default's figure is a CEILING, a ratchet on behaviour that is
-// already known to be wrong: this tree's default writes hundreds of
-// duplicates into a lossless stall, which is not correct and is not
-// claimed to be. The assertion exists only so that a future change cannot
-// raise it without failing. Nothing about it says the current number is
-// right.
-//
-// The lane rule's figure is a BOUND, a property the rule claims and must
-// meet: a silent lane is probed, so the writes are the route head's probes
-// and nothing else, single digits at any window depth.
-//
-// The gap between them is the clearest single argument for the rule
-// becoming the default if the rig agrees, so the row logs both and the
-// ratio between them.
-const (
-	// the landed default's ratchet, generous against its measured 394 so
-	// that ordinary timing variation does not fail the suite
-	metricLosslessStallDefaultCeiling = 700
-	// the lane rule's own bound
-	metricLosslessStallLaneRuleBound = 20
-)
+// It is generous against its measured 394 so that ordinary timing variation
+// does not fail the suite.
+const metricLosslessStallDefaultCeiling = 700
 
 func TestMetricTotalRecoveryWritesOnALosslessStall(t *testing.T) {
 	if testing.Short() {
 		t.Skip("metric contract, live link")
 	}
 	const messageCount = 4000
-	writes := map[string]uint64{}
 	for _, arm := range metricArms() {
 		link := newLaneRecoveryLink(
 			t, 100*time.Millisecond, 3*time.Millisecond,
@@ -67,25 +51,12 @@ func TestMetricTotalRecoveryWritesOnALosslessStall(t *testing.T) {
 		stats := laneRecoverySend(t, link, messageCount)
 		total := stats.TimeoutResendWriteCount + stats.SelectiveGapWriteCount +
 			stats.AckTailProbeWriteCount + stats.CumulativeProbeWriteCount
-		writes[arm.name] = stats.TimeoutResendWriteCount
 		t.Logf(
 			"%s: M1 total recovery writes %d (whole-window %d, gap %d, tail probe %d, cumulative probe %d) "+
 				"over %d messages on a link that drops nothing",
 			arm.name, total, stats.TimeoutResendWriteCount, stats.SelectiveGapWriteCount,
 			stats.AckTailProbeWriteCount, stats.CumulativeProbeWriteCount, messageCount,
 		)
-		if arm.readsLanes {
-			// a bound: the rule claims this and must meet it
-			if metricLosslessStallLaneRuleBound < int(stats.TimeoutResendWriteCount) {
-				t.Errorf(
-					"%s: M2 bound: %d whole-window retransmits on a link that dropped nothing, "+
-						"want at most %d; a silent lane is probed, so the writes are the route "+
-						"head's probes and nothing else",
-					arm.name, stats.TimeoutResendWriteCount, metricLosslessStallLaneRuleBound,
-				)
-			}
-			continue
-		}
 		// a ceiling: this number is not correct, it is only not to grow
 		if metricLosslessStallDefaultCeiling < int(stats.TimeoutResendWriteCount) {
 			t.Errorf(
@@ -96,26 +67,6 @@ func TestMetricTotalRecoveryWritesOnALosslessStall(t *testing.T) {
 				arm.name, stats.TimeoutResendWriteCount, metricLosslessStallDefaultCeiling,
 			)
 		}
-	}
-	// the gap, which is the argument for the rule becoming the default
-	var ceilingArm, boundArm uint64
-	var haveBoth bool
-	for _, arm := range metricArms() {
-		if written, ok := writes[arm.name]; ok {
-			if arm.readsLanes {
-				boundArm, haveBoth = written, true
-			} else {
-				ceilingArm = written
-			}
-		}
-	}
-	if haveBoth {
-		t.Logf(
-			"M2: the default writes %d into this lossless stall and the lane rule writes %d on "+
-				"the same shape, a factor of %.0f. The first is a ceiling on behaviour known to "+
-				"be wrong; the second is the rule's own bound",
-			ceilingArm, boundArm, float64(ceilingArm)/float64(max(boundArm, 1)),
-		)
 	}
 }
 
@@ -152,7 +103,6 @@ func metricDeferredGapSplit(
 		items[index].selectiveAcked = true
 		items[index].carrierRoute = relay
 	}
-	laneRecoveryRecordSends(sequence, items[:1])
 	laneRecoveryRecordAcks(sequence, items[1:])
 	sequence.scheduleSelectiveAckRecovery(sendTime.Add(10 * time.Second))
 	return metricDeferredGapForTree(sequence.client.SendRecoveryStats())

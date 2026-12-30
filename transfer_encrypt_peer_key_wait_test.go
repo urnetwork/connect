@@ -86,7 +86,7 @@ func TestSessionEstablishesOnceThePeerKeyIsPublished(t *testing.T) {
 						destClientPublicKey: contractKey[side],
 					}
 				}
-				p := newTlsWirePair(t, ids, oob, func(side int, settings *ClientSettings) {
+				p := newKeptBacklogWirePair(t, ids, oob, func(side int, settings *ClientSettings) {
 					contractSettings(settings.ContractManagerSettings)
 					settings.EncryptionSettings.IdentityProofResendInterval = DefaultEncryptionSettings().IdentityProofResendInterval
 					if side != 0 {

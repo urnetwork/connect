@@ -74,7 +74,7 @@ func TestNackFromBeforeTheHandshakeLeavesTheEpoch(t *testing.T) {
 // handshake stands, and messages go both ways under it.
 func TestLateNackOfARestartedPeerLeavesTheNewEpoch(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
 		defer pair.close()
 		pair.requireReaches(0, "before")
 		if err := pair.clients[1].CloseAndWait(t.Context()); err != nil {

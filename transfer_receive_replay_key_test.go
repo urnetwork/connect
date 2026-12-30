@@ -18,7 +18,7 @@ import (
 // that opened it went past it, whatever Pack in plaintext comes before.
 func TestSealedSequenceOfAForgottenLaneIsDeliveredOnce(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
+		p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
 			// the second message goes on a sequence of its own, under the key of the first
 			s.SendBufferSettings.IdleTimeout = 100 * time.Millisecond
 			s.EncryptionSettings.IdleTimeout = time.Hour
@@ -59,7 +59,7 @@ func TestSealedSequenceOfAForgottenLaneIsDeliveredOnce(t *testing.T) {
 // its silence.
 func TestSealedMessageIsDeliveredWhateverNumbersCameBefore(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
+		p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
 			// the sender goes on with its sequence once the listener has ended it
 			s.SendBufferSettings.IdleTimeout = time.Hour
 		})

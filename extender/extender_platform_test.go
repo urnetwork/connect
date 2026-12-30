@@ -11,6 +11,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,10 +116,12 @@ func TestPlatformTransportPublishesTheExtenderOfItsConnection(t *testing.T) {
 
 	fixture := newExtenderFixture(t, "127.0.0.1", nil)
 
-	// Observe the exact directory write boundary on the connection goroutine.
-	// Route generation arms the first observation after the dial has finished;
-	// the directory has no store or other worker that could read this clock.
-	// This makes premature publication visible without racing a monitor wake.
+	// Observe the exact directory write boundary on the connection goroutine:
+	// SetInUse reads this clock before it moves the count. Other calls read it
+	// too, as when the connection's watch asks which routes a dial could take,
+	// so only a read from SetInUse is an observation. Route generation arms the
+	// first one after the dial has finished. This makes premature publication
+	// visible without racing a monitor wake.
 	type publicationState struct {
 		connected bool
 		ips       []netip.Addr
@@ -128,7 +132,10 @@ func TestPlatformTransportPublishesTheExtenderOfItsConnection(t *testing.T) {
 	inUseStates := make(chan publicationState, 1)
 	directorySettings := connect.DefaultExtenderDirectorySettings()
 	directorySettings.Now = func() time.Time {
-		if observeInUse.Swap(false) {
+		caller := make([]uintptr, 1)
+		runtime.Callers(2, caller)
+		frame, _ := runtime.CallersFrames(caller).Next()
+		if strings.HasSuffix(frame.Function, ".(*ExtenderDirectory).SetInUse") && observeInUse.Swap(false) {
 			inUseStates <- publicationState{
 				connected: transport.IsConnected(),
 				ips:       transport.ExtenderIps(),

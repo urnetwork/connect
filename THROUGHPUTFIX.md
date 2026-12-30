@@ -524,22 +524,24 @@ the lifecycle.
 
 `sourceAckEvidence`, one per source, held in
 `RemoteUserNatProvider.sourceAckEvidences`, created with the source's first
-lifecycle under the provider lock, bounded by `MaxSourceCount` with the
-same arbitrary eviction as the other per-source maps, and removed on an
-authoritative disconnect. Every field is atomic and every time is
-`monotonicNanos()`, `time.Since` of a package epoch, so a wall-clock step
-on the host cannot read as a silent client:
+lifecycle under the provider lock and removed on an authoritative
+disconnect. The records in use are kept: a new one takes the room of those
+with nothing outstanding and no lifecycle. Every field is atomic and every
+time is `monotonicNanos()`, `time.Since` of a package epoch, so a wall-clock
+step on the host cannot read as a silent client:
 
 - `outstanding` and `outstandingSinceNanos`: the socket-owned returns
   admitted to Transfer and not yet acknowledged or failed, and when that
   count last rose from zero. While something is outstanding, silence
   accrues from there or from the last acknowledgement, whichever is later,
   so a further admission never restarts it.
-- `parkedSinceNanos`: when a producer first found its return unadmitted
-  with nothing outstanding, recorded once and cleared by an admission. With
-  nothing outstanding that stall is the only silence there is; it covers
-  the source whose sequence refuses every Pack (a session that never
-  establishes), which is the reporter's fixture and a real zombie shape.
+- The start of a parked return is no part of the evidence. Each producer
+  takes it at its first check with a carrier (`retryReturnSend`) and brings
+  it to every later one, and it ends with that return. With nothing
+  outstanding, silence accrues from there or from the last admission,
+  whichever is later; it covers the source whose sequence refuses every Pack
+  (a session that never establishes), which is the reporter's fixture and a
+  real zombie shape.
 - `lastAckNanos`: when the destination last acknowledged one of the
   source's returns.
 - `carrierAbsentNanos`: when a parked producer last found the provider
@@ -570,12 +572,12 @@ evidence evaluates:
    `hasActiveTransportForTest` seam): store the time into
    `carrierAbsentNanos` and decide nothing. The provider cannot have
    delivered anything, so the silence is its own.
-2. Record the stall (`parked`), then silence = now minus the latest of
-   `lastAckNanos`, `outstandingSinceNanos` (or `parkedSinceNanos` when
-   nothing is outstanding; zero silence when neither is set) and
-   `carrierAbsentNanos`. If `0 < ReturnSendAbandonTimeout`, silence is at
-   least it and `!backendDegraded()`, call `releaseUnreachableSource` and
-   return false, exactly as today.
+2. Silence = now minus the latest of `lastAckNanos`,
+   `outstandingSinceNanos`, `carrierAbsentNanos` and, when nothing is
+   outstanding, the start of the return that asks. If
+   `0 < ReturnSendAbandonTimeout`, silence is at least it and
+   `!backendDegraded()`, call `releaseUnreachableSource` and return false,
+   exactly as today.
 
 The release path, the readmission, the terminal-during-release handling,
 the backend-degraded guard and the Close join are the reporter's and are
@@ -2384,6 +2386,9 @@ through a collapsed run should show the congestion window stepping once
 per compression interval after the timeout, which is row K3's reading.
 
 ## 26. Design: acknowledgements that follow the peer's recovery instead of the timer
+
+Removed: this phase was built, never turned on, and its code and tests are
+gone. The steady cadence of §45.2 acknowledges by segments at every window.
 
 Written before the confirming campaign, 2026-09-13. §25 established the
 structure; this is the remedy developed to the point where the test

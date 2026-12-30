@@ -164,12 +164,6 @@ func newWebRtcPeerConnectionFactory(
 	if 0 < settings.MaxMessageSize {
 		s.SetSCTPMaxMessageSize(uint32(settings.MaxMessageSize))
 	}
-	if 0 < settings.SctpMinCwnd {
-		s.SetSCTPMinCwnd(settings.SctpMinCwnd)
-	}
-	if 0 < settings.SctpFastRtxWnd {
-		s.SetSCTPFastRtxWnd(settings.SctpFastRtxWnd)
-	}
 	if 0 < settings.SctpCwndCAStep {
 		s.SetSCTPCwndCAStep(settings.SctpCwndCAStep)
 	}

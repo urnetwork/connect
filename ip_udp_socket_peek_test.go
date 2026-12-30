@@ -56,7 +56,8 @@ func TestUdpSocketPeekPreservesDatagramBeforeAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			peek := make([]byte, 8)
-			if _, err := sequence.awaitReturnRead(socket, peek); err != nil {
+			raw, _ := socketRawConn(socket)
+			if _, err := sequence.awaitReturnRead(raw, peek); err != nil {
 				t.Fatal(err)
 			}
 			if want := min(len(payload), len(peek)); readBytes != want {
@@ -83,7 +84,8 @@ func TestUdpSocketPeekIdleDeadlineBeforeAdmission(t *testing.T) {
 	if err := socket.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sequence.awaitReturnRead(socket, make([]byte, 8)); !errors.Is(err, os.ErrDeadlineExceeded) {
+	raw, _ := socketRawConn(socket)
+	if _, err := sequence.awaitReturnRead(raw, make([]byte, 8)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("idle peek error = %v, want read deadline", err)
 	}
 }

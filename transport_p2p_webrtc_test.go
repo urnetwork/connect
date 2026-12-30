@@ -167,12 +167,6 @@ func TestDefaultWebRtcCongestionTuningUsesMeasuredPredictableKnee(t *testing.T) 
 	if got, want := settings.SctpCwndCAStep, uint32(8*1200); got != want {
 		t.Fatalf("SCTP congestion-avoidance step = %d, want measured knee %d", got, want)
 	}
-	if settings.SctpMinCwnd != 0 {
-		t.Fatalf("SCTP minimum cwnd = %d; a floor creates standing-queue latency", settings.SctpMinCwnd)
-	}
-	if settings.SctpFastRtxWnd != 0 {
-		t.Fatalf("SCTP fast-retransmit burst override = %d; expected stock bounded recovery", settings.SctpFastRtxWnd)
-	}
 }
 
 func TestAcknowledgedSctpByteCountTracksOnlyForwardQueueProgress(t *testing.T) {

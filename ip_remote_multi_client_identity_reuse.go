@@ -17,7 +17,10 @@
 // attempt, so lifetime rotation still changes the identity. A parked identity stays in the live set, so a store persists
 // it like any live identity. The generator retires parked identities when it
 // closes, except at process shutdown with a store, which keeps them for the
-// restarted process.
+// restarted process. When the client's conversation or the one its next dial
+// starts is encrypted, as in an app, it parks only an identity no provider can
+// have seen, as a discovery generator does below; any other exit gets a new
+// client at its next dial.
 //
 // The next client of a reused identity reuses its identity key too. Every
 // client otherwise generates a fresh key, and each registration of a different
@@ -197,7 +200,8 @@ func (self *windowIdentityState) CloseParking() []*WindowClientIdentity {
 // Parks a torn-down identity of an open generator with its last key seed: a
 // fixed generator's for its destination's next dial, a discovery generator's
 // for its next candidate. `reusable` is false when the platform refused the
-// identity, its client served, or, for discovery, a provider may have seen it.
+// identity, its client served, or, for discovery or with encryption, a
+// provider may have seen it.
 // A restored identity's provider saw it before this process, so a discovery
 // generator never parks one.
 func (self *ApiMultiClientGenerator) parkIdentity(args *MultiClientGeneratorClientArgs, reusable bool, clientKeySeed []byte) bool {
@@ -255,16 +259,9 @@ func (self *ApiMultiClientGenerator) reuseParkedIdentity(parked *WindowClientIde
 		identity.Location = self.destinationLocations.get(destination)
 	}
 	self.identityState.Record(&identity)
-	return &MultiClientGeneratorClientArgs{
-		ClientId: identity.ClientId,
-		ClientAuth: &ClientAuth{
-			ClientInfo: ClientInfoFromContext(self.ctx), StreamLeaseVersion: 1,
-			ByJwt:      identity.ByJwt,
-			InstanceId: identity.InstanceId,
-			AppVersion: self.appVersion,
-		},
-		clientKeySeed: clientKeySeed,
-	}
+	args := self.identityClientArgs(&identity)
+	args.clientKeySeed = clientKeySeed
+	return args
 }
 
 // Retires a parked discovery identity that no candidate took within the park
@@ -282,8 +279,8 @@ func (self *ApiMultiClientGenerator) retireParkedIdentities() {
 	self.retireIdentities(self.identityState.CloseParking())
 }
 
-// Retires identities taken out of parking, each on the generator's
-// retirement lifecycle.
+// Retires identities taken out of parking, and restored ones left behind, each
+// on the generator's retirement lifecycle.
 func (self *ApiMultiClientGenerator) retireIdentities(identities []*WindowClientIdentity) {
 	for _, identity := range identities {
 		args := &MultiClientGeneratorClientArgs{

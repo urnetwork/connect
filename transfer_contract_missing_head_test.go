@@ -145,7 +145,6 @@ func TestSendSequenceDeliversAPackBehindTheHeadWhoseContractRequestItIgnores(t *
 			// real contracts at that synthetic time instead of exercising legacy.
 			value.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 			value.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-			value.ContractManagerSettings.LegacyCreateContract = false
 			value.ReceiveBufferSettings.AckCompressTimeout = 0
 			value.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 			return value

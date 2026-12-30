@@ -320,12 +320,15 @@ func buildEquivalentAckFrame(m *sendAckFrame) *protocol.TransferFrame {
 		ContractAhead:              m.contractAhead,
 		ReceiveWindowByteCount:     receiveWindowByteCount,
 		EvictedSequenceNumbers:     m.evictedSequenceNumbers,
-		PlaintextSequenceRanges:    m.plaintextSequenceRanges,
+		PlaintextSequenceRanges:    sequenceNumberRangesToProtocol(m.plaintextSequenceRanges),
 		NothingDelivered:           m.nothingDelivered,
 	}
 	if m.immediateSequenceNumberSet {
 		ordinal := m.immediateSequenceNumber
 		ack.ImmediateSequenceNumber = &ordinal
+	}
+	if m.held != nil {
+		ack.Held = m.held.protocol()
 	}
 	tf := &protocol.TransferFrame{
 		TransferPath: m.path.ToProtobuf(),
@@ -552,7 +555,7 @@ func TestThePlaintextNumbersCodecRoundTrips(t *testing.T) {
 	ackBytes := marshalSendAckTransferFrame(&sendAckFrame{path: path, messageId: NewId(), sequenceId: NewId(), plaintextSequenceRanges: ranges})
 	defer MessagePoolReturn(ackBytes)
 	var ackFrame protocol.TransferFrame
-	if !unmarshalTransferFrame(ackBytes, &ackFrame, true) || !slices.Equal(ackFrame.GetAck().GetPlaintextSequenceRanges(), ranges) {
+	if !unmarshalTransferFrame(ackBytes, &ackFrame, true) || !slices.Equal(ackFrame.GetAck().GetPlaintextSequenceRanges().GetNumbers(), ranges) {
 		t.Fatalf("the receipt reads %v", ackFrame.GetAck())
 	}
 	if ack, err := receiveAckMessageFromProtocol(ackFrame.Ack); err != nil || ack.details == nil || !slices.Equal(ack.details.plaintextSequenceRanges, ranges) {
@@ -1378,7 +1381,8 @@ func TestDecodeTransferFrameRandomized(t *testing.T) {
 				ref.Ack.MissingContractId = randId().Bytes()
 			}
 			for n := mathrandv2.IntN(3); 0 < n; n-- {
-				ref.Ack.PlaintextSequenceRanges = append(ref.Ack.PlaintextSequenceRanges, mathrandv2.Uint64(), mathrandv2.Uint64N(300))
+				numbers := append(ref.Ack.PlaintextSequenceRanges.GetNumbers(), mathrandv2.Uint64(), mathrandv2.Uint64N(300))
+				ref.Ack.PlaintextSequenceRanges = &protocol.SequenceNumberRanges{Numbers: numbers}
 			}
 		case 2: // encrypted
 			ref.EncryptedTransferFrame = randBytes(64)
@@ -1674,9 +1678,10 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	// that now allocates only for that wire form. The ceiling is unchanged.
 	// The ACK's optional fixed-bounded predecessor field adds one generated
 	// byte-slice descriptor. Both the 704-byte cap and pool count stay fixed.
-	// Queued opening feedback adds only the optional generated message pointer.
-	// The ACK's list of numbers without a sealed Pack adds one slice descriptor.
-	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
+	// Queued opening feedback adds only the optional generated message pointer,
+	// and so does a grouped acknowledgement. Where its reader keeps that is
+	// one more. The ACK's list of numbers without a sealed Pack adds one pointer.
+	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8+8+8+8) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
 		t.Fatalf("decoded TransferFrame owner=%d expected=%d, header-inclusive limit704, fixed pool256", size, want)
 	}
 	t.Logf(
@@ -1687,9 +1692,10 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	ackSize := unsafe.Sizeof(receiveAckMessage{})
 	// The existing 104-byte compact handoff gains exactly the declared
 	// Immediate ordinal/flags/alignment state, not a new queue or count.
+	// A grouped acknowledgement adds the pointer to what is held.
 	// Keep the separately accounted wrapper class and fixed 1-KiB Pack envelope.
-	if want := uintptr(104 + immediateAckOrdinalStateByteCount); ackSize != want {
-		t.Fatalf("compact receive ACK size = %d, want exact baseline plus Immediate receipt state, %d", ackSize, want)
+	if want := uintptr(104 + immediateAckOrdinalStateByteCount + groupedAckHeldStateByteCount); ackSize != want {
+		t.Fatalf("compact receive ACK size = %d, want exact baseline plus Immediate receipt and grouped answer state, %d", ackSize, want)
 	}
 	t.Logf("compact receive ACK=%d bytes", ackSize)
 }

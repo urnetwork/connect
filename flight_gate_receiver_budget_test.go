@@ -1,18 +1,9 @@
 package connect
 
-// FLIGHTGATEFIX §34.5 row 14, the reproduction attempt and what it found.
-//
-// §34.2's mechanism is real and this file reaches it: a receiver holding
-// ReceiveQueueMaxByteCount and blocked at a hole cannot evict anything to
-// fit an arrival above everything it holds, so it drops that arrival and
-// sends no acknowledgement for it. That is the drop that destroys the
-// acknowledgements a lane proof depends on, and it now has a counter.
-//
-// What this file does NOT reproduce is the campaign's wedge as a property
-// of the lane rule. The finding is recorded in the test below and in the
-// report: with a budget-enforcing receiver the wedges that appear are not
-// rule-attributable, and their write-to-defer ratio is the opposite of the
-// campaign's wedged signature.
+// FLIGHTGATEFIX §34.2. A receiver holding ReceiveQueueMaxByteCount and blocked
+// at a hole cannot evict anything to fit an arrival above everything it holds,
+// so it drops that arrival and sends no acknowledgement for it. The transfer
+// still completes.
 
 import (
 	"testing"
@@ -25,7 +16,6 @@ func receiverBudgetRun(
 	t testing.TB,
 	budget ByteCount,
 	messageCount int,
-	laneRule bool,
 ) (time.Duration, ClientSendRecoveryStatsSnapshot, uint64) {
 	t.Helper()
 	harness := newMixedLaneHarnessWithOptions(t, mixedLaneOptions{
@@ -53,19 +43,9 @@ func receiverBudgetRun(
 		// Sized just past the cap, not far past it. The queue holds 8 KiB
 		// against ~900 byte messages, so about nine frames fill it and ten
 		// carries it over by one. Depth costs recovery time superlinearly
-		// here: sixty-four — seven times the cap — ran to 117 timeout resends
-		// and 88 seconds while the drop count stayed at fifteen; sixteen put
-		// the lane-rule arm at 79 to 96 seconds and past the harness's old
-		// flat two-minute wait in two of four runs; twelve did not finish the
-		// lane-rule arm in ten minutes on the post-flip tree or on a copy with
-		// the window rule forced off, so the depth and not the rule was the
-		// cost. Ten, with the row's message count below cut from 150 to 60,
-		// finishes both rows in 95 and 73 seconds. The row's ceiling is
-		// derived from the drop count rather than the overflow depth, so a
-		// depth that buys more recovery than drops takes the two apart.
-		holdAfterFastDrop:          10,
-		deferTimeoutResend:         true,
-		reliableLaneProvenRecovery: laneRule,
+		// here and buys no more drops.
+		holdAfterFastDrop:  10,
+		deferTimeoutResend: true,
 	})
 	start := time.Now()
 	stats := harness.run(t, messageCount)
@@ -102,102 +82,34 @@ func receiverBudgetRun(
 
 // The precondition §34.2 names, made observable: a receiver blocked at a
 // direct hole fills its queue and then drops what arrives, on every lane,
-// unacknowledged. Without this no lane proof can be destroyed, and until
-// the counter existed the drop was visible only as a log line.
-func TestReceiverBudgetDropsArrivalsAboveAHole(t *testing.T) {
+// unacknowledged. A drop run is recovered, not fatal.
+func TestReceiverBudgetDropsArrivalsAboveAHoleAndCompletes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("receiver budget")
 	}
-	// Sixty rather than 150: the mechanism needs only enough traffic to fill
-	// an 8 KiB hold behind the hole, which a dozen frames do, and every
-	// message past that is recovery the lane-rule arm pays over a 400 ms
-	// round trip without adding to what the row reads.
+	// the mechanism needs only enough traffic to fill an 8 KiB hold behind
+	// the hole, which a dozen frames do
 	const messageCount = 60
-	for _, arm := range []struct {
-		name     string
-		laneRule bool
-	}{{"rule off", false}, {"rule on ", true}} {
-		elapsed, stats, dropped := receiverBudgetRun(t, 8<<10, messageCount, arm.laneRule)
-		ratio := 0.0
-		if 0 < stats.TimeoutResendDeferCount {
-			ratio = float64(stats.TimeoutResendWriteCount) /
-				float64(stats.TimeoutResendDeferCount)
-		}
-		t.Logf(
-			"%s: %s, receiver dropped %d arrivals it could not queue; rto=%d deferred=%d "+
-				"write-to-defer=%.2f gap=%d probes=%d rides=%d",
-			arm.name, elapsed.Truncate(time.Millisecond), dropped,
-			stats.TimeoutResendWriteCount, stats.TimeoutResendDeferCount, ratio,
-			stats.SelectiveGapWriteCount, stats.LaneProbeWriteCount, stats.LaneProbeRideCount,
-		)
-		if dropped == 0 {
-			t.Errorf(
-				"%s: the receiver dropped nothing, so the shape §34.2 names was not reached and "+
-					"no lane proof can have been destroyed",
-				arm.name,
-			)
-		}
-		// both arms recover here: the drop alone does not wedge the transfer
-		if messageCount == 0 {
-			t.Fatal("unreachable")
-		}
+	elapsed, stats, dropped := receiverBudgetRun(t, 8<<10, messageCount)
+	t.Logf("%s, %d dropped, rto=%d deferred=%d gap=%d",
+		elapsed.Truncate(time.Millisecond), dropped,
+		stats.TimeoutResendWriteCount, stats.TimeoutResendDeferCount, stats.SelectiveGapWriteCount)
+	if dropped == 0 {
+		t.Fatal("the receiver dropped nothing, so the shape §34.2 names was not reached")
 	}
-}
-
-// Row 14's own claim, as far as this instrument can carry it: with the
-// receiver dropping a run above a direct hole, the transfer still
-// completes on both arms, and reading the lane costs time rather than
-// stopping. The campaign's wedge is not reproduced here, and the report
-// says why: see the file comment.
-func TestReceiverBudgetDropsDoNotWedgeEitherArm(t *testing.T) {
-	if testing.Short() {
-		t.Skip("receiver budget")
-	}
-	// Sixty rather than 150: the mechanism needs only enough traffic to fill
-	// an 8 KiB hold behind the hole, which a dozen frames do, and every
-	// message past that is recovery the lane-rule arm pays over a 400 ms
-	// round trip without adding to what the row reads.
-	const messageCount = 60
-	offElapsed, offStats, offDropped := receiverBudgetRun(t, 8<<10, messageCount, false)
-	onElapsed, onStats, onDropped := receiverBudgetRun(t, 8<<10, messageCount, true)
-	t.Logf("rule off: %s, %d dropped, rto=%d deferred=%d probes=%d rides=%d promo=%d gap=%d",
-		offElapsed.Truncate(time.Millisecond), offDropped,
-		offStats.TimeoutResendWriteCount, offStats.TimeoutResendDeferCount,
-		offStats.LaneProbeWriteCount, offStats.LaneProbeRideCount,
-		offStats.LaneHeadPromotionCount, offStats.SelectiveGapWriteCount)
-	t.Logf("rule on : %s, %d dropped, rto=%d deferred=%d probes=%d rides=%d promo=%d gap=%d",
-		onElapsed.Truncate(time.Millisecond), onDropped,
-		onStats.TimeoutResendWriteCount, onStats.TimeoutResendDeferCount,
-		onStats.LaneProbeWriteCount, onStats.LaneProbeRideCount,
-		onStats.LaneHeadPromotionCount, onStats.SelectiveGapWriteCount)
-	if offDropped == 0 || onDropped == 0 {
-		t.Fatal("the receiver dropped nothing on one arm, so the arms are not comparable")
-	}
-	// Neither arm may stop: a drop run is recovered, not fatal. The ceiling
-	// is derived rather than flat, because §34.3 recovers a dropped run at
-	// one lane round trip per position and this run's length is what the
-	// receiver dropped. The relay's round trip here is 400 ms and its probe
-	// round trip 800 ms, the first write waits at most the resend cap, and
-	// the factor of two is the allowance for running inside the whole suite,
-	// where a flat twenty seconds was exceeded at 20.07 s by the rule arm on
-	// a run that takes seven seconds alone. The sharp bound on the drain's
-	// own pace is row 14's drain half, which measures the gap between
-	// consecutive recovered positions directly; what this row asserts is
-	// that neither arm stops.
+	// The ceiling is derived rather than flat, because the run's length is what
+	// the receiver dropped: the relay's round trip here is 400 ms and its probe
+	// round trip 800 ms, the first write waits at most the resend cap, and the
+	// factor of two is the allowance for running inside the whole suite.
 	settings := DefaultSendBufferSettings()
 	const laneRoundTrip = 400 * time.Millisecond
 	probeRoundTrip := max(
 		time.Duration(float32(laneRoundTrip)*settings.RttScale),
 		settings.RttMinResendInterval,
 	)
-	bound := settings.MaxResendInterval +
-		2*time.Duration(max(offDropped, onDropped))*(laneRoundTrip+probeRoundTrip)
-	if bound < offElapsed || bound < onElapsed {
-		t.Errorf(
-			"a run did not finish within %s (off %s, on %s) over %d messages with %d and %d "+
-				"arrivals dropped; that is the wedge, and if it appears here reliably this "+
-				"instrument has reached it",
-			bound, offElapsed, onElapsed, messageCount, offDropped, onDropped,
-		)
+	bound := settings.MaxResendInterval + 2*time.Duration(dropped)*(laneRoundTrip+probeRoundTrip)
+	if bound < elapsed {
+		t.Errorf("the run took %s over %d messages with %d arrivals dropped, want at most %s",
+			elapsed, messageCount, dropped, bound)
 	}
 }

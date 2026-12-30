@@ -3,9 +3,9 @@ package connect
 // C6a: 100.64.0.0/10 under the public rules. isPublicUnicast refuses it, as IANA
 // lists it (ip_security_public.go), so with
 // `CfaaSecurityPolicySettings.DropSharedAddressSpace` off, the default, a packet
-// to it is the not-public Incident, which calls ReportAbuse, and the reason is
+// to it is the not-public Incident, which counts as abuse, and the reason is
 // counted beside that verdict. With it on, the packet is a Drop with that reason
-// instead, on every public-rule path and through Reverse, and reports nobody.
+// instead, on every public-rule path and through Reverse, and no incident.
 
 import (
 	"bytes"
@@ -526,19 +526,14 @@ func TestPublicExitsRefuseOverlayBlocksWithTheDropOn(t *testing.T) {
 	}
 }
 
-// An exit client that records abuse audits, and a provider running the policy on a
-// NAT that dials nothing. A packet the policy passes stops at the dial, which reports
+// An exit client, and a provider running the policy on a NAT that dials nothing. A packet the policy passes stops at the dial, which reports
 // its address, so no test here sends a packet anywhere.
-func newSharedAddressProvider(t *testing.T, ctx context.Context, drop bool) (*RemoteUserNatProvider, *peerAuditRecordingOob, chan string) {
+func newSharedAddressProvider(t *testing.T, ctx context.Context, drop bool) (*RemoteUserNatProvider, chan string) {
 	t.Helper()
 	settings := DefaultClientSettings()
 	settings.Log = NewNoopLogger()
 	settings.EncryptionSettings.Mode = EncryptionModeOff
-	settings.SendPeerAudits = true
-	// keep the client key registration out of the recorded control
-	settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
-	oob := &peerAuditRecordingOob{}
-	client := NewClient(ctx, NewId(), oob, settings)
+	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	t.Cleanup(client.Cancel)
 
 	providerSettings := DefaultRemoteUserNatProviderSettings()
@@ -564,7 +559,7 @@ func newSharedAddressProvider(t *testing.T, ctx context.Context, drop bool) (*Re
 	t.Cleanup(nat.Close)
 	provider := NewRemoteUserNatProvider(client, nat, providerSettings)
 	t.Cleanup(provider.Close)
-	return provider, oob, dials
+	return provider, dials
 }
 
 // Hands the provider one packet from the tunnel, as its receive callback gets it.
@@ -578,27 +573,23 @@ func sharedAddressProviderReceive(t *testing.T, provider *RemoteUserNatProvider,
 	provider.ClientReceive(source, []*protocol.Frame{frame}, Peer{ProvideMode: protocol.ProvideMode_Public})
 }
 
-// The abuse reports the client has sent.
-func sharedAddressAbuseReports(oob *peerAuditRecordingOob) int {
-	count := 0
-	for _, pack := range oob.recordedPacks() {
-		for _, audit := range pack.audits {
-			if audit.Abuse {
-				count += 1
-			}
-		}
+// The incidents the provider's policy has counted.
+func sharedAddressIncidents(provider *RemoteUserNatProvider) uint64 {
+	var count uint64
+	for _, destinationCount := range provider.SecurityPolicyStats(false)[SecurityPolicyResultIncident] {
+		count += destinationCount
 	}
 	return count
 }
 
 // At the provider's real entry, a refused packet to the shared address space
-// blocks and reports nobody. The twin is the same packet to RFC 1918, an Incident,
-// which reports one peer: it shows this rig would see a report. A report reaches
-// the control synchronously, inside ClientReceive.
-func TestProviderDropsSharedAddressWithoutReportingAbuse(t *testing.T) {
+// blocks and is no incident of its source. The twin is the same packet to RFC 1918,
+// an Incident: it shows this rig would see one. The policy counts it synchronously,
+// inside ClientReceive.
+func TestProviderDropsSharedAddressWithoutAnIncident(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	provider, oob, dials := newSharedAddressProvider(t, ctx, true)
+	provider, dials := newSharedAddressProvider(t, ctx, true)
 	source := SourceId(NewId())
 
 	flows := []*IpPath{
@@ -614,21 +605,18 @@ func TestProviderDropsSharedAddressWithoutReportingAbuse(t *testing.T) {
 		}
 	}
 	AssertEqual(t, provider.PacketStats().BlockIngressPacketCount, int64(len(flows)))
-	AssertEqual(t, sharedAddressAbuseReports(oob), 0)
+	AssertEqual(t, sharedAddressIncidents(provider), uint64(0))
 	reasons := provider.SecurityPolicyReasons(false)
 	var refused uint64
 	for _, count := range reasons[SecurityPolicyReasonSharedAddressSpace] {
 		refused += count
 	}
 	AssertEqual(t, refused, uint64(len(flows)))
-	if incidents := provider.SecurityPolicyStats(false)[SecurityPolicyResultIncident]; 0 < len(incidents) {
-		t.Fatalf("the refused packets counted as incidents: %v", incidents)
-	}
 
 	private := sharedAddressPath(net.ParseIP("10.0.0.1").To4(), 4, IpProtocolUdp, 8080)
 	sharedAddressProviderReceive(t, provider, source, ipOosUdpPacket(private, []byte("query")))
-	if reports := sharedAddressAbuseReports(oob); reports != 1 {
-		t.Fatalf("the incident twin reported %d abuse audits, want 1, so this rig reads nothing", reports)
+	if incidents := sharedAddressIncidents(provider); incidents != 1 {
+		t.Fatalf("the incident twin counted %d incidents, want 1, so this rig reads nothing", incidents)
 	}
 	select {
 	case address := <-dials:
@@ -638,19 +626,19 @@ func TestProviderDropsSharedAddressWithoutReportingAbuse(t *testing.T) {
 }
 
 // With the drop off, the provider's verdict on the same packet is the public
-// rule's: blocked as not public, an Incident that reports the source once, with
+// rule's: blocked as not public, one Incident of the source, with
 // the shared-address reason counted beside it, and never dialed.
 func TestProviderShadowCountsSharedAddress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	provider, oob, dials := newSharedAddressProvider(t, ctx, false)
+	provider, dials := newSharedAddressProvider(t, ctx, false)
 
 	flow := sharedAddressPath(sharedAddressIp, 4, IpProtocolUdp, 8080)
 	sharedAddressProviderReceive(t, provider, SourceId(NewId()), ipOosUdpPacket(flow, []byte("query")))
 	AssertEqual(t, provider.PacketStats().BlockIngressPacketCount, int64(1))
 	AssertEqual(t, provider.SecurityPolicyReasons(false)[SecurityPolicyReasonSharedAddressSpace][newSecurityDestinationPort(flow)], uint64(1))
 	AssertEqual(t, provider.SecurityPolicyReasons(false)[SecurityPolicyReasonNotPublic][newSecurityDestinationPort(flow)], uint64(1))
-	AssertEqual(t, sharedAddressAbuseReports(oob), 1)
+	AssertEqual(t, sharedAddressIncidents(provider), uint64(1))
 	select {
 	case address := <-dials:
 		t.Fatalf("a refused packet reached the dial of %s", address)

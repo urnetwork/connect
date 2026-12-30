@@ -304,27 +304,45 @@ func TestNatProtocolPublicBatchKeepsQueueCountAndCancellationOwnership(t *testin
 	}
 	source := SourceId(NewId())
 	before := budget.Stats()
+	// An acknowledgement needs no room, and its bytes are counted while it waits:
+	// 256 for each send, and for each of its packets 64 and what the packet holds.
+	waiting := func(packets [][]byte) TransferMemoryBudgetStats {
+		stats := before
+		stats.CountedByteCount += 256
+		for _, packet := range packets {
+			stats.CountedByteCount += 64 + natPacketMemoryByteCount(packet)
+		}
+		return stats
+	}
 	oversized, oversizedConsumed := input(providerReturnBatchMaxFrames + 1)
 	*oversizedConsumed = nat.SendPackets(source, protocol.ProvideMode_Network, oversized, 0)
-	if *oversizedConsumed || len(nat.sendPackets) != 0 {
+	if *oversizedConsumed || len(nat.sendPackets) != 0 || budget.Stats() != before {
 		t.Fatal("oversized protocol batch consumed inputs or entered the NAT")
 	}
 	boundary, boundaryConsumed := input(providerReturnBatchMaxFrames)
+	boundaryWaits := waiting(boundary)
 	*boundaryConsumed = nat.SendPackets(source, protocol.ProvideMode_Network, boundary, 0)
-	if !*boundaryConsumed || len(nat.sendPackets) != 1 || budget.Stats() != before {
-		t.Fatal("exact count boundary used byte credit or failed admission")
+	if stats := budget.Stats(); !*boundaryConsumed || len(nat.sendPackets) != 1 || stats != boundaryWaits {
+		t.Fatalf("a full batch of acknowledgements was let in: %t, the memory has %+v, want %+v", *boundaryConsumed, stats, boundaryWaits)
 	}
 	blocked, blockedConsumed := input(1)
 	*blockedConsumed = nat.SendPackets(source, protocol.ProvideMode_Network, blocked, 0)
 	if *blockedConsumed {
 		t.Fatal("protocol exemption bypassed the bounded NAT queue")
 	}
+	if stats := budget.Stats(); stats != boundaryWaits {
+		t.Fatalf("after a refusal the memory has %+v, want %+v", stats, boundaryWaits)
+	}
 	drain()
+	if stats := budget.Stats(); stats != before {
+		t.Fatalf("with nothing waiting the memory has %+v, want %+v", stats, before)
+	}
 	batch, batchConsumed := input(1)
+	batchWaits := waiting(batch)
 	accepted := nat.SendPacketBatch(source, protocol.ProvideMode_Network, batch, 0)
 	*batchConsumed = true
-	if accepted != 1 || len(nat.sendPackets) != 1 || budget.Stats() != before {
-		t.Fatal("packet-batch metadata reapplied the DATA byte gate")
+	if stats := budget.Stats(); accepted != 1 || len(nat.sendPackets) != 1 || stats != batchWaits {
+		t.Fatalf("%d of 1 acknowledgements were let in, the memory has %+v, want %+v", accepted, stats, batchWaits)
 	}
 	// The API borrows list metadata even though it consumes accepted roots.
 	packet := batch[0]
@@ -335,6 +353,9 @@ func TestNatProtocolPublicBatchKeepsQueueCountAndCancellationOwnership(t *testin
 	}
 	MessagePoolReturn(packet)
 	queued.finish()
+	if stats := budget.Stats(); stats != before {
+		t.Fatalf("with nothing waiting the memory has %+v, want %+v", stats, before)
+	}
 	cancel()
 	canceled, canceledConsumed := input(1)
 	*canceledConsumed = nat.SendPackets(source, protocol.ProvideMode_Network, canceled, 0)

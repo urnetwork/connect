@@ -49,8 +49,9 @@ const natProviderReturnPlaceLimit = int(natProviderTcpReturnBytes / natProviderT
 // 96 KiB workers/channels/registrations and primary/transient retirement maps;
 // 64 KiB precharged synchronous TCP callback/item workspace (two 32-KiB slots);
 // 32 KiB ingress ACK/RST decoding/grouping workspace (one nonblocking slot);
-// 32 KiB ordinary ingress decoding/grouping workspace (one nonblocking slot);
-// 64 KiB allocator/map growth slack. The per-source row covers lifecycle,
+// 32 KiB ordinary ingress decoding/grouping workspace (one slot, one after the other);
+// 64 KiB allocator/map growth slack, with the evidence that is in use without
+// a lifecycle (sourceAckEvidenceWithLock). The per-source row covers lifecycle,
 // evidence, diagnostics, mode/priority maps and six leaf tombstones, of an
 // active source and of a tombstone beside it (sourcePlacesTakenWithLock). The
 // sources that returns bring with their slots (natProviderReturnPlaceLimit) are
@@ -288,11 +289,26 @@ func (self *RemoteUserNatProvider) receiveIngressFrames(source TransferPath, fra
 	}
 }
 
+// One packet after the other, in the order in which they came, datagrams and TCP
+// alike. Each source comes with a worker of its own. Refused only when the
+// provider ends.
+func (self *RemoteUserNatProvider) awaitIngressSlot(slot *TransferMemoryBudget, bytes ByteCount) (natMemoryReservation, bool) {
+	if reserved, waiter := slot.tryReserveOrQueue(bytes); !reserved {
+		select {
+		case <-waiter.ready:
+		case <-self.ctx.Done():
+			waiter.abandon()
+			return natMemoryReservation{}, false
+		}
+	}
+	return natMemoryReservation{budget: slot, bytes: bytes}, true
+}
+
 func (self *RemoteUserNatProvider) receiveIngressFrame(source TransferPath, frame *protocol.Frame, peer Peer) {
 	if !self.memoryOperations.start() {
 		return
 	}
-	memory, admitted := reserveNatMemory(self.ingressMemory, natProviderIngressBytes)
+	memory, admitted := self.awaitIngressSlot(self.ingressMemory, natProviderIngressBytes)
 	if !admitted {
 		self.memoryOperations.finish()
 		return
@@ -428,6 +444,10 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 		return self.ctx.Err() != nil || flowCtx != nil && flowCtx.Err() != nil
 	}
 	if reserved, waiter := self.tcpReturnMemory.tryReserveOrQueue(natProviderTcpReturnSlotBytes); !reserved {
+		// while the returns before it wait for room, its source does too
+		if sourceId != (Id{}) {
+			self.client.returnTurnWaitChanged(sourceId, true)
+		}
 		select {
 		case <-self.ctx.Done():
 		case <-flowDone:
@@ -435,6 +455,9 @@ func (self *RemoteUserNatProvider) startReturnMemoryOperationForSourceWithWorksp
 			if self.afterReturnMemoryGrantForTest != nil {
 				self.afterReturnMemoryGrantForTest()
 			}
+		}
+		if sourceId != (Id{}) {
+			self.client.returnTurnWaitChanged(sourceId, false)
 		}
 		// A closed ready channel owns real bytes, even if cancellation won
 		// the select. Abandon returns a grant or removes the queued waiter.

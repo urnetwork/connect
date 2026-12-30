@@ -36,11 +36,6 @@ func TestReceiveSequenceMalformedContractRejectsRetransmits(t *testing.T) {
 		settings.ReceiveBufferSettings,
 	)
 	defer sequence.Close()
-	sequence.peerAudit = NewSequencePeerAudit(
-		client,
-		source,
-		settings.ReceiveBufferSettings.MaxPeerAuditDuration,
-	)
 	err := sequence.registerContracts(&receiveItem{
 		contractFrame: &protocol.Frame{
 			MessageType:  protocol.MessageType_TransferContract,
@@ -354,7 +349,11 @@ func TestReceiveBufferInvalidContractTombstonesItsSequence(t *testing.T) {
 	settings := DefaultClientSettings()
 	settings.Log = NewNoopLogger()
 	client := NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
-	defer client.Cancel()
+	defer func() {
+		if err := client.CloseAndWait(context.Background()); err != nil {
+			t.Errorf("client cleanup: %v", err)
+		}
+	}()
 
 	source := SourceId(NewId())
 	sequenceId := NewId()

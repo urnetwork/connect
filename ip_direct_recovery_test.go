@@ -11,12 +11,11 @@ import (
 // NoAck by default; the explicit legacy setting keeps a control arm available.
 func TestIpPacketTransferAckRequired(t *testing.T) {
 	tests := []struct {
-		name                  string
-		protocol              IpProtocol
-		allowDirect           bool
-		udpCollapsePrevention bool
-		udpTransferNoAck      bool
-		ackRequired           bool
+		name             string
+		protocol         IpProtocol
+		allowDirect      bool
+		udpTransferNoAck bool
+		ackRequired      bool
 	}{
 		{
 			name:        "direct tcp",
@@ -60,12 +59,6 @@ func TestIpPacketTransferAckRequired(t *testing.T) {
 			ackRequired: true,
 		},
 		{
-			name:                  "platform udp collapse",
-			protocol:              IpProtocolUdp,
-			udpCollapsePrevention: true,
-			ackRequired:           false,
-		},
-		{
 			name:             "platform icmp unaffected",
 			protocol:         IpProtocolIcmp,
 			udpTransferNoAck: true,
@@ -76,7 +69,6 @@ func TestIpPacketTransferAckRequired(t *testing.T) {
 		ackRequired := ipPacketTransferAckRequired(
 			&IpPath{Protocol: test.protocol},
 			test.allowDirect,
-			test.udpCollapsePrevention,
 			test.udpTransferNoAck,
 		)
 		if ackRequired != test.ackRequired {
@@ -88,7 +80,7 @@ func TestIpPacketTransferAckRequired(t *testing.T) {
 			)
 		}
 	}
-	if !ipPacketTransferAckRequired(nil, false, true, true) {
+	if !ipPacketTransferAckRequired(nil, false, true) {
 		t.Fatal("missing IP metadata disabled compatibility acknowledgement")
 	}
 	if !DefaultMultiClientSettings().UdpTransferNoAck {

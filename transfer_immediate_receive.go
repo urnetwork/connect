@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/urnetwork/connect/protocol"
 )
@@ -14,7 +15,10 @@ import (
 // The default of ReceiveBufferSettings.ImmediateHistoryMaxCount, and the
 // count a nonpositive setting from an older configuration gets.
 const defaultReceiveImmediateHistoryLimit = 1024
-const receiveImmediateRangeCapacity = 32
+const receiveImmediateRangeCapacity = 64
+
+// The most early deliveries of a sequence that are open at once.
+const receiveImmediateDeliveryMaxCount = 32
 
 func (self *ReceiveBufferSettings) immediateHistoryLimit() int {
 	if 0 < self.ImmediateHistoryMaxCount {
@@ -64,6 +68,34 @@ type receiveImmediateHistory struct {
 	// asks the sender to prove again (ReceiveSequence.receiveLostContract). It
 	// authorizes nothing.
 	contractId Id
+	// where what the history holds is counted, until close
+	memoryBudget     *TransferMemoryBudget
+	countedByteCount ByteCount
+}
+
+// Counts what the history holds in the receive memory, as small work is
+// (TransferMemoryBudget.Count). A range stays once allocated.
+func (self *receiveImmediateHistory) countWithLock(byteCount ByteCount) {
+	self.memoryBudget.Count(byteCount)
+	self.countedByteCount += byteCount
+}
+
+// Gives back what the history counts: its buffer is done with it.
+func (self *receiveImmediateHistory) close() {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.memoryBudget.Uncount(self.countedByteCount)
+	self.memoryBudget, self.countedByteCount = nil, 0
+}
+
+// A closed buffer's histories end with its last worker.
+func (self *ReceiveBuffer) closeImmediateHistoriesWithLock() {
+	if !self.closed || 0 < len(self.activeReceiveSequences) {
+		return
+	}
+	for _, history := range self.immediateHistories {
+		history.close()
+	}
 }
 
 func (self *ReceiveSequence) immediateHeadKey() receiveSequenceHeadKey {
@@ -130,6 +162,7 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 				!history.noExpiry && !history.expires.IsZero() && !now.Before(history.expires))
 			history.stateLock.Unlock()
 			if expired {
+				history.close()
 				delete(buffer.immediateHistories, headKey)
 			}
 		}
@@ -140,8 +173,9 @@ func (self *ReceiveSequence) ensureImmediateHistory() *receiveImmediateHistory {
 	if buffer.immediateHistories == nil {
 		buffer.immediateHistories = map[receiveSequenceHeadKey]*receiveImmediateHistory{}
 	}
-	history := &receiveImmediateHistory{sequenceId: self.sequenceId, laneSequence: self.laneSequence,
-		maxRanges: min(receiveImmediateRangeCapacity, max(1, self.receiveBufferSettings.SequenceBufferSize))}
+	history := &receiveImmediateHistory{sequenceId: self.sequenceId, laneSequence: self.laneSequence, maxRanges: receiveImmediateRangeCapacity,
+		memoryBudget: self.receiveBufferSettings.ReceiveQueueBudget}
+	history.countWithLock(ByteCount(unsafe.Sizeof(*history)))
 	buffer.immediateHistories[key] = history
 	self.publishImmediateHistory(history)
 	return history
@@ -214,6 +248,7 @@ func (self *receiveImmediateHistory) reserve(number uint64, contractId Id, expir
 	if free == nil {
 		free = &receiveImmediateRange{}
 		self.ranges[freeIndex] = free
+		self.countWithLock(ByteCount(unsafe.Sizeof(*free)))
 	}
 	self.nextToken++
 	if self.nextToken == 0 {
@@ -309,9 +344,8 @@ func (self *receiveImmediateHistory) secures(number uint64) bool {
 	return false
 }
 
-// Whether the ranges held take a part of the history's places, 1/divisor of them
-// or more. Nil holds none.
-func (self *receiveImmediateHistory) filled(divisor int) bool {
+// Whether the ranges held are 1/divisor of places or more. Nil holds none.
+func (self *receiveImmediateHistory) filled(places int, divisor int) bool {
 	if self == nil {
 		return false
 	}
@@ -323,7 +357,7 @@ func (self *receiveImmediateHistory) filled(divisor int) bool {
 			count++
 		}
 	}
-	return self.maxRanges <= count*divisor
+	return places <= count*divisor
 }
 
 func (self *receiveImmediateHistory) next(floor uint64) (receiveImmediateRange, bool) {
@@ -524,7 +558,7 @@ func (self *ReceiveSequence) tryReceiveImmediate(item *receiveItem) (bool, bool)
 	}
 	if self.immediateDeliveryQueue == nil {
 		self.immediateDeliveryQueue = newReceiveDeliveryQueue(self,
-			min(receiveImmediateRangeCapacity, max(1, self.receiveBufferSettings.SequenceBufferSize)),
+			min(receiveImmediateDeliveryMaxCount, max(1, self.receiveBufferSettings.SequenceBufferSize)),
 			self.receiveBufferSettings.ReceiveQueueMaxByteCount)
 		self.immediateDeliveryQueue.immediate = true
 	}

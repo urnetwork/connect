@@ -63,6 +63,8 @@ type tcpSynRetry struct {
 	retryLineage uint64
 	references   uint32
 	queued       bool
+	// The exit that had the SYN went without an answer, so the next one gets it.
+	exitGone bool
 	// Weak index links are detached before final credit release. Cache or
 	// queued/in-flight references own the struct throughout membership.
 	publicationPrevious, publicationNext *tcpSynRetry
@@ -196,8 +198,8 @@ func (self *parsedPacketGroup) noteSynRetryControlMaterializedWithLock(index int
 			return
 		}
 	}
-	if update.synRetryMaterializedOrder < order || update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex < index {
-		update.synRetryMaterializedOrder, update.synRetryMaterializedIndex = order, index
+	if update.synRetryMaterializedOrder < order || update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex < int32(index) {
+		update.synRetryMaterializedOrder, update.synRetryMaterializedIndex = order, int32(index)
 		if owner := update.synRetry; owner != nil && self.isSynRetry() &&
 			owner.serial == self.synRetry.serial && owner.openingSerial == self.synRetry.openingSerial &&
 			owner.openingSerial == update.synOpeningSerial {
@@ -212,7 +214,7 @@ func (self *parsedPacketGroup) noteSynRetryControlMaterializedWithLock(index int
 func (self *parsedPacketGroup) currentSynRetryControlMaterializationWithLock(index int) bool {
 	update := self.collapseAdmission.update
 	order := self.collapseOrder()
-	return order != 0 && update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex == index
+	return order != 0 && update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex == int32(index)
 }
 
 // Materialization has already published source control. These actual borrowed

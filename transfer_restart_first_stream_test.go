@@ -164,7 +164,7 @@ func (self *replacementFixture) takeAcks() []replacementFixtureAck {
 				nothingDelivered: frame.Ack.NothingDelivered,
 
 				deliveredImmediately: frame.Ack.DeliveredImmediately,
-				plaintextNumbers:     frame.Ack.PlaintextSequenceRanges,
+				plaintextNumbers:     frame.Ack.PlaintextSequenceRanges.GetNumbers(),
 			})
 		default:
 			return acks
@@ -639,6 +639,7 @@ func restartFirstStreamClientSettings(settings *restartFirstStreamTestSettings) 
 	s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
 	s.ContractManagerSettings.LegacyCreateContract = false
 	s.EncryptionSettings.Mode = EncryptionModeRequired
+	s.EncryptionSettings.KeepBacklogOnPeerSessionLoss = true
 	s.EncryptionSettings.TlsTimeout = settings.TlsTimeout
 	return s
 }

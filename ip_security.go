@@ -480,7 +480,7 @@ func newProviderSecurityPolicy(
 // decided is false when the destination passes. A non-public destination is
 // an incident; the provider-local guard's refusals are drops, since a consumer
 // cannot know a provider's addresses, links or failed read, and an incident
-// reports its source for abuse (Client.ReportAbuse).
+// counts as abuse by its source.
 func (self *securityPolicy) inspectDestination(ipPath *IpPath) (result SecurityPolicyResult, reason SecurityPolicyReason, decided bool) {
 	if !isPublicUnicast(ipPath.DestinationIp) &&
 		!self.cfaa.publicUnicastPrefixesContain(ipPath.DestinationIp) &&
@@ -1011,9 +1011,9 @@ func (self *reverseSecurityPolicy) Testing_FlowCount() int {
 
 // Whether an address is in 100.64.0.0/10, the RFC 6598 space that carriers and
 // overlay networks use. An IPv4-mapped v6 address is judged as the v4 address it
-// carries. isPublicUnicast refuses the range too, as an Incident, which calls
-// ReportAbuse; this separate check lets `DropSharedAddressSpace` refuse it as a
-// Drop instead, ahead of that rule.
+// carries. isPublicUnicast refuses the range too, as an Incident, which counts as
+// abuse by its source; this separate check lets `DropSharedAddressSpace` refuse
+// it as a Drop instead, ahead of that rule.
 func isSharedAddressSpace(ip net.IP) bool {
 	ip4 := ip.To4()
 	return ip4 != nil && ip4[0] == 100 && ip4[1]&0xc0 == 64

@@ -535,7 +535,6 @@ func TestReceiveBatchBoundaryFollowsTheVerifiedKey(t *testing.T) {
 				client.encryptionSessionManager.Testing_DropSessions(peerId)
 			}
 			sequence := NewReceiveSequence(ctx, client, source, NewId(), sequenceTlsRoleServer, false, DefaultReceiveBufferSettings())
-			sequence.peerAudit = NewSequencePeerAudit(client, source, 0)
 			sequence.session = session
 
 			var callbacks []int

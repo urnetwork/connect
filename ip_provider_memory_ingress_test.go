@@ -83,15 +83,7 @@ func TestNatProviderMemoryIngressWorkspaceEnvelope(t *testing.T) {
 	}
 }
 
-// The count is the refused callback's own. The client's, the nat's and the
-// provider's goroutines start with them, and allocate inside AllocsPerRun's
-// runs whenever the measuring goroutine yields (see
-// TestSubprotocolSendAllocations), so the count is taken in a process of its
-// own and in a bubble, once every one of them is durably blocked.
 func TestNatProviderMemoryIngressWorkspaceIndependentAndJoinsClose(t *testing.T) {
-	if allocationsInFreshProcess(t) {
-		return
-	}
 	synctest.Test(t, natProviderMemoryIngressWorkspaceIndependentAndJoinsClose)
 }
 
@@ -137,9 +129,14 @@ func natProviderMemoryIngressWorkspaceIndependentAndJoinsClose(t *testing.T) {
 	if provider.ingressMemory.UsedByteCount() != natProviderIngressBytes || provider.ingressControlMemory.UsedByteCount() != 0 {
 		t.Fatal("ordinary input consumed the ACK reserve or failed to retain its own slot")
 	}
+	// the next one waits for the workspace, and the end of the provider ends that
+	waited := make(chan struct{})
+	go func() { provider.ClientReceive(SourceId(NewId()), frames, peer); close(waited) }()
 	synctest.Wait()
-	if allocations := testing.AllocsPerRun(100, func() { provider.ClientReceive(source, frames, peer) }); allocations != 0 {
-		t.Fatalf("full ingress workspace allocated %g objects per refused callback", allocations)
+	select {
+	case <-waited:
+		t.Fatal("the next input did not wait for the ordinary workspace")
+	default:
 	}
 	beforeAck := provider.PacketStats().RemoteIngressPacketCount
 	provider.ClientReceive(source, ackFrames, peer)
@@ -167,6 +164,7 @@ func natProviderMemoryIngressWorkspaceIndependentAndJoinsClose(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("provider close did not start")
 	}
+	<-waited
 	select {
 	case <-closed:
 		t.Fatal("provider released its fixed claim while ingress retained the workspace")

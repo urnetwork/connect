@@ -235,7 +235,7 @@ func TestContractCreateOldCompletionCannotReleaseReplacement(t *testing.T) {
 	manager := client.ContractManager()
 	key := ContractKey{Destination: DestinationId(NewId())}
 	manager.CreateContract(key, 0, 1024)
-	manager.FlushContractQueue(key, true)
+	manager.FlushContractQueue(key, false)
 	manager.CreateContract(key, 0, 1024)
 	if got := oob.count(); got != 2 {
 		t.Fatalf("replacement inherited old admission: requests=%d", got)
@@ -266,12 +266,9 @@ func TestContractCreateAdmissionIsAtomic(t *testing.T) {
 	}
 }
 
-// Legacy queue normalization may combine lanes, but it must never combine
-// different request identities within that shared generation.
-func TestContractCreateLegacyQueuePreservesRequestLanes(t *testing.T) {
-	settings := DefaultClientSettings()
-	settings.ContractManagerSettings.LegacyCreateContract = true
-	client, oob := newPendingContractClient(t, settings)
+// The two encryption roles of one destination ask for contracts of their own.
+func TestContractCreateAdmitsEachEncryptionRole(t *testing.T) {
+	client, oob := newPendingContractClient(t, nil)
 	key := ContractKey{Destination: DestinationId(NewId())}
 	other := key
 	other.EncryptionRole = sequenceTlsRoleServer
@@ -280,7 +277,7 @@ func TestContractCreateLegacyQueuePreservesRequestLanes(t *testing.T) {
 		client.ContractManager().CreateContract(other, 0, 1024)
 	}
 	if got := oob.count(); got != 2 {
-		t.Fatalf("legacy queue request lanes admitted=%d, want two", got)
+		t.Fatalf("two encryption roles admitted=%d, want two", got)
 	}
 }
 

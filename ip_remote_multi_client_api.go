@@ -25,7 +25,9 @@ type MultiClientGeneratorClientArgs struct {
 	P2pOnly    bool
 	// The identity key seed of a reused identity, so its next Client
 	// re-registers the same key. In memory only; never persisted or logged.
-	clientKeySeed              []byte
+	clientKeySeed []byte
+	// The identity's own (WindowClientIdentity). Never logged.
+	provideSecretKeys          map[protocol.ProvideMode][]byte
 	h1Preparation              *replacementH1Preparation
 	h1PreparationPolicyVersion uint64
 	// The destination's transport hint (EXTENDER.md K10), set for a window
@@ -1596,6 +1598,7 @@ func (self *ApiMultiClientGenerator) NewClientArgsContext(ctx context.Context) (
 		}
 		args := &MultiClientGeneratorClientArgs{
 			ClientId: byJwt.ClientId, ClientAuth: clientAuth,
+			provideSecretKeys: newWindowProvideSecretKeys(),
 		}
 		if ctx.Err() == nil {
 			args.h1Preparation = preparation
@@ -1650,10 +1653,10 @@ func (self *ApiMultiClientGenerator) authNetworkClient(ctx context.Context, args
 
 // NewClientArgsForDestination implements `MultiClientGeneratorWithDestination`
 // (PROXYDRAIN1.md §3.5): reuse the restored identity persisted for this
-// destination when one exists — same client id, jwt, and instance id, so the
-// provider's NAT flows keyed by the client id resume — otherwise mint fresh
-// args. Either way the live (identity, destination) pair is recorded to the
-// store, so the NEXT restart can restore it.
+// destination with its keys (client id, jwt, instance id and keys stay the
+// same, so the provider's NAT flows resume), otherwise mint fresh args. Either
+// way the live (identity, destination) pair is recorded to the store, so the
+// NEXT restart can restore it.
 func (self *ApiMultiClientGenerator) NewClientArgsForDestination(destination MultiHopId) (*MultiClientGeneratorClientArgs, error) {
 	return self.NewClientArgsForDestinationContext(self.ctx, destination)
 }
@@ -1679,37 +1682,54 @@ func (self *ApiMultiClientGenerator) newClientArgsForDestinationContext(ctx cont
 	if err != nil {
 		return nil, err
 	}
-	if identity != nil {
+	if identity != nil && 0 < len(identity.ProvideSecretKeys) {
 		self.identityState.Record(identity)
-		return &MultiClientGeneratorClientArgs{
-			ClientId: identity.ClientId,
-			ClientAuth: &ClientAuth{
-				ClientInfo: ClientInfoFromContext(self.ctx), StreamLeaseVersion: 1,
-				ByJwt:      identity.ByJwt,
-				InstanceId: identity.InstanceId,
-				AppVersion: self.appVersion,
-			},
-			restored: true,
-		}, nil
+		args := self.identityClientArgs(identity)
+		args.restored = true
+		return args, nil
 	}
 	// an identity no provider has seen, parked by an earlier discovery
 	// candidate, now for this destination
-	if args := self.takeParkedDiscoveryIdentity(destination); args != nil {
-		return args, nil
+	args := self.takeParkedDiscoveryIdentity(destination)
+	if args == nil {
+		args, err = self.NewClientArgsContext(ctx)
+		if err != nil {
+			if identity != nil {
+				// the window goes back to this exit at its next dial
+				self.identityState.PutBackRestored(identity)
+			}
+			return nil, err
+		}
+		self.identityState.Record(&WindowClientIdentity{
+			ClientId:          args.ClientId,
+			ByJwt:             args.ClientAuth.ByJwt,
+			InstanceId:        args.ClientAuth.InstanceId,
+			Destination:       destination,
+			Location:          self.destinationLocations.get(destination),
+			ProvideSecretKeys: args.provideSecretKeys,
+		})
 	}
-
-	args, err := self.NewClientArgsContext(ctx)
-	if err != nil {
-		return nil, err
+	if identity != nil {
+		// one stored without its keys, as an app's file and earlier versions
+		// do, is left behind: its exit has a new client now, so pages load
+		// right away
+		self.retireIdentities([]*WindowClientIdentity{identity})
 	}
-	self.identityState.Record(&WindowClientIdentity{
-		ClientId:    args.ClientId,
-		ByJwt:       args.ClientAuth.ByJwt,
-		InstanceId:  args.ClientAuth.InstanceId,
-		Destination: destination,
-		Location:    self.destinationLocations.get(destination),
-	})
 	return args, nil
+}
+
+// The client args of a recorded identity.
+func (self *ApiMultiClientGenerator) identityClientArgs(identity *WindowClientIdentity) *MultiClientGeneratorClientArgs {
+	return &MultiClientGeneratorClientArgs{
+		ClientId: identity.ClientId,
+		ClientAuth: &ClientAuth{
+			ClientInfo: ClientInfoFromContext(self.ctx), StreamLeaseVersion: 1,
+			ByJwt:      identity.ByJwt,
+			InstanceId: identity.InstanceId,
+			AppVersion: self.appVersion,
+		},
+		provideSecretKeys: identity.ProvideSecretKeys,
+	}
 }
 
 func (self *ApiMultiClientGenerator) RemoveClientArgs(args *MultiClientGeneratorClientArgs) {
@@ -1825,14 +1845,19 @@ func (self *ApiMultiClientGenerator) RemoveClientWithArgs(client *Client, args *
 	// Only a failed attempt's identity is reused; an untracked client's age
 	// is unknown.
 	reusable := false
+	// whether this client's conversation with its exit, or the one its next
+	// dial starts, is encrypted
+	encrypted := self.postQuantumEncryption.Load() || client.EncryptionSessionManager().RequireEncryption()
 	self.transportLock.Lock()
 	if state := self.transports[client]; state != nil {
 		delete(self.transports, client)
 		transport = state.current
 		reusable = !state.refused && time.Since(state.createTime) < windowIdentityReuseMaxClientAge
-		if _, fixed := self.FixedDestinationSize(); !fixed {
-			// a discovery identity moves to another provider, so it parks
-			// only when no provider can have seen it
+		if _, fixed := self.FixedDestinationSize(); !fixed || encrypted {
+			// a discovery identity moves to another provider, and a chosen
+			// exit takes back a client it may have seen only without
+			// encryption, so either parks only when no provider can have
+			// seen it
 			reusable = reusable && !args.P2pOnly && !state.replacedMayHaveConnected && !windowTransportMayHaveConnected(transport)
 		}
 		if len(self.transports) == 0 && self.transportIdle != nil {
@@ -2197,6 +2222,7 @@ func (self *ApiMultiClientGenerator) NewClientContext(
 	// provider echoes for network-mode flows. Cross-network providers continue
 	// to use the companion (Stream) return path.
 	provideAck := make(chan error, 1)
+	client.ContractManager().LoadProvideSecretKeys(args.provideSecretKeys)
 	client.ContractManager().SetProvideModesWithReturnTrafficWithOobAckCallback(
 		map[protocol.ProvideMode]bool{
 			protocol.ProvideMode_Network: true,

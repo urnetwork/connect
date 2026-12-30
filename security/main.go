@@ -16,9 +16,10 @@
 //   - parses abuse.ch CSV feeds (ThreatFox),
 //   - enforces per-feed minimum counts so a feed that goes dark or changes
 //     format aborts the build instead of silently shrinking protection,
-//   - subtracts non-global / reserved address space and the addresses the
-//     table must never hold (connect.CfaaReputationExemptAddrs: Telegram's
-//     published call endpoints and the resolvers), and
+//   - subtracts non-global / reserved address space and what the table must
+//     never hold (connect.CfaaReputationExemptAddrs: Telegram's published
+//     call endpoints and the resolvers; connect.CfaaReputationExemptPrefixes:
+//     the shared front ranges of delivery networks), and
 //   - emits ranges (not exact /32 hosts) for true prefix matching.
 //
 // Usage:
@@ -336,13 +337,16 @@ func main() {
 }
 
 // The ranges the table ships: the feeds' ranges merged, less reserved space
-// (reservedCIDRs, reservedCIDRs6) and less every address of
-// connect.CfaaReputationExemptAddrs. Those are Telegram's published call
-// endpoints and the resolvers connect ships or a user may name. The
+// (reservedCIDRs, reservedCIDRs6), less every address of
+// connect.CfaaReputationExemptAddrs and less every range of
+// connect.CfaaReputationExemptPrefixes. The addresses are Telegram's published
+// call endpoints and the resolvers connect ships or a user may name. The
 // reputation check runs before the Telegram exception and before any dns
 // rule, so a feed that lists one (honeypot feeds have listed single
 // reflectors and resolvers) would turn calls or resolution through it off on
 // every provider. The blocker generator excludes the resolvers the same way.
+// The ranges are the front addresses of delivery networks: a feed lists one
+// for a single site, and the entry would refuse every site that shares it.
 func blockedRanges(ranges []iprange, ranges6 []ip6range) ([]iprange, []ip6range) {
 	excluded := parseReserved()
 	excluded6 := parseReserved6()
@@ -352,6 +356,14 @@ func blockedRanges(ranges []iprange, ranges6 []ip6range) ([]iprange, []ip6range)
 			excluded = append(excluded, iprange{lo: v, hi: v})
 		} else {
 			excluded6 = append(excluded6, ip6range{lo: addr, hi: addr})
+		}
+	}
+	for _, prefix := range connect.CfaaReputationExemptPrefixes() {
+		if prefix.Addr().Is4() {
+			excluded = append(excluded, prefixRange(prefix.Addr(), prefix.Bits()))
+		} else {
+			lo, hi := prefixBounds6(prefix)
+			excluded6 = append(excluded6, ip6range{lo: lo, hi: hi})
 		}
 	}
 	final := subtractAll(mergeRanges(ranges), mergeRanges(excluded))
@@ -845,9 +857,11 @@ func emit(ranges []iprange, ranges6 []ip6range, spamhausCredit string, results [
 	c("feeds. It is consulted on the egress hot path to refuse traffic destined")
 	c("for known malicious or hijacked address space.")
 	c("")
-	c("Reserved address space and the addresses of CfaaReputationExemptAddrs")
-	c("(Telegram's published call endpoints, the resolvers) are subtracted from")
-	c("every feed: the reputation check runs before the endpoint exceptions.")
+	c("Reserved address space, the addresses of CfaaReputationExemptAddrs")
+	c("(Telegram's published call endpoints, the resolvers) and the ranges of")
+	c("CfaaReputationExemptPrefixes (the shared front addresses of delivery")
+	c("networks) are subtracted from every feed: the reputation check runs before")
+	c("the endpoint exceptions, and it sees an address, not the site behind it.")
 	c("")
 	c("Regenerate with:  go generate ./...   (or: cd security && go run .)")
 	c("")

@@ -8,6 +8,8 @@ package connect
 import (
 	"bytes"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -158,10 +160,16 @@ func (self *receiveRootCutFixture) refusals() uint64 {
 // nominal total, the hold drains, and the root falls below its cut. Nothing
 // acknowledged is withdrawn, and the cut still refuses ordinary data.
 func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
+	withBothAckForms(t, testReceiveRootCutAdmitsHeldSequenceHead)
+}
+
+func testReceiveRootCutAdmitsHeldSequenceHead(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
-		f := newReceiveRootCutFixture(t)
+		f := newReceiveRootCutFixture(t, func(settings *ReceiveBufferSettings) {
+			settings.SuppressGroupedAck = !grouped
+		})
 
 		head := f.send(1, 8)
 		var tails []*windowRoundFrame
@@ -173,10 +181,12 @@ func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
 		}
 		acks := f.takeAcknowledgements()
 		selective := 0
-		for _, ack := range acks {
-			if ack.ack.Selective {
+		for _, tail := range tails {
+			if slices.ContainsFunc(acks, func(ack *windowRoundFrame) bool { return ackHolds(t, ack.ack, tail.pack) }) {
 				selective++
 			}
+		}
+		for _, ack := range acks {
 			if len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("the hold withdrew an acknowledgement before the cut")
 			}
@@ -239,6 +249,96 @@ func TestReceiveRootCutAdmitsHeldSequenceHead(t *testing.T) {
 			t.Fatal("the receiver withdrew held data to admit the head")
 		}
 		t.Logf("[receive-root-cut] held=%d cut=%d head=%d retransmissions=%d", held, held/2, headCost, retransmissions)
+	})
+}
+
+// The sender opens a lane and has two messages for it. The lane opens with its
+// contract alone, and they come right behind that.
+func (self *receiveRootCutFixture) openLane(lane uint32) (opening *windowRoundFrame, first *windowRoundFrame, second *windowRoundFrame) {
+	self.t.Helper()
+	for number := range 2 {
+		frame := self.packetFrame(500 + number)
+		if !self.sender.SendMultiWithTimeout([]*protocol.Frame{frame}, self.receiver.ClientId(), func(err error) {
+			if err == nil {
+				self.ackedCount++
+			}
+		}, time.Second, TransferKey{LogicalLane: lane}) {
+			MessagePoolReturn(frame.MessageBytes)
+			self.t.Fatal("the sender refused a message on a new lane")
+		}
+	}
+	for second == nil {
+		wire := self.take(self.senderOut)
+		switch {
+		case wire.pack == nil || wire.pack.LogicalLane != lane || wire.pack.GetContractAhead():
+		case wire.pack.SequenceNumber == 0 && receiveHeadRecoveryOpeningPack(wire.pack):
+			opening = wire
+		case wire.pack.SequenceNumber == 1 && opening != nil && len(wire.pack.Frames) == 1 && !wire.pack.Head:
+			first = wire
+		case wire.pack.SequenceNumber == 2 && first != nil && len(wire.pack.Frames) == 1:
+			second = wire
+		default:
+			self.t.Fatalf("premise: message %d with %d frames opened the lane", wire.pack.SequenceNumber, len(wire.pack.Frames))
+		}
+	}
+	return
+}
+
+// A lane opens for an answer while the root is cut and other owners hold all that is
+// left of it. The answer comes right behind the lane's contract, before the receiver
+// has looked at that. It is the lane's next message and is let in. Before, it was
+// refused, and came only when its sender sent it again. Nothing else is let
+// in that way: neither what comes without the contract nor the message after it.
+func TestReceiveRootCutAdmitsTheFirstMessageBehindAnOpening(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	synctest.Test(t, func(t *testing.T) {
+		assertMessagePoolOwnership(t)
+		const lane = 2
+		released := make(chan struct{})
+		release := sync.OnceFunc(func() { close(released) })
+		defer release()
+		f := newReceiveRootCutFixture(t, func(settings *ReceiveBufferSettings) {
+			settings.beforeRunReceiveSequenceForTest = func(id receiveSequenceId) {
+				if id.LogicalLane == lane {
+					<-released
+				}
+			}
+		})
+		opening, first, second := f.openLane(lane)
+		others := NewTransferMemoryBudgetWithParent(kib(64), f.root)
+		if !others.TryReserve(kib(64)) {
+			t.Fatal("premise: the root has no room for other owners")
+		}
+		f.root.SetTotalByteCount(kib(64))
+
+		refusals := f.refusals()
+		alone, early := freshConsumerOpeningClone(f.windowRoundFixture, first), freshConsumerOpeningClone(f.windowRoundFixture, second)
+		f.forward(alone, f.receiverIn)
+		if f.refusals() != refusals+1 {
+			t.Fatal("the cut root let in a message of a lane that has not opened")
+		}
+		f.forward(opening, f.receiverIn)
+		f.forward(early, f.receiverIn)
+		if f.refusals() != refusals+2 {
+			t.Fatal("the cut root let in a message that is not the lane's next one")
+		}
+		f.forward(first, f.receiverIn)
+		if f.refusals() != refusals+2 || receiveRootCutByteCount < f.root.UsedByteCount() {
+			t.Fatalf("the cut root refused the first message behind the lane's contract, or holds more than its nominal %d: %d", receiveRootCutByteCount, f.root.UsedByteCount())
+		}
+		release()
+		f.acknowledge()
+		if f.deliveredCount != 2 || f.ackedCount != 2 {
+			t.Fatalf("delivered %d messages and acknowledged %d, want the lane's first one", f.deliveredCount, f.ackedCount)
+		}
+		// the lane goes on as any other
+		f.forward(second, f.receiverIn)
+		f.acknowledge()
+		if f.deliveredCount != 3 || f.ackedCount != 3 || f.root.UsedByteCount() != kib(64) {
+			t.Fatalf("delivered %d messages and acknowledged %d, want 3, and the root holds %d beside the other owners",
+				f.deliveredCount, f.ackedCount, f.root.UsedByteCount()-kib(64))
+		}
+		others.Release(kib(64))
 	})
 }
 

@@ -20,8 +20,9 @@ func reliableIngressBudgetSettings(budget *TransferMemoryBudget) func(*ReceiveBu
 }
 
 // A selectively leased item prepays future NAT ownership before the common
-// root fills. Moving that labeled extra credit must preserve every still-live
-// receive root, obey the target child ceiling, and require no root growth.
+// root fills. Moving that credit must take exactly the packet's share, once the
+// item no longer holds the packet, obey the target child ceiling, and require no
+// root growth.
 func TestProviderReliableTcpPrepaidSharedRootHandoff(t *testing.T) {
 	for _, version := range []int{4, 6} {
 		for _, ceiling := range []bool{false, true} {
@@ -80,10 +81,11 @@ func TestProviderReliableTcpPrepaidSharedRootHandoff(t *testing.T) {
 						natBudget.SetTotalByteCount(mib(3))
 						synctest.Wait()
 					}
-					if held.deliveryPrepaid >= prepaid || held.queueByteCount < rootBytes ||
+					moved := originalCharge - held.queueByteCount
+					if held.deliveryPrepaid != prepaid-moved || held.frames[0].MessageBytes != nil ||
 						receiveBudget.UsedByteCount() != held.queueByteCount+repairBytes ||
 						assertReliableIngressRepairCustody(t, sequence, held) != repairBytes {
-						t.Fatal("handoff either failed or removed still-live receive-root credit")
+						t.Fatal("handoff either failed, left the packet with its receive item or moved another charge")
 					}
 					// The predecessor consumed/retired its separately reserved
 					// promise. Only that exact charge may leave the common root;
@@ -101,6 +103,10 @@ func TestProviderReliableTcpPrepaidSharedRootHandoff(t *testing.T) {
 					case item := <-f.tcp.sendItems:
 						if !bytes.Equal(item.tcp.payload, payload) || item.memory.budget != natBudget {
 							t.Error("final TCP owner lost packet or exact NAT child claim")
+						}
+						// the rest of what moved paid for the packet's owner on its way here
+						if share := natPacketMemoryByteCount(item.ipPacket); item.memory.bytes != share || moved != ByteCount(320)+share {
+							t.Errorf("%dB moved for a packet whose share is %dB, and its connection has %dB", moved, share, item.memory.bytes)
 						}
 						item.release()
 					default:
@@ -163,8 +169,6 @@ func TestProviderReliableTcpSameBurstDuplicateWaitsForReceipt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReliableTcpIngressFixture(t, 4, nil)
 		sequence := NewReceiveSequence(f.ctx, f.client, f.source, NewId(), sequenceTlsRoleServer, false, DefaultReceiveBufferSettings())
-		sequence.peerAudit = NewSequencePeerAudit(f.client, f.source, sequence.receiveBufferSettings.MaxPeerAuditDuration)
-		t.Cleanup(sequence.peerAudit.Complete)
 		f.client.ContractManager().AddNoContractPeer(f.source.SourceId)
 		id := NewId()
 		for range 2 {

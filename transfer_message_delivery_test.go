@@ -99,7 +99,7 @@ func (self *tlsWirePair) awaitSilence() {
 // hears nothing from it. The next copy of the message arrives, and then the callback hears so.
 func TestSealedMessageIsAcknowledgedOnceItArrived(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
 		defer p.close()
 		p.requireReaches(0, "first")
 		receipt, messageId, sequenceId, _ := p.sendLost("message")
@@ -120,7 +120,7 @@ func TestSealedMessageIsAcknowledgedOnceItArrived(t *testing.T) {
 // and is acknowledged. The send callback of the first one does not say that it arrived.
 func TestSealedMessageWhoseNumberCameInPlaintextHasATrueReceipt(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
+		p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, nil)
 		defer p.close()
 		p.requireReaches(0, "first")
 		receipt, _, sequenceId, number := p.sendLost("message")
@@ -137,7 +137,7 @@ func TestSealedMessageWhoseNumberCameInPlaintextHasATrueReceipt(t *testing.T) {
 // callback has each message once, and what is sent then arrives.
 func TestMessagesOfAnEndedStreamArriveOnce(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
+		p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
 			// the sessions outlast the receive sequences
 			s.SendBufferSettings.IdleTimeout = time.Hour
 			s.ReceiveBufferSettings.IdleTimeout = time.Minute
@@ -168,7 +168,7 @@ func TestMessagesOfAnEndedStreamArriveOnce(t *testing.T) {
 // message once.
 func TestMessageThatComesAgainSealedArrivesOnce(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		p := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
+		p := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, s *ClientSettings) {
 			s.EncryptionSettings.Mode = EncryptionModeOpportunistic
 			s.SendBufferSettings.IdleTimeout = time.Hour
 			s.ReceiveBufferSettings.IdleTimeout = time.Minute
@@ -229,7 +229,7 @@ func TestStreamIsHeardOnceItsModeIsProvided(t *testing.T) {
 			}
 		}
 		refused := make(chan struct{}, 1)
-		p := newTlsWirePair(t, ids, oob, func(side int, s *ClientSettings) {
+		p := newKeptBacklogWirePair(t, ids, oob, func(side int, s *ClientSettings) {
 			contractsNow(s.ContractManagerSettings)
 			if side == 1 {
 				s.ReceiveBufferSettings.afterRunReceiveSequenceForTest = func(receiveSequenceId) {

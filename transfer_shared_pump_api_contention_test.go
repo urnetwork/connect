@@ -83,7 +83,6 @@ func sharedPumpPackContention(t *testing.T, probeZero bool) {
 		f := newWindowRoundFixture(t, func(send *SendBufferSettings) { send.ProtocolVersion = 2 }, func(receive *ReceiveBufferSettings) {
 			receive.ProtocolVersion = 2
 			receive.SequenceBufferSize, receive.H1SequenceBufferSize = 1, 1
-			receive.H1SequenceBufferAdaptiveMaxSize = 0
 			receive.ReceiveQueueBudget, receive.PackQueueBudget = rx, packBudget
 			receive.ReceiveQueueRetainedByteAccounting, receive.PackQueueRetainedByteAccounting = true, true
 		})

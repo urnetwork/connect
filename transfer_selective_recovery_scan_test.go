@@ -10,6 +10,48 @@ import (
 	"github.com/urnetwork/connect/protocol"
 )
 
+// Owns a fixed flight with a measured round trip and deliberately backed-off
+// timers. No workers or wall-clock scheduling choose the recovery ordering.
+func newRecoveryFlightSequence(t *testing.T) (*SendSequence, []*sendItem, Route) {
+	t.Helper()
+	settings := DefaultSendBufferSettings()
+	sequence := &SendSequence{
+		client:             &Client{},
+		log:                NewNoopLogger(),
+		sendBufferSettings: settings,
+		resendQueue:        newResendQueue(nil, 0),
+		flightController:   newSendFlightController(settings),
+		rttWindow: NewRttWindow(NewNoopLogger(), settings.RttWindowSize,
+			settings.RttWindowTimeout, settings.RttScale, settings.MinResendInterval,
+			settings.RttMinResendInterval, settings.MaxResendInterval),
+	}
+	now := time.Now()
+	sequence.rttWindow.CloseSendTime(uint64(now.Add(-400 * time.Millisecond).UnixMilli()))
+	relay := make(Route, 4)
+	for index := range 4 {
+		item := &sendItem{
+			transferItem: transferItem{
+				messageId:        NewId(),
+				sequenceNumber:   uint64(index + 1),
+				messageByteCount: 1,
+			},
+			sendTime:           now,
+			resendTime:         now.Add(settings.MaxResendInterval),
+			sendCount:          1,
+			transferFrameBytes: MessagePoolGet(1),
+		}
+		sequence.sendItems = append(sequence.sendItems, item)
+		sequence.resendQueue.Add(item)
+		sequence.observeCarrierWrite(item, transferWriteDisposition{route: relay, reliable: true})
+	}
+	t.Cleanup(func() {
+		for _, item := range sequence.resendQueue.Clear() {
+			item.messagePoolReturn()
+		}
+	})
+	return sequence, append([]*sendItem(nil), sequence.sendItems...), relay
+}
+
 // Count work directly across deep flights without a host-speed assertion.
 func TestSelectiveRecoveryWithoutEvidenceDoesNotScanFlight(t *testing.T) {
 	for _, count := range []int{32, 1024, 16384} {
@@ -37,7 +79,7 @@ func TestSelectiveRecoveryWithoutEvidenceDoesNotScanFlight(t *testing.T) {
 func TestSelectiveRecoveryCumulativeAndStaleFeedbackStayDormant(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		sequence, items, _ := newLaneHeadPromotionSequence(t)
+		sequence, items, _ := newRecoveryFlightSequence(t)
 		scans := 0
 		sequence.beforeSelectiveAckRecoveryForTest = func() { scans++ }
 		sequence.receiveAck(NewId(), true, sequenceTag{}, false)
@@ -55,7 +97,7 @@ func TestSelectiveRecoveryAppliedFeedbackKeepsGapAndCumulativeProbes(t *testing.
 	assertMessagePoolOwnership(t)
 	for _, firstSelective := range []int{1, 0} {
 		synctest.Test(t, func(t *testing.T) {
-			sequence, items, _ := newLaneHeadPromotionSequence(t)
+			sequence, items, _ := newRecoveryFlightSequence(t)
 			for _, item := range items[firstSelective:] {
 				sequence.receiveAck(item.messageId, true, sequenceTag{}, false)
 			}
@@ -76,7 +118,7 @@ func TestSelectiveRecoveryAppliedFeedbackKeepsGapAndCumulativeProbes(t *testing.
 func TestSelectiveRecoveryClearedEvidenceKeepsHistoryAndActiveTail(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		sequence, items, _ := newLaneHeadPromotionSequence(t)
+		sequence, items, _ := newRecoveryFlightSequence(t)
 		scans := 0
 		sequence.beforeSelectiveAckRecoveryForTest = func() { scans++ }
 		sequence.receiveAck(items[3].messageId, true, sequenceTag{}, false)
@@ -101,7 +143,7 @@ func TestSelectiveRecoveryClearedEvidenceKeepsHistoryAndActiveTail(t *testing.T)
 func TestSelectiveRecoveryCumulativeProgressKeepsActiveHistory(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		sequence, items, route := newLaneHeadPromotionSequence(t)
+		sequence, items, route := newRecoveryFlightSequence(t)
 		tail := &sendItem{
 			transferItem: transferItem{messageId: NewId(), sequenceNumber: 5, messageByteCount: 1},
 			sendTime:     time.Now(), resendTime: time.Now().Add(sequence.sendBufferSettings.MaxResendInterval),

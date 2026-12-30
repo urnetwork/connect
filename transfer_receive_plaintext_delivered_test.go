@@ -234,7 +234,7 @@ func TestSealedCopyOfARefusedPlaintextMessageIsDelivered(t *testing.T) {
 // is acknowledged, and the message arrived once.
 func TestLateSealedCopyOfAPlaintextMessageIsNotDeliveredAgain(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
-		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
+		pair := newKeptBacklogWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(_ int, settings *ClientSettings) {
 			settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
 			settings.EncryptionSettings.StickyRequired = true
 			// the sessions outlast the receive sequences
