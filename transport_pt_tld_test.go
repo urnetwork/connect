@@ -126,7 +126,7 @@ func TestDnsListenerDecodesOldAndNewClientQueries(t *testing.T) {
 		if err != nil || n != len(packet) {
 			t.Fatalf("%s: encode = %d, %v", encoder.name, n, err)
 		}
-		_, decodedHeader, out, tld, err, otherData, _ := decodeDnsRequest(datagram, decodeBuf, listenerTlds)
+		_, decodedHeader, out, tld, err, otherData, _, _ := decodeDnsRequest(datagram, decodeBuf, listenerTlds)
 		if err != nil || otherData {
 			t.Fatalf("%s: decode: err %v other %t", encoder.name, err, otherData)
 		}
@@ -134,7 +134,7 @@ func TestDnsListenerDecodesOldAndNewClientQueries(t *testing.T) {
 			t.Fatalf("%s: decoded tld %q header %x and %d bytes", encoder.name, tld, decodedHeader, len(out))
 		}
 
-		_, _, _, _, err, otherData, _ = decodeDnsRequest(datagram, decodeBuf, [][]byte{[]byte(LegacyDnsTld)})
+		_, _, _, _, err, otherData, _, _ = decodeDnsRequest(datagram, decodeBuf, [][]byte{[]byte(LegacyDnsTld)})
 		if encoder.tld == LegacyDnsTld && (err != nil || otherData) {
 			t.Fatalf("%s: a legacy-only listener refused it: err %v other %t", encoder.name, err, otherData)
 		}
@@ -270,20 +270,20 @@ func TestPumpTldSnapshotFollowsTheLatestRequest(t *testing.T) {
 	legacyTld, whodisTld := []byte(LegacyDnsTld), []byte(WhodisDnsTld)
 	queue.Add(&pumpItem{addr: addr, tld: legacyTld})
 	queue.Add(&pumpItem{addr: addr, tld: whodisTld})
-	items, _, tld := queue.RemoveAvailable(addr, 3)
-	if len(items) != 2 || string(tld) != WhodisDnsTld {
-		t.Fatalf("%d items under the latest tld %q", len(items), tld)
+	items, latest := queue.RemoveAvailable(addr, 3)
+	if len(items) != 2 || string(latest.tld) != WhodisDnsTld {
+		t.Fatalf("%d items under the latest tld %q", len(items), latest.tld)
 	}
 	// the paired items keep their own
 	if string(items[0].tld) != WhodisDnsTld || string(items[1].tld) != LegacyDnsTld {
 		t.Fatalf("paired items under %q and %q", items[0].tld, items[1].tld)
 	}
 	queue.Add(&pumpItem{addr: addr, tld: legacyTld})
-	if _, _, tld := queue.RemoveAvailable(addr, 1); string(tld) != LegacyDnsTld {
-		t.Fatalf("a later request left the tld %q", tld)
+	if _, latest := queue.RemoveAvailable(addr, 1); string(latest.tld) != LegacyDnsTld {
+		t.Fatalf("a later request left the tld %q", latest.tld)
 	}
 	queue.RemoveOlder(time.Now())
-	if _, _, tld := queue.RemoveAvailable(addr, 1); tld != nil {
-		t.Fatalf("an expired peer left the tld %q", tld)
+	if _, latest := queue.RemoveAvailable(addr, 1); latest.tld != nil {
+		t.Fatalf("an expired peer left the tld %q", latest.tld)
 	}
 }

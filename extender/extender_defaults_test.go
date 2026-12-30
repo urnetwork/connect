@@ -43,7 +43,7 @@ func TestDefaultExtenderSettingsValues(t *testing.T) {
 		{name: "DnsMaxQueryBurstPerSource", value: settings.DnsMaxQueryBurstPerSource, expected: 20},
 		{name: "DnsMaxQueryRate", value: settings.DnsMaxQueryRate, expected: float64(500)},
 		{name: "DnsMaxQueryBurst", value: settings.DnsMaxQueryBurst, expected: 500},
-		{name: "DnsMaxResponseByteCount", value: settings.DnsMaxResponseByteCount, expected: 4096},
+		{name: "DnsMaxResponseByteCount", value: settings.DnsMaxResponseByteCount, expected: 1232},
 		{name: "DnsForwardWorkerCount", value: settings.DnsForwardWorkerCount, expected: 64},
 		{name: "DnsForwardTimeout", value: settings.DnsForwardTimeout, expected: 5 * time.Second},
 

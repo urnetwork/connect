@@ -12496,7 +12496,7 @@ paths:
         that manages billing, and is refused (403, RolePermissionRefused)
         without it.
 
-        A refusal carries its own `error.code` (PurchaseError), for example
+        A refusal carries its own `error.code` (PurchaseStartError), for example
         `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripeCreateCheckoutSession
       security:
@@ -16063,7 +16063,7 @@ paths:
         and next charge after the ones already paid for, as in
         /stripe/create-checkout-session.
 
-        A refusal carries its own `error.code` (PurchaseError), for example
+        A refusal carries its own `error.code` (PurchaseStartError), for example
         `already_subscribed`, `plan_unavailable` or `start_failed`.
       operationId: stripePaymentSheet
       security:
@@ -26516,6 +26516,8 @@ components:
             `network_not_found`: no network has the given name.
             `rate_limited`: too many attempts from this address; try again in a
             minute.
+            `too_many_attempts`: too many attempts, for longer than a minute
+            (PurchaseStartError).
             `start_failed`: the payment could not be started (Stripe or the
             database failed); a retry may work.
             `asset_unavailable`: the coin is switched off or not configured, or
@@ -26571,6 +26573,36 @@ components:
           type: string
         message:
           type: string
+
+    PurchaseStartError:
+      description: |
+        Why /stripe/create-checkout-session or /subscription/stripe/payment-sheet
+        did not start a card purchase: a PurchaseError that also says which of
+        the limits on purchase starts was reached.
+      allOf:
+        - $ref: "#/components/schemas/PurchaseError"
+        - type: object
+          properties:
+            limit:
+              type: string
+              enum:
+                - trial
+                - general
+              description: |
+                Which limit on purchase starts refused, with `rate_limited` and
+                `too_many_attempts`:
+                `trial`: the free trial was started too often. The account keeps
+                its trial for later, and the same plan can be bought without it
+                (`skip_trial`). A client asks the customer before it does that.
+                `general`: every card purchase is refused until then, with a free
+                trial or without.
+                Absent for any other refusal, and from older servers.
+            retry_at:
+              type: string
+              format: date-time
+              description: |
+                When the refused start can be tried again, on a full minute. Beside
+                `limit`; absent when the server doesn't know the time.
 
     SubscriptionError:
       type: object
@@ -28162,7 +28194,7 @@ components:
             from older servers.
         error:
           oneOf:
-            - $ref: "#/components/schemas/PurchaseError"
+            - $ref: "#/components/schemas/PurchaseStartError"
             - type: "null"
 
     StripePricesResult:
@@ -30448,6 +30480,7 @@ components:
             - reliability_warming_up
             - reliability_low
             - not_eligible
+            - country_unconfirmed
             - egress_no_success
             - egress_low_success
             - egress_unprobed
@@ -30470,7 +30503,7 @@ components:
             display order. The mode-level numbers (`weight_*`, `tier_*`) are
             left out when the provider is in no pool (not_providing,
             client_limit, not_connected, location_invalid, not_eligible,
-            egress_no_success, egress_low_success).
+            country_unconfirmed, egress_no_success, egress_low_success).
           type: array
           items:
             $ref: "#/components/schemas/ProviderRankingNumber"
@@ -30599,7 +30632,9 @@ components:
           the client limit closed its connection because it failed its network
           checks and the account had no free client slot (`client_limit`).
         - `location_invalid`: the device connects from more than one
-          address, or its location is unknown (`location_invalid`).
+          address, or its location is unknown (`location_invalid`), or its
+          network measurements don't fit the country its internet address is
+          listed in (`country_unconfirmed`).
         - `network_only`: the device provides only to the network's own
           devices; choose Always to share with everyone (`network_only`).
         - `warming_up`: a measurement is still accruing (reliability
@@ -30808,6 +30843,7 @@ components:
             - reliability_warming_up
             - reliability_low
             - not_eligible
+            - country_unconfirmed
             - egress_no_success
             - egress_low_success
             - egress_unprobed
@@ -36089,7 +36125,7 @@ components:
           type: string
           description: both modes; the caller can reconcile the purchase with this
         error:
-          $ref: "#/components/schemas/PurchaseError"
+          $ref: "#/components/schemas/PurchaseStartError"
 
     SubscriptionDetailsResult:
       type: object

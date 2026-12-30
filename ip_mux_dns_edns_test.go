@@ -197,6 +197,38 @@ func TestDnsQueryHasOpt(t *testing.T) {
 	}
 }
 
+// The size a query's OPT record advertises, any the field holds, behind
+// another additional record, and none for a query without the record.
+func TestDnsQueryUdpPayloadByteCount(t *testing.T) {
+	for _, byteCount := range []int{-1, 0, 512, 1232, 65535} {
+		message := dnsmessage.Message{
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("edns.example."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+			Additionals: []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("other.example."), Class: dnsmessage.ClassINET},
+				Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}},
+			}},
+		}
+		if 0 <= byteCount {
+			var optHeader dnsmessage.ResourceHeader
+			if err := optHeader.SetEDNS0(byteCount, dnsmessage.RCodeSuccess, false); err != nil {
+				t.Fatal(err)
+			}
+			message.Additionals = append(message.Additionals, dnsmessage.Resource{Header: optHeader, Body: &dnsmessage.OPTResource{}})
+		}
+		query, err := message.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p dnsmessage.Parser
+		if _, err := p.Start(query); err != nil {
+			t.Fatal(err)
+		}
+		if read, hasOpt := DnsQueryUdpPayloadByteCount(&p); read != max(0, byteCount) || hasOpt != (0 <= byteCount) {
+			t.Errorf("a query that advertises %d reads as %d, opt %t", byteCount, read, hasOpt)
+		}
+	}
+}
+
 // The raw forwarding path over UDP (HTTPS) and over the mux's TCP/53 (A): a
 // client that sent no OPT gets the response without the upstream's OPT, its
 // answer intact; a client that sent one gets the OPT.
@@ -245,6 +277,36 @@ func TestUpgradeMuxForwardedResponseHasOptOnlyForEdnsClients(t *testing.T) {
 		if want := map[bool]int{false: 0, true: 1}[c.edns]; optCount != want {
 			t.Errorf("tcp a edns %t: %d OPT records, want %d", c.edns, optCount, want)
 		}
+	}
+}
+
+// The mux reads questions only over UDP/53: a message with the answer bit is
+// claimed, gets no reply and does not go upstream, and the question for the same
+// name behind it gets the one reply.
+func TestUpgradeMuxDnsReadsQuestionsOnly(t *testing.T) {
+	mux, rec := newTestingDnsOptMux(t)
+	const messageId, questionId = 0x6896, 0x6897
+	message := testingDnsClientQuery(t, "bit.example.", dnsmessage.TypeA, messageId, false)
+	message[2] |= 0x80
+	packet := ipOosPacket(&IpPath{
+		Version:         4,
+		Protocol:        IpProtocolUdp,
+		SourceIp:        net.ParseIP("169.254.9.9"),
+		SourcePort:      44444,
+		DestinationIp:   net.ParseIP("10.0.0.1"),
+		DestinationPort: 53,
+	}, message)
+	if !mux.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0) {
+		t.Error("the message was not claimed")
+	}
+	// a reply to the message would come before the question's, which joins its
+	// lookup or reads its answer from the cache
+	reply := testingDnsUdpExchange(t, mux, rec, testingDnsClientQuery(t, "bit.example.", dnsmessage.TypeA, questionId, false))
+	if _, answerCount := testingDnsReplyOpt(t, reply, questionId); answerCount != 1 {
+		t.Errorf("the question got %d answers, want 1", answerCount)
+	}
+	if upstream, received := rec.counts(); upstream != 0 || received != 1 {
+		t.Errorf("%d packets went upstream and %d replies came, want 0 and 1", upstream, received)
 	}
 }
 

@@ -58,7 +58,7 @@ func TestDnsCarrierCodecWorksInItsWindowOfTheCallersScratch(t *testing.T) {
 			if !dnsCarrierTestWithin(datagram, encodeBuf[:dnsCarrierCodecByteCount]) {
 				t.Fatalf("%d bytes: the request is not in the caller's scratch", size)
 			}
-			_, decodedHeader, data, decodedTld, err, otherData, _ := decodeDnsRequest(datagram, decodeBuf, tlds)
+			_, decodedHeader, data, decodedTld, err, otherData, _, _ := decodeDnsRequest(datagram, decodeBuf, tlds)
 			if err != nil || otherData || decodedHeader != header || !bytes.Equal(decodedTld, tld) {
 				t.Fatalf("%d bytes: decode request: err %v other %t", size, err, otherData)
 			}
@@ -76,7 +76,7 @@ func TestDnsCarrierCodecWorksInItsWindowOfTheCallersScratch(t *testing.T) {
 
 		var responseData []byte
 		for rest := packet; ; {
-			n, datagram, err := encodeDnsResponse(uint16(size), header, header, rest, encodeBuf, tld, size%2 == 0)
+			n, datagram, err := encodeDnsResponse(uint16(size), nil, header, header, rest, encodeBuf, tld, size%2 == 0)
 			if err != nil {
 				t.Fatalf("%d bytes: encode response: %v", size, err)
 			}
@@ -120,7 +120,7 @@ func TestDnsCarrierCodecRefusesAShortScratch(t *testing.T) {
 	if _, _, err := encodeDnsRequest(1, header, packet, short, tld); err == nil {
 		t.Fatal("encode request took a short scratch")
 	}
-	if _, _, err := encodeDnsResponse(1, header, header, packet, short, tld, true); err == nil {
+	if _, _, err := encodeDnsResponse(1, nil, header, header, packet, short, tld, true); err == nil {
 		t.Fatal("encode response took a short scratch")
 	}
 	full := make([]byte, dnsCarrierCodecByteCount)
@@ -128,10 +128,10 @@ func TestDnsCarrierCodecRefusesAShortScratch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err, _, _ := decodeDnsRequest(request, short, [][]byte{tld}); err == nil {
+	if _, _, _, _, err, _, _, _ := decodeDnsRequest(request, short, [][]byte{tld}); err == nil {
 		t.Fatal("decode request took a short scratch")
 	}
-	_, response, err := encodeDnsResponse(1, header, header, packet, full, tld, true)
+	_, response, err := encodeDnsResponse(1, nil, header, header, packet, full, tld, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,10 +196,10 @@ func BenchmarkDnsCarrierCodec(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, _, _, _, err, _, _ := decodeDnsRequest(request, decodeBuf, tlds); err != nil {
+		if _, _, _, _, err, _, _, _ := decodeDnsRequest(request, decodeBuf, tlds); err != nil {
 			b.Fatal(err)
 		}
-		_, response, err := encodeDnsResponse(1, header, header, packet, encodeBuf, tld, true)
+		_, response, err := encodeDnsResponse(1, nil, header, header, packet, encodeBuf, tld, true)
 		if err != nil {
 			b.Fatal(err)
 		}

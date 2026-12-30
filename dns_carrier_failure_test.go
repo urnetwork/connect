@@ -471,7 +471,7 @@ func TestDnsCarrierDatagramsFitWhatTheyAdvertise(t *testing.T) {
 			}
 		}
 		for rest := packet; ; {
-			n, out, err := encodeDnsResponse(1, header, header, rest, buf, tld, true)
+			n, out, err := encodeDnsResponse(1, nil, header, header, rest, buf, tld, true)
 			if err != nil {
 				t.Fatal(err)
 			}

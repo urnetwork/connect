@@ -98,7 +98,7 @@ func DefaultExtenderSettings() *ExtenderSettings {
 		DnsMaxQueryBurstPerSource: 20,
 		DnsMaxQueryRate:           500,
 		DnsMaxQueryBurst:          500,
-		DnsMaxResponseByteCount:   4096,
+		DnsMaxResponseByteCount:   1232,
 		DnsForwardWorkerCount:     64,
 		DnsForwardTimeout:         5 * time.Second,
 
@@ -258,7 +258,10 @@ type ExtenderSettings struct {
 	DnsMaxQueryBurstPerSource int
 	DnsMaxQueryRate           float64
 	DnsMaxQueryBurst          int
-	// Answers larger than this are truncated with the TC bit (A6).
+	// Answers larger than the query takes, or than this, are truncated with
+	// the TC bit (A6): a query takes 512 bytes, or what its OPT record
+	// advertises. The default is the size that passes every path unfragmented
+	// (dns flag day 2020). <= 0 leaves the query's own bound alone.
 	DnsMaxResponseByteCount int
 	// Queries resolved at once. The forwarder hands every query to these
 	// workers and drops when they are all busy, so a slow resolver never

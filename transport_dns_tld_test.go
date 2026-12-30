@@ -243,7 +243,7 @@ func newDnsTldTestPeer(t *testing.T) *dnsTldTestPeer {
 				}
 				continue
 			}
-			_, _, _, tld, err, otherData, _ := decodeDnsRequest(packet[:n], decodeBuf, [][]byte{[]byte(WhodisDnsTld), []byte(LegacyDnsTld)})
+			_, _, _, tld, err, otherData, _, _ := decodeDnsRequest(packet[:n], decodeBuf, [][]byte{[]byte(WhodisDnsTld), []byte(LegacyDnsTld)})
 			if err != nil || otherData {
 				continue
 			}

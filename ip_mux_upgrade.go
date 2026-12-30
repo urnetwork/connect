@@ -2675,6 +2675,10 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 	if err != nil {
 		return false
 	}
+	if header.Response {
+		// not a question: claimed as every message to the port is, with no reply
+		return true
+	}
 	question, err := parser.Question()
 	if err != nil {
 		return false
@@ -3878,26 +3882,34 @@ func DnsResponseForQuery(response []byte, id uint16, question dnsmessage.Questio
 // mux and the extender's udp 53 forwarder read it so that a client that sent
 // none gets no OPT record back (DnsResponseWithoutOpt).
 func DnsQueryHasOpt(p *dnsmessage.Parser) bool {
+	_, hasOpt := DnsQueryUdpPayloadByteCount(p)
+	return hasOpt
+}
+
+// The udp payload size the OPT record of a DNS query advertises (RFC 6891
+// §6.2.3), as it is on the wire, and whether the query carries that record,
+// read as DnsQueryHasOpt reads it. The size is 0 without one.
+func DnsQueryUdpPayloadByteCount(p *dnsmessage.Parser) (byteCount int, hasOpt bool) {
 	if err := p.SkipAllQuestions(); err != nil {
-		return false
+		return 0, false
 	}
 	if err := p.SkipAllAnswers(); err != nil {
-		return false
+		return 0, false
 	}
 	if err := p.SkipAllAuthorities(); err != nil {
-		return false
+		return 0, false
 	}
 	for {
 		h, err := p.AdditionalHeader()
 		if err != nil {
 			// dnsmessage.ErrSectionDone, or a malformed tail
-			return false
+			return 0, false
 		}
 		if h.Type == dnsmessage.TypeOPT {
-			return true
+			return int(h.Class), true
 		}
 		if err := p.SkipAdditional(); err != nil {
-			return false
+			return 0, false
 		}
 	}
 }
