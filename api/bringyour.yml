@@ -17590,6 +17590,10 @@ paths:
         refused by the role gate (`RolePermissionRefused`). 503 while teams
         are not available.
 
+        An API key and a connected app's token are refused with 403 on this
+        route and the two that price and change the seats, whatever their
+        scopes: only a person reads and changes them.
+
         A one-command admin token with the `all` scope reads it once
         (`ur admin team`): the same token again answers the first answer, or 409 where
         the first has none.
@@ -17629,6 +17633,8 @@ paths:
         members hold, `seats_fixed` for a plan from before seats were sold,
         `payment_due` while a payment is open, or `start_failed`. 503 while
         teams are not available.
+
+        An API key and a connected app's token are refused with 403.
 
         A one-command admin token with the `all` scope asks once
         (`ur admin team seats`): the same token again answers the first answer, or 409 where
@@ -17676,6 +17682,9 @@ paths:
         changed nothing. After a lost answer, read
         `GET /network/team-billing` before asking again. 503 while teams are
         not available.
+
+        An API key and a connected app's token are refused with 403: a seat is
+        charged at once, so only a person buys it.
 
         A one-command admin token with the `all` scope makes it once
         (`ur admin team seats`): the same token again answers the first answer, or 409 where
