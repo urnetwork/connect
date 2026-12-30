@@ -41837,6 +41837,24 @@ components:
       required:
         - teams
       properties:
+        refusal:
+          description: |
+            Why POST /auth/network-delete would refuse the caller's deletion now,
+            as that call answers it: `last_team_owner` or `sign_in_again`. Left out
+            where neither refuses it.
+          type: object
+          required:
+            - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            team_network_id:
+              description: udid
+              type: string
+            team_network_name:
+              type: string
         teams:
           type: array
           items:
