@@ -1271,7 +1271,7 @@ func TestPacketTranslationDeliversTxtQueriesOutsideTheEncodingTld(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	_, _, _, tld, err, otherData, _ := decodeDnsRequest(queryBytes, decodeBuf, tlds)
+	_, _, _, tld, err, otherData, _, _ := decodeDnsRequest(queryBytes, decodeBuf, tlds)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1344,7 +1344,8 @@ func TestPacketTranslationDeliversTxtQueriesToTheHook(t *testing.T) {
 
 // A decode53 socket reads questions only. A message with the answer bit, under
 // the encoding tld or another name, queues no pump item and reaches neither the
-// reader nor the hook; the same message without the bit does.
+// reader nor the hook, and neither does an answer of the carrier; the same
+// message without the bit does.
 func TestDnsCarrierReadsQuestionsOnly(t *testing.T) {
 	server := newDnsEdnsTestServer(t, 0)
 	otherQueries := make(chan []byte, 4)
@@ -1380,7 +1381,16 @@ func TestDnsCarrierReadsQuestionsOnly(t *testing.T) {
 		return [][]byte{request, other}
 	}
 
-	for _, message := range newQuestions(0x2201, dnsCarrierTestPacket(100, 0x21)) {
+	messages := newQuestions(0x2201, dnsCarrierTestPacket(100, 0x21))
+	// an answer of the carrier itself, which repeats its question
+	asked := parseDnsQueryFacts(t, "request", messages[0]).firstQuestion
+	header := dnsCarrierTestHeader(0x23, 1, 0)
+	_, answer, err := encodeDnsResponse(0x2203, &asked, header, header, dnsCarrierTestPacket(100, 0x24), make([]byte, dnsCarrierCodecByteCount), server.tld, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(answer)
+	for _, message := range messages {
 		message[2] |= 0x80
 		write(message)
 	}

@@ -24,7 +24,7 @@ func dnsCarrierTestFragment(t *testing.T, mode PacketTranslationMode, header [18
 	if mode == PacketTranslationModeDecode53 {
 		_, datagram, err = encodeDnsRequest(1, header, data, buf, tld)
 	} else {
-		_, datagram, err = encodeDnsResponse(1, dnsCarrierTestHeader(0x77, 0, 0), header, data, buf, tld, true)
+		_, datagram, err = encodeDnsResponse(1, nil, dnsCarrierTestHeader(0x77, 0, 0), header, data, buf, tld, true)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestDnsCarrierDecodersTakeAnyDatagram(t *testing.T) {
 	tld := []byte("pt.example.")
 	check := func(datagram []byte) {
 		buf := make([]byte, dnsCarrierCodecByteCount)
-		if _, _, out, _, err, _, _ := decodeDnsRequest(datagram, buf, [][]byte{tld}); err == nil && len(buf)-18 < len(out) {
+		if _, _, out, _, err, _, _, _ := decodeDnsRequest(datagram, buf, [][]byte{tld}); err == nil && len(buf)-18 < len(out) {
 			t.Fatalf("a request decoded to %d bytes", len(out))
 		}
 		if _, _, _, out, err := decodeDnsResponse(datagram, buf, [][]byte{tld}); err == nil && len(buf)-18 < len(out) {

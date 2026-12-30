@@ -159,7 +159,7 @@ func TestPacketTranslationRoundTripPairsResponsesWithOneQuestionRequests(t *test
 	for i := range c {
 		datagram := clientConn.nextWrite(t, "request")
 		facts := requireCarrierQueryShape(t, "request", datagram, tld)
-		id, header, _, _, err, otherData, edns := decodeDnsRequest(datagram, decodeBuf, [][]byte{tld})
+		id, header, _, _, err, otherData, edns, _ := decodeDnsRequest(datagram, decodeBuf, [][]byte{tld})
 		if err != nil || otherData || !edns {
 			t.Fatalf("fragment %d: decode: err %v other %t edns %t", i, err, otherData, edns)
 		}
@@ -224,8 +224,8 @@ func TestPacketTranslationRoundTripPairsResponsesWithOneQuestionRequests(t *test
 
 // An old client and a new server: requests in the two-question shape, with
 // the aa bit and no opt record, still reach the server as one packet and
-// queue pump items, now marked not edns, and the response to them is the
-// response those clients always received: paired, and with no opt record.
+// queue pump items, now marked not edns, and the response to them is paired
+// and has no opt record, as those clients always received it.
 func TestPacketTranslationAnswersLegacyRequestsWithoutEdns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

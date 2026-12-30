@@ -4023,7 +4023,7 @@ or the additional section, so the new request decodes on it unchanged, and
 the response it sends is one the new client already accepts. Old client,
 new extender: `decodeDnsRequest` keeps discarding a header-only question
 after the data question, and a request without an opt record is answered
-byte for byte as before. The opt record is the capability signal. The
+without one. The opt record is the capability signal. The
 legacy discard in the decoder can go once no deployed client emits the
 pump question.
 
@@ -4039,10 +4039,8 @@ and absent for a legacy one; and edns detection that reads the opt record,
 not arcount. A1's forwarder split (A6) is unchanged: a TXT question
 outside every encoding tld is still a forwarder query.
 
-Q5. Decisions. The query keeps rd clear and the response is not touched:
-a response that copies rd (RFC 1035) and echoes its question is a
-response-side pass of its own, and with rd clear both halves of the
-exchange are consistent as they stand. No version field and no
+Q5. Decisions. The query keeps rd clear, and so does the response. The
+question a response repeats came later (Q7). No version field and no
 negotiation: the opt record marks a new client, which is all the server
 needs to know, and a negotiation would cost a round trip before the QUIC
 initial. The decoder stays tolerant of the legacy pump question rather
@@ -4054,12 +4052,31 @@ more, and it is the size that passes every path.
 
 Q6. Phased. Nothing in connect. The server's `listenH3Dns` uses the
 exported constructor and takes the change on rebuild; no sdk surface
-changes. Still open on the response side: it answers with qdcount 0 and
-does not copy rd, which the recursive-mode design should take together
-with its delegated zone, since both are shape changes a resolver would
-notice. The legacy discard in `decodeDnsRequest`, and the frozen legacy
+changes. The legacy discard in `decodeDnsRequest`, and the frozen legacy
 codec the tests keep, can go once no deployed client emits the pump
 question.
+
+Q7. A response repeats the question of the request it is paired with (RFC
+1035 section 4.1.2), under the request's number, and its records have a ttl of
+60 (`dnsCarrierAnswerTtl`). For a request of the two question shape that is the
+data question. The response copies the request's recursion desired bit (RFC
+1035 section 4.1.1), which no carrier client sets. A response no request is
+left for, a synthesized decode53 pump item's, has a random number and asks for
+the name its own records are under, which costs it 6 bytes. The number of a
+request is random too (`newDnsQueryId`); nothing pairs by it. Every client
+since the first skips the question section and reads no ttl, so nothing has to
+be deployed first. A paired response grows by the question, to about 800 bytes
+at most under a 7-byte tld, within the 1232 a request advertises, and carries
+as many packet bytes as before. The question is the parsed one the pump item keeps, so
+an answer costs no further allocation, and what is kept is bounded by
+`DnsMaxPumpHosts`. Tests: `transport_pt_answer_shape_test.go`, with frozen
+readers of the first release and of the last one before this change.
+
+Q8. A client reads an answer under the question's own name, whatever that name
+encodes, as well as under the name of a header (`decodeDnsResponse`). A server
+writes the first only where the question's name is a header's too (Q7). The
+clients from before Q8 refuse any other, so a server may write it only to a
+client that says it reads it, which is a change of its own.
 
 ### R. Directory tiers: the sacrificial open tier, the gated tier, canaries (2026-10-07)
 

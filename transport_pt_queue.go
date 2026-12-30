@@ -7,6 +7,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type combineItem struct {
@@ -284,6 +286,11 @@ type pumpItem struct {
 	id     uint16
 	header [18]byte
 	tld    []byte
+	// what the request asked, which the response paired with it repeats, and
+	// whether it set the recursion desired bit, which that response copies. A
+	// synthesized item has neither. Never written once the item is made
+	question         *dnsmessage.Question
+	recursionDesired bool
 	// the request carried an edns0 opt record, so the response paired with
 	// it carries one too (rfc 6891 section 7). A synthesized item takes the
 	// latest real request's capability from its peer's bounded state.
@@ -383,17 +390,15 @@ func (self *pumpQueue) RemoveLastN(addr net.Addr, n int) []*pumpItem {
 	return items
 }
 
-// Takes up to n paired headers and one coherent latest-capability snapshot for
-// every synthesized tail: the latest request's edns bit and tld, nil when the
-// peer has no request in the state timeout. An older queued request retains
-// its own edns bit and tld.
-func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem, edns bool, tld []byte) {
+// Takes up to n paired headers and one coherent snapshot of the latest request
+// for every synthesized tail: its edns bit and tld, zero when the peer has no
+// request in the state timeout. An older queued request retains its own.
+func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem, latest pumpPeerState) {
 	addrKey := addr.String()
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	if entry := self.peerStateEntries[addrKey]; entry != nil {
-		state := entry.Value.(*pumpPeerState)
-		edns, tld = state.edns, state.tld
+		latest = *entry.Value.(*pumpPeerState)
 	}
 	for range n {
 		item := self.removeLastWithLock(addrKey)
@@ -402,7 +407,7 @@ func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem,
 		}
 		items = append(items, item)
 	}
-	return items, edns, tld
+	return items, latest
 }
 
 // removes every item that was updated at or before minUpdateTime.
@@ -453,7 +458,7 @@ func (self *pumpQueue) Add(item *pumpItem) (limit bool) {
 	defer self.stateLock.Unlock()
 	// Peer list order and timestamp order must agree even for concurrent adds.
 	now := time.Now()
-	self.rememberPeerWithLock(addrKey, item.edns, item.tld, now)
+	self.rememberPeerWithLock(addrKey, item, now)
 
 	// note a hard limit is enforced rather than replacing older with newer
 	// this is to prevent unlimited abuse where pump headers can be added forever
@@ -486,21 +491,22 @@ func (self *pumpQueue) Add(item *pumpItem) (limit bool) {
 // Refreshes capability even when header admission is full: the latest real
 // request, including a transition back to legacy, governs synthetic replies.
 // Oldest peer metadata is evicted independently of consumable queued headers.
-func (self *pumpQueue) rememberPeerWithLock(addrKey string, edns bool, tld []byte, now time.Time) {
-	if entry := self.peerStateEntries[addrKey]; entry != nil {
-		state := entry.Value.(*pumpPeerState)
-		state.edns, state.tld, state.updateTime = edns, tld, now
+func (self *pumpQueue) rememberPeerWithLock(addrKey string, item *pumpItem, now time.Time) {
+	entry := self.peerStateEntries[addrKey]
+	if entry != nil {
 		self.orderedPeerStates.MoveToBack(entry)
-		return
+	} else {
+		if self.settings.DnsMaxPumpHosts <= 0 {
+			return
+		}
+		if self.settings.DnsMaxPumpHosts <= int64(len(self.peerStateEntries)) {
+			self.removePeerWithLock(self.orderedPeerStates.Front())
+		}
+		entry = self.orderedPeerStates.PushBack(&pumpPeerState{addrKey: addrKey})
+		self.peerStateEntries[addrKey] = entry
 	}
-	if self.settings.DnsMaxPumpHosts <= 0 {
-		return
-	}
-	if self.settings.DnsMaxPumpHosts <= int64(len(self.peerStateEntries)) {
-		self.removePeerWithLock(self.orderedPeerStates.Front())
-	}
-	state := &pumpPeerState{addrKey: addrKey, edns: edns, tld: tld, updateTime: now}
-	self.peerStateEntries[addrKey] = self.orderedPeerStates.PushBack(state)
+	state := entry.Value.(*pumpPeerState)
+	state.edns, state.tld, state.updateTime = item.edns, item.tld, now
 }
 
 // Removes one bounded peer entry from both indexes.

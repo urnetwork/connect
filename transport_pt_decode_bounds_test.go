@@ -41,7 +41,7 @@ func compressedDnsQuestions(t *testing.T) []byte {
 }
 
 func TestDnsRequestRejectsCompressedQuestionOverflow(t *testing.T) {
-	_, _, _, _, err, _, _ := decodeDnsRequest(compressedDnsQuestions(t), make([]byte, dnsCarrierCodecByteCount), [][]byte{[]byte("a.dev.")})
+	_, _, _, _, err, _, _, _ := decodeDnsRequest(compressedDnsQuestions(t), make([]byte, dnsCarrierCodecByteCount), [][]byte{[]byte("a.dev.")})
 	if err == nil {
 		t.Fatal("accepted questions whose decoded bytes exceed the buffer")
 	}
