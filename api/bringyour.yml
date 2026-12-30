@@ -20258,9 +20258,10 @@ paths:
           description: No whole header block, bytes past it, or too many bytes.
         "403":
           description: |
-            The caller is no active sidecar of the network. An agent key is
-            refused with 403 too, with the plain text message of
-            `AgentKeyRefused`.
+            The caller is no active sidecar of the network.
+
+            An agent key is refused with 403 too, with the plain text
+            message of `AgentKeyRefused`.
         "413":
           description: The body is too large.
         "429":

@@ -37,8 +37,9 @@ func (self *dohNoAnswerError) Error() string {
 // Records of any type and in any section are the readers' to judge, too, and so are
 // bytes past the message's end. The records are not asked for in a message that its
 // server cut to a size (TC), which says itself that there is more, or in one as long
-// as a body is read (maxDohResponseBytes). Both messages are read in place.
-func dohResponseAnswers(response []byte, query []byte) bool {
+// as this client reads a body (readMaxByteCount, its ResponseMaxByteCount). Both
+// messages are read in place.
+func dohResponseAnswers(response []byte, query []byte, readMaxByteCount ByteCount) bool {
 	var p dnsmessage.Parser
 	header, err := p.Start(response)
 	if err != nil || !header.Response || header.OpCode != 0 {
@@ -56,7 +57,7 @@ func dohResponseAnswers(response []byte, query []byte) bool {
 	default:
 		return false
 	}
-	if header.Truncated || maxDohResponseBytes <= len(response) {
+	if header.Truncated || readMaxByteCount <= ByteCount(len(response)) {
 		return true
 	}
 	return p.SkipAllQuestions() == nil && p.SkipAllAnswers() == nil &&

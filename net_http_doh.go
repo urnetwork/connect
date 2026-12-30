@@ -5230,7 +5230,7 @@ func (self *dohClient) queryWireRawEdns(ctx context.Context, dohUrl string, qTyp
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", logUrl, err)
 	}
-	if !dohResponseAnswers(data, wire) {
+	if !dohResponseAnswers(data, wire, self.responseMaxByteCount) {
 		return nil, nil, &dohNoAnswerError{logUrl: logUrl}
 	}
 	return data, route.Load(), nil

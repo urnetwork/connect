@@ -397,6 +397,8 @@ type noAckAdvanceFixture struct {
 	signedContracts      map[Id]ByteCount
 	dropAnnouncements    int
 	droppedAnnouncements int
+	// how many acknowledged messages that begin with "lost-" the network loses
+	dropLost int
 	// FILLFRACTION.md. When set, every acknowledged Pack that introduces a
 	// contract (an announcement, or any Pack carrying a contract frame) is
 	// held in the network this long. No-acknowledgement Packs are not held,
@@ -516,6 +518,10 @@ func newNoAckAdvanceFixture(t *testing.T, configure ...func(*ClientSettings)) *n
 							var message protocol.SimpleMessage
 							if err := proto.Unmarshal(frame.MessageBytes, &message); err != nil {
 								panic(err)
+							}
+							if strings.HasPrefix(message.Content, "lost-") && 0 < f.dropLost {
+								f.dropLost--
+								drop = true
 							}
 							observed := record
 							observed.content = message.Content

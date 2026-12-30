@@ -33,55 +33,67 @@ func TestDohSettingsDefaultsKeepTheFormerConstants(t *testing.T) {
 	AssertEqual(t, DefaultDohSettings().ServerWindows[0], 5*time.Minute)
 }
 
-// A longer answer is cut at the cap. The answer says that it holds not every
-// record (TC), so what is read of it is still an answer to the question, as long
-// as its header and question are. Of a cap that cuts those, and of none, the
-// query fails.
+// A longer answer is cut at the cap, which is the client's own setting. What is
+// read of it is still an answer to the question, as long as its header and question
+// are. Of a cap that cuts those, and of none, the query fails.
 func TestDohResponseMaxByteCountCutsTheRead(t *testing.T) {
-	question := dnsmessage.Question{Name: dnsmessage.MustNewName("cut.example."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}
+	question := dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("cut.example."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}
 	message := dnsmessage.Message{
-		Header:    dnsmessage.Header{Response: true, Truncated: true},
+		Header:    dnsmessage.Header{Response: true, RecursionAvailable: true},
 		Questions: []dnsmessage.Question{question},
 	}
-	for i := range 5 {
+	for i := range 8 {
 		message.Answers = append(message.Answers, dnsmessage.Resource{
 			Header: dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: question.Class, TTL: 60},
-			Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, byte(i + 1)}},
+			Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, byte(i)}},
 		})
 	}
 	answer, err := message.Pack()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(answer) < 100 || 1000 < len(answer) {
-		t.Fatalf("the answer has %d bytes, want more than the cap of 60 and less than that of 1000", len(answer))
-	}
 	transport := dohRoundTripperFunc(func(request *http.Request) (*http.Response, error) {
 		return testingDohBodyResponse(request, answer), nil
 	})
+	read := func(responseMaxByteCount ByteCount) ([]byte, error) {
+		client := &dohClient{httpClient: &http.Client{Transport: transport}, responseMaxByteCount: responseMaxByteCount}
+		data, _, err := client.queryWireRawDetailedWithRoute(context.Background(), "https://doh.example/dns-query", dnsmessage.TypeA, "cut.example")
+		return data, err
+	}
+	// cut inside the last record, inside an earlier one, and not cut
 	for _, c := range []struct {
 		responseMaxByteCount ByteCount
-		// nil where the query fails
-		want []byte
+		want                 []byte
 	}{
-		{responseMaxByteCount: 1000, want: answer},
-		{responseMaxByteCount: ByteCount(len(answer)), want: answer},
+		{responseMaxByteCount: ByteCount(len(answer) - 5), want: answer[:len(answer)-5]},
 		{responseMaxByteCount: 60, want: answer[:60]},
-		{responseMaxByteCount: 10},
-		{responseMaxByteCount: 0},
+		{responseMaxByteCount: ByteCount(len(answer)), want: answer},
+		{responseMaxByteCount: ByteCount(len(answer) + 1), want: answer},
 	} {
-		client := &dohClient{httpClient: &http.Client{Transport: transport}, responseMaxByteCount: c.responseMaxByteCount}
-		data, _, err := client.queryWireRawDetailedWithRoute(context.Background(), "https://doh.example/dns-query", dnsmessage.TypeA, "cut.example")
-		var noAnswer *dohNoAnswerError
-		if c.want == nil && !errors.As(err, &noAnswer) {
-			t.Errorf("a cap of %d: %v, want no answer", c.responseMaxByteCount, err)
-		}
-		if c.want != nil && err != nil {
-			t.Errorf("a cap of %d: %v", c.responseMaxByteCount, err)
+		data, err := read(c.responseMaxByteCount)
+		if err != nil {
+			t.Fatalf("a cap of %d: %v", c.responseMaxByteCount, err)
 		}
 		if !bytes.Equal(data, c.want) {
 			t.Errorf("a cap of %d read %d bytes, want the answer's first %d", c.responseMaxByteCount, len(data), len(c.want))
 		}
+	}
+	// a cap that leaves no whole question, or reads nothing, leaves no answer
+	for _, responseMaxByteCount := range []ByteCount{0, 10} {
+		data, err := read(responseMaxByteCount)
+		var noAnswer *dohNoAnswerError
+		if !errors.As(err, &noAnswer) || data != nil {
+			t.Errorf("a cap of %d gave %d bytes and %v, want no answer", responseMaxByteCount, len(data), err)
+		}
+	}
+	// the same bytes from a server that ended there itself are a broken answer
+	answer = answer[:len(answer)-5]
+	if _, err := read(ByteCount(len(answer) + 1)); err == nil {
+		t.Error("an answer that its server broke off was taken for one that the cap cut")
 	}
 }
 

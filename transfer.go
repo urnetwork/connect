@@ -12825,11 +12825,14 @@ sendSequenceLoop:
 		}
 		var sendPack *SendPack
 		bypassedRecoveryAdmission := false
-		if !cohortAdmission {
+		if !cohortAdmission || self.noAckContractHoldActive {
 			// A Pack already admitted before this hold keeps its absolute
-			// caller deadline, even though it is no longer write-eligible.
+			// caller deadline, even though it is no longer write-eligible. One
+			// held at a contract boundary keeps it whatever else has no room:
+			// the wait below ends at that deadline.
 			sendPack = scheduler.TakeUnorderedEligible(func(candidate *SendPack) bool {
-				return !candidate.deadline.IsZero() && candidate.deadline.Before(sendTime)
+				return !candidate.deadline.IsZero() && candidate.deadline.Before(sendTime) &&
+					(!cohortAdmission || candidate.contractHeld)
 			})
 		}
 		if sendPack == nil {

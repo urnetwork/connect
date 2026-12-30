@@ -1034,6 +1034,9 @@ type EncryptionSettings struct {
 	// established one.
 	beforeIdentityProofHandOffForTest func(peerId Id, role sequenceTlsRole)
 	afterEpochEstablishedForTest      func(peerId Id, role sequenceTlsRole)
+	// Nil test hook, called as the two above: as an attempt that has no answer
+	// is about to be given up, at TlsTimeout or before it.
+	beforeGivingUpForTest func(peerId Id, role sequenceTlsRole)
 	// Nil test hook, called as the two above: once the send path has taken this
 	// side's identity proof, before the session records it
 	// (`markIdentityProofHandedOff`). The peer can hold the proof, and seal,
@@ -1399,6 +1402,8 @@ type tlsHandshakeEpoch struct {
 	carrierUpCount uint64
 	// whether the peer acknowledged this initiator's ClientHello (`awaitWordWithLock`)
 	helloAcknowledged atomic.Bool
+	// closed once another session with the peer verified it while this attempt was open (`awaitAnswer`)
+	peerVerified chan struct{}
 	// This initiator's ClientHello, or this responder's answer to one, that goes on another send sequence, once, because the
 	// one that carried it ended with no receipt for it. That can come soon after the attempt began: the control waits behind
 	// what the sequence had to send before, and the time of that runs out first, as where a peer has to be sealed to since and
@@ -1610,6 +1615,8 @@ type peerEncryptionSession struct {
 	// stateLock.
 	heardInAttempt    bool
 	verifiedInAttempt bool
+	// How many attempts in a row were given up as unanswered (`answerWait`). Protected by stateLock.
+	unansweredAttemptCount int
 	// establishHoldStart is when this session's first handshake epoch began:
 	// the start of the Opportunistic establish hold
 	// (`EncryptionSettings.OpportunisticEstablishHold`). Zero until then.
@@ -2079,6 +2086,7 @@ func (self *peerEncryptionSession) clearInitialHandshakeFailureWithLock() {
 	self.initialHandshakeFailureCount = 0
 	self.nextInitialHandshakeRetryTime = time.Time{}
 	self.wordEndedRetryWait = false
+	self.unansweredAttemptCount = 0
 	self.establishmentFailureLogKey = ""
 }
 
@@ -2128,6 +2136,7 @@ func (self *peerEncryptionSession) buildAndStartEpochWithLock() {
 		transport:            newSequenceTlsTransport(ctx),
 		handshakeDone:        make(chan struct{}),
 		establishmentDone:    make(chan struct{}),
+		peerVerified:         make(chan struct{}),
 		awaitingProofHandOff: true,
 		startTime:            time.Now(),
 		carrierUpCount:       self.carrierUpCount(),
@@ -2200,47 +2209,55 @@ func (self *peerEncryptionSession) runHandshake(e *tlsHandshakeEpoch) {
 }
 
 func (self *peerEncryptionSession) establishmentTimeoutWatcher(e *tlsHandshakeEpoch) {
-	select {
-	case <-e.ctx.Done():
-		return
-	case <-e.establishmentDone:
-		return
-	case <-time.After(self.settings.TlsTimeout):
-	}
-
-	handshakeDone := isClosed(e.handshakeDone)
-	if !handshakeDone {
-		// Give the TLS run loop a synthetic timeout error if it has not
-		// completed. completeHandshake closes establishmentDone and cancels
-		// every worker tied to this failed epoch.
-		self.completeHandshake(
-			e,
-			&tlsHandshakeTimeoutError{timeout: self.settings.TlsTimeout},
-		)
+	if !self.awaitAnswer(e) {
 		return
 	}
 
+	if self.settings.beforeGivingUpForTest != nil && !isClosed(e.handshakeDone) {
+		self.settings.beforeGivingUpForTest(self.peerId, self.role)
+	}
+	// Give the TLS run loop a synthetic timeout error if it has not
+	// completed. completeHandshake closes establishmentDone and cancels
+	// every worker tied to this failed epoch. One that has completed, also
+	// just now, lacks the peer's proof, which is what fails below.
+	self.completeHandshake(e, self.handshakeTimeoutError(e))
+	self.endWithoutProof(e, nil)
+}
+
+// endWithoutProof ends the attempt e, whose TLS handshake has completed and
+// whose peer proof is not here: at TlsTimeout, or before it with unanswered,
+// for a peer that has nothing of the attempt (`awaitAnswer`).
+func (self *peerEncryptionSession) endWithoutProof(e *tlsHandshakeEpoch, unanswered *tlsHandshakeUnansweredError) {
 	logFailure := false
-	timedOut := func() bool {
+	ended := func() bool {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		if self.epoch != e || e == self.establishedEpoch ||
 			e.identityFailed || e.peerIdentityVerified ||
-			isClosed(e.establishmentDone) {
+			isClosed(e.establishmentDone) ||
+			unanswered != nil && !self.unprovenWithLock(e) {
 			return false
 		}
 		e.identityFailed = true
 		close(e.establishmentDone)
 		self.recordInitialHandshakeFailureWithLock(time.Now())
+		reason := "identity proof timeout"
+		if unanswered != nil {
+			reason = unanswered.Error()
+			self.unansweredAttemptCount += 1
+		} else {
+			logFailure = self.shouldLogEstablishmentFailureWithLock(reason)
+			self.unansweredAttemptCount = 0
+		}
 		self.awaitWordWithLock()
-		logFailure = self.shouldLogEstablishmentFailureWithLock(
-			"identity proof timeout",
-		)
-		self.lastEstablishFailureReason = "identity proof timeout"
+		self.lastEstablishFailureReason = reason
 		return true
 	}()
-	if !timedOut {
+	if !ended {
 		return
+	}
+	if unanswered != nil {
+		self.client.log.Infof("[tls]%s handshake given up: %s\n", self.logTag, unanswered)
 	}
 	self.notifyIdleStateChanged()
 	if e.cancel != nil {
@@ -2547,6 +2564,8 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		self.settings.beforeHandshakeCompletionForTest(self.peerId, self.role)
 	}
 	logFailure := false
+	// no failure to tell of: the peer is there, and the next attempt follows
+	_, unanswered := err.(*tlsHandshakeUnansweredError)
 	var cancellationOwner *tlsCancellationOwner
 	// read under the lock for the capability evidence below
 	negotiatedCurveId := tls.CurveID(0)
@@ -2557,6 +2576,10 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		case <-e.handshakeDone:
 			return false
 		default:
+		}
+		if unanswered && self.role == sequenceTlsRoleClient && !self.unansweredWithLock(e) {
+			// the answer came just before, so the attempt is not given up
+			return false
 		}
 		if err == nil {
 			state := e.tlsConn.ConnectionState()
@@ -2579,7 +2602,12 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		}
 		if err != nil && self.epoch == e {
 			self.recordInitialHandshakeFailureWithLock(time.Now())
-			if _, timedOut := err.(*tlsHandshakeTimeoutError); timedOut {
+			if unanswered {
+				self.unansweredAttemptCount += 1
+			} else {
+				self.unansweredAttemptCount = 0
+			}
+			if _, timedOut := err.(*tlsHandshakeTimeoutError); timedOut || unanswered {
 				self.awaitWordWithLock()
 			}
 			var owner *tlsCancellationOwner
@@ -2592,7 +2620,7 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 				// a cancellation that is a failure must still be logged after one that is none
 				failureKey = tlsHandshakeEndedLogKey
 			}
-			logFailure = self.shouldLogEstablishmentFailureWithLock(failureKey)
+			logFailure = !unanswered && self.shouldLogEstablishmentFailureWithLock(failureKey)
 			if logFailure {
 				cancellationOwner = owner
 			}
@@ -2624,7 +2652,9 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 	// an identity proof bound to a dead handshake — just wake subscribers
 	// so they re-read the (now superseded) state. An epoch the peer's early
 	// proof has established since is not dead: this side seals with it.
-	if !self.sendsControl(e, protocol.EncryptedControlType_EncryptedControlIdentityProof) {
+	// A failure is told all the same: whoever waits to send can have begun
+	// the next attempt by now, where nothing holds that back.
+	if !logFailure && !self.sendsControl(e, protocol.EncryptedControlType_EncryptedControlIdentityProof) {
 		return
 	}
 	if err == nil || logFailure {
@@ -2661,6 +2691,8 @@ func (self *peerEncryptionSession) completeHandshake(e *tlsHandshakeEpoch, err e
 		self.startWorker("identity proof resend", func() {
 			self.resendIdentityProofForEstablishment(e)
 		}, e.cancel)
+	} else if unanswered {
+		self.client.log.Infof("[tls]%s handshake given up: %s\n", self.logTag, err)
 	} else if logFailure {
 		if cancellationOwner != nil && cancellationOwner.unwanted {
 			self.client.log.Infof("[tls]%s handshake ended before it was complete: %s\n", self.logTag, cancellationOwner.name)
