@@ -30,6 +30,7 @@ package gossip
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/libp2p/go-libp2p/core/connmgr"
 	"github.com/libp2p/go-libp2p/core/control"
@@ -98,11 +99,15 @@ func (self *Node) dialChosen(peerId peer.ID, addr ma.Multiaddr) bool {
 }
 
 // The pubsub rpc inspector of this node: takes the peer exchange out of every
-// prune of an incoming rpc before gossipsub reads it, and keeps the rest. A
-// prune still ends the mesh link and sets its backoff; only the records of
-// other peers to connect to are dropped. It runs on pubsub's event loop, which
-// owns the rpc, so the change is seen by nothing else.
+// prune of an incoming rpc before gossipsub reads it, and the ids of this
+// identity's own messages out of every announcement (`dropOwnMessageIds`), and
+// keeps the rest. A prune still ends the mesh link and sets its backoff; only
+// the records of other peers to connect to are dropped. It runs on pubsub's
+// event loop, which owns the rpc, so the change is seen by nothing else.
 func (self *Node) inspectRpc(from peer.ID, rpc *pubsub.RPC) error {
+	for _, ihave := range rpc.GetControl().GetIhave() {
+		ihave.MessageIDs = dropOwnMessageIds(self.host.ID(), ihave.MessageIDs)
+	}
 	strippedCount := 0
 	for _, prune := range rpc.GetControl().GetPrune() {
 		strippedCount += len(prune.GetPeers())
@@ -117,4 +122,22 @@ func (self *Node) inspectRpc(from peer.ID, rpc *pubsub.RPC) error {
 		}
 	}
 	return nil
+}
+
+// The announced message ids without those of messages `peerId` published.
+//
+// gossipsub asks a peer for every announced id it has not seen. A message of the
+// node's own identity that a peer relays is dropped before it is marked as
+// seen, so its id would be asked for at every announcement and the answer
+// dropped each time. The node that published it has no use for it, and neither
+// has another replica of the same identity, which relays nothing of its
+// siblings: each publishes to the peers it holds, and those relay it.
+//
+// The id of a message is the peer id of its publisher followed by a sequence
+// number (pubsub.DefaultMsgIdFn). A peer id names its own length, so no peer id
+// is the start of another.
+func dropOwnMessageIds(peerId peer.ID, messageIds []string) []string {
+	return slices.DeleteFunc(messageIds, func(messageId string) bool {
+		return strings.HasPrefix(messageId, string(peerId))
+	})
 }

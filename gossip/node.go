@@ -767,7 +767,8 @@ func (self *Node) joinTopic() error {
 		self.host,
 		// the defaults, taking no peer exchange (node_gater.go)
 		pubsub.WithGossipSubParams(nodeGossipSubParams()),
-		// and every prune's peer exchange is dropped before gossipsub reads it
+		// and every prune's peer exchange is dropped before gossipsub reads it,
+		// as is every announcement of a message this identity published
 		pubsub.WithAppSpecificRpcInspector(self.inspectRpc),
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictSign),
 		// A message this node originates goes to every topic peer it holds,

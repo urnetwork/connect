@@ -998,7 +998,10 @@ heartbeat graft is lost), topic `/ur/extender/<host>/1`, a validator that
 decodes `ExtenderGossipMessage`, verifies the root signature against the
 node's current key list and the `NetworkHost`, and rejects everything
 else, peer scoring at library defaults, no discovery. Every accepted
-message is applied to the directory (E1). Connection manager watermarks:
+message is applied to the directory (E1). A node asks its peers for no
+message that its own identity published: gossipsub drops one that a peer
+relays, also when another replica of the operator, which has the same
+identity, published it. Connection manager watermarks:
 8/16 for members, 16/32 for extenders. `Publish` is exposed for the
 operator node. The status is refreshed on a 5 s tick as well as on events,
 since a peer's subscription event can precede the node's own stream to
