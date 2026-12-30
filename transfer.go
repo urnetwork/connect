@@ -10591,7 +10591,7 @@ func (self *SendSequence) sequenceAckOf(ack receiveAckMessage, sequenceNumber ui
 
 // Publishes the delivery of one message kept here, or with a cumulative ack of all
 // through it. receiverTiming: the ack must not be taken as a round trip of its own. held: it
-// is part of one that names all that is held there (acceptHeld).
+// is part of one that names all that is held there (acceptHeld), not only some of it.
 func (self *SendSequence) acceptDeliveryAck(ackWindow *sequenceAckWindow, ack receiveAckMessage, sequenceNumber uint64, receiverTiming bool, held bool) {
 	timing := self.observeReceiverAckRtt(ack)
 	if service := self.windowPacer.service; service != nil {

@@ -2904,3 +2904,69 @@ func TestGroupedAckLateNoticeCounts(t *testing.T) {
 		})
 	}
 }
+
+// That nothing was delivered goes out with the group, also when another message or a new head
+// comes before it is written, and after a response that no connection took, and once.
+func TestGroupedAckSaysThatNothingWasDelivered(t *testing.T) {
+	window := newSequenceAckWindow()
+	window.groupAcks()
+	holds := func(number uint64, nothingDelivered bool) {
+		window.Update(sequenceAck{sequenceNumber: number, messageId: NewId(), selective: true, nothingDelivered: nothingDelivered})
+	}
+	want := func(step string, nothingDelivered bool) sequenceAck {
+		t.Helper()
+		ack, _, _, ok := takeGroupedResponse(t, window)
+		if !ok || ack.nothingDelivered != nothingDelivered {
+			t.Errorf("%s: the group is %+v, %t, want it to say %t", step, ack, ok, nothingDelivered)
+		}
+		return ack
+	}
+	holds(4, true)
+	holds(6, false)
+	want("a later message in the same response", true)
+	holds(8, false)
+	want("the next response", false)
+	holds(9, true)
+	unwritten := want("another one", true)
+	holds(10, false)
+	window.Restore([]sequenceAck{unwritten})
+	want("a later message before the one that was not written", true)
+	holds(12, true)
+	window.Update(sequenceAck{sequenceNumber: 0, messageId: NewId()})
+	withHead := want("a new head", true)
+	window.Restore([]sequenceAck{withHead})
+	want("the one with the head that was not written", true)
+	window.Update(sequenceAck{sequenceNumber: 1, messageId: NewId()})
+	want("the next head", false)
+}
+
+// The sender reads it with a group: each message that is news there carries it on, and says
+// whether the group named all that is held. One that has more to name says nothing of the
+// others, so the marks that they have from the receiver before are not to be trusted.
+func TestGroupedAckTellsTheSenderThatNothingWasDelivered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newGroupedAckSender(t, 8, 1)
+		for _, nothingDelivered := range []bool{true, false} {
+			for _, more := range []bool{false, true} {
+				told := f.ack(0, 3, 5)
+				told.NothingDelivered, told.Held.More = nothingDelivered, more
+				ack, err := receiveAckMessageFromProtocol(told)
+				if err != nil {
+					t.Fatal(err)
+				}
+				window := newSequenceAckWindow()
+				f.sequence().acceptHeld(window, ack, false)
+				news := window.Snapshot(true).selectiveAcks
+				for _, number := range []int{3, 5} {
+					one, ok := news[Id(f.packs[number].pack.MessageId)]
+					if !ok || one.nothingDelivered != nothingDelivered || one.grouped == more {
+						t.Errorf("message %d is %+v, %t, want it to say %t, with more to name: %t", number, one, ok, nothingDelivered, more)
+					}
+				}
+				if len(news) != 2 {
+					t.Errorf("%d messages are news, want 2", len(news))
+				}
+			}
+		}
+	})
+}

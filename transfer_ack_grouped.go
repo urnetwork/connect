@@ -437,6 +437,8 @@ func (self *ackGroup) encodeRanges() (more bool) {
 
 // The next response answers this message, over its connection and as readable as it came.
 func (self *ackGroup) answerWithLock(ack sequenceAck) {
+	// nothing was delivered when it said so, whatever was since
+	ack.nothingDelivered = ack.nothingDelivered || self.pending && self.newest.nothingDelivered
 	self.newest = ack
 	self.pending = true
 }
@@ -453,9 +455,9 @@ func (self *sequenceAckWindow) takeGroupedWithLock(newHead bool) sequenceAck {
 		ack.tag, ack.receivedAtNanos = group.newest.tag, group.newest.receivedAtNanos
 		ack.connectedRaceReset, ack.connectedRaceResetPredecessors = 0, nil
 		ack.arrival, ack.arrivalSet = group.newest.arrival, group.newest.arrivalSet
-		ack.nothingDelivered = group.newest.nothingDelivered
 		ack.unwrapped, ack.transportType = group.newest.unwrapped, group.newest.transportType
 	}
+	ack.nothingDelivered = group.pending && group.newest.nothingDelivered
 	ack.grouped = true
 	group.pending = false
 	return ack
@@ -621,14 +623,14 @@ func (self *SendSequence) acceptHeld(ackWindow *sequenceAckWindow, ack receiveAc
 			}
 			oneAck, receiverTiming := ack.of(one.messageId, one.sequenceNumber, true, one.tag)
 			oneAck.connectedRaceReset, oneAck.details, oneAck.held = 0, nil, nil
-			self.acceptDeliveryAck(ackWindow, oneAck, one.sequenceNumber, receiverTiming, true)
+			self.acceptDeliveryAck(ackWindow, oneAck, one.sequenceNumber, receiverTiming, !ack.held.More)
 			lost = lost && one.sequenceNumber != number
 		}
 	}
 	if lost {
 		ack.tag, ack.connectedRaceReset, ack.details = sequenceTag{}, 0, nil
 		update := self.sequenceAckOf(ack, number, true)
-		update.grouped = true
+		update.grouped = !ack.held.More
 		ackWindow.Update(update)
 	}
 }

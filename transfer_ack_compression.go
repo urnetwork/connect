@@ -369,13 +369,17 @@ func (self *sequenceAckWindow) Restore(acks []sequenceAck) {
 	self.ackLock.Lock()
 	defer self.ackLock.Unlock()
 	for _, ack := range acks {
-		if ack.grouped && ack.answersNewest() {
+		if ack.grouped && (ack.answersNewest() || ack.nothingDelivered) {
 			// what is held may have changed since: only the answer is due again
 			if !self.group.pending {
 				self.group.answerWithLock(ack)
+			} else if ack.nothingDelivered {
+				self.group.newest.nothingDelivered = true
 			}
 			self.Wake()
-			continue
+			if ack.answersNewest() {
+				continue
+			}
 		}
 		var newer sequenceAck
 		var exists bool
