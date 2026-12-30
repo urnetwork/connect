@@ -138,7 +138,7 @@ func (self *sealedReceiptsLog) note(side int, wire []byte) (*protocol.TransferFr
 				self.lists = append(self.lists, ack.PlaintextSequenceRanges.GetNumbers())
 			}
 		}
-		self.lines = append(self.lines, fmt.Sprintf("%s from %d: receipt of %s sealed %t selective %t for sealed %t lists %v", time.Since(self.startTime), side, messageId, sealed, ack.Selective, self.sealedIds[messageId], ack.PlaintextSequenceRanges.GetNumbers()))
+		self.lines = append(self.lines, fmt.Sprintf("%s from %d: receipt of %s sealed %t selective %t for sealed %t lists %v held %v nothing %t", time.Since(self.startTime), side, messageId, sealed, ack.Selective, self.sealedIds[messageId], ack.PlaintextSequenceRanges.GetNumbers(), ack.Held, ack.NothingDelivered))
 	}
 	return frame, sealed
 }
@@ -1107,8 +1107,9 @@ func TestSealedReceiptsBetweenVersions(t *testing.T) {
 			sealed := sealReceipts[0] && sealReceipts[1]
 			messageCount, readableCount := 0, 0
 			sealedIds := map[Id]bool{}
-			p.setWirePolicy(func(_ int, wire []byte) bool {
-				frame, wrapped := p.open(wire)
+			log := newSealedReceiptsLog(p)
+			p.setWirePolicy(func(side int, wire []byte) bool {
+				frame, wrapped := log.note(side, wire)
 				if wrapped && frame.Pack != nil {
 					sealedIds[RequireIdFromBytes(frame.Pack.MessageId)] = true
 				}
