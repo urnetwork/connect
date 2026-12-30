@@ -128,6 +128,9 @@ type windowLine struct {
 	ownTime         time.Duration
 	ownTimeAt       time.Time
 	ownTimeUnderWay ByteCount
+	// what the cut before that one showed
+	earlierOwnTime         time.Duration
+	earlierOwnTimeUnderWay ByteCount
 	// on the clock, when an acknowledgement last came in time
 	inTimeAt time.Duration
 	// the round trip that is measured now: its start, what was acknowledged in
@@ -216,7 +219,7 @@ func (self *windowLine) observe(ack windowLineAck, lineTime time.Duration, least
 		}
 	}
 	if windowLineTrialCount*self.ownTime < ack.at.Sub(self.ownTimeAt) {
-		self.ownTime = 0
+		self.ownTime, self.earlierOwnTime = 0, 0
 	}
 	period := max(self.shortest, self.ownTime) + lineTime
 	// two samples more than the period needs, for its edge
@@ -333,11 +336,13 @@ func (self *windowLine) endRound(ack windowLineAck) {
 	}
 	// What was under way when it was written has been acknowledged since. When
 	// the time grew with that after the bound ended, it was this sequence's queue
-	// after all, of a line that got slower during the cut.
+	// after all, of a line that got slower during the cut. What an earlier cut
+	// showed still holds then.
 	underWay := self.total - self.roundTotal
 	if 5*self.ownTimeUnderWay < 4*underWay &&
 		9*float64(underWay)*float64(self.ownTime) < 10*float64(self.ownTimeUnderWay)*float64(ack.took) {
-		self.ownTime = 0
+		self.ownTime, self.ownTimeUnderWay = self.earlierOwnTime, self.earlierOwnTimeUnderWay
+		self.earlierOwnTime = 0
 	}
 	self.lastShortest, self.roundShortest = self.roundShortest, 0
 	self.ownTime, self.roundLongest = min(self.ownTime, self.roundLongest), 0
@@ -400,6 +405,7 @@ func (self *windowLine) judge(ack windowLineAck, lineTime time.Duration) bool {
 
 // The acknowledgements take as long with less under way, or with more.
 func (self *windowLine) endBound(ownTime time.Duration, at time.Time, underWay ByteCount) {
+	self.earlierOwnTime, self.earlierOwnTimeUnderWay = self.ownTime, self.ownTimeUnderWay
 	self.ownTime, self.ownTimeAt, self.ownTimeUnderWay = ownTime, at, underWay
 	self.inTimeAt, self.gapCount = self.clock, 0
 	self.bounded = false

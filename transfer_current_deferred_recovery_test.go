@@ -75,7 +75,7 @@ func TestPublicInitialAckPrefixPromotesAlreadyDeferredCurrentData(t *testing.T) 
 			})
 		defaults := DefaultSendBufferSettings()
 		sendSettings := fixture.sender.settings.SendBufferSettings
-		if sendSettings.ReliableLaneProvenRecovery || !sendSettings.DeferTimeoutResendWhileCumulativeProgress ||
+		if !sendSettings.DeferTimeoutResendWhileCumulativeProgress ||
 			!sendSettings.DeferTimeoutResendBackoff || sendSettings.MinResendInterval != defaults.MinResendInterval ||
 			sendSettings.RttMinResendInterval != defaults.RttMinResendInterval || sendSettings.MaxResendInterval != defaults.MaxResendInterval ||
 			sendSettings.AckTimeout != defaults.AckTimeout || sendSettings.DeliverySizedWindowScale <= 0 {

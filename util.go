@@ -436,6 +436,13 @@ func (self *IdleCondition) UpdateOpen() bool {
 	return true
 }
 
+// Whether an update is open, so that no checkpoint closes the condition now.
+func (self *IdleCondition) HasOpenUpdate() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return 0 < self.updateOpenCount
+}
+
 func (self *IdleCondition) UpdateClose() {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()

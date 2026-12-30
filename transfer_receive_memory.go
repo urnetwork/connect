@@ -155,7 +155,10 @@ func (self *ReceiveSequence) bindReceiveMemoryOwner(pack *ReceivePack) bool {
 		return true
 	}
 	budget := pack.decodedOwner.receiveItem.memoryBudget
-	recoveryOwner := budget != self.receiveQueue.budget
+	// NoAck has a physical owner, but is outside reliable-prefix identity
+	// and cannot block a separately promised original at sequence zero.
+	unpromised := pack.Pack != nil && pack.Pack.Nack
+	recoveryOwner := !unpromised && budget != self.receiveQueue.budget
 	freshOpening := recoveryOwner && pack.decodedOwner.receiveItem.receiveFreshOpening && pack.ingressSequence == nil
 	if recoveryOwner {
 		if budget == nil || budget != self.receiveBufferSettings.receiveHeadRecoveryBudget() ||
@@ -198,9 +201,7 @@ func (self *ReceiveSequence) bindReceiveMemoryOwner(pack *ReceivePack) bool {
 			return false
 		}
 	}
-	if pack.Pack != nil && pack.Pack.Nack {
-		// NoAck has a physical owner, but is outside reliable-prefix identity
-		// and cannot block a separately promised original at sequence zero.
+	if unpromised {
 		return pack.ingressSequence == nil && pack.ingressLoanByteCount == 0
 	}
 	if pack.ingressSequence != nil && pack.ingressSequence != self {

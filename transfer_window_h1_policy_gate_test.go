@@ -44,7 +44,7 @@ func windowPhysicalH1PolicySnapshot(client *Client, destination Id) windowPhysic
 	for _, sequence := range sequences {
 		settings := sequence.sendBufferSettings
 		resolved := windowPhysicalH1ResolvedPolicy{WindowSizing: settings.WindowSizing, Scale: settings.DeliverySizedWindowScale, HasDeliveryHistory: sequence.deliveredBytes != nil, HasMemoryBudget: sequence.resendQueue != nil && sequence.resendQueue.Budget() != nil}
-		if 0 < resolved.Scale && resolved.HasDeliveryHistory && resolved.HasMemoryBudget && !settings.ReliableAdmissionBoundedByDelivery {
+		if 0 < resolved.Scale && resolved.HasDeliveryHistory && resolved.HasMemoryBudget {
 			resolved.EffectiveScale = resolved.Scale
 		}
 		reading.Sequences = append(reading.Sequences, resolved)

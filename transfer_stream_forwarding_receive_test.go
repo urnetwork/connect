@@ -26,7 +26,6 @@ func TestStreamForwardingApplicationVerifiedClientReceipt(t *testing.T) {
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		settings.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		settings.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		settings.ContractManagerSettings.LegacyCreateContract = false
 		settings.ReceiveBufferSettings.AckCompressTimeout = 0
 		client := NewClient(ctx, destinationId, &forgedSourceRecordingOob{}, settings)
 		bootstrap, received, reverse := make(Route, 16), make(Route, 16), make(Route, 32)

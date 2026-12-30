@@ -75,6 +75,7 @@ func newH1CarrierClaimFixture(t *testing.T, direct bool) *h1CarrierClaimFixture 
 	target := mib(32)
 	self.settings = testingDefaultPlatformTransportSettingsWithMemoryTarget(target)
 	ApplyMobilePlatformTransportMemoryPolicy(self.settings, target)
+	self.settings.H1AckPriorityBufferSize = phoneTestAckPriorityBufferSize
 	self.settings.PlatformTransportBudget = NewMobilePlatformTransportBudgetForMemoryTarget(target)
 	self.settings.EnableH1Plus = false
 	self.settings.Log = NewNoopLogger()

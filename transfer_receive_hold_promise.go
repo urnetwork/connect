@@ -42,6 +42,9 @@ type receiveHoldPromise struct {
 	// under a verified contract. This buys physical current-item storage, not
 	// contract validity, delivery or ACK authority; those remain worker checks.
 	establishedContract bool
+	// Set once the worker has an opening that only carries the contract
+	// (noteOpeningWaits). It counts until the worker has advanced ingressFloor.
+	openingWaits bool
 	// What live owners of the head run took above ingressFloor: each of the run only
 	// because the root's nominal total, not its live limit, had room, and each that
 	// its sender marked as its next (receivesNextWithLock) all that it holds of the
@@ -127,8 +130,7 @@ func (self *ReceiveSequence) packetsByteCount(count ByteCount) ByteCount {
 	root := receiveMemoryScanCopyRoot(DefaultTunnelMtu)
 	byteCount := decodedPackOwnerQueueByteCount + (count+1)*root
 	if self.client != nil && self.client.reliableProviderIngress.Load() {
-		byteCount += count*(max(root, retainedMessageCapacity(DefaultTunnelMtu))+receiveDeliveryTcpItemByteCount) +
-			(receiveDeliveryReceiptByteCount+count*receiveDeliveryPacketByteCount+63)/64*64
+		byteCount += receiveDeliveryWayOnByteCount(count)
 	}
 	return byteCount
 }

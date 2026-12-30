@@ -1300,8 +1300,9 @@ func ReadExtenderResponseFrame(formatSettings *ExtenderFormatSettings, reader io
 	if _, err := io.ReadFull(reader, lengthBytes); err != nil {
 		return nil, err
 	}
-	responseByteCount := int(binary.BigEndian.Uint32(lengthBytes))
-	if formatSettings.MaxHeaderByteCount < responseByteCount {
+	// compared as the unsigned length it is, whatever the size of an int
+	responseByteCount := binary.BigEndian.Uint32(lengthBytes)
+	if int64(formatSettings.MaxHeaderByteCount) < int64(responseByteCount) {
 		return nil, fmt.Errorf("extender response is %d bytes, at most %d", responseByteCount, formatSettings.MaxHeaderByteCount)
 	}
 	responseBytes := make([]byte, responseByteCount)

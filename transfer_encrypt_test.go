@@ -2129,8 +2129,16 @@ func TestStaleHandshakeRecordsLeaveTheirPack(t *testing.T) {
 // epoch, and one inside the restart cooldown, demote nothing and report
 // nothing.
 func TestNackDemotionReportsThePeerSessionLost(t *testing.T) {
+	for _, keepsSends := range []bool{false, true} {
+		requireNackDemotionReportsThePeerSessionLost(t, keepsSends)
+	}
+}
+
+func requireNackDemotionReportsThePeerSessionLost(t *testing.T, keepsSends bool) {
+	t.Helper()
 	sess, cleanup := newTestEncryptionSessionWithMode(t, sequenceTlsRoleClient, EncryptionModeRequired)
 	defer cleanup()
+	sess.settings.KeepSendsOnPeerSessionLoss = keepsSends
 	var lostLock sync.Mutex
 	var lostPeerIds []Id
 	remove := sess.manager.AddEncryptionEventCallback(func(event *EncryptionEvent) {

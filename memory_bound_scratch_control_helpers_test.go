@@ -852,41 +852,75 @@ type memoryBoundScratchControlInFlightOperations struct {
 	// waits until n operations wait in admission
 	waitQueued func(n int)
 	// starts operation i on a caller goroutine of its own, which runs it once
-	// ready closes
-	start func(i int, ready <-chan struct{})
+	// ready closes and stays until measured closes
+	// (memoryBoundScratchControlCall)
+	start func(i int, ready <-chan struct{}, measured <-chan struct{})
+	// the goroutines an operation the device lets run holds besides its caller.
+	// Given, not measured: a goroutine of an earlier operation that ends while one
+	// is measured would lower the bound of the many
+	goroutineCount int
+	// the goroutines of its own an operation waits in admission with, 0 for one
+	// that waits on its caller
+	waitingGoroutineCount int
 	// joins the operations
 	join func()
 }
 
-// The stack a caller of an in-flight operation reaches before it parks, in
-// frames of 1 KiB: 24, so its goroutine's stack has grown to the 32-KiB span
-// an operation's caller descends to (its arguments' JSON, the strategy's
-// rate limit and admission) before the baseline, and the measure is the
-// operations' own. Production's callers (a window's expansion, an exit's
-// setup) are the owner's goroutines, whose stacks are theirs; a fresh caller
-// parked shallow grew its stack inside the measure, up to 16 KiB more a
-// waiting caller (MintInFlight failed 16 of 30 runs on it at the 1-MiB
-// connect ledger, 24 waiting).
-const memoryBoundScratchControlCallerStackFrameCount = 24
+// The frames of 1 KiB that a caller of an in-flight operation keeps on its
+// stack: a quarter of 64 KiB and more, so no collection shrinks it. As many
+// again, once before the baseline, grow it to that size, which has room for all
+// that a caller does itself. So the callers' stacks are the same in the baseline and in the
+// measure. Production's callers (a window's expansion, an exit's setup) are the
+// owner's goroutines, whose stacks are theirs.
+const memoryBoundScratchControlCallerStackFrameCount = 20
 
-// Parks a caller until ready closes, inside frames that hold
-// memoryBoundScratchControlCallerStackFrameCount KiB of its stack, so its
-// stack has grown to its working size before the baseline and the
-// collections of the measure leave it there (a goroutine using a quarter of
-// its stack or more is not shrunk).
-func memoryBoundScratchControlParkCaller(ready <-chan struct{}) {
-	memoryBoundScratchControlParkCallerFrame(ready, memoryBoundScratchControlCallerStackFrameCount)
+// Parks a caller until ready closes, runs its operation, and keeps the caller until
+// measured closes, also when the operation is another goroutine's by then: a caller
+// that ended would take its stack out of the measure.
+func memoryBoundScratchControlCall(ready <-chan struct{}, measured <-chan struct{}, operation func()) {
+	memoryBoundScratchControlOnFrames(memoryBoundScratchControlCallerStackFrameCount, func() {
+		memoryBoundScratchControlOnFrames(memoryBoundScratchControlCallerStackFrameCount, func() {})
+		<-ready
+		operation()
+		<-measured
+	})
 }
 
 //go:noinline
-func memoryBoundScratchControlParkCallerFrame(ready <-chan struct{}, depth int) byte {
+func memoryBoundScratchControlOnFrames(count int, run func()) byte {
 	var frame [1024]byte
-	frame[depth%len(frame)] = byte(depth)
-	if 0 < depth {
-		return frame[0] + memoryBoundScratchControlParkCallerFrame(ready, depth-1)
+	frame[count%len(frame)] = byte(count)
+	if 0 < count {
+		return frame[0] + memoryBoundScratchControlOnFrames(count-1, run)
 	}
-	<-ready
+	run()
 	return frame[0]
+}
+
+// How many ended goroutines the runtime keeps for one processor at most, for the
+// next ones to start.
+const memoryBoundScratchControlSpareGoroutineCount = 64
+
+// A sample of what is held, in which the stacks of ended goroutines are none of it:
+// how many the runtime keeps is a matter of timing. As many goroutines of the
+// sample take them, in every sample the same number.
+func readMemoryBoundScratchControlHeldSample() memoryBoundScratchControlSample {
+	var started, ended sync.WaitGroup
+	started.Add(memoryBoundScratchControlSpareGoroutineCount)
+	ended.Add(memoryBoundScratchControlSpareGoroutineCount)
+	sampled := make(chan struct{})
+	for range memoryBoundScratchControlSpareGoroutineCount {
+		go func() {
+			defer ended.Done()
+			started.Done()
+			<-sampled
+		}()
+	}
+	started.Wait()
+	sample := readMemoryBoundScratchControlSample()
+	close(sampled)
+	ended.Wait()
+	return sample
 }
 
 // Holds at the platform every request to the operations' path, starts count
@@ -895,10 +929,10 @@ func memoryBoundScratchControlParkCallerFrame(ready <-chan struct{}, depth int) 
 // them and joins the operations.
 //
 // Each operation runs on a caller goroutine, which the test parks before the
-// baseline so its stack and its count are in it: an operation past what the
-// device lets run at once waits in admission holding nothing but its caller
-// (net_http_api_memory.go). An operation that hands its request to a
-// goroutine of the api (a contract request) has its caller end there.
+// baseline and keeps until the measure is over, so its stack and its count are in
+// both: an operation past what the device lets run at once waits in admission
+// holding nothing but its caller, or the goroutine it runs on, which it counts
+// (net_http_api_memory.go).
 func (self *memoryBoundScratchControlRemote) measureInFlight(
 	operations memoryBoundScratchControlInFlightOperations,
 	count int,
@@ -906,17 +940,18 @@ func (self *memoryBoundScratchControlRemote) measureInFlight(
 	self.t.Helper()
 	admittedCount := min(count, operations.admittedCount)
 	self.hold(operations.path)
-	ready := make(chan struct{})
+	ready, measured := make(chan struct{}), make(chan struct{})
 	for i := range count {
-		operations.start(i, ready)
+		operations.start(i, ready, measured)
 	}
-	first := readMemoryBoundScratchControlSample()
-	before := readMemoryBoundScratchControlSample()
+	first := readMemoryBoundScratchControlHeldSample()
+	before := readMemoryBoundScratchControlHeldSample()
 	close(ready)
 	self.waitHeld(admittedCount * operations.heldPerOperation)
 	operations.waitQueued(count - admittedCount)
-	during := readMemoryBoundScratchControlSample()
+	during := readMemoryBoundScratchControlHeldSample()
 	chargedByteCount := operations.charged()
+	close(measured)
 	// no request beyond the admitted operations' own reached the platform
 	// while they were measured: the measure is theirs alone
 	if heldCount := self.release(); heldCount != admittedCount*operations.heldPerOperation {
@@ -956,26 +991,32 @@ func (self *memoryBoundScratchControlRemote) checkInFlight(
 	count int,
 ) (one memoryBoundScratchControlInFlight, many memoryBoundScratchControlInFlight) {
 	self.t.Helper()
+	// one processor, as a test that counts allocations has (allocationsInFreshProcess):
+	// for each one the runtime keeps stacks of its own for goroutines to come
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
 	// a new API connection can land in either measure: a route's dial the
 	// warm operation left in flight, or one the strategy makes past the
 	// share on its route's handshake turn. One operation is measured twice
-	// and the measure with fewer goroutines is the operation's own
+	// and the measure with fewer goroutines is logged
 	one = self.measureInFlight(operations, 1)
 	if again := self.measureInFlight(operations, 1); again.goroutineCount < one.goroutineCount {
 		one = again
 	}
 	many = self.measureInFlight(operations, count)
-	memoryBoundScratchControlCheckInFlight(self.t, operations.name, operations.admittedCount, one, many)
+	memoryBoundScratchControlCheckInFlight(self.t, operations.name, operations.admittedCount, operations.goroutineCount, operations.waitingGoroutineCount, one, many)
 	return
 }
 
 // Logs one operation in flight and many, and checks the many against what
 // their ledger holds and against the budget-derived bound, scaled by the
-// goroutines one holds.
+// goroutines of one operation, with the goroutines of those that wait.
 func memoryBoundScratchControlCheckInFlight(
 	t *testing.T,
 	name string,
 	bound int,
+	goroutineCount int,
+	waitingGoroutineCount int,
 	one memoryBoundScratchControlInFlight,
 	many memoryBoundScratchControlInFlight,
 ) {
@@ -986,7 +1027,7 @@ func memoryBoundScratchControlCheckInFlight(
 		one.heapByteCount, one.stackByteCount, one.goroutineCount, one.chargedByteCount,
 		many.count, many.admittedCount, many.heapByteCount, many.stackByteCount, many.byteCount()/int64(max(1, many.admittedCount)), many.goroutineCount, many.chargedByteCount,
 		max(one.noiseByteCount, many.noiseByteCount),
-		bound, bound*max(1, one.goroutineCount),
+		bound, bound*goroutineCount,
 	)
 	if limit := many.chargedByteCount + memoryBoundScratchControlAllowanceByteCount; limit < many.byteCount() {
 		t.Errorf(
@@ -995,10 +1036,11 @@ func memoryBoundScratchControlCheckInFlight(
 			many.chargedByteCount, memoryBoundScratchControlAllowanceByteCount,
 		)
 	}
-	if limit := bound*max(1, one.goroutineCount) + 2 + memoryBoundScratchControlDialGoroutineCount; limit < many.goroutineCount {
+	waitingCount := waitingGoroutineCount * (many.count - many.admittedCount)
+	if limit := bound*goroutineCount + waitingCount + 2 + memoryBoundScratchControlDialGoroutineCount; limit < many.goroutineCount {
 		t.Errorf(
-			"%d %s in flight hold %d goroutines, past the %d of the %d operations the device lets run at once (%d each) and one connection's dial",
-			many.count, name, many.goroutineCount, limit-2-memoryBoundScratchControlDialGoroutineCount, bound, one.goroutineCount,
+			"%d %s in flight hold %d goroutines, past the %d of the %d operations the device lets run at once (%d each), the %d of those that wait and one connection's dial",
+			many.count, name, many.goroutineCount, bound*goroutineCount, bound, goroutineCount, waitingCount,
 		)
 	}
 }

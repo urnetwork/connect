@@ -228,7 +228,6 @@ func NewClientKeyManager(ctx context.Context, client *Client) (*ClientKeyManager
 	// Publish the public identity key once the client is fully wired.
 	// `publishClientKey` waits on `client.ReadyNotify()` internally;
 	// the goroutine launch here mirrors the pattern in
-	// `NewContractManager` (`providePing`) and
 	// `NewEncryptionSessionManager` (`publishEncryptedKey`). The processed
 	// registration's publisher is marked running before it starts, so its
 	// end cannot be overwritten.

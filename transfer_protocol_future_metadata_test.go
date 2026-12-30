@@ -15,20 +15,20 @@ import (
 )
 
 func TestProtocolEmptyFutureHoldKeepsConfiguredCount(t *testing.T) {
-	testProtocolFutureMetadataBound(t, false, false)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { testProtocolFutureMetadataBound(t, false, false, grouped) })
 }
 
 func TestProtocolContractOnlyFutureHoldKeepsConfiguredCount(t *testing.T) {
-	testProtocolFutureMetadataBound(t, true, false)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { testProtocolFutureMetadataBound(t, true, false, grouped) })
 }
 
 func TestProtocolFutureHoldCancellationPreservesHealthySignedLane(t *testing.T) {
-	testProtocolFutureMetadataBound(t, true, true)
+	withBothAckForms(t, func(t *testing.T, grouped bool) { testProtocolFutureMetadataBound(t, true, true, grouped) })
 }
 
 // Every attempt is distinct wire identity in the same verified generation.
 // The later receive count is tested after each mailbox has actually drained.
-func testProtocolFutureMetadataBound(t *testing.T, withProof, cancelHeld bool) {
+func testProtocolFutureMetadataBound(t *testing.T, withProof, cancelHeld, grouped bool) {
 	t.Helper()
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
@@ -51,7 +51,9 @@ func testProtocolFutureMetadataBound(t *testing.T, withProof, cancelHeld bool) {
 		})
 		layout := consumerPaidPackByteLayout{label: "signed-empty-future-count", byteLimit: leaf,
 			leafBytes: leaf, rootBytes: 4 * leaf, countLimit: limit * maxLogicalDataLaneCount}
-		fixture, _, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil)
+		fixture, _, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil, func(receiver bool, settings *ClientSettings) {
+			settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
+		})
 		started := time.Now()
 		var receipts [3]atomic.Bool
 		var receiptTimes [3]atomic.Int64
@@ -143,12 +145,14 @@ func testProtocolFutureMetadataBound(t *testing.T, withProof, cancelHeld bool) {
 					continue
 				}
 				if beforeMissing {
-					matched := false
+					// A grouped one names the delivered message below the gap, and beyond it
+					// only what a single selective one may name. It also answers one refused.
+					matched := ack.Held != nil && !ack.Selective && bytes.Equal(ack.MessageId, warm.frame.pack.MessageId)
 					for index, id := range ids {
-						if id != (Id{}) && bytes.Equal(ack.MessageId, id.Bytes()) {
+						if id != (Id{}) && ackHolds(t, ack, &protocol.Pack{MessageId: id.Bytes(), SequenceNumber: base + 2 + uint64(index)}) {
 							matched = true
 							owner := sequence.receiveQueue.GetByMessageId(id)
-							if !ack.Selective || owner == nil || !owner.committed {
+							if owner == nil || !owner.committed {
 								t.Fatal("unretained metadata acquired a false selective receipt")
 							}
 							beforeReceipts[index]++

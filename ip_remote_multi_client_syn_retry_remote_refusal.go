@@ -79,7 +79,8 @@ func (self *multiClientChannelUpdate) synRetryRemoteRefusalOwnerWithLock() *tcpS
 	return owner
 }
 
-// A publication needs a standing remote refusal before it may wake work.
+// A publication needs a standing remote refusal before it may wake work, or an exit
+// that is gone (exitGone).
 func (self *multiClientChannelUpdate) synRetryHasRemoteRefusalWithLock() bool {
 	owner := self.synRetryRemoteRefusalOwnerWithLock()
 	return owner != nil && len(owner.refusedRemoteIds) != 0

@@ -602,6 +602,24 @@ func defaultTcpBufferSettingsWithMemoryTarget(bufferSize int, memoryTargetByteCo
 	return tcpBufferSettings
 }
 
+// The least and most a flow's source may be offered: the settings', or with
+// WindowFitsQueue what the queue holds. The largest is halved until it fits,
+// which keeps it a power of 2 multiple of the smallest, or below it. Only the
+// offer is held to the queue: the upstream's socket and the returned data keep
+// the settings' sizes.
+func (self *TcpBufferSettings) offeredWindowSizes() (minWindowSize uint32, maxWindowSize uint32) {
+	minWindowSize, maxWindowSize = self.MinWindowSize, self.MaxWindowSize
+	if self.WindowFitsQueue {
+		payloadByteCount := max(1, self.Mtu-Ipv6HeaderSize-TcpHeaderSizeWithoutExtensions)
+		queueByteCount := uint64(max(1, self.SequenceBufferSize)) * uint64(payloadByteCount)
+		for queueByteCount < uint64(maxWindowSize) {
+			maxWindowSize /= 2
+		}
+		minWindowSize = min(minWindowSize, maxWindowSize)
+	}
+	return
+}
+
 // scaledPow2WindowSize scales `maxWindowSize` by the memory budget with a
 // floor of `floorWindowSize`, rounded down to a power of 2 multiple of
 // `minWindowSize` to preserve the `MaxWindowSize` contract (the window
@@ -1430,6 +1448,15 @@ func natSendPacketBatchAdmittableCount(budget *TransferMemoryBudget, packets [][
 	return len(packets)
 }
 
+// What packets hold while they wait for the nat's worker.
+func natSendPacketsMemoryByteCount(packets [][]byte) ByteCount {
+	bytes := ByteCount(256 + 64*len(packets))
+	for _, packet := range packets {
+		bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
+	}
+	return bytes
+}
+
 func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryReservation, bool) {
 	if natProtocolOnlyPackets(packets) {
 		// A public batch previously drew its packet-list/root bound from byte
@@ -1437,10 +1464,7 @@ func (self *LocalUserNat) reserveSendPacketsMemory(packets [][]byte) (natMemoryR
 		return natMemoryReservation{}, len(packets) <= providerReturnBatchMaxFrames
 	}
 	if self.settings != nil && self.settings.MemoryBudget != nil {
-		bytes := ByteCount(256 + 64*len(packets))
-		for _, packet := range packets {
-			bytes = addReceiveQueueByteCount(bytes, natPacketMemoryByteCount(packet))
-		}
+		bytes := natSendPacketsMemoryByteCount(packets)
 		budget := self.settings.MemoryBudget
 		memory, admitted := reserveNatMemory(budget, bytes)
 		if !admitted {
@@ -1463,9 +1487,17 @@ func (self *LocalUserNat) sendAdmittedTransferPacketsWithTimeout(
 	completed ...func(),
 ) bool {
 	var disposition *localUserNatSendDisposition
-	if memory.budget != nil || 0 < len(completed) && completed[0] != nil {
+	// acknowledgements come without a reservation: counted, never refused
+	var countedBudget *TransferMemoryBudget
+	var countedByteCount ByteCount
+	if memory.budget == nil && self.settings != nil && self.settings.MemoryBudget != nil {
+		countedBudget, countedByteCount = self.settings.MemoryBudget, natSendPacketsMemoryByteCount(packets)
+		countedBudget.Count(countedByteCount)
+	}
+	if memory.budget != nil || countedBudget != nil || 0 < len(completed) && completed[0] != nil {
 		disposition = newLocalUserNatSendDisposition(func() {
 			memory.release()
+			countedBudget.Uncount(countedByteCount)
 			if len(completed) > 0 && completed[0] != nil {
 				completed[0]()
 			}
@@ -4608,14 +4640,7 @@ func (self *UdpSequence) runSocket(opened net.Conn) {
 				// a deadline installed before this read began waits again, and
 				// so does one that finds the source sending: a flow on which
 				// only the source sends keeps its socket, and so its port.
-				lease, err = self.awaitReturnRead(socket, buffer)
-				if err != nil {
-					if readDeadline.retry(self.quietStartTime(readStart), err) {
-						continue
-					}
-					return
-				}
-				n, err = socket.Read(buffer)
+				n, lease, err = self.readReturn(socket, buffer)
 				if n == 0 && err != nil && readDeadline.retry(self.quietStartTime(readStart), err) {
 					lease.abort()
 					continue
@@ -5083,15 +5108,6 @@ type TcpBufferSettings struct {
 	// Shadow observes the socket default; mirror applies the first SYN's
 	// TTL/hop limit. Native (including the zero value) leaves sockets untouched.
 	EgressTtlMode EgressTtlMode
-	// Kernel keepalive on the upstream socket of each flow, applied after
-	// connect and independent of the control-plane ConnectSettings cadence the
-	// dial uses. Nil, the default, keeps the dial's setting: a probe after 5 s
-	// idle and a reset after one unanswered probe, or a host-supplied dialer's
-	// own. A relayed flow carries arbitrary TCP with no heartbeat of ours, so
-	// keepalive is what notices an upstream that vanished while the flow was
-	// idle; without it the flow lingers until ReadTimeout or IdleTimeout
-	// (300 s). An explicit config, including Enable:false, sets its own.
-	ProviderKeepAliveConfig *net.KeepAliveConfig
 	// Shared retained origin bytes awaiting inner TCP acknowledgement. Defaults
 	// share one pool across this NAT's flows. Zero per-flow maximum borrows up
 	// to the shared pool; nil budget uses the configured TCP window per flow.
@@ -5151,82 +5167,13 @@ type TcpBufferSettings struct {
 	// gigabit, under 0.3 per cent of the bytes, and the clock it leaves is
 	// 20 KB over the rate, a fraction of a millisecond.
 	//
-	// This is not `QuickackEverySegments` below and does not replace it. That
-	// phase is entered only on evidence that the peer's window is small and is
-	// deliberately bounded so it cannot run in steady state; this rule is the
-	// steady state and nothing else. Both may be on: the signal they share
-	// coalesces, so the pair costs no more than the earlier of them. The
-	// half-window signal and the compression timer remain as backstops for a
-	// sender that stops short of k.
+	// The half-window signal and the compression timer remain as backstops for
+	// a sender that stops short of k.
 	//
 	// 16 is the design's starting candidate rather than a measured optimum.
 	// What a campaign measures to set it is k against acknowledgement traffic,
 	// and the shape is expected to be flat above it.
 	SteadyAckEverySegments int
-	// The recovery phase (THROUGHPUTFIX §26). The half-window signal above
-	// keys on the window rung, so it cannot fire while the peer keeps less
-	// than half a rung in flight, which is every slow start and every
-	// post-loss recovery. In exactly that period the compression timer is the
-	// only clock, and since a peer grows its congestion window per
-	// acknowledgement received rather than per byte acknowledged, its recovery
-	// is throttled to one segment of growth per compression interval: a factor
-	// of (RTT + T)/RTT, two at a 50 ms round trip and fifty-one at 1 ms.
-	//
-	// Inside the phase the NAT acknowledges every `QuickackEverySegments`
-	// in-order segments, which restores exponential window growth. One
-	// acknowledgement per burst would give linear growth and take 93 round
-	// trips where doubling takes seven, so the counting rule is the substance
-	// rather than an optimization.
-	//
-	// The phase is entered only on evidence that the peer's window is
-	// genuinely small — loss evidence, connection start, or resumption after
-	// idle — and never on a byte count. A predicate of the form "bytes since
-	// the last acknowledgement are under half the rung" is true at the start
-	// of every interval of every flow and would acknowledge every k segments
-	// of a saturated upload for ever.
-	//
-	// Zero `QuickackEverySegments`, the shipping default, disables the phase
-	// entirely so the tree behaves as it did before §26 and a campaign's trees
-	// stay comparable.
-	QuickackEverySegments int
-	// How much of a new connection counts as start evidence: while the bytes
-	// received on the connection are under this, the peer's window is the ten
-	// segments its stack opens with, against an advertised half-window of
-	// hundreds of kilobytes.
-	StartQuickackByteCount ByteCount
-	// The most one entry may cost, in bytes acknowledged since it. It exists
-	// for a peer that never grows — an application-limited sender that would
-	// otherwise keep the rule alive — rather than for the ordinary case, which
-	// leaves the phase by reaching the half-window.
-	RecoveryQuickackByteBound ByteCount
-	// The first in-order segments after entry are acknowledged at once, one
-	// each, before the every-k rule takes over. With the counting rule in
-	// place a burst leaves at most k-1 segments unacknowledged at its end and
-	// the peer is not stalled by them, because the next round's first counting
-	// acknowledgement covers the tail cumulatively. The one genuine stall is a
-	// burst smaller than k, which is the first round after a timeout, when the
-	// window is a single segment; that round is the critical path of the whole
-	// recovery and must not wait on any timer. This is Linux's quickack, and
-	// it is what demotes the burst-end trigger below to a safety net.
-	QuickackImmediateSegmentCount int
-	// How long a burst with bytes outstanding must be silent before one
-	// acknowledgement is sent regardless of the spacing, for a burst that ends
-	// short of k later in the phase or a peer that stops with data
-	// outstanding. It must exceed the gap between segments of one burst as the
-	// tunnel delivers them, which is the reliable carrier's Pack spacing
-	// rather than the peer's wire spacing, since a burst crosses Transfer in
-	// Packs and arrives in clumps; below that it fires mid-burst, which costs
-	// one extra acknowledgement rather than being a fault. It plus the path's
-	// round trip must stay well under the peer's 200 ms retransmission floor,
-	// or the held acknowledgement fires the same spurious timeout it exists to
-	// avoid. Zero disables it.
-	//
-	// It arms on the first arrival after entry, re-arms on every arrival while
-	// anything is outstanding, and disarms when an acknowledgement covers
-	// everything outstanding. It asks only whether the last arrival was longer
-	// ago than the bound, so a flow with no measured history needs no
-	// estimate.
-	QuiescenceBound time.Duration
 	// ReadPollTimeout time.Duration
 	// WritePollTimeout time.Duration
 	IdleTimeout         time.Duration
@@ -5261,6 +5208,12 @@ type TcpBufferSettings struct {
 	InitialWindowSize uint32
 	// `MaxWindowSize` should be a power of 2 multiple of `MinWindowSize`
 	MaxWindowSize uint32
+	// Offers the source no more than the flow's queue holds in full segments,
+	// whatever the window sizes ask for. For a nat on its source's own host,
+	// whose packets arrive at once: a larger window would only have the source
+	// send what the queue then drops while the upstream is slower. Default off,
+	// for sources that are far away and need the window for their round trip.
+	WindowFitsQueue bool
 	// the number of open sockets per user
 	// uses an lru cleanup where new sockets over the limit close old sockets
 	UserLimit int
@@ -5323,6 +5276,19 @@ type TcpBufferSettings struct {
 	afterChunkReservedForTest func()
 
 	ConnectSettings
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	ProviderKeepAliveConfig *net.KeepAliveConfig
+	// Deprecated: has no effect any more. Removed with the next module path.
+	QuickackEverySegments int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	StartQuickackByteCount ByteCount
+	// Deprecated: has no effect any more. Removed with the next module path.
+	RecoveryQuickackByteBound ByteCount
+	// Deprecated: has no effect any more. Removed with the next module path.
+	QuickackImmediateSegmentCount int
+	// Deprecated: has no effect any more. Removed with the next module path.
+	QuiescenceBound time.Duration
 }
 
 type Tcp4Buffer struct {
@@ -5601,12 +5567,12 @@ func (self *Tcp6Buffer) holdsUploads(source TransferPath, tcp *parsedTcp) bool {
 	))
 }
 
-// Whether the flow at bufferId holds uploads (natFlowUploads).
+// Whether uploads of the flow at bufferId are on their way (natFlowUploads).
 func (self *TcpBuffer[BufferId]) flowHoldsUploads(bufferId BufferId) bool {
 	self.mutex.Lock()
 	sequence := self.sequences[bufferId]
 	self.mutex.Unlock()
-	return sequence != nil && 0 < sequence.uploads.byteCount.Load()
+	return sequence != nil && sequence.uploads.onTheirWay()
 }
 
 func (self *TcpBuffer[BufferId]) tcpSend(
@@ -5881,6 +5847,14 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 			sourceSequences = map[BufferId]*TcpSequence{}
 			self.sourceSequences[source] = sourceSequences
 		}
+		// the flows of a client share one part of the ledger
+		for _, other := range sourceSequences {
+			sequence.clientReturnBudget = other.clientReturnBudget
+			break
+		}
+		if sequence.clientReturnBudget == nil {
+			sequence.clientReturnBudget = newNatClientReturnBudget(self.tcpBufferSettings)
+		}
 		sourceSequences[bufferId] = sequence
 		self.sequenceWaitGroup.Add(1)
 		go HandleError(func() {
@@ -6010,13 +5984,17 @@ func (self *TcpBuffer[BufferId]) tcpSendWithOwner(
 		return false, ErrNatMemoryBudget
 	}
 
-	// held until the upstream takes it: a flow's first upload may take the
-	// ledger's last room, a later one leaves it a return chunk (natFlowUploads)
+	// held until the upstream takes it: an upload leaves the ledger a return
+	// chunk, but the flow's next may take the last room (natFlowUploads)
 	if !tcp.syn && credit == nil && !protocolOnly {
+		budget, packetByteCount := self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket)
 		var admitted bool
-		memory, admitted = sequence.uploads.reserve(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket), self.tcpBufferSettings.Mtu)
+		memory, admitted = sequence.uploads.reserve(budget, packetByteCount, natReturnChunkByteCount(self.tcpBufferSettings.Mtu))
+		if !admitted && sequence.isNextUpload(tcp) {
+			memory, admitted = sequence.uploads.reserve(budget, packetByteCount, 0)
+		}
 		if !admitted {
-			self.flowCounters.packetLedgerRefused(self.tcpBufferSettings.MemoryBudget, natPacketMemoryByteCount(ipPacket))
+			self.flowCounters.packetLedgerRefused(budget, packetByteCount)
 			return false, nil
 		}
 		flowUploads = &sequence.uploads
@@ -6312,8 +6290,7 @@ const (
 
 // Which rule asked for an acknowledgement in steady state (THROUGHPUTFIX
 // §45.2). The half-window rule keys on the window rung; the cadence does not,
-// which is the whole point of it. §26's recovery phase has its own signals and
-// its own rows, and is not reported here.
+// which is the whole point of it.
 type tcpAckClock int
 
 const (
@@ -6326,9 +6303,12 @@ type TcpSequence struct {
 	memory natMemoryReservation
 	// the packets its upstream has yet to take
 	uploads natFlowUploads
-	ctx     context.Context
-	cancel  context.CancelFunc
-	log     Logger
+	// what all TCP flows of its client returned (newNatClientReturnBudget),
+	// set before Run. Nil without a ledger.
+	clientReturnBudget *TransferMemoryBudget
+	ctx                context.Context
+	cancel             context.CancelFunc
+	log                Logger
 	// Closed by the owning buffer only after Run has joined child workers and
 	// drained every queued packet.
 	retirementDone chan struct{}
@@ -6417,9 +6397,8 @@ type TcpSequence struct {
 	// Tests may hold a pool-owned pure acknowledgement after construction to force
 	// cancellation at its ownership boundary. Nil is a production no-op.
 	afterPureAckBuildForTest func([]byte)
-	// Counts the acknowledgement goroutine's timer wakes, so a row can show
-	// the burst-end trigger wakes on the quiescence cadence rather than per
-	// arrival (THROUGHPUTFIX §26.10). Nil is a production no-op.
+	// Counts the acknowledgement goroutine's timer wakes. Nil is a production
+	// no-op.
 	afterAckWaitWakeForTest func()
 	// Counts the return recovery goroutine's wakes from its wait. Set before
 	// the goroutine starts; nil is a production no-op.
@@ -6493,13 +6472,14 @@ func newTcpSequenceWithTransferKey(
 	source = source.LocalMask()
 	cancelCtx, cancel := context.WithCancel(ctx)
 
+	minWindowSize, maxWindowSize := tcpBufferSettings.offeredWindowSizes()
 	initialWindowSize := tcpBufferSettings.InitialWindowSize
 	if initialWindowSize == 0 {
-		initialWindowSize = tcpBufferSettings.MinWindowSize
+		initialWindowSize = minWindowSize
 	}
 	initialWindowSize = min(
-		max(initialWindowSize, tcpBufferSettings.MinWindowSize),
-		tcpBufferSettings.MaxWindowSize,
+		max(initialWindowSize, minWindowSize),
+		maxWindowSize,
 	)
 	timestampOffset := newTcpTimestampOffset()
 
@@ -6549,6 +6529,19 @@ func newTcpSequenceWithTransferKey(
 	}
 	sequence.UpdateLastActivityTime()
 	return sequence
+}
+
+// Whether tcp is the segment the upstream needs next, with none of the flow's
+// uploads on its way there: what the flow holds waits behind this segment and
+// gives its room back only once it has come. A flow whose SYN is not taken yet
+// has no gap.
+func (self *TcpSequence) isNextUpload(tcp *parsedTcp) bool {
+	if self.uploads.onTheirWay() {
+		return false
+	}
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return !self.established || int32(tcp.seq-self.sendSeq) <= 0
 }
 
 func (self *TcpSequence) send(sendItem *TcpSendItem, timeout time.Duration) (bool, error) {
@@ -6748,7 +6741,8 @@ func (self *TcpSequence) initializeSynWithLock(tcp *parsedTcp) {
 	self.returnAckWindow = 0
 	self.established = true
 	if self.enableWindowScale {
-		bits := math.Log2(float64(self.tcpBufferSettings.MaxWindowSize) / float64(math.MaxUint16))
+		_, maxWindowSize := self.tcpBufferSettings.offeredWindowSizes()
+		bits := math.Log2(float64(maxWindowSize) / float64(math.MaxUint16))
 		if 0 <= bits {
 			self.windowScale = uint32(math.Ceil(bits))
 		} else {
@@ -7060,10 +7054,6 @@ func (self *TcpSequence) Run() {
 			self.tcpBufferSettings.DialContextSettings == nil,
 		)
 	}
-	if !synthetic {
-		// the synthetic server has no socket to configure
-		configureProviderKeepAlive(socket, self.tcpBufferSettings.ProviderKeepAliveConfig, self.egressRealism)
-	}
 	if tcpConn, ok := socket.(*net.TCPConn); ok {
 		if self.tcpBufferSettings.afterUpstreamConnectForTest != nil {
 			self.tcpBufferSettings.afterUpstreamConnectForTest(tcpConn)
@@ -7125,32 +7115,6 @@ func (self *TcpSequence) Run() {
 		ackedSendSeq = self.sendSeq
 	}()
 
-	// THROUGHPUTFIX §26. All four are read and written under self.mutex, by
-	// the send loop and the acknowledgement goroutine, exactly as
-	// ackedSendSeq is.
-	//
-	// `recovering` is the phase; `recoveryAckedByteCount` is what it has cost
-	// since its entry, against RecoveryQuickackByteBound; `quiescentNanos` is
-	// when the flow last had nothing outstanding, which is the only thing that
-	// separates a recovering peer from a quiet one.
-	quickackEverySegments := max(0, self.tcpBufferSettings.QuickackEverySegments)
-	recovering := false
-	recoveryAckedByteCount := uint32(0)
-	quiescentNanos := monotonicNanos()
-	// The phase's third exit, quiet for AckCompressTimeout, is not a separate
-	// clearing of `recovering`: its effect is supplied by E3, whose fresh
-	// entry on the next arrival after such a quiet resets every counter. The
-	// behaviour is the same and the state is not, so `recovering` reads true
-	// through a quiet period; anyone exporting it should know that.
-	//
-	// the first segments after entry, acknowledged one each
-	recoveryImmediateSegmentCount := 0
-	// in-order segments carrying payload since the last acknowledgement
-	recoverySegmentCount := 0
-	// when the last in-order segment arrived, which is what the burst-end
-	// trigger asks about; zero means the trigger is disarmed
-	lastArrivalNanos := int64(0)
-
 	// THROUGHPUTFIX §45.2. In-order segments carrying payload since the last
 	// acknowledgement this loop asked for, which is the cadence's whole state.
 	// Read and written under self.mutex, as ackedSendSeq is.
@@ -7163,43 +7127,6 @@ func (self *TcpSequence) Run() {
 	// the same at every round trip.
 	steadyAckEverySegments := max(0, self.tcpBufferSettings.SteadyAckEverySegments)
 	steadySegmentCount := 0
-
-	// Entry is evidence of a small window and never a byte count: E1 loss
-	// evidence, E2 connection start, E3 resumption after idle. Re-entry after
-	// an exit starts fresh counters, so a peer that loses on every window pays
-	// the bound each time, which is the right outcome for a path that needs
-	// its acknowledgements.
-	// A fresh entry, from not recovering, sets all of the phase's state. While
-	// the phase already runs, connection start and resumption after idle are
-	// conditions rather than events and do nothing: E2 holds on every arrival
-	// of the start window, and re-entering on each would refill the immediate
-	// counter before the arrival consumed it, acknowledging every segment
-	// rather than the first few and then every k, and would zero the bound's
-	// counter so the bound could never end the phase.
-	//
-	// A new loss is a new collapse, so it re-arms the immediate segments, and
-	// it leaves the bound's counter alone: a peer that keeps losing pays the
-	// bound and re-enters afresh (§26.3), rather than holding the phase open
-	// for ever on a go-back-N run of stale arrivals.
-	enterRecoveryWithLock := func(lossEvidence bool) {
-		if quickackEverySegments <= 0 {
-			return
-		}
-		immediateSegmentCount := max(
-			0,
-			self.tcpBufferSettings.QuickackImmediateSegmentCount,
-		)
-		if recovering {
-			if lossEvidence {
-				recoveryImmediateSegmentCount = immediateSegmentCount
-			}
-			return
-		}
-		recovering = true
-		recoveryAckedByteCount = 0
-		recoveryImmediateSegmentCount = immediateSegmentCount
-		recoverySegmentCount = 0
-	}
 
 	// pipelines
 
@@ -7418,6 +7345,7 @@ func (self *TcpSequence) Run() {
 	// Configured cold queueing remains available without optional credit.
 	// A full queue with another ready packet may fund larger ready-only drains.
 	readPackets = newTcpReturnReadQueue(self.ctx, self.tcpBufferSettings, self.ipPath.tcpReturnBatchWorkspace)
+	readPackets.chunkBudget = self.returnMemoryBudget()
 	// Set by the socket reader before it closes `readPackets`, once the source
 	// has acknowledged the upstream's FIN and every byte before it.
 	var downloadClosed atomic.Bool
@@ -7740,70 +7668,18 @@ func (self *TcpSequence) Run() {
 				// the send loop signals to ack sooner when the unacked byte
 				// count reaches half the window, so the source never stalls
 				// on a full window waiting for the timeout.
-				//
-				// Inside the recovery phase the wait is also cut short once a
-				// burst with bytes outstanding has been silent for
-				// QuiescenceBound (THROUGHPUTFIX §26.9). The deadline moves
-				// with every arrival, so a wake that finds it has not passed
-				// waits again rather than acknowledging mid-burst.
-				// The wait is capped at QuiescenceBound while the phase is
-				// active, so it wakes on that cadence rather than on arrivals:
-				// over a recovery at a 50 ms round trip that is about a hundred
-				// wakes against a wake per segment. Each firing re-reads the
-				// last-arrival timestamp the send loop stores under the mutex
-				// and either acknowledges or re-arms at the moved deadline.
-
-				// armed, and whether the burst it watches has already ended
-				burstEndStateWithoutLock := func() (bool, bool) {
-					self.mutex.Lock()
-					defer self.mutex.Unlock()
-					if self.tcpBufferSettings.QuiescenceBound <= 0 || !recovering {
-						return false, false
-					}
-					ended := self.sendSeq != ackedSendSeq &&
-						lastArrivalNanos != 0 &&
-						self.tcpBufferSettings.QuiescenceBound <=
-							time.Duration(monotonicNanos()-lastArrivalNanos)
-					return true, ended
-				}
-				for {
-					remaining := time.Duration(compressDeadlineNanos - monotonicNanos())
-					if remaining <= 0 {
-						break
-					}
-					burstEndArmed, burstEnded := burstEndStateWithoutLock()
-					if burstEndArmed && burstEnded {
-						// Overdue: the burst went silent past the bound while
-						// this goroutine was elsewhere, which the synchronous
-						// admission of a pure ACK can make it. Waiting the
-						// compression interval here is the starvation returning
-						// on the slow acknowledgement path.
-						break
-					}
-					waitTimeout := remaining
-					if burstEndArmed && self.tcpBufferSettings.QuiescenceBound < waitTimeout {
-						waitTimeout = self.tcpBufferSettings.QuiescenceBound
-					}
-					ackCompressTimer.Reset(waitTimeout)
+				remaining := time.Duration(compressDeadlineNanos - monotonicNanos())
+				if 0 < remaining {
+					ackCompressTimer.Reset(remaining)
 					select {
 					case <-ackCompressTimer.C:
 						if self.afterAckWaitWakeForTest != nil {
 							self.afterAckWaitWakeForTest()
 						}
-						if burstEndArmed && waitTimeout < remaining {
-							// woken on the burst-end cadence: acknowledge only
-							// once a burst with bytes outstanding has been
-							// silent for the whole bound, and otherwise re-arm
-							// at the deadline the arrivals moved
-							if _, ended := burstEndStateWithoutLock(); !ended {
-								continue
-							}
-						}
 					case <-ackSignal:
 					case <-self.ctx.Done():
 						return
 					}
-					break
 				}
 				compressing = false
 			}
@@ -7824,23 +7700,7 @@ func (self *TcpSequence) Run() {
 				if err != nil {
 					self.log.Infof("[r]ack err = %s\n", err)
 				}
-				acknowledgedByteCount := self.sendSeq - ackedSendSeq
 				ackedSendSeq = self.sendSeq
-				// nothing is outstanding from here, which is what separates a
-				// recovering peer from a quiet one, and what disarms the
-				// burst-end trigger
-				quiescentNanos = monotonicNanos()
-				lastArrivalNanos = 0
-				if recovering {
-					recoveryAckedByteCount += acknowledgedByteCount
-					// the bound on what one entry may cost, for a peer that
-					// never grows out of the phase by itself
-					if 0 < self.tcpBufferSettings.RecoveryQuickackByteBound &&
-						self.tcpBufferSettings.RecoveryQuickackByteBound <=
-							ByteCount(recoveryAckedByteCount) {
-						recovering = false
-					}
-				}
 			}()
 			if packet == nil {
 				return
@@ -7884,6 +7744,9 @@ func (self *TcpSequence) Run() {
 	)
 	reorderItems := []*TcpSendItem{}
 	reorderPacketByteCount := 0
+	// closes when others need room, and reorderItems may have to give theirs
+	// (natFlowUploads)
+	var reorderRefused <-chan struct{}
 	returnSendItem := func(sendItem *TcpSendItem) {
 		if sendItem != nil && sendItem.ipPacket != nil {
 			sendItem.release()
@@ -7910,10 +7773,31 @@ func (self *TcpSequence) Run() {
 	removeReorderItem := func(itemIndex int) *TcpSendItem {
 		sendItem := reorderItems[itemIndex]
 		reorderPacketByteCount -= len(sendItem.ipPacket)
+		sendItem.flowUploads.addBehindGap(-sendItem.memory.bytes)
 		copy(reorderItems[itemIndex:], reorderItems[itemIndex+1:])
 		reorderItems[len(reorderItems)-1] = nil
 		reorderItems = reorderItems[:len(reorderItems)-1]
 		return sendItem
+	}
+	// Whether reorderItems leave a return chunk free. They hear then of the next
+	// that others need.
+	leavesReorderRoom := func() bool {
+		budget := self.tcpBufferSettings.MemoryBudget
+		if budget == nil {
+			return true
+		}
+		refused, spare := budget.holdSpare(natReturnChunkByteCount(self.tcpBufferSettings.Mtu))
+		if spare {
+			reorderRefused = refused
+		}
+		return spare
+	}
+	// Gives reorderItems back, the last first, until they leave room.
+	returnReorderItems := func() {
+		reorderRefused = nil
+		for 0 < len(reorderItems) && !leavesReorderRoom() {
+			returnSendItem(removeReorderItem(len(reorderItems) - 1))
+		}
 	}
 	bufferReorderItem := func(sendItem *TcpSendItem, nextSeq uint32) bool {
 		start, end := sequenceBounds(sendItem, nextSeq)
@@ -7939,7 +7823,8 @@ func (self *TcpSequence) Run() {
 		retainedItemCount := len(reorderItems) - coveredItemCount
 		retainedPacketByteCount := reorderPacketByteCount - coveredPacketByteCount
 		if maxReorderItemCount < retainedItemCount+1 ||
-			maxReorderPacketByteCount-retainedPacketByteCount < len(sendItem.ipPacket) {
+			maxReorderPacketByteCount-retainedPacketByteCount < len(sendItem.ipPacket) ||
+			!leavesReorderRoom() {
 			return false
 		}
 
@@ -7955,6 +7840,9 @@ func (self *TcpSequence) Run() {
 		}
 		reorderItems = append(reorderItems, sendItem)
 		reorderPacketByteCount += len(sendItem.ipPacket)
+		sendItem.flowUploads.addBehindGap(sendItem.memory.bytes)
+		// an upload that waits for those on their way no longer waits for this one
+		self.admissionCapacity.notify()
 		return true
 	}
 	takeReadyReorderItem := func(nextSeq uint32) *TcpSendItem {
@@ -8027,8 +7915,6 @@ func (self *TcpSequence) Run() {
 			self.log.Infof("[r]fin ack err = %s\n", err)
 		}
 		ackedSendSeq = self.sendSeq
-		quiescentNanos = monotonicNanos()
-		lastArrivalNanos = 0
 		return packet
 	}
 	sendFinAck := func(packet []byte) {
@@ -8043,6 +7929,7 @@ func (self *TcpSequence) Run() {
 		}
 	}
 
+	minWindowSize, maxWindowSize := self.tcpBufferSettings.offeredWindowSizes()
 	// window scaling depends on `nonBlockingByteCount` and `blockingByteCount` per `self.windowSize`
 	nonBlockingByteCount := uint32(0)
 	blockingByteCount := uint32(0)
@@ -8127,14 +8014,6 @@ func (self *TcpSequence) Run() {
 				// Both retained gaps and bounded-buffer rejection need an immediate
 				// duplicate ACK so ordinary TCP retransmission can recover.
 				sendCurrentAck(false)
-				// E1: a peer sending past a hole has taken a loss event, so its
-				// window is collapsed or halved and the in-order data that
-				// follows must not wait on the compression timer.
-				func() {
-					self.mutex.Lock()
-					defer self.mutex.Unlock()
-					enterRecoveryWithLock(true)
-				}()
 				return true
 			}
 			if end <= 0 {
@@ -8145,12 +8024,6 @@ func (self *TcpSequence) Run() {
 					self.afterReorderDispositionForTest(tcpReorderDispositionStale)
 				}
 				sendCurrentAck(false)
-				// E1: a retransmission is the same loss evidence as a gap.
-				func() {
-					self.mutex.Lock()
-					defer self.mutex.Unlock()
-					enterRecoveryWithLock(true)
-				}()
 				return true
 			}
 
@@ -8195,12 +8068,17 @@ func (self *TcpSequence) Run() {
 				case writePayloads <- writePayload:
 					nonBlockingByteCount += uint32(len(payload))
 				default:
-					select {
-					case writePayloads <- writePayload:
-						blockingByteCount += uint32(len(payload))
-					case <-self.ctx.Done():
-						returnSendItem(sendItem)
-						return false
+					for written := false; !written; {
+						select {
+						case writePayloads <- writePayload:
+							blockingByteCount += uint32(len(payload))
+							written = true
+						case <-reorderRefused:
+							returnReorderItems()
+						case <-self.ctx.Done():
+							returnSendItem(sendItem)
+							return false
+						}
 					}
 				}
 				// The socket writer now owns this packet.
@@ -8227,7 +8105,7 @@ func (self *TcpSequence) Run() {
 				// self.log.Infof("[r%d]eval window size (%d, %d, %d)\n", sendIter, self.windowSize, nonBlockingByteCount, blockingByteCount)
 				if 0 < len(payload) && self.windowSize <= blockingByteCount+nonBlockingByteCount {
 					if self.windowSize <= nonBlockingByteCount {
-						nextWindowSize := min(self.windowSize*2, self.tcpBufferSettings.MaxWindowSize)
+						nextWindowSize := min(self.windowSize*2, maxWindowSize)
 						if self.windowSize != nextWindowSize {
 							if self.log.V(1).Enabled() {
 								self.log.Infof("[r%d]increase window size %d -> %d\n", sendIter, self.windowSize, nextWindowSize)
@@ -8235,7 +8113,7 @@ func (self *TcpSequence) Run() {
 							self.windowSize = nextWindowSize
 						}
 					} else if self.windowSize/2 <= blockingByteCount {
-						nextWindowSize := max(self.windowSize/2, self.tcpBufferSettings.MinWindowSize)
+						nextWindowSize := max(self.windowSize/2, minWindowSize)
 						if self.windowSize != nextWindowSize {
 							if self.log.V(1).Enabled() {
 								self.log.Infof("[r%d]decrease window size %d -> %d\n", sendIter, self.windowSize, nextWindowSize)
@@ -8248,7 +8126,6 @@ func (self *TcpSequence) Run() {
 					blockingByteCount = uint32(0)
 				}
 
-				outstandingBeforeByteCount := self.sendSeq - ackedSendSeq
 				self.sendSeq += advanceByteCount
 				if advanceByteCount == 1 {
 					self.keepAliveQuietNanos = monotonicNanos()
@@ -8257,8 +8134,8 @@ func (self *TcpSequence) Run() {
 				ackCond.Broadcast()
 				halfWindowReached := 0 < len(payload) &&
 					self.windowSize/2 <= self.sendSeq-ackedSendSeq
-				// THROUGHPUTFIX §45.2, the steady-state cadence, ahead of the
-				// phase rule below and beside the half-window rule above. The
+				// THROUGHPUTFIX §45.2, the steady-state cadence, beside the
+				// half-window rule above. The
 				// half-window signal cannot fire until the sender holds half a
 				// rung, so without this a saturated upload is clocked by the
 				// compression timer and is bounded by its send buffer over the
@@ -8282,73 +8159,11 @@ func (self *TcpSequence) Run() {
 					case ackSignal <- struct{}{}:
 					default:
 					}
-					// the half-window rule is the binding trigger again, so the
-					// peer is out of the small-window region this phase serves
-					recovering = false
 					// an acknowledgement has just been asked for, so the
 					// cadence counts its next k from here
 					steadySegmentCount = 0
 					if self.afterAckClockForTest != nil {
 						self.afterAckClockForTest(tcpAckClockHalfWindow)
-					}
-				} else if 0 < quickackEverySegments && 0 < len(payload) {
-					nowNanos := monotonicNanos()
-					if outstandingBeforeByteCount == 0 {
-						// E3: the flow resumed after a quiet longer than the
-						// compression timeout, which returns a peer's stack to
-						// slow start with no loss involved.
-						if self.tcpBufferSettings.AckCompressTimeout <
-							time.Duration(nowNanos-quiescentNanos) {
-							enterRecoveryWithLock(false)
-						}
-					}
-					// E2: a new connection's window is ten segments against an
-					// advertised half-window of hundreds of kilobytes.
-					if 0 < self.tcpBufferSettings.StartQuickackByteCount &&
-						ByteCount(self.sendSeq-self.initialSynSeq-1) <
-							self.tcpBufferSettings.StartQuickackByteCount {
-						enterRecoveryWithLock(false)
-					}
-					// The counting rule, which is the remedy: inside the phase,
-					// acknowledge every k in-order segments. It is the RFC 1122
-					// receiver, applied only where the peer's window is small.
-					if recovering {
-						// arms the burst-end trigger, and re-arms it on every
-						// arrival while anything is outstanding. The
-						// acknowledgement goroutine reads this timestamp under
-						// the same mutex and re-arms its own timer from it, so
-						// an arrival costs a store rather than a wake
-						// (THROUGHPUTFIX §26.10).
-						lastArrivalNanos = nowNanos
-						if 0 < recoveryImmediateSegmentCount {
-							// the critical path of a recovery is its first
-							// round, a single segment that no counting rule can
-							// reach; it waits on nothing
-							recoveryImmediateSegmentCount -= 1
-							recoverySegmentCount = 0
-							select {
-							case ackSignal <- struct{}{}:
-							default:
-							}
-						} else {
-							// Segments, not bytes. What the rule clocks is the
-							// peer's acknowledgement-counted growth, one step
-							// per acknowledgement received, so the quantity is
-							// acknowledgements per segment received; a byte
-							// rule against peerMss under-acknowledges a peer
-							// whose segments are small. The phase's own exits
-							// bound the cost of a run of tiny segments, since
-							// such a flow is application limited and leaves by
-							// the quiet exit.
-							recoverySegmentCount += 1
-							if quickackEverySegments <= recoverySegmentCount {
-								recoverySegmentCount = 0
-								select {
-								case ackSignal <- struct{}{}:
-								default:
-								}
-							}
-						}
 					}
 				}
 				if sendItem.tcp.fin {
@@ -8369,12 +8184,9 @@ func (self *TcpSequence) Run() {
 				close(writePayloads)
 				writePayloadsClosed = true
 				// whatever the reorder buffer still holds lies past the FIN
-				for _, reorderItem := range reorderItems {
-					returnSendItem(reorderItem)
+				for 0 < len(reorderItems) {
+					returnSendItem(removeReorderItem(len(reorderItems) - 1))
 				}
-				clear(reorderItems)
-				reorderItems = reorderItems[:0]
-				reorderPacketByteCount = 0
 				return true
 			}
 
@@ -8427,6 +8239,8 @@ send:
 					continue send
 				}
 			}
+		case <-reorderRefused:
+			returnReorderItems()
 		case <-idleTimer.C:
 			if remaining := time.Duration(lastSendNanos + int64(idleTimeout) - monotonicNanos()); 0 < remaining {
 				armIdleTimer(remaining)
@@ -8939,7 +8753,6 @@ func DefaultRemoteUserNatProviderSettingsWithMemoryTarget(targetByteCount ByteCo
 		SmtpGuardSettings:       DefaultSmtpGuardSettings(),
 		EventEpoch:              1 * time.Second,
 		MaxSourceCount:          maxSourceCount,
-		IngressDispatchTimeout:  0,
 
 		// twice Transfer's own acknowledgement bound (`SendBufferSettings
 		// .AckTimeout`), and above every acknowledgement gap the shipped tree
@@ -8986,24 +8799,26 @@ type RemoteUserNatProviderSettings struct {
 	// bound, for when the source's silence costs other clients: the shared
 	// resend budget of the provider's client alone holds a send sequence to
 	// a destination that is not silent itself, one with room in its window
-	// and none in the pool (ClientSendRecoveryStatsSnapshot
-	// .ResendBudgetRefusalCount counts those waits). Then a source with
-	// socket-owned returns outstanding whose acknowledgements have been
-	// silent this long is released and readmitted as above, parked or not,
-	// since a client that vanished holds its share of the budget until it is
-	// released. The clock is the same per source evidence, so any
-	// acknowledgement restarts it and a slow client that acknowledges is never
-	// released. A source contending only with itself or with other silent
-	// sources, as when the provider's own path stalls, and every source while
-	// nothing contends, keeps ReturnSendAbandonTimeout. Time without a
-	// transport is not counted, and nothing is released while the backend is
-	// degraded. The client's notice wakes the check and, while contention
-	// lasts, so does the time the next silent source reaches this bound, so a
-	// release lands this long after a source's last acknowledgement or when
-	// contention starts, whichever is later. Ten seconds is far beyond a live
-	// client's acknowledgement gaps and far below the two minutes the other
-	// clients would otherwise get one message per round trip for. A
-	// non-positive value disables it.
+	// and none in the pool, or a sender to such a destination waits for its
+	// sequence to open (ClientSendRecoveryStatsSnapshot
+	// .ResendBudgetRefusalCount counts those waits), or for its turn while
+	// another waits for either. Then a source with socket-owned returns
+	// outstanding that has left what was written to it unanswered this long is
+	// released and readmitted as above, parked or not, since a client that
+	// vanished holds its share of the budget until it is released. Any
+	// acknowledgement restarts the clock, so a slow client that acknowledges
+	// is never released, and nor is one whose returns all still wait for the
+	// budget. A source contending only with itself or with other silent
+	// sources, and every source while nothing contends, keeps
+	// ReturnSendAbandonTimeout. Time without a transport is not counted, and
+	// nothing is released while the backend is degraded. The client's notice
+	// wakes the check and, while contention lasts, so does the time the next
+	// silent source reaches this bound, so a release lands this long after a
+	// source's last acknowledgement or when contention starts, whichever is later.
+	// Ten seconds is just above SendBufferSettings.MaxResendInterval (8 s): after
+	// a few seconds without a connection a live client may have to wait that long
+	// for the copy it can answer. It is far below the two minutes the other
+	// clients would otherwise wait. A non-positive value disables it.
 	ReturnSendContendedAbandonTimeout time.Duration
 
 	// ReturnSendWorkerCount is the number of datagram sender shards used after
@@ -9038,11 +8853,6 @@ type RemoteUserNatProviderSettings struct {
 	// 0 is no limit.
 	MaxSourceCount int
 
-	// IngressDispatchTimeout is retained for settings compatibility. Provider
-	// ClientReceive always uses a zero-timeout NAT handoff because receive
-	// callbacks may not block.
-	IngressDispatchTimeout time.Duration
-
 	// ReturnSendObserver is a nil-by-default integration seam that publishes one
 	// Started/Completed pair for every provider return item. Completed follows
 	// final send/drop accounting. It must not block; a panic is recovered and
@@ -9060,6 +8870,9 @@ type RemoteUserNatProviderSettings struct {
 	// speed (provider_share_limiter.go). The owner keeps the limiter and
 	// changes its rate in place. Nil does not pace.
 	ShareLimiter *ProviderShareLimiter
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	IngressDispatchTimeout time.Duration
 }
 
 // RemoteUserNatProviderReturnSendPhase identifies exact item admission and
@@ -9414,8 +9227,8 @@ type providerSourceLifecycle struct {
 // provider's own record that its socket-owned returns to that client are
 // deliverable. It outlives the source's lifecycles, which are reclaimed
 // whenever the source has no admitted producer, so an acknowledgement that
-// arrives between a flow's items still lands on the source. Bounded with the
-// provider's other per-source maps. All times are monotonicNanos, and every
+// arrives between a flow's items still lands on the source. The records in use
+// are kept (sourceAckEvidenceWithLock). All times are monotonicNanos, and every
 // field is atomic: the acknowledgement path is the send sequence goroutine,
 // the readers are parked return producers.
 type sourceAckEvidence struct {
@@ -9426,10 +9239,6 @@ type sourceAckEvidence struct {
 	// restarts it.
 	outstanding           atomic.Int64
 	outstandingSinceNanos atomic.Int64
-	// when a producer first found its return unadmitted with nothing
-	// outstanding, which is the only silence there is then; cleared by an
-	// admission
-	parkedSinceNanos atomic.Int64
 	// when the destination last acknowledged one of the source's returns, or
 	// a chunk of one
 	lastAckNanos atomic.Int64
@@ -9445,18 +9254,15 @@ type sourceAckEvidence struct {
 }
 
 // `sendAckTarget` for the source's socket-owned returns: one fewer
-// outstanding, and on success the destination is reachable now. One clock
-// read and two atomic operations per acknowledged item.
+// outstanding, and on success the destination is reachable now. Every admitted
+// return has one result, in either order with `admitted`, so the count may be
+// below zero in between. One clock read and two atomic operations per
+// acknowledged item.
 func (self *sourceAckEvidence) sendAckResult(value ByteCount, err error) {
 	if self == nil {
 		return
 	}
-	for {
-		count := self.outstanding.Load()
-		if count <= 0 || self.outstanding.CompareAndSwap(count, count-1) {
-			break
-		}
-	}
+	self.outstanding.Add(-1)
 	if err == nil {
 		self.lastAckNanos.Store(self.nowNanos())
 	}
@@ -9497,31 +9303,19 @@ func (self *sourceAckEvidence) admitted(nowNanos int64) {
 	if self.afterAdmittedCountForTest != nil {
 		self.afterAdmittedCountForTest()
 	}
-	self.parkedSinceNanos.Store(0)
-}
-
-// A producer found its return unadmitted. With nothing outstanding the start
-// of that stall is the clock's floor, recorded once.
-func (self *sourceAckEvidence) parked(nowNanos int64) {
-	if self.outstanding.Load() <= 0 {
-		self.parkedSinceNanos.CompareAndSwap(0, nowNanos)
-	}
 }
 
 // How long the destination has acknowledged nothing while the provider had a
 // return outstanding or parked for it and a carrier to deliver on: since the
 // latest of the last acknowledgement, the outstanding count last rising from
-// zero (or, with nothing outstanding, the stall's start), and the last
-// observed carrier absence.
-func (self *sourceAckEvidence) silence(nowNanos int64) time.Duration {
-	var sinceNanos int64
-	if 0 < self.outstanding.Load() {
-		sinceNanos = self.outstandingSinceNanos.Load()
-	} else {
-		sinceNanos = self.parkedSinceNanos.Load()
-		if sinceNanos == 0 {
-			return 0
-		}
+// zero, with nothing outstanding the start of the parked return that asks, and
+// the last observed carrier absence.
+func (self *sourceAckEvidence) silence(nowNanos int64, parkedSinceNanos int64) time.Duration {
+	// The count first: a rise stores its stamp before it (admitted).
+	idle := self.outstanding.Load() <= 0
+	sinceNanos := self.outstandingSinceNanos.Load()
+	if idle {
+		sinceNanos = max(sinceNanos, parkedSinceNanos)
 	}
 	floorNanos := max(
 		sinceNanos,
@@ -9599,8 +9393,8 @@ type RemoteUserNatProvider struct {
 	sourceP2pPriorityRefresh map[Id]time.Time
 	// sourceAckEvidences is the per-source acknowledgement evidence behind
 	// the abandon decision (THROUGHPUTFIX §10): created with a source's first
-	// lifecycle, bounded by MaxSourceCount with the same arbitrary eviction,
-	// removed on an authoritative disconnect
+	// lifecycle, kept while in use (sourceAckEvidenceWithLock), removed on an
+	// authoritative disconnect
 	sourceAckEvidences map[Id]*sourceAckEvidence
 	// sourceLifecycles contains only active healthy sources and the terminal
 	// notes of sources that are gone. Healthy entries disappear at their final
@@ -10405,12 +10199,12 @@ func (self *RemoteUserNatProvider) joinUnreachableSourceRelease(
 	})
 }
 
-// Applies ReturnSendContendedAbandonTimeout. While the client's shared resend
-// budget alone holds some send sequence, it checks when the next silent
-// source would reach the bound, and on the client's notice of a sequence
-// starting such a wait if a silent source is only waiting for a live client
-// to be refused; nothing else wakes it, so a provider whose budget refuses no
-// one does no work here. Each check returns a later time to check again, so
+// Applies ReturnSendContendedAbandonTimeout. While some destination waits for
+// room (Client.resendBudgetBoundChanged), it checks when the next silent
+// source would reach the bound, and on the client's notice of such a wait
+// starting if a silent source is only waiting for a live client to be
+// refused; nothing else wakes it, so a provider that refuses no one room
+// does no work here. Each check returns a later time to check again, so
 // the timer cannot spin, and a notice checks at most once per wake. Started
 // by the constructor when the bound is positive; Close joins it.
 func (self *RemoteUserNatProvider) runContendedSourceRelease() {
@@ -10442,17 +10236,19 @@ func (self *RemoteUserNatProvider) runContendedSourceRelease() {
 
 // Releases every source with socket-owned returns outstanding whose
 // acknowledgements have been silent for ReturnSendContendedAbandonTimeout,
-// while the shared resend budget alone holds a destination that is not silent
-// itself, under abandonSilentSource's guards. A silent source is one with
-// returns outstanding and no acknowledgement for the bound; a held destination
-// with nothing outstanding is starved, not silent. When every held destination
-// is silent, as when the provider's own path stalls, releasing one frees the
-// budget for no one, so ReturnSendAbandonTimeout governs. A source with no
-// live generation, whose returns were all admitted and none is parked, gets
-// one to release, so its flows and sequences retire as a parked source's do.
-// Returns when to check next, when the next outstanding source would reach
-// the bound or one bound from now, and whether a silent source is waiting only
-// for a live contender, which the next notice may bring.
+// while a destination that is not silent itself waits for room, for a message
+// or to open its sequence, or for its turn behind returns that do, under
+// abandonSilentSource's guards. A silent source is one with returns
+// outstanding that has left what was written to it unanswered for the bound;
+// one whose returns all still wait for room is starved, not silent, and
+// silence starts anew with the next write to it. When every waiting
+// destination is silent, releasing one frees room for no one, so
+// ReturnSendAbandonTimeout governs. A source with no live generation, whose
+// returns were all admitted and none is parked, gets one to release, so its
+// flows and sequences retire as a parked source's do. Returns when to check
+// next, when the next outstanding source would reach the bound or one bound from
+// now, and whether a silent source is waiting only for a live contender, which
+// the next notice may bring.
 func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64) (nextCheckNanos int64, checkOnNotice bool) {
 	abandonTimeout := self.settings.ReturnSendContendedAbandonTimeout
 	nextCheckNanos = nowNanos + int64(abandonTimeout)
@@ -10468,17 +10264,21 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 	if self.backendDegraded() {
 		return
 	}
-	boundDestinationIds := self.client.resendBudgetBoundDestinationIds()
+	waitingDestinationIds := self.client.resendBudgetWaitingDestinationIds()
+	unanswered := self.client.sendBuffer.unansweredDurations()
 	var releaseSourceIds []Id
 	var releaseLifecycles []*providerSourceLifecycle
 	self.stateLock.Lock()
-	silent := func(evidence *sourceAckEvidence) bool {
-		return evidence != nil && 0 < evidence.outstanding.Load() &&
-			abandonTimeout <= evidence.silence(nowNanos)
+	silence := func(sourceId Id) time.Duration {
+		evidence := self.sourceAckEvidences[sourceId]
+		if evidence == nil || evidence.outstanding.Load() <= 0 {
+			return 0
+		}
+		return min(evidence.silence(nowNanos, nowNanos), unanswered[sourceId])
 	}
 	liveContender := false
-	for _, destinationId := range boundDestinationIds {
-		if !silent(self.sourceAckEvidences[destinationId]) {
+	for _, destinationId := range waitingDestinationIds {
+		if silence(destinationId) < abandonTimeout {
 			liveContender = true
 			break
 		}
@@ -10487,8 +10287,7 @@ func (self *RemoteUserNatProvider) releaseContendedSilentSources(nowNanos int64)
 		if evidence.outstanding.Load() <= 0 || self.unreachableSourceReleases[sourceId] {
 			continue
 		}
-		silence := evidence.silence(nowNanos)
-		if silence < abandonTimeout {
+		if silence := silence(sourceId); silence < abandonTimeout {
 			nextCheckNanos = min(nextCheckNanos, nowNanos+int64(abandonTimeout-silence))
 			continue
 		}
@@ -10543,9 +10342,9 @@ func (self *RemoteUserNatProvider) returnSendNowNanos() int64 {
 }
 
 // The source's acknowledgement evidence, created on first use. Called with
-// stateLock held. At the cap an arbitrary entry is evicted; a source whose
-// evidence is evicted starts a fresh record with its next lifecycle, which
-// reads as nothing outstanding until its next admission.
+// stateLock held. The records in use are kept: a new one takes the room of
+// those with nothing outstanding and no lifecycle, which say no more than a
+// fresh one.
 func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourceAckEvidence {
 	if self.sourceAckEvidences == nil {
 		self.sourceAckEvidences = map[Id]*sourceAckEvidence{}
@@ -10554,9 +10353,13 @@ func (self *RemoteUserNatProvider) sourceAckEvidenceWithLock(sourceId Id) *sourc
 		return evidence
 	}
 	if maxCount := self.settings.MaxSourceCount; 0 < maxCount && maxCount <= len(self.sourceAckEvidences) {
-		for evictSourceId := range self.sourceAckEvidences {
-			delete(self.sourceAckEvidences, evictSourceId)
-			break
+		for otherSourceId, other := range self.sourceAckEvidences {
+			if len(self.sourceAckEvidences) < maxCount {
+				break
+			}
+			if self.sourceLifecycles[otherSourceId] == nil && other.outstanding.Load() <= 0 {
+				delete(self.sourceAckEvidences, otherSourceId)
+			}
 		}
 	}
 	evidence := &sourceAckEvidence{
@@ -10603,7 +10406,7 @@ func (self *RemoteUserNatProvider) returnSendAckTarget(item *providerReturnItem)
 // has no transport nothing can be acknowledged, so that time is not counted
 // against the client; while the backend is degraded the return may have no
 // contract, likewise. Reports whether the source was released.
-func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem) bool {
+func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem, parkedSinceNanos *int64) bool {
 	abandonTimeout := self.settings.ReturnSendAbandonTimeout
 	evidence := self.returnSendAckEvidence(item)
 	if abandonTimeout <= 0 || evidence == nil {
@@ -10614,8 +10417,10 @@ func (self *RemoteUserNatProvider) abandonSilentSource(item *providerReturnItem)
 		evidence.carrierAbsentNanos.Store(nowNanos)
 		return false
 	}
-	evidence.parked(nowNanos)
-	if evidence.silence(nowNanos) < abandonTimeout || self.backendDegraded() {
+	if *parkedSinceNanos == 0 {
+		*parkedSinceNanos = nowNanos
+	}
+	if evidence.silence(nowNanos, *parkedSinceNanos) < abandonTimeout || self.backendDegraded() {
 		return false
 	}
 	self.releaseUnreachableSource(item.source.SourceId, item.sourceLifecycle)
@@ -11403,6 +11208,8 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 		retryTimeout = 10 * time.Millisecond
 	}
 	sendCtx := item.sendContext(self.ctx)
+	// this return's first check with a carrier, zero until then
+	var parkedSinceNanos int64
 	for {
 		// A parent's Done closes before cancellation reaches its children.
 		// Observe every owner directly so a still-live child cannot hand
@@ -11413,7 +11220,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 				item.flowContext != nil && item.flowContext.Err() != nil {
 			return false
 		}
-		if self.abandonSilentSource(item) {
+		if self.abandonSilentSource(item, &parkedSinceNanos) {
 			return false
 		}
 		retry := NewPacedReconnect(retryTimeout)
@@ -11438,7 +11245,7 @@ func (self *RemoteUserNatProvider) retryReturnSend(
 			// the attempt failed because the source or provider closed
 			return false
 		}
-		if self.abandonSilentSource(item) {
+		if self.abandonSilentSource(item, &parkedSinceNanos) {
 			return false
 		}
 		if self.beforeTcpReturnSendRetryForTest != nil {
@@ -12443,9 +12250,6 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 								len(result.fragments),
 								ByteCount(fragmentByteCount),
 							)
-							if r == SecurityPolicyResultIncident {
-								self.client.ReportAbuse(source)
-							}
 						}
 					}
 				}
@@ -12544,9 +12348,6 @@ func (self *RemoteUserNatProvider) clientReceiveAdmitted(source TransferPath, fr
 						// drop or incident: blocked by the provider security policy
 						self.countBlockIngress(1, int64(len(packetBytes)))
 						self.recordProviderBlock(source.SourceId, true, 1, ByteCount(len(packetBytes)))
-						if r == SecurityPolicyResultIncident {
-							self.client.ReportAbuse(source)
-						}
 					}
 				}
 			}

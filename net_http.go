@@ -88,9 +88,11 @@ func DefaultClientStrategySettings() *ClientStrategySettings {
 		ResponseBodyReserveByteCount: 64 * 1024,
 		ResponseBodyLedgerFraction:   0.5,
 		// measured on the iOS settings (see the fields)
-		ApiRequestMemoryByteCount:      64 * 1024,
-		ApiRequestCopyMemoryByteCount:  16 * 1024,
-		ApiTlsHandshakeMemoryByteCount: 176 * 1024,
+		ApiRequestMemoryByteCount:       64 * 1024,
+		ApiRequestWaitingStackByteCount: 8 * 1024,
+		ApiRequestWaitingHeapByteCount:  4 * 1024,
+		ApiRequestCopyMemoryByteCount:   16 * 1024,
+		ApiTlsHandshakeMemoryByteCount:  176 * 1024,
 		// 32 requests at the iOS 1-MiB connect ledger (see the field)
 		ApiRequestConcurrencyLedgerMultiple: 2,
 		SmallApiAnswerByteCount:             8 * 1024,
@@ -498,6 +500,14 @@ type ClientStrategySettings struct {
 	// (ApiRequestConcurrencyLedgerMultiple). Non-positive counts no request,
 	// and sets no limit.
 	ApiRequestMemoryByteCount ByteCount
+	// What a request that has a goroutine of its own, a contract's, counts from
+	// its start until it has its slot (net_http_api_memory.go): that goroutine's
+	// stack, and what the request has built by then, its JSON, its contexts and
+	// its callback. Counted, never refused. 8 KiB, the stack such a goroutine had
+	// in every measure, and 4 KiB for the 2.6 KB measured, the same at 16, 64 and
+	// 128 waiting (2026-12-29). Non-positive counts none.
+	ApiRequestWaitingStackByteCount ByteCount
+	ApiRequestWaitingHeapByteCount  ByteCount
 	// What each further attempt of an API request counts while it runs beside
 	// the attempt that holds the request's own count (net_http_api_memory.go):
 	// a copy on another route or a hello, with its cloned request, HTTP/2
@@ -1072,6 +1082,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newNormalDialTlsContext(settings, clientWebSocketNextProtos),
 				httpDialTlsContext: newNormalDialTlsContext(settings, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			dialers[dialer] = true
 		}
@@ -1088,6 +1100,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, true, false, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			// fragment
 			// this is the highest priority because it has no performance impact and additional security benefits
@@ -1099,6 +1113,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, false, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			// reorder
 			dialer3 := &clientDialer{
@@ -1109,6 +1125,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, false, true, false, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 			// fragment+segment: the combined mode (tls-record AND tcp-segment
 			// fragmentation). It is the one desync that beats a reassembling
@@ -1126,6 +1144,8 @@ func NewClientStrategy(ctx context.Context, settings *ClientStrategySettings) *C
 				dialTlsContext:     newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientWebSocketNextProtos),
 				httpDialTlsContext: newResilientEchDialTlsContext(&settings.ConnectSettings, settings.EchConfigStore, true, false, true, clientHttpNextProtos),
 				settings:           settings,
+
+				takesMemoryAtHandshake: true,
 			}
 
 			dialers[dialer1] = true
@@ -2583,12 +2603,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 		// a platform transport's dial: the attempt holds its memory in the
 		// dial's ledger while it dials, waiting its turn while the ledger is
 		// full (net_http_dial_attempt_memory.go)
-		attemptCtx, releaseMemory, ok := dialAttemptMemoryFrom(evalCtx).acquire(evalCtx)
-		if !ok {
-			return nil
-		}
-		defer releaseMemory()
-		return eval(attemptCtx, dialer)
+		return dialAttemptMemoryFrom(evalCtx).eval(evalCtx, dialer, eval)
 	}
 
 	// The last resort's attempts. Each is this goroutine's once its result
@@ -2690,12 +2705,7 @@ func (self *ClientStrategy) parallelEvalWithRouteHedge(
 					// its copy slot goes back as it ends, whoever hears of it
 					defer bounds.releaseCopySlot()
 				}
-				attemptCtx, releaseMemory, ok := dialAttemptMemoryFrom(attempt.ctx).acquire(attempt.ctx)
-				if !ok {
-					return nil
-				}
-				defer releaseMemory()
-				return eval(attemptCtx, dialer)
+				return dialAttemptMemoryFrom(attempt.ctx).eval(attempt.ctx, dialer, eval)
 			}()
 			if result == nil {
 				result = &evalResult{err: errLastResortNoResult}
@@ -4354,7 +4364,8 @@ func (self *ClientStrategy) WsDialContextWithDialer(ctx context.Context, url str
 		info := self.dialerInfo(dialer)
 		wsDialer := dialer.WsDialer(self.settings)
 		wsConn, response, err := wsDialer.DialContext(handleCtx, url, requestHeader)
-		refused := response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
+		refused := response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) ||
+			dialAttemptMemoryFrom(handleCtx).isRefused()
 		if self.log.V(2).Enabled() {
 			if err != nil {
 				self.log.Infof("[net]ws dial %s = %s\n", logRequestUrlText(url), logRequestErr(err))
@@ -4441,7 +4452,7 @@ func (self *ClientStrategy) H1DialContextWithDialer(ctx context.Context, address
 			info.observeRead(handleCtx, 0, err, false)
 			observeDialAttempt(handleCtx, err)
 		}
-		return causes.track(&evalResult{h1Conn: conn, dialerInfo: info, err: err, terminal: terminal})
+		return causes.track(&evalResult{h1Conn: conn, dialerInfo: info, err: err, terminal: terminal || dialAttemptMemoryFrom(handleCtx).isRefused()})
 	}
 	result := self.parallelEval(ctx, true, eval)
 	if result == nil {
@@ -5022,6 +5033,9 @@ type clientDialer struct {
 	// speak.
 	dialTlsContext     DialTlsContextFunction
 	httpDialTlsContext DialTlsContextFunction
+	// its dials report their tcp connection (startDialHandshake), so that an h1
+	// dial's attempt takes its memory there
+	takesMemoryAtHandshake bool
 	// dialContext, when set, is this dialer's PLAIN dial, for the schemes that
 	// have no tls dialer to reach a strategy through: http:// and ws://.
 	// Without it those schemes fall back to the shared ConnectSettings dial,
@@ -5369,6 +5383,10 @@ func (self *clientDialer) WsDialer(settings *ClientStrategySettings) *websocket.
 			if err != nil {
 				return nil, err
 			}
+			if err := startDialHandshake(ctx); err != nil {
+				conn.Close()
+				return nil, err
+			}
 			return NewWebSocketWriteBatchConn(conn), nil
 		}
 	}
@@ -5403,7 +5421,7 @@ func (self *clientDialer) Update(handleCtx context.Context, err error) {
 		admissionOnly, limited := len(causes) != 0, false
 		var retryAfter time.Duration
 		for _, cause := range causes {
-			if cause.err == errExtenderMemoryBudget {
+			if cause.err == errExtenderMemoryBudget || cause.err == errDialMemoryBudget {
 				continue
 			}
 			if limit, ok := cause.err.(*ExtenderLimitedError); ok && limit != nil && self.extenderConfig != nil {
@@ -5782,6 +5800,37 @@ func (self *HttpStatusError) PaymentRequired() bool {
 	return self.StatusCode == http.StatusPaymentRequired
 }
 
+// HttpAnswerUnreadableError is a 200 answer whose json did not decode into the
+// caller's type: a field of another type, or a value its type refuses, such as
+// an id that is not one. The server answered, so the request may have taken
+// effect. It is transparent: Error is Err's, the decoder's own error, and
+// errors.Is and errors.As see through it.
+type HttpAnswerUnreadableError struct {
+	Err error
+}
+
+func (self *HttpAnswerUnreadableError) Error() string {
+	if self.Err == nil {
+		return "the answer could not be read"
+	}
+	return self.Err.Error()
+}
+
+func (self *HttpAnswerUnreadableError) Unwrap() error {
+	return self.Err
+}
+
+// Decodes a 200 answer's body into result. A body that is json and does not
+// decode is an HttpAnswerUnreadableError; one that is not json returns the
+// decoder's error as it is.
+func decodeHttpAnswer(bodyBytes []byte, result any) error {
+	err := json.Unmarshal(bodyBytes, result)
+	if err == nil || !json.Valid(bodyBytes) {
+		return err
+	}
+	return &HttpAnswerUnreadableError{Err: err}
+}
+
 func HttpPostWithStrategy[R any](
 	ctx context.Context,
 	clientStrategy *ClientStrategy,
@@ -5834,7 +5883,7 @@ func HttpPostWithRawFunction[R any](
 		if err != nil {
 			return err
 		}
-		return json.Unmarshal(bodyBytes, &result)
+		return decodeHttpAnswer(bodyBytes, &result)
 	}()
 	if err != nil {
 		var empty R
@@ -6013,7 +6062,7 @@ func HttpGetWithRawFunction[R any](
 		if err != nil {
 			return err
 		}
-		return json.Unmarshal(bodyBytes, &result)
+		return decodeHttpAnswer(bodyBytes, &result)
 	}()
 	if err != nil {
 		var empty R
@@ -6132,7 +6181,7 @@ func HttpPostWithStreamFunction[R any](
 		callback.Result(empty, err)
 		return empty, err
 	}
-	if err := json.Unmarshal(bodyBytes, &result); err != nil {
+	if err := decodeHttpAnswer(bodyBytes, &result); err != nil {
 		var empty R
 		callback.Result(empty, err)
 		return empty, err

@@ -77,7 +77,6 @@ func newReceiveContractBoundHarness(t *testing.T) *receiveContractBoundHarness {
 	h.client.ContractManager().AddContractStatsCallback(func([]*ContractStatsEvent) {})
 	h.sequence = NewReceiveSequence(t.Context(), h.client, SourceId(h.source), NewId(),
 		sequenceTlsRoleClient, false, DefaultReceiveBufferSettings())
-	h.sequence.peerAudit = NewSequencePeerAudit(h.client, SourceId(h.source), 0)
 	t.Cleanup(func() {
 		h.finishSequence()
 		if err := h.client.CloseAndWait(context.Background()); err != nil {

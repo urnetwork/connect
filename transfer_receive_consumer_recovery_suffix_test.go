@@ -244,6 +244,7 @@ func testReceiveConsumerRecoverySuffix(t *testing.T, committed bool) {
 		offer.messagePoolReturn()
 		offer = nil
 		synctest.Wait()
+		fixture.takePromiseless(second.pack)
 		afterRxReserved, afterRxReleased := rx.Counts()
 		afterHeadReserved, afterHeadReleased := head.Counts()
 		changed := afterRxReserved != beforeRxReserved || afterRxReleased != beforeRxReleased ||

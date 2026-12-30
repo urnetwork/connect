@@ -137,7 +137,6 @@ func TestPostQuantumWindowClientAnswersProviderSessionsOnRegularContracts(t *tes
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 10 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 	}
 
 	// the window client keeps the encryption settings the window gave it

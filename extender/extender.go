@@ -179,6 +179,11 @@ type ExtenderSettings struct {
 	// may only fill a socket buffer and do not replace this liveness backstop.
 	// Enable=false disables it. A custom Listen callback owns its socket policy.
 	TcpKeepAliveConfig net.KeepAliveConfig
+	// The buffers of the TCP sockets a connection crosses this extender on: the
+	// accepted one, and the one dialed to the destination or the next hop, which
+	// takes no receive size. The zero value, the default, leaves them to the
+	// system.
+	TcpSocketBuffer connect.TcpSocketBufferSettings
 
 	// The read buffer of each direction of a forward's relay, in bytes: 4 KiB,
 	// one read's worth of a stream that is mostly small records. Non-positive
@@ -1216,13 +1221,17 @@ func (self *ExtenderServer) Done() <-chan struct{} {
 // writes can buffer successfully after the peer disappears.
 func (self *ExtenderServer) listenTcp(address string) (net.Listener, error) {
 	if self.settings.Listen != nil {
-		return self.settings.Listen("tcp", address)
+		listener, err := self.settings.Listen("tcp", address)
+		if err != nil {
+			return listener, err
+		}
+		return self.settings.TcpSocketBuffer.Listener(listener), nil
 	}
 	listenConfig := net.ListenConfig{
 		KeepAlive:       -1,
 		KeepAliveConfig: self.settings.TcpKeepAliveConfig,
 	}
-	return listenConfig.Listen(self.ctx, "tcp", address)
+	return self.settings.TcpSocketBuffer.Listen(self.ctx, listenConfig, "tcp", address)
 }
 
 // Listening closes once every carrier bind has been attempted, and at the
@@ -2034,11 +2043,12 @@ func (self *ExtenderServer) serveTerminatedConnection(
 		}
 	}
 
-	headerByteCount := int(binary.BigEndian.Uint32(initialBytes))
-	if headerByteCount <= self.settings.extenderFormatSettings().MaxHeaderByteCount {
+	// compared as the unsigned length it is, whatever the size of an int
+	headerByteCount := binary.BigEndian.Uint32(initialBytes)
+	if int64(headerByteCount) <= int64(self.settings.extenderFormatSettings().MaxHeaderByteCount) {
 		// v1: a length-prefixed header and no response frame. No http method
 		// and no tls record begins with such a length.
-		self.handleV1Connection(ctx, cancel, clientConn, headerByteCount)
+		self.handleV1Connection(ctx, cancel, clientConn, int(headerByteCount))
 		return
 	}
 
@@ -2197,6 +2207,7 @@ func (self *ExtenderServer) dialForward(
 		self.reportError(ExtenderErrorStageForwardDial, err)
 		return nil, err
 	}
+	self.settings.TcpSocketBuffer.Apply(forwardConn)
 	return forwardConn, nil
 }
 

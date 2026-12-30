@@ -41,10 +41,13 @@ func (self *ApiMultiClientGenerator) NewClientArgsForFreshDestinationContext(
 		// Never revoke the incumbent identity while rejecting that result.
 		return nil, errAffinityIdentityReused
 	}
+	location, locationMatch := self.destinationLocations.get(destination)
 	if !self.identityState.recordFreshAffinityIdentity(&WindowClientIdentity{
 		ClientId: args.ClientId, ByJwt: args.ClientAuth.ByJwt,
 		InstanceId: args.ClientAuth.InstanceId, Destination: destination,
-		Location: self.destinationLocations.get(destination),
+		Location:          location,
+		LocationMatch:     locationMatch,
+		ProvideSecretKeys: args.provideSecretKeys,
 	}) {
 		return nil, errAffinityIdentityReused
 	}

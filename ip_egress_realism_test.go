@@ -403,8 +403,9 @@ func providerEgressTestBaseline(settings *ConnectSettings, ttl int) {
 }
 
 // Mirror is the explicit shipping default; independently allocated settings
-// still offer shadow/native. Upstream keepalive keeps the dial's cadence (nil),
-// and the control-plane cadence is unchanged.
+// still offer shadow/native. Upstream keepalive keeps the dial's cadence
+// (ip_egress_keepalive_default_unix_test.go), and the control-plane cadence is
+// unchanged.
 func TestProviderEgressDefaultsEnableMirror(t *testing.T) {
 	for _, settings := range []*LocalUserNatSettings{
 		DefaultLocalUserNatSettings(), DefaultLocalUserNatSettingsWithBufferSize(1),
@@ -412,9 +413,6 @@ func TestProviderEgressDefaultsEnableMirror(t *testing.T) {
 	} {
 		if settings.TcpBufferSettings.EgressTtlMode != EgressTtlModeMirror || settings.UdpBufferSettings.EgressTtlMode != EgressTtlModeMirror {
 			t.Fatal("default provider did not enable TTL mirroring")
-		}
-		if config := settings.TcpBufferSettings.ProviderKeepAliveConfig; config != nil {
-			t.Fatalf("provider default overrides the dial's upstream keepalive: %+v", config)
 		}
 	}
 	settings := DefaultConnectSettings()
@@ -550,21 +548,9 @@ func TestProviderEgressHostWrappersAndOpaqueFallback(t *testing.T) {
 // is not a reason to fail a flow, including an independent keepalive override.
 type providerEgressOpaqueTestConn struct{ net.Conn }
 
-// Exposes a keepalive setter that reports a platform refusal.
-type providerEgressRefusedKeepAliveTestConn struct {
-	net.Conn
-	calls int
-}
-
-// Counts attempts so nil configuration is distinguishable from a refused one.
-func (self *providerEgressRefusedKeepAliveTestConn) SetKeepAliveConfig(net.KeepAliveConfig) error {
-	self.calls++
-	return syscall.EPERM
-}
-
-// Missing socket access and refused keepalive remain local diagnostics while
-// the returned connection continues carrying application bytes.
-func TestProviderEgressOpaqueWrapperAndKeepAliveRefusal(t *testing.T) {
+// Missing socket access remains a local diagnostic while the returned
+// connection continues carrying application bytes.
+func TestProviderEgressOpaqueWrapperKeepsForwarding(t *testing.T) {
 	left, right := net.Pipe()
 	defer left.Close()
 	defer right.Close()
@@ -575,17 +561,6 @@ func TestProviderEgressOpaqueWrapperAndKeepAliveRefusal(t *testing.T) {
 	dial.afterConnect(wrapped)
 	if counters.postConnectSocketCount.Load() != 1 || counters.socketUnavailableCount.Load() != 1 {
 		t.Fatal("opaque socket failure not diagnosed")
-	}
-	config := &net.KeepAliveConfig{Enable: false}
-	configureProviderKeepAlive(wrapped, config, &counters)
-	refused := &providerEgressRefusedKeepAliveTestConn{Conn: left}
-	configureProviderKeepAlive(refused, nil, &counters)
-	if refused.calls != 0 {
-		t.Fatal("nil provider override called keepalive setter")
-	}
-	configureProviderKeepAlive(refused, config, &counters)
-	if refused.calls != 1 || counters.keepAliveApplyErrorCount.Load() != 2 {
-		t.Fatal("keepalive refusal not diagnosed")
 	}
 	written := make(chan error, 1)
 	go func() { _, err := wrapped.Write([]byte("ok")); written <- err }()

@@ -967,10 +967,10 @@ peer target and no extender listener, with connection manager watermarks
 of 512 and 1024 since every member and extender dials it. Its `services.yml`
 entry carries `status: "no"`: the websocket listener owns the service port,
 so there is no status route, and the service is watched through its logs.
-The claim releases its row locks when the claim transaction commits, so
-`SKIP LOCKED` partitions the queue between concurrent drains rather than
-guaranteeing at-most-once delivery; a duplicate after a crash between claim
-and mark is harmless to gossip, and the single replica makes it rare.
+The claim only lists rows. Each is then published and stamped in one
+transaction that holds its lock, so of several replicas one publishes it; a
+duplicate after a crash between the publish and the stamp is harmless to
+gossip.
 
 C6a. Gossip names. `gossip.bringyour.com` and `gossip.ur.network` are
 ordinary warp service aliases, created once as aliases of each zone's
@@ -998,7 +998,13 @@ heartbeat graft is lost), topic `/ur/extender/<host>/1`, a validator that
 decodes `ExtenderGossipMessage`, verifies the root signature against the
 node's current key list and the `NetworkHost`, and rejects everything
 else, peer scoring at library defaults, no discovery. Every accepted
-message is applied to the directory (E1). Connection manager watermarks:
+message is applied to the directory (E1). A node asks its peers for no
+message that its own identity published: gossipsub drops one that a peer
+relays, also when another replica of the operator, which has the same
+identity, published it. A node relays each signed record and revocation
+once, and none whose signature is older than 10 minutes
+(`gossip/node_relay.go`). An old one is still applied to the directory.
+Connection manager watermarks:
 8/16 for members, 16/32 for extenders. `Publish` is exposed for the
 operator node. The status is refreshed on a 5 s tick as well as on events,
 since a peer's subscription event can precede the node's own stream to

@@ -12,10 +12,10 @@ import (
 
 // Setup first applies the genuine SACK. The new gate is installed before
 // construction, then armed only when all earlier feedback is quiescent.
-func newEvictionWakeFixture(t *testing.T) (*evictionFeedbackFixture, *evictionFeedbackGate) {
+func newEvictionWakeFixture(t *testing.T, grouped bool) (*evictionFeedbackFixture, *evictionFeedbackGate) {
 	t.Helper()
 	beforeSnapshot := newEvictionFeedbackGate()
-	f := newEvictionFeedbackFixture(t, false, func(settings *SendBufferSettings) {
+	f := newEvictionFeedbackFixture(t, grouped, false, func(settings *SendBufferSettings) {
 		settings.afterTakePendingEvictionsForTest = func(sendSequenceId) {
 			beforeSnapshot.park()
 		}
@@ -26,8 +26,9 @@ func newEvictionWakeFixture(t *testing.T) (*evictionFeedbackFixture, *evictionFe
 }
 
 // Called only while Run is held at a channel gate. The item remains exactly
-// queued and SACK-held; the retired carrier contributes no pending ACK entry.
-func requireEvictionWakeHeldVictim(t *testing.T, f *evictionFeedbackFixture) {
+// queued and SACK-held; the retired carrier contributes no pending ACK entry,
+// unless it also names the middle message, whose own ACK was dropped.
+func requireEvictionWakeHeldVictim(t *testing.T, f *evictionFeedbackFixture, namesMiddle bool) {
 	t.Helper()
 	valid := func() bool {
 		queue := f.sequence.resendQueue
@@ -37,7 +38,7 @@ func requireEvictionWakeHeldVictim(t *testing.T, f *evictionFeedbackFixture) {
 		return item != nil && item.messageId == RequireIdFromBytes(f.victim.pack.MessageId) &&
 			item.selectiveAcked && time.Now().Before(item.resendTime)
 	}()
-	if !valid || f.sequence.ackWindow.Pending() ||
+	if !valid || f.sequence.ackWindow.Pending() != namesMiddle ||
 		f.wire.sender.SendRecoveryStats().SendEvictionResendCount != 0 {
 		t.Fatal("lost-wake premise lacks the exact applied SACK or has unrelated ACK/recovery work")
 	}
@@ -84,13 +85,17 @@ func finishEvictionWakeRound(t *testing.T, f *evictionFeedbackFixture, at time.T
 // Intended V3-red/V4-green: Snapshot drains the real wake after an empty
 // pending cut. Only the independent marker remains to keep Run runnable.
 func TestEvictionFeedbackWithdrawalAfterEmptyCutCannotLoseWake(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackWithdrawalAfterEmptyCutCannotLoseWake)
+}
+
+func testEvictionFeedbackWithdrawalAfterEmptyCutCannotLoseWake(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f, beforeSnapshot := newEvictionWakeFixture(t)
+		f, beforeSnapshot := newEvictionWakeFixture(t, grouped)
 		beforeSnapshot.armed.Store(true)
 		f.sequence.ackWindow.Wake()
 		beforeSnapshot.requireEntered(t)
-		requireEvictionWakeHeldVictim(t, f)
+		requireEvictionWakeHeldVictim(t, f, false)
 		if state := pendingEvictionStateForTest(f.sequence); len(state.numbers) != 0 ||
 			state.pending != 0 || state.inFlight != 0 {
 			t.Fatal("lost-wake setup did not capture an empty eviction cut")
@@ -99,14 +104,15 @@ func TestEvictionFeedbackWithdrawalAfterEmptyCutCannotLoseWake(t *testing.T) {
 		at := time.Now()
 		f.wire.forward(f.notice, f.wire.senderIn)
 		snapshot := f.sequence.ackWindow.Snapshot(false)
-		if f.pendingCount() != 1 || len(snapshot.ackNotify) != 1 ||
+		delete(snapshot.selectiveAcks, RequireIdFromBytes(f.middle.pack.MessageId))
+		if f.pendingCount() != 1 || len(snapshot.ackNotify) != 1 || f.sequence.ackWindow.Pending() != grouped ||
 			snapshot.ackUpdateCount != 0 || len(snapshot.selectiveAcks) != 0 {
 			t.Fatal("retired carrier did not publish only the exact marker and one wake")
 		}
 		f.afterSnapshot.armed.Store(true)
 		beforeSnapshot.release()
 		f.afterSnapshot.requireEntered(t)
-		requireEvictionWakeHeldVictim(t, f)
+		requireEvictionWakeHeldVictim(t, f, false)
 		if state := pendingEvictionStateForTest(f.sequence); len(state.numbers) != 1 ||
 			state.pending == 0 || state.inFlight != 0 ||
 			len(f.sequence.ackWindow.Snapshot(false).ackNotify) != 0 || time.Now() != at {
@@ -120,17 +126,21 @@ func TestEvictionFeedbackWithdrawalAfterEmptyCutCannotLoseWake(t *testing.T) {
 // Positive predecessor control: the same real withdrawal captured before
 // Snapshot must already dispatch on V3, without the new final-wait predicate.
 func TestEvictionFeedbackWithdrawalBeforeCutRemainsRunnable(t *testing.T) {
+	withBothAckForms(t, testEvictionFeedbackWithdrawalBeforeCutRemainsRunnable)
+}
+
+func testEvictionFeedbackWithdrawalBeforeCutRemainsRunnable(t *testing.T, grouped bool) {
 	assertMessagePoolOwnership(t)
 	synctest.Test(t, func(t *testing.T) {
-		f, beforeSnapshot := newEvictionWakeFixture(t)
+		f, beforeSnapshot := newEvictionWakeFixture(t, grouped)
 		f.stopAfterSnapshot(t)
-		requireEvictionWakeHeldVictim(t, f)
+		requireEvictionWakeHeldVictim(t, f, false)
 		at := time.Now()
 		f.wire.forward(f.notice, f.wire.senderIn)
 		beforeSnapshot.armed.Store(true)
 		f.afterSnapshot.release()
 		beforeSnapshot.requireEntered(t)
-		requireEvictionWakeHeldVictim(t, f)
+		requireEvictionWakeHeldVictim(t, f, grouped)
 		if state := pendingEvictionStateForTest(f.sequence); len(state.numbers) != 1 ||
 			state.pending != 0 || state.inFlight == 0 || time.Now() != at {
 			t.Fatal("positive control did not capture the genuine withdrawal before Snapshot")

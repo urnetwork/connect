@@ -14,6 +14,11 @@ import (
 type sendSchedulingKey struct {
 	ipFlow ipPacketFlowKey
 	valid  bool
+	// Set only where the key stands for a slot (sendPackAdmission): it is one of an
+	// upload's data.
+	upload bool
+	// Like upload: it is one of a datagram of an app on this device.
+	datagram bool
 }
 
 func ipSendSchedulingKey(ipPath *IpPath) sendSchedulingKey {
@@ -44,14 +49,23 @@ func scheduleIpFlow(ipPath *IpPath) sendSchedulingKeyOption {
 // later waiter of another flow takes the slot. No queued waiter fits a free
 // slot, so a sender that fits one takes it at once without passing anyone.
 //
+// The data of uploads waits in line for its slots, so it would take each one as it
+// comes free, and what an app sends beside them, such as a call's packets, would find
+// none. So uploads have capacity slots of their own, and everything else has as many.
+// What waits in line takes only those, however much there is. An upload's Pack that
+// finds none of them and can't wait in line takes one of the others, as any Pack does
+// (tryAcquireAnyKind).
+//
 // Safe for concurrent use.
 type sendPackAdmission struct {
 	mutex    sync.Mutex
 	capacity int
 	count    int
-	byKey    map[sendSchedulingKey]int
-	waiters  []*sendPackAdmissionWaiter
-	closed   bool
+	// of count, those of uploads
+	uploadCount int
+	byKey       map[sendSchedulingKey]int
+	waiters     []*sendPackAdmissionWaiter
+	closed      bool
 	// The slots that the waiting datagrams of a flow share, by flow
 	// (tryAcquireInPlace), and what the map counts in memoryBudget.
 	shared          map[sendSchedulingKey]sendPackSharedPlace
@@ -64,11 +78,17 @@ type sendPackAdmission struct {
 	// Packs that wait for the sequence without a slot (enterBeyond). They keep
 	// none from another sender.
 	beyondCount int
-	// The most slots of one flow while positive (limitFlows).
+	// Hands the sequence a Pack that waited in line itself (waitPack), with the
+	// mutex held. Set where uploadRoom is.
+	handOff func(sendPack *SendPack)
+	// The most slots of each kind that one flow has while positive (limitFlows).
 	flowCapacity atomic.Int64
 	// The ledger the admitted Packs count in while they wait for the sequence
 	// (SendPack.countQueued). nil counts nothing.
 	memoryBudget *TransferMemoryBudget
+	// Where the messages of the admitted Packs count while they wait for the
+	// sequence (ip_remote_multi_client_upload_window.go). nil counts nothing.
+	uploadRoom *uploadLaneRoom
 	// Created only after a retained protocol SYN actually refuses. The same
 	// mutex publishes count vacancy after ordinary waiters receive their slots.
 	protocolReadiness *resendCapacityGate
@@ -80,6 +100,14 @@ type sendPackAdmissionWaiter struct {
 	key     sendSchedulingKey
 	ready   chan struct{}
 	granted bool
+	// How many slots that are not for uploads may be taken for an upload's waiter to
+	// take one too (tryAcquireAnyKind), zero for none. key has the kind it got.
+	otherLimit int
+	// A Pack that waits here without its sender (waitPack). It has no ready. One
+	// that only follows needs no slot: it is a close, or a connect, behind the
+	// Packs of its connection that wait before it.
+	pack    *SendPack
+	follows bool
 	// tells a sender that keeps its place without waiting on ready
 	// (sendPackPlace); nil for one that waits
 	wake chan struct{}
@@ -181,7 +209,11 @@ func (self *sendPackAdmission) fitsWithLock(key sendSchedulingKey) bool {
 			keyLimit = min(keyLimit, flowCapacity)
 		}
 	}
-	return self.count < self.capacity && self.byKey[key] < keyLimit
+	taken := self.count - self.uploadCount
+	if key.upload {
+		taken = self.uploadCount
+	}
+	return taken < self.capacity && self.byKey[key] < keyLimit
 }
 
 // Takes a slot for key when one fits it.
@@ -190,6 +222,9 @@ func (self *sendPackAdmission) tryTakeWithLock(key sendSchedulingKey) bool {
 		return false
 	}
 	self.count += 1
+	if key.upload {
+		self.uploadCount += 1
+	}
 	self.byKey[key] += 1
 	self.publishProtocolReadinessWithLock()
 	return true
@@ -362,6 +397,22 @@ func (self *sendPackAdmission) tryAcquireEmpty(key sendSchedulingKey) bool {
 	return true
 }
 
+// tryAcquireEmpty for a datagram that passes the Packs of other kinds. Only one with the
+// same key that came before it holds it back. One of the tunnel's own that waits without a
+// slot (enterBeyond) doesn't, so those may change their order.
+func (self *sendPackAdmission) tryAcquirePassing(key sendSchedulingKey) bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed || 0 < self.byKey[key] ||
+		slices.ContainsFunc(self.waiters, func(waiter *sendPackAdmissionWaiter) bool { return waiter.key == key }) {
+		return false
+	}
+	self.count += 1
+	self.byKey[key] = 1
+	self.publishProtocolReadinessWithLock()
+	return true
+}
+
 // Lets a Pack that found no slot wait for the sequence without one. The caller
 // bounds how many do (tunnelPackBound), and each leaves with leaveBeyond.
 func (self *sendPackAdmission) enterBeyond() bool {
@@ -400,6 +451,9 @@ func (self *sendPackAdmission) releaseWithLock(key sendSchedulingKey) {
 		return
 	}
 	self.count -= 1
+	if key.upload {
+		self.uploadCount -= 1
+	}
 	self.byKey[key] -= 1
 	if self.byKey[key] == 0 {
 		delete(self.byKey, key)
@@ -416,10 +470,15 @@ func (self *sendPackAdmission) grantNextWithLock() bool {
 		return false
 	}
 	waiter := self.waiters[index]
-	self.tryTakeWithLock(waiter.key)
+	self.tryTakeForWithLock(waiter)
 	self.datagramNext = waiter.wake == nil
-	waiter.endWithLock(true)
 	self.removeWaiterWithLock(index)
+	if waiter.pack == nil {
+		waiter.endWithLock(true)
+	} else {
+		waiter.granted = true
+		self.handOffWaiterWithLock(waiter)
+	}
 	return true
 }
 
@@ -431,7 +490,8 @@ func (self *sendPackAdmission) grantNextWithLock() bool {
 func (self *sendPackAdmission) nextWaiterWithLock() int {
 	next := -1
 	for index, waiter := range self.waiters {
-		if !self.fitsWithLock(waiter.key) {
+		// one that only follows takes no slot
+		if _, fits := self.slotForWithLock(waiter); waiter.follows || !fits {
 			continue
 		}
 		if !self.datagramNext || self.datagramWaiterCount == 0 || waiter.wake != nil {
@@ -449,6 +509,136 @@ func (self *sendPackAdmission) removeWaiterWithLock(index int) {
 		self.datagramWaiterCount -= 1
 	}
 	self.waiters = slices.Delete(self.waiters, index, index+1)
+}
+
+// Has a Pack wait in line for a slot itself, so that its sender goes on. Behind
+// earlier senders and Packs, as a sender that waits: so none of its connection
+// passes it to a slot. One that follows holds what it needs and waits only for the
+// Packs of its connection. Reports false, and does nothing, when it need not wait;
+// the caller then hands over a Pack that follows, and one that doesn't has its
+// slot. The caller holds the Pack's place in beyondCount.
+func (self *sendPackAdmission) waitPack(sendPack *SendPack, follows bool) (waits bool, closed bool) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed {
+		return false, true
+	}
+	waiter := &sendPackAdmissionWaiter{key: sendPack.admissionKey, pack: sendPack, follows: follows}
+	if follows {
+		if !self.packWaitsWithLock(sendPack.schedulingKey) {
+			return false, false
+		}
+	} else if self.tryTakeWithLock(waiter.key) {
+		self.handOffWaiterWithLock(waiter)
+		return true, false
+	}
+	self.waiters = append(self.waiters, waiter)
+	return true, false
+}
+
+// Takes a slot of either kind for an upload's Pack that found none of its own and can't
+// wait in line itself, or has its sender wait for the first that comes free. Only one
+// of its own while an earlier Pack of its connection waits in line: it would leave
+// before that one. It takes one of the others while fewer than otherLimit are taken.
+// taken is key with the kind of the slot.
+func (self *sendPackAdmission) tryAcquireAnyKind(
+	key sendSchedulingKey,
+	connection sendSchedulingKey,
+	otherLimit int,
+	wait bool,
+) (taken sendSchedulingKey, acquired bool, closed bool, waiter *sendPackAdmissionWaiter) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	if self.closed {
+		return key, false, true, nil
+	}
+	waiter = &sendPackAdmissionWaiter{key: key}
+	if !self.packWaitsWithLock(connection) {
+		waiter.otherLimit = otherLimit
+	}
+	if self.tryTakeForWithLock(waiter) {
+		return waiter.key, true, false, nil
+	}
+	if !wait {
+		return key, false, false, nil
+	}
+	waiter.ready = make(chan struct{})
+	self.waiters = append(self.waiters, waiter)
+	return key, false, false, waiter
+}
+
+// The key with the kind of slot that a waiter can take now, false for none.
+func (self *sendPackAdmission) slotForWithLock(waiter *sendPackAdmissionWaiter) (key sendSchedulingKey, fits bool) {
+	key = waiter.key
+	if self.fitsWithLock(key) {
+		return key, true
+	}
+	key.upload = false
+	return key, self.count-self.uploadCount < waiter.otherLimit && self.fitsWithLock(key)
+}
+
+// Takes a slot for a waiter when one fits it.
+func (self *sendPackAdmission) tryTakeForWithLock(waiter *sendPackAdmissionWaiter) bool {
+	key, fits := self.slotForWithLock(waiter)
+	if fits {
+		waiter.key = key
+		self.tryTakeWithLock(key)
+	}
+	return fits
+}
+
+// Whether half of the places that are not for uploads are taken, or more.
+func (self *sendPackAdmission) halfTaken() bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.capacity-self.capacity/2 <= self.count-self.uploadCount
+}
+
+// Whether a Pack of the connection waits in line.
+func (self *sendPackAdmission) packWaits(key sendSchedulingKey) bool {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	return self.packWaitsWithLock(key)
+}
+
+func (self *sendPackAdmission) packWaitsWithLock(key sendSchedulingKey) bool {
+	return slices.ContainsFunc(self.waiters, func(waiter *sendPackAdmissionWaiter) bool {
+		return waiter.pack != nil && waiter.pack.schedulingKey == key
+	})
+}
+
+// The app's bytes of one connection that wait in line.
+func (self *sendPackAdmission) packByteCount(key sendSchedulingKey) int64 {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	byteCount := int64(0)
+	for _, waiter := range self.waiters {
+		if waiter.pack != nil && waiter.pack.schedulingKey == key {
+			byteCount += int64(waiter.pack.uploadLineByteCount)
+		}
+	}
+	return byteCount
+}
+
+// Gives the sequence a Pack that now holds its slot, and what followed only that.
+func (self *sendPackAdmission) handOffWaiterWithLock(waiter *sendPackAdmissionWaiter) {
+	key := waiter.pack.schedulingKey
+	self.beyondCount -= 1
+	waiter.pack.leaveUploadLine()
+	self.handOff(waiter.pack)
+	last := false
+	self.waiters = slices.DeleteFunc(self.waiters, func(next *sendPackAdmissionWaiter) bool {
+		if last || next.pack == nil || next.pack.schedulingKey != key {
+			return false
+		}
+		if !next.follows {
+			// what comes behind it follows it
+			last = true
+			return false
+		}
+		self.handOff(next.pack)
+		return true
+	})
 }
 
 // Withdraws a waiter whose caller stopped waiting. A slot granted to it in the
@@ -469,21 +659,28 @@ func (self *sendPackAdmission) abandonWithLock(waiter *sendPackAdmissionWaiter) 
 	}
 }
 
-func (self *sendPackAdmission) close() {
+// Ends every wait. The caller disposes of the Packs that waited without a sender.
+func (self *sendPackAdmission) close() []*SendPack {
 	self.mutex.Lock()
 	defer self.mutex.Unlock()
 	if self.closed {
-		return
+		return nil
 	}
 	self.closed = true
 	self.memoryBudget.Uncount(self.sharedByteCountWithLock())
 	self.sharedFlowCount = 0
 	self.publishProtocolReadinessWithLock()
+	var packs []*SendPack
 	for _, waiter := range self.waiters {
-		waiter.endWithLock(false)
+		if waiter.pack != nil {
+			packs = append(packs, waiter.pack)
+		} else {
+			waiter.endWithLock(false)
+		}
 	}
 	self.waiters = nil
 	self.datagramWaiterCount = 0
+	return packs
 }
 
 // What the scheduler keeps of emptied queues: enough for the flows that one
@@ -493,9 +690,41 @@ const (
 	sendPackSpareFlowPackCount = 8
 )
 
+const (
+	// How many bytes datagrams may send for each byte of anything else that waits
+	// beside them. What a call and another app's stream need between them fits into
+	// that on a slow line, and uploads never stand still.
+	datagramTurnShare = 5
+	// the longest message that counts for it
+	datagramTurnMaxByteCount = ByteCount(8 * DefaultMtu)
+)
+
+// The bytes that datagrams may still send once a message of anything else has left.
+func addDatagramRoom(roomByteCount ByteCount, byteCount ByteCount) ByteCount {
+	return min(roomByteCount+datagramTurnShare*byteCount, datagramTurnShare*max(byteCount, datagramTurnMaxByteCount))
+}
+
 type sendPackFlowQueue struct {
 	key   sendSchedulingKey
 	packs []*SendPack
+	// what the flow has sent in its turn, zero when that has ended
+	turnByteCount ByteCount
+}
+
+// Whether what the flow can send next doesn't fit in its turn any more.
+func (self *sendPackFlowQueue) turnEnds(held func(*SendPack) bool) bool {
+	next := self.next(held)
+	return next == nil || DefaultMtu < self.turnByteCount+next.unsentByteCount()
+}
+
+// The first Pack that held doesn't report, nil for none.
+func (self *sendPackFlowQueue) next(held func(*SendPack) bool) *SendPack {
+	for _, sendPack := range self.packs {
+		if !held(sendPack) {
+			return sendPack
+		}
+	}
+	return nil
 }
 
 // sendPackScheduler retains FIFO order within each flow and gives the active
@@ -506,10 +735,22 @@ type sendPackFlowQueue struct {
 // A carrier with flow isolation takes the first flow that can be written
 // (TakeEligible). Every other carrier takes the next in turn or waits for it
 // (TakeInTurn): a large message that has no room yet is not passed for smaller
-// ones, and the room reserved for it stays its own. A turn is one wire message.
-// It ends when the message is written, so one that could not be written after
-// all keeps its turn (PutBack), and the rest of a group waits for the flow's
-// next one (EndTurn).
+// ones, and the room reserved for it stays its own.
+//
+// A turn is what fits in one full packet, or one message that is larger. So small
+// packets of a flow, such as the questions for a page's names, don't each wait for a
+// large message of every other flow. A message that could not be written after all
+// keeps its turn (PutBack), and the rest of a group waits for the flow's next one
+// (EndTurn).
+//
+// On a device, the apps' datagrams go before everything else (goesBefore), also on an H1
+// connection that the lane shares with others (h1DatagramQueue). Nobody sends one of
+// them again, and what comes late is of no use to a call, while an upload takes what the
+// others leave. In turns, on a slow line, eight uploads would leave a call or another
+// app's stream too little, and most of its packets would find no place. After each
+// message of anything else datagrams may send several times its bytes, so the rest
+// always goes on, however many datagrams there are. Their flows take turns among
+// themselves.
 type sendPackScheduler struct {
 	flows map[sendSchedulingKey]*sendPackFlowQueue
 	// in the order of their turns
@@ -521,6 +762,13 @@ type sendPackScheduler struct {
 	// of turn. Bounded admission keeps the linear removal a small fixed cost.
 	order []*SendPack
 	count int
+	// of count, the datagrams of a device's apps
+	datagramCount int
+	// Whether those go before everything else. Set once, before the first Pack.
+	datagramsFirst bool
+	// the bytes that they may still send before the next message of anything else
+	// (addDatagramRoom)
+	datagramRoomByteCount ByteCount
 	// How many of them a caller may still cancel by a prepared handoff.
 	preparedCount int
 	// One of them was canceled before it came, so its wake may be over.
@@ -623,6 +871,9 @@ func (self *sendPackScheduler) append(flow *sendPackFlowQueue, sendPack *SendPac
 		self.preparedCount += 1
 		self.canceledArrived = self.canceledArrived || handoff.cancellationRequested()
 	}
+	if sendPack.datagram() {
+		self.datagramCount += 1
+	}
 	self.countIndex()
 }
 
@@ -648,7 +899,7 @@ func (self *sendPackScheduler) removeFlow(activeIndex int) {
 	delete(self.flows, flow.key)
 	self.removeActive(activeIndex)
 	if len(self.spare) < sendPackSpareFlowCount && cap(flow.packs) <= sendPackSpareFlowPackCount {
-		flow.key = sendSchedulingKey{}
+		flow.key, flow.turnByteCount = sendSchedulingKey{}, 0
 		self.spare = append(self.spare, flow)
 	} else {
 		self.queueByteCount -= flow.byteCount()
@@ -672,29 +923,82 @@ func (self *sendPackScheduler) removeOrder(sendPack *SendPack) {
 			if sendPack.ackRecord().preparedHandoff() != nil {
 				self.preparedCount -= 1
 			}
+			if sendPack.datagram() {
+				self.datagramCount -= 1
+			}
 			return
 		}
 	}
 }
 
-func (self *sendPackScheduler) takeFromFlow(
-	flow *sendPackFlowQueue,
-	activeIndex int,
-	rotate bool,
-) *SendPack {
-	sendPack := flow.packs[0]
-	copy(flow.packs, flow.packs[1:])
-	flow.packs[len(flow.packs)-1] = nil
-	flow.packs = flow.packs[:len(flow.packs)-1]
-	self.removeOrder(sendPack)
-	self.count -= 1
-	if len(flow.packs) == 0 {
-		self.removeFlow(activeIndex)
-	} else if rotate && activeIndex < len(self.active)-1 {
-		self.removeActive(activeIndex)
-		self.active = append(self.active, flow)
+// Whether the Pack is a datagram of an app on this device. Nobody sends it again.
+func (self *SendPack) datagram() bool {
+	_, apps := self.ackTarget.(*parsedPacketGroup)
+	return apps && !self.Ack && self.schedulingKey.valid && self.schedulingKey.ipFlow.protocol == IpProtocolUdp
+}
+
+// Whether datagrams and other data wait beside each other.
+func (self *sendPackScheduler) alternates() bool {
+	return 0 < self.datagramCount && self.datagramCount < self.count
+}
+
+// Whether the flow goes before everything that is no such flow.
+func (self *sendPackScheduler) goesBefore(flow *sendPackFlowQueue) bool {
+	return self.mayGoFirst(flow.packs[0])
+}
+
+// Like goesBefore, for a Pack that is not in the scheduler. Any goroutine may ask.
+func (self *sendPackScheduler) mayGoFirst(sendPack *SendPack) bool {
+	return self.datagramsFirst && sendPack.datagram()
+}
+
+// Whether the flow may send the next message, when others may not wait for it.
+func (self *sendPackScheduler) mayBeNext(flow *sendPackFlowQueue) bool {
+	return self.goesBefore(flow) == (0 < self.datagramRoomByteCount)
+}
+
+// What the Pack still has to send. A group that needs another message for it ends its
+// flow's turn anyway (EndTurn), and how much one message takes may not be settled yet.
+func (self *SendPack) unsentByteCount() ByteCount {
+	if !self.logicalGroup {
+		return self.serializedMessageByteCount()
 	}
-	return sendPack
+	return MessageByteCount(self.Frames[self.groupFrameIndex:])
+}
+
+// The flow sends the next message, with this Pack.
+func (self *sendPackScheduler) noteTurn(flow *sendPackFlowQueue, sendPack *SendPack) {
+	flow.turnByteCount += sendPack.unsentByteCount()
+	if _, apps := sendPack.ackTarget.(*parsedPacketGroup); !apps {
+		return
+	}
+	byteCount := sendPack.nextSerializedMessageByteCount()
+	sendPack.goesFirst = self.goesBefore(flow)
+	if !sendPack.goesFirst {
+		self.datagramRoomByteCount = addDatagramRoom(self.datagramRoomByteCount, byteCount)
+	} else if self.alternates() {
+		// While the rest is held it doesn't wait for its turn, and what datagrams send then
+		// is not taken off what they may send later.
+		self.datagramRoomByteCount = max(0, self.datagramRoomByteCount-byteCount)
+	}
+}
+
+// The Pack that the flow sent was not written after all.
+func (self *sendPackScheduler) returnTurn(sendPack *SendPack) {
+	flow := self.flows[sendPack.schedulingKey]
+	if flow.turnByteCount == 0 {
+		// its turn ended with this message, and will again
+		flow.turnByteCount = DefaultMtu
+	}
+	flow.turnByteCount = max(0, flow.turnByteCount-sendPack.unsentByteCount())
+	if _, apps := sendPack.ackTarget.(*parsedPacketGroup); !apps {
+		return
+	}
+	if byteCount := sendPack.nextSerializedMessageByteCount(); !sendPack.goesFirst {
+		self.datagramRoomByteCount -= datagramTurnShare * byteCount
+	} else if self.alternates() {
+		self.datagramRoomByteCount += byteCount
+	}
 }
 
 // The Pack whose turn it is, nil for none. It passes the Packs that held
@@ -702,14 +1006,18 @@ func (self *sendPackScheduler) takeFromFlow(
 // TCP controls whose separate custody is full, and what must stay behind such a
 // control in its own flow. A flow that has only those keeps its place.
 func (self *sendPackScheduler) nextInTurn(held func(*SendPack) bool) *SendPack {
+	alternates := self.alternates()
+	var first *SendPack
 	for _, flow := range self.active {
-		for _, sendPack := range flow.packs {
-			if !held(sendPack) {
-				return sendPack
-			}
+		sendPack := flow.next(held)
+		if sendPack != nil && (!alternates || self.mayBeNext(flow)) {
+			return sendPack
+		}
+		if first == nil {
+			first = sendPack
 		}
 	}
-	return nil
+	return first
 }
 
 // Takes the Pack whose turn it is when it is eligible, and nothing otherwise.
@@ -721,7 +1029,7 @@ func (self *sendPackScheduler) TakeInTurn(
 	if sendPack == nil || !eligible(sendPack) {
 		return nil
 	}
-	return self.take(sendPack)
+	return self.take(held, sendPack)
 }
 
 // Takes the Pack that is next in the first flow where that is eligible. The flows
@@ -731,14 +1039,8 @@ func (self *sendPackScheduler) TakePastTurn(
 	eligible func(*SendPack) bool,
 ) *SendPack {
 	for _, flow := range self.active {
-		for _, sendPack := range flow.packs {
-			if held(sendPack) {
-				continue
-			}
-			if eligible(sendPack) {
-				return self.take(sendPack)
-			}
-			break
+		if sendPack := flow.next(held); sendPack != nil && eligible(sendPack) {
+			return self.take(held, sendPack)
 		}
 	}
 	return nil
@@ -769,12 +1071,13 @@ func (self *sendPackScheduler) nextToJoin(
 	return nil
 }
 
-// Takes a Pack in its flow's turn, which ends with it. One thing more belongs to
-// the turn of data: the connect, close or reset right behind it.
-func (self *sendPackScheduler) take(sendPack *SendPack) *SendPack {
+// Takes a Pack in its flow's turn, which ends when what comes next doesn't fit in it. One
+// thing always belongs to the turn of data: the connect, close or reset right behind it.
+func (self *sendPackScheduler) take(held func(*SendPack) bool, sendPack *SendPack) *SendPack {
+	self.noteTurn(self.flows[sendPack.schedulingKey], sendPack)
 	self.takeUnordered(sendPack)
 	flow := self.flows[sendPack.schedulingKey]
-	if flow != nil && (sendPack.tcpOrderBarrier || !flow.packs[0].tcpOrderBarrier) {
+	if flow != nil && flow.turnEnds(held) && (sendPack.tcpOrderBarrier || !flow.packs[0].tcpOrderBarrier) {
 		self.EndTurn(flow.key)
 	}
 	return sendPack
@@ -786,12 +1089,14 @@ func (self *sendPackScheduler) EndTurn(key sendSchedulingKey) {
 	if index := slices.Index(self.active, flow); 0 <= index {
 		self.removeActive(index)
 		self.active = append(self.active, flow)
+		flow.turnByteCount = 0
 	}
 }
 
 // Returns a Pack that was taken and not written. Its flow is next again.
 func (self *sendPackScheduler) PutBack(sendPack *SendPack) {
 	self.PushFront(sendPack)
+	self.returnTurn(sendPack)
 	flow := self.flows[sendPack.schedulingKey]
 	index := slices.Index(self.active, flow)
 	copy(self.active[1:index+1], self.active[:index])
@@ -834,39 +1139,48 @@ func (self *sendPackScheduler) takeUnordered(sendPack *SendPack) *SendPack {
 	return sendPack
 }
 
-// TakeEligible selects the first eligible active flow, then rotates that flow
-// behind every other currently active flow.
+// Takes the next Pack of the first flow that may be next (mayBeNext) and where that is
+// eligible, or of the first eligible one when there is none. As in nextInTurn, a flow's
+// next is what comes behind the Packs that held reports, such as a request behind its
+// connection's own acknowledgement.
 func (self *sendPackScheduler) TakeEligible(
+	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) *SendPack {
-	for activeIndex, flow := range self.active {
-		if eligible(flow.packs[0]) {
-			return self.takeFromFlow(flow, activeIndex, true)
+	alternates := self.alternates()
+	var first *SendPack
+	for _, flow := range self.active {
+		sendPack := flow.next(held)
+		if sendPack == nil || !eligible(sendPack) {
+			continue
+		}
+		if !alternates || self.mayBeNext(flow) {
+			return self.take(held, sendPack)
+		}
+		if first == nil {
+			first = sendPack
 		}
 	}
-	return nil
-}
-
-// TakeSameFlow supports the existing zero-wait two-frame coalescer without
-// combining unrelated latency and bulk flows into one Transfer item.
-func (self *sendPackScheduler) TakeSameFlow(key sendSchedulingKey) *SendPack {
-	flow := self.flows[key]
-	if flow == nil {
+	if first == nil {
 		return nil
 	}
-	for activeIndex, activeFlow := range self.active {
-		if activeFlow == flow {
-			return self.takeFromFlow(flow, activeIndex, false)
-		}
+	return self.take(held, first)
+}
+
+// Like nextToJoin where flows are kept apart: only what follows in the same flow.
+func (self *sendPackScheduler) nextInFlow(key sendSchedulingKey) *SendPack {
+	if flow := self.flows[key]; flow != nil {
+		return flow.packs[0]
 	}
 	return nil
 }
 
 func (self *sendPackScheduler) HasEligible(
+	held func(*SendPack) bool,
 	eligible func(*SendPack) bool,
 ) bool {
 	for _, flow := range self.active {
-		if eligible(flow.packs[0]) {
+		if sendPack := flow.next(held); sendPack != nil && eligible(sendPack) {
 			return true
 		}
 	}
@@ -911,6 +1225,7 @@ func (self *sendPackScheduler) Drain(dispose func(*SendPack)) {
 	self.order = nil
 	self.count = 0
 	self.preparedCount = 0
+	self.datagramCount = 0
 	self.flowIndexCount = 0
 	self.queueByteCount = 0
 	self.countIndex()

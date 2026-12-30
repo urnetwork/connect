@@ -24,6 +24,7 @@ func newSealedReceiptsPair(t *testing.T, sealReceipts [2]bool, configure func(in
 	t.Helper()
 	return newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, s *ClientSettings) {
 		s.EncryptionSettings.SealReceipts = sealReceipts[side]
+		s.EncryptionSettings.KeepSendsOnPeerSessionLoss = true
 		if configure != nil {
 			configure(side, s)
 		}

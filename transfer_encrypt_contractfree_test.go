@@ -58,8 +58,6 @@ func contractFreeEncryptedPair(
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		// the transfer_test contract-free idiom
-		s.ContractManagerSettings.LegacyCreateContract = true
 		s.EncryptionSettings.Mode = mode
 		s.EncryptionSettings.TlsTimeout = 30 * time.Second
 		// no contracts means no companion contracts: the EC reply carrier
@@ -104,29 +102,25 @@ func contractFreeEncryptedPair(
 	// providing identity — which is the point: the out-of-band key fetcher
 	// stays the ONLY identity source, as in the integration battery's
 	// contractTestNone configs. The reverse direction feeds the EC reply
-	// carrier.
-	for range 2 {
-		if err := a.ContractManager().HandleControlFrame(
-			ContractKey{Destination: DestinationId(bClientId)},
-			requireContractResult(
-				protocol.ProvideMode_Network,
-				b.ContractManager().RequireProvideSecretKey(protocol.ProvideMode_Network),
-				aClientId,
-				bClientId,
-			),
-		); err != nil {
-			panic(err)
-		}
-		if err := b.ContractManager().HandleControlFrame(
-			ContractKey{Destination: DestinationId(aClientId)},
-			requireContractResult(
-				protocol.ProvideMode_Network,
-				a.ContractManager().RequireProvideSecretKey(protocol.ProvideMode_Network),
-				bClientId,
-				aClientId,
-			),
-		); err != nil {
-			panic(err)
+	// carrier, which takes its contracts under the server role.
+	for _, direction := range []struct{ from, to *Client }{{a, b}, {b, a}} {
+		for _, role := range []sequenceTlsRole{sequenceTlsRoleClient, sequenceTlsRoleServer} {
+			for range 2 {
+				if err := direction.from.ContractManager().HandleControlFrame(
+					ContractKey{
+						Destination:    DestinationId(direction.to.ClientId()),
+						EncryptionRole: role,
+					},
+					requireContractResult(
+						protocol.ProvideMode_Network,
+						direction.to.ContractManager().RequireProvideSecretKey(protocol.ProvideMode_Network),
+						direction.from.ClientId(),
+						direction.to.ClientId(),
+					),
+				); err != nil {
+					panic(err)
+				}
+			}
 		}
 	}
 

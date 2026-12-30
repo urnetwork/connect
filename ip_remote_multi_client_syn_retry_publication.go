@@ -29,6 +29,29 @@ func (self *RemoteUserNatMultiClient) enqueuePublishedSynRetries(client *multiCl
 	self.notifyFlowReaper()
 }
 
+// A connection that its exit has not answered when it goes does not end: its kept
+// SYN waits for the next exit, as one that found none. Returns whether it does.
+// Called with stateLock.
+func (self *multiClientChannelUpdate) leaveUnansweredToNextExitWithLock() bool {
+	owner := self.synRetry
+	if owner == nil || owner.openingSerial != 0 || !owner.validWithLock(self) {
+		return false
+	}
+	owner.exitGone = true
+	self.client.Store(nil)
+	self.releaseServiceRefreshBindingWithLock()
+	return true
+}
+
+// Offers the kept SYNs to the exits that are there already.
+func (self *RemoteUserNatMultiClient) wakePublishedSynRetries() {
+	for _, window := range self.windows {
+		for _, client := range window.unorderedClients() {
+			self.enqueuePublishedSynRetries(client)
+		}
+	}
+}
+
 // Parent identity belongs to the flow lock, including repeated admissions that
 // store the same pointer. This snapshot never holds the parent lock.
 func (self *multiClientChannelUpdate) sequenceParentSnapshot() *RemoteUserNatMultiClient {
@@ -63,7 +86,8 @@ func (self *multiClientChannelUpdate) indexSynRetryPublication() {
 	}
 	self.stateLock.Lock()
 	currentParent, owner := self.sequenceParentWithLock(), self.synRetry
-	opening := owner != nil && owner.openingSerial != 0
+	// an opening that waits for room is woken by the source it watches
+	opening := owner != nil && owner.openingSerial != 0 && !owner.waitsForExit()
 	self.stateLock.Unlock()
 	// The before-capture observer may allow another source admission. Never
 	// index a new parent's current owner through a stale parent snapshot.
@@ -247,7 +271,7 @@ func (self *RemoteUserNatMultiClient) enqueuePublishedSynOwner(client *multiClie
 	if self.ctx.Err() != nil || client.IsDone() || owner != expected || owner == nil ||
 		self.affinityUpdateWithLock(update.ipPath) != update || self.affinityTransitions[update] != nil ||
 		!client.supportsIpPath(update.ipPath) || !owner.validWithLock(update) || update.client.Load() != nil ||
-		!update.synRetryHasRemoteRefusalWithLock() || update.synRetryRemoteTailRefusedWithLock(client) ||
+		owner.openingSerial == 0 && !owner.exitGone && !update.synRetryHasRemoteRefusalWithLock() || update.synRetryRemoteTailRefusedWithLock(client) ||
 		slices.Contains(update.dialFailedClients, client) || self.synRetrySourceSilentWithLock(update) {
 		return true
 	}

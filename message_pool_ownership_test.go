@@ -35,6 +35,15 @@ import (
 // outstanding delta is called a leak
 const messagePoolOwnershipSettleTimeout = 1 * time.Second
 
+// the settle looks this often
+const messagePoolOwnershipSettleInterval = 10 * time.Millisecond
+
+// A tick every settle interval of real time, also for a synctest bubble, whose clock
+// stands still for whoever waits for one: the ticker is from outside the bubble.
+// While nobody waits it does nothing, so a test that weighs its process doesn't weigh
+// it.
+var messagePoolOwnershipSettleTick = time.NewTicker(messagePoolOwnershipSettleInterval).C
+
 // violations a test caused deliberately, which the package backstop must not
 // count against the run
 var expectedMessagePoolViolationCount atomic.Uint64
@@ -74,13 +83,12 @@ func assertMessagePoolOwnership(t messagePoolOwnershipReporter) {
 		}()
 		SetMessagePoolViolationHandler(previous)
 
-		deadline := time.Now().Add(messagePoolOwnershipSettleTimeout)
-		for {
+		for wait := time.Duration(0); ; wait += messagePoolOwnershipSettleInterval {
 			outstandingCount, outstandingBytes := messagePoolOutstandingSnapshot()
 			if outstandingCount <= baselineCount {
 				return
 			}
-			if !time.Now().Before(deadline) {
+			if messagePoolOwnershipSettleTimeout <= wait {
 				t.Errorf(
 					"%d pooled roots (%d bytes) were still held %s after the test, against %d (%d bytes) when it began; a buffer taken and never returned leaks its root",
 					outstandingCount-baselineCount,
@@ -91,7 +99,11 @@ func assertMessagePoolOwnership(t messagePoolOwnershipReporter) {
 				)
 				return
 			}
-			time.Sleep(10 * time.Millisecond)
+			// The test's own returns may wait for its clock, which is a bubble's
+			// in a synctest test, and those of an earlier test's goroutines for
+			// real time: the roots are the whole process's.
+			time.Sleep(messagePoolOwnershipSettleInterval)
+			<-messagePoolOwnershipSettleTick
 		}
 	})
 }

@@ -15,6 +15,10 @@ import (
 )
 
 func TestProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor(t *testing.T) {
+	withBothAckForms(t, testProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor)
+}
+
+func testProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	refusedEarlier := false
 	synctest.Test(t, func(t *testing.T) {
@@ -40,6 +44,7 @@ func TestProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor(t *test
 		fixture, log, _, _ := newConsumerPaidPackByteFixture(t, layout, rx, head, pack, nil,
 			func(receiver bool, settings *ClientSettings) {
 				settings.ReceiveBufferSettings.AdvertiseReceiveWindow = true
+				settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 				if !receiver {
 					settings.SendBufferSettings.ResendQueueBudget = tx
 					// the budgets count queue bytes alone, without sequence envelopes
@@ -118,7 +123,8 @@ func TestProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor(t *test
 		}
 		// Forward only actual ACK frames. Before the DATA predecessor arrives,
 		// a selective receipt may name a retained future control, never a
-		// delivered prefix or the absent original.
+		// delivered prefix or the absent original. A grouped one names the
+		// delivered message before the absent one, and beyond it the same.
 		pumpAcks := func(predecessor *windowRoundFrame, beforePredecessor bool) {
 			synctest.Wait()
 			for len(fixture.receiverOut) != 0 {
@@ -126,23 +132,25 @@ func TestProtocolPublicFutureOrderDrainsWithoutRetryAfterDataPredecessor(t *test
 				if ack.ack == nil || len(ack.ack.EvictedSequenceNumbers) != 0 {
 					t.Fatal("future-order ACK route contained an unrelated wire")
 				}
-				matched := false
-				acknowledgedNumber := uint64(0)
+				matched, falseReceipt := false, false
 				for slot, original := range originals {
-					if original != nil && bytes.Equal(ack.ack.MessageId, original.pack.MessageId) &&
-						bytes.Equal(ack.ack.SequenceId, original.pack.SequenceId) {
+					if original == nil || !bytes.Equal(ack.ack.SequenceId, original.pack.SequenceId) {
+						continue
+					}
+					if ackHolds(t, ack.ack, original.pack) {
 						matched = true
-						acknowledgedNumber = original.pack.SequenceNumber
-						if ack.ack.Selective {
-							selectiveReceipts[slot]++
-						}
+						selectiveReceipts[slot]++
+						falseReceipt = falseReceipt || beforePredecessor && original.pack.SequenceNumber <= predecessor.pack.SequenceNumber
+					} else if bytes.Equal(ack.ack.MessageId, original.pack.MessageId) {
+						matched = true
+						falseReceipt = falseReceipt || beforePredecessor &&
+							(ack.ack.Held == nil || predecessor.pack.SequenceNumber <= original.pack.SequenceNumber)
 					}
 				}
 				if !matched {
 					t.Fatal("actual ACK did not name one of the captured original identities")
 				}
-				if beforePredecessor && (!ack.ack.Selective || acknowledgedNumber <= predecessor.pack.SequenceNumber ||
-					bytes.Equal(ack.ack.MessageId, predecessor.pack.MessageId)) {
+				if falseReceipt {
 					t.Fatal("future protocol emitted a false cumulative or missing-original receipt")
 				}
 				fixture.forward(ack, fixture.senderIn)

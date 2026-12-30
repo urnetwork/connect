@@ -4,11 +4,12 @@
 // downstream owners; a UDP head with later data held must not strand those TCP tails.
 // Ancestor caps and ordinary proof, packet-policy and delivery checks remain,
 // except that a root's live limit below its nominal total (the memory brake)
-// does not refuse the exact next message of a sequence, its first one included, nor,
-// where the sequence holds later data and within ReceiveHeadRunMaxByteCount, the
-// consumer run just above it and a later message that its sender marks as its next, as
-// after the sequence started over (receivesNextWithLock). Such a marked message keeps
-// within ReceiveHeadRunMaxByteCount below the limit as well.
+// does not refuse the exact next message of a sequence, its first one and the one right
+// behind an opening that only carries the contract included, nor, where the sequence
+// holds later data and within ReceiveHeadRunMaxByteCount, the consumer run just above it
+// and a later message that its sender marks as its next, as after the sequence started
+// over (receivesNextWithLock). Such a marked message keeps within
+// ReceiveHeadRunMaxByteCount below the limit as well.
 package connect
 
 import (
@@ -25,6 +26,42 @@ func (self *ReceiveBufferSettings) receiveHeadRecoveryBudget() *TransferMemoryBu
 		return nil
 	}
 	return recovery
+}
+
+// The part of the recovery budget for messages without a promise, one for everyone who
+// has that budget, such as all clients of a device. It is given more only while at least
+// what it holds stays free, for the next messages of the sequences, however many such
+// messages arrive at once. Nil without that budget.
+func (self *ReceiveBufferSettings) unpromisedReceiveBudget() *TransferMemoryBudget {
+	recovery := self.receiveHeadRecoveryBudget()
+	if recovery == nil {
+		return nil
+	}
+	if recovery.unpromisedReceive.Load() == nil {
+		budget := newTransferMemoryBudgetLeavingWithParent(1, 0, recovery)
+		budget.SetTotalByteCount(max(0, self.ReceiveHeadRunMaxByteCount))
+		recovery.unpromisedReceive.CompareAndSwap(nil, budget)
+	}
+	return recovery.unpromisedReceive.Load()
+}
+
+// Pays for a message without a promise that found no room, such as a packet of a
+// call. It is always the next one: it is handed on as it arrives, and never waits
+// behind another. Nobody sends it again, so without this a call stood still for as
+// long as messages that wait for a slow connection kept all the room.
+func (self *ReceiveBuffer) takeUnpromisedReceiveOwner(scan receiveMemoryPackScan) *decodedPackOwner {
+	if !scan.nack {
+		return nil
+	}
+	budget := self.receiveBufferSettings.unpromisedReceiveBudget()
+	if budget == nil || !budget.TryReserve(scan.retainedByteCount) {
+		return nil
+	}
+	owner := inboundDecodedPackOwners.take()
+	owner.receiveItem.transferItem = transferItem{messageId: scan.messageId, sequenceNumber: scan.sequenceNumber,
+		memoryBudget: budget, queueByteCount: scan.retainedByteCount}
+	owner.receivePack.decodedOwner, owner.receivePack.receiveMemoryOwned = owner, true
+	return owner
 }
 
 // This fallback is fresh physical allocation, never proof authority or a
@@ -78,6 +115,13 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		(establishedContractShape || !scan.head && !scan.contractIdSet && !scan.contractFrameSet) && receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
 	platformCurrent := receivePlatformNextScan(sequence.source, scan) && scan.sequenceNumber == promise.ingressFloor
+	// A sequence often opens with its contract alone, and its first message comes
+	// right behind that, before the worker has verified it. The worker does so
+	// before it delivers the message.
+	behindOpening := consumer && !scan.legacy &&
+		!scan.head && !scan.contractFrameSet && receiveConsumerRecoverySession(scan) &&
+		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption()) &&
+		sequence.receivesBehindOpeningWithLock(scan.sequenceNumber)
 	// Already-delivered originals need bounded physical decode custody to
 	// repeat their ACK under DATA pressure. They never enter delivery again.
 	// The ordinary worker retains duplicate/receipt and contract checks.
@@ -86,10 +130,10 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 		scan.sequenceNumber < promise.ingressFloor &&
 		receiveConsumerRecoverySession(scan) &&
 		(decrypted || sequence.session == nil || !sequence.session.RequireEncryption())
-	allowed := establishedPast || provider && sequence.receiveWaitsForWithLock(scan.sequenceNumber) ||
-		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
+	allowed := establishedPast || provider ||
+		consumer && (promised || consumerPrefix || establishedCurrent || platformCurrent || behindOpening || sequence.receiveConsumerHeadBacklogWithLock(scan)) ||
 		opening && sequence.receiveConsumerOpeningBacklogWithLock()
-	next := scan.sequenceNumber == promise.ingressFloor || (consumer || provider) && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
+	next := scan.sequenceNumber == promise.ingressFloor || behindOpening || (consumer || provider) && sequence.receivesNextWithLock(scan.sequenceNumber, scan.head)
 	if promise.closed || sequence.ctx.Err() != nil ||
 		!next && !consumerPrefix && !establishedPast ||
 		!allowed ||
@@ -124,7 +168,9 @@ func (self *ReceiveBuffer) takeReceiveHeadRecoveryOwnerInSession(sequence *Recei
 				return nil
 			}
 			run = true
-		} else if !sequence.tryReserveHeadWithLock(budget, scan.messageId, scan.sequenceNumber, scan.retainedByteCount) {
+		} else if provider && !sequence.receiveWaitsForWithLock(scan.sequenceNumber) ||
+			!sequence.tryReserveHeadWithLock(budget, scan.messageId, scan.sequenceNumber, scan.retainedByteCount) {
+			// a provider's next message that nothing waits for stays within a lowered limit
 			return nil
 		}
 	}
@@ -150,8 +196,12 @@ func (self *ReceiveSequence) repeatAnswer(scan receiveMemoryPackScan, decrypted 
 	if !decrypted && self.session != nil && self.session.RequireEncryption() {
 		return false
 	}
-	return self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
-		compactContractRecoverySupported: true, unwrapped: !decrypted})
+	if self.ackWindow.repeatHead(sequenceAck{sequenceNumber: scan.sequenceNumber, messageId: scan.messageId,
+		compactContractRecoverySupported: true, unwrapped: !decrypted}) {
+		return true
+	}
+	self.ackWindow.turnedAway(scan.sequenceNumber, !decrypted, TransportTypeUnknown)
+	return false
 }
 
 // Root admission lock held. Pays byteCount for the next message (receivesNextWithLock)
@@ -235,6 +285,25 @@ func (self *ReceiveSequence) growHeadRecoveryWithLock(item *receiveItem, byteCou
 func (self *ReceiveSequence) receivesNextWithLock(number uint64, head bool) bool {
 	floor := self.holdPromise.ingressFloor
 	return number == floor || head && floor < number
+}
+
+// Root admission lock held. Whether number comes right behind an opening that only
+// carries the sequence's contract and that the worker has not handled yet. Nothing
+// else can come before it.
+func (self *ReceiveSequence) receivesBehindOpeningWithLock(number uint64) bool {
+	return number == 1 && self.holdPromise.ingressFloor == 0 && self.holdPromise.openingWaits
+}
+
+// The worker's queue took an opening that only carries the sequence's contract. It
+// takes no room of the messages, so it is not among their owners.
+func (self *ReceiveSequence) noteOpeningWaits() {
+	if self.receiveQueue == nil || self.receiveQueue.budget == nil {
+		return
+	}
+	root := self.receiveQueue.budget.admissionRoot()
+	root.admissionLock.Lock()
+	defer root.admissionLock.Unlock()
+	self.holdPromise.openingWaits = true
 }
 
 // Root admission lock held. Whether this sequence holds data past number: a
@@ -413,8 +482,8 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	state := &self.memoryPressure
 	loan := pack.ingressLoanByteCount
 	if promise.closed || self.ctx.Err() != nil || !self.receivesNextWithLock(item.sequenceNumber, item.head) ||
-		!self.receiveWaitsForWithLock(item.sequenceNumber) || budget.totalByteCount.Load() > rx.totalByteCount.Load() ||
-		state.reclaimOwner == owner || loan < 0 || loan > item.QueueByteCount() ||
+		budget.totalByteCount.Load() > rx.totalByteCount.Load() || state.reclaimOwner == owner ||
+		loan < 0 || loan > item.QueueByteCount() ||
 		loan > promise.ingressLoanByteCount || full > budget.totalByteCount.Load() {
 		return false
 	}
@@ -452,7 +521,8 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	}
 	// What it borrowed of the kept room returns there, as far as the memory has
 	// room for both. The rest is spent on it (tryReserveHeadWithLock).
-	spent := max(0, growth-budget.parent.roomByteCount(true))
+	waits := self.receiveWaitsForWithLock(item.sequenceNumber)
+	spent := max(0, growth-budget.parent.roomByteCount(waits))
 	spentPrefix, spentEscrow, ok := self.keptForHeadWithLock(item.messageId, item.sequenceNumber, spent, loan, pressureLoan)
 	if !ok {
 		return false
@@ -462,7 +532,7 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 	// their common ancestors admit only the net growth. Validate every target
 	// counter first so neither a release/reacquire gap nor transient double
 	// payment can reject a final footprint that fits the unchanged hard caps.
-	// This exact head drains its hold, so a root cut does not refuse it: the
+	// Where this exact head drains its hold, a root cut does not refuse it: the
 	// root admits up to its nominal total (tryReserveHeadRecoveryWithLock). One
 	// above the expected number takes all that it holds within the head run.
 	run := item.sequenceNumber != promise.ingressFloor
@@ -474,7 +544,10 @@ func (self *ReceiveSequence) recoverProviderReceiveDeliveryCredit(item *receiveI
 		if current == budget {
 			charge = full
 		}
-		total := current.headRecoveryTotalByteCount()
+		total := current.liveTotalByteCount()
+		if waits {
+			total = current.headRecoveryTotalByteCount()
+		}
 		used := current.usedByteCount.Load() + current.quotaByteCount.Load()
 		if total < charge || total-charge < used {
 			return false

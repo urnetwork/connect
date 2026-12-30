@@ -122,7 +122,6 @@ func newSendIdleChurnFixture(t *testing.T, configureSender func(*ClientSettings)
 		// fake time starts in 2000; contracts are required from every peer now
 		settings.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		settings.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		settings.ContractManagerSettings.LegacyCreateContract = false
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		return settings
 	}

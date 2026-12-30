@@ -460,6 +460,7 @@ func TestEarlyClientHellosOfASourceTakeABurstThenOneAnInterval(t *testing.T) {
 func TestRestartedOpportunisticResponderTakesTheClientHelloEarly(t *testing.T) {
 	ownedTestWireSynctest(t, func(t *testing.T) {
 		pair := newTlsWirePair(t, [2]Id{NewId(), NewId()}, [2]OutOfBandControl{}, func(side int, settings *ClientSettings) {
+			settings.EncryptionSettings.KeepSendsOnPeerSessionLoss = true
 			if side == 1 {
 				settings.EncryptionSettings.Mode = EncryptionModeOpportunistic
 			}

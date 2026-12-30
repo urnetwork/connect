@@ -87,30 +87,6 @@ func (self *stickyWire) control() int {
 	return control
 }
 
-// Records the audits a client sends to the control. Takes the frames it is given,
-// as every out-of-band control does.
-type stickyAuditOob struct {
-	*grantingClientOob
-	audits chan *protocol.PeerAudit
-}
-
-func (self *stickyAuditOob) SendControl(frames []*protocol.Frame, callback func([]*protocol.Frame, error)) {
-	for _, frame := range frames {
-		if frame.MessageType != protocol.MessageType_TransferPeerAudit {
-			continue
-		}
-		if message, err := FromFrame(frame); err == nil {
-			if audit, ok := message.(*protocol.PeerAudit); ok {
-				select {
-				case self.audits <- audit:
-				default:
-				}
-			}
-		}
-	}
-	self.grantingClientOob.SendControl(frames, callback)
-}
-
 type stickyRigSettings struct {
 	// the zero value of each mode is Off, so a rig states both
 	aMode   EncryptionMode
@@ -140,8 +116,6 @@ type stickyRig struct {
 	receivesB chan string
 	eventsA   chan EncryptionEventType
 	eventsB   chan EncryptionEventType
-	// the audits b sent
-	auditsB chan *protocol.PeerAudit
 	// what a's contracts carry, zero for no deadline
 	aContractDeadlineUnixMilli int64
 }
@@ -184,7 +158,6 @@ func newStickyRig(t *testing.T, ctx context.Context, rigSettings stickyRigSettin
 		bClientId: NewId(),
 		aWire:     &stickyWire{},
 		bWire:     &stickyWire{},
-		auditsB:   make(chan *protocol.PeerAudit, 1024),
 	}
 	contractExpiration := func(life time.Duration) (func() *int64, int64) {
 		if life == 0 {
@@ -241,19 +214,16 @@ func newStickyRig(t *testing.T, ctx context.Context, rigSettings stickyRigSettin
 		},
 		contractExpirationUnixMilli: aContractExpiration,
 	}
-	bOob := &stickyAuditOob{
-		grantingClientOob: &grantingClientOob{
-			sourceId: rig.bClientId,
-			settings: DefaultContractManagerSettings(),
-			destSecretKey: func(destinationId Id) ([]byte, bool) {
-				return rig.a.ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network)
-			},
-			destClientPublicKey: func(destinationId Id) []byte {
-				return rig.a.ClientKeyManager().PublicKey()
-			},
-			contractExpirationUnixMilli: bContractExpiration,
+	bOob := &grantingClientOob{
+		sourceId: rig.bClientId,
+		settings: DefaultContractManagerSettings(),
+		destSecretKey: func(destinationId Id) ([]byte, bool) {
+			return rig.a.ContractManager().GetProvideSecretKey(protocol.ProvideMode_Network)
 		},
-		audits: rig.auditsB,
+		destClientPublicKey: func(destinationId Id) []byte {
+			return rig.a.ClientKeyManager().PublicKey()
+		},
+		contractExpirationUnixMilli: bContractExpiration,
 	}
 
 	rig.a = NewClient(ctx, rig.aClientId, aOob, makeSettings(rigSettings.aMode, rigSettings.aSticky, rigSettings.mutateA))
@@ -693,20 +663,15 @@ func stickyPlaintextAfterASeal(t *testing.T, rig *stickyRig) error {
 }
 
 // b seals, then a, which has lost its cipher, sends plaintext. b acknowledges and
-// drops it, so the sequence keeps flowing, fires the event and audits the pack.
-// Once a is sealed again its frames arrive: the audit leaves on the next frame.
-func TestStickyRequiredDropsAndAuditsPlaintextAfterASeal(t *testing.T) {
+// drops it, so the sequence keeps flowing, and fires the event. Once a is sealed again
+// its frames arrive.
+func TestStickyRequiredDropsPlaintextAfterASeal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	rig := newStickyRig(t, ctx, stickyRigSettings{
 		aMode:   EncryptionModeOpportunistic,
 		bMode:   EncryptionModeOpportunistic,
 		bSticky: true,
-		mutateB: func(s *ClientSettings) {
-			s.SendPeerAudits = true
-			// each audit leaves on the sequence's next observation
-			s.ReceiveBufferSettings.MaxPeerAuditDuration = 0
-		},
 	})
 	if err := stickyPlaintextAfterASeal(t, rig); err != nil {
 		t.Fatalf("the plaintext frame was not acknowledged: %v", err)
@@ -732,16 +697,6 @@ func TestStickyRequiredDropsAndAuditsPlaintextAfterASeal(t *testing.T) {
 		t.Fatalf("the send after the reseal was refused: %v", err)
 	}
 	rig.receive(t, rig.receivesB, "resealed")
-	for {
-		select {
-		case audit := <-rig.auditsB:
-			if 0 < audit.BadMessageCount {
-				return
-			}
-		case <-rig.ctx.Done():
-			t.Fatal("the dropped pack was never audited")
-		}
-	}
 }
 
 // The twin with the setting off: the same pack is delivered, so what the test above

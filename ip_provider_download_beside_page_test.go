@@ -6,6 +6,7 @@ package connect
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"sync"
@@ -25,8 +26,15 @@ type exitPageFixture struct {
 	budget    *TransferMemoryBudget
 	client    *Client
 	clientNat *RemoteUserNatClient
+	// connects one more client to the exit
+	addClient func() (*Client, *RemoteUserNatClient)
 
 	stateLock sync.Mutex
+	// the clients beside the first one, by their flows' source ports
+	otherClients    map[int]*Client
+	otherClientNats map[int]*RemoteUserNatClient
+	// the exit's way to each client
+	clientRoutes map[Id]Route
 	// by the flow's source port
 	flows map[int]*natScriptedTcpFlow
 	// what each flow has received, by the same
@@ -34,35 +42,38 @@ type exitPageFixture struct {
 }
 
 // The exit's ledger is the iOS device's at its 32-MiB target, with the device's
-// two nats and its provider. The line back carries bytesPerSecond.
-func newExitPageFixture(t *testing.T, bytesPerSecond int) *exitPageFixture {
+// two nats and its provider. The line back carries bytesPerSecond. configure changes
+// the exit's settings.
+func newExitPageFixture(t *testing.T, bytesPerSecond int, configure ...func(*ClientSettings)) *exitPageFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	self := &exitPageFixture{t: t, ctx: ctx, budget: NewTransferMemoryBudgetWithParent(1398101, NewTransferMemoryBudget(mib(8))),
-		flows: map[int]*natScriptedTcpFlow{}, receivedByteCounts: map[int]int64{}}
+		flows: map[int]*natScriptedTcpFlow{}, receivedByteCounts: map[int]int64{},
+		otherClients: map[int]*Client{}, otherClientNats: map[int]*RemoteUserNatClient{}, clientRoutes: map[Id]Route{}}
 
-	newClient := func() *Client {
+	newClient := func(configure ...func(*ClientSettings)) *Client {
 		settings := DefaultClientSettings()
 		settings.Log = NewNoopLogger()
 		settings.EncryptionSettings.Mode = EncryptionModeOff
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
+		for _, configure := range configure {
+			configure(settings)
+		}
 		return NewClient(ctx, NewId(), NewNoContractClientOob(), settings)
 	}
-	self.client = newClient()
-	exit := newClient()
-	self.client.ContractManager().AddNoContractPeer(exit.ClientId())
-	exit.ContractManager().AddNoContractPeer(self.client.ClientId())
+	exit := newClient(configure...)
 
+	routes := []Route{}
 	newRoutes := func(client *Client) (Route, Route) {
 		out, in := make(Route, 32), make(Route, 32)
+		routes = append(routes, out, in)
 		client.RouteManager().UpdateTransport(NewSendGatewayTransportWithType(TransportTypeH1), []Route{out})
 		client.RouteManager().UpdateTransport(NewReceiveGatewayTransport(), []Route{in})
 		return out, in
 	}
-	clientOut, clientIn := newRoutes(self.client)
 	exitOut, exitIn := newRoutes(exit)
 	var lines sync.WaitGroup
-	line := func(from Route, to Route, serialization func(frame []byte) time.Duration) {
+	line := func(from Route, to func(frame []byte) Route, serialization func(frame []byte) time.Duration) {
 		forwardFlightGateTestLane(ctx, &lines, from, flightGateTestLaneSettings{
 			latency: 30 * time.Millisecond, queueFrames: 256,
 			prepare: func(frame []byte) (bool, <-chan struct{}) {
@@ -71,15 +82,22 @@ func newExitPageFixture(t *testing.T, bytesPerSecond int) *exitPageFixture {
 			},
 			deliver: func(frame []byte, _ uint64) {
 				select {
-				case to <- frame:
+				case to(frame) <- frame:
 				case <-ctx.Done():
 					MessagePoolReturn(frame)
 				}
 			},
 		})
 	}
-	line(clientOut, exitIn, func([]byte) time.Duration { return 0 })
-	line(exitOut, clientIn, func(frame []byte) time.Duration {
+	line(exitOut, func(frame []byte) Route {
+		path, err := FilteredTransferPath(frame)
+		if err != nil {
+			t.Error(err)
+		}
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		return self.clientRoutes[path.DestinationId]
+	}, func(frame []byte) time.Duration {
 		return time.Duration(len(frame)) * time.Second / time.Duration(bytesPerSecond)
 	})
 
@@ -105,7 +123,23 @@ func newExitPageFixture(t *testing.T, bytesPerSecond int) *exitPageFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	self.clientNat = NewRemoteUserNatClient(self.client, self.receive, []MultiHopId{RequireMultiHopId(exit.ClientId())}, protocol.ProvideMode_Public)
+	// as on a provider that has been up an hour
+	provider.returnSendNowForTest = silentSourceEvidenceNow
+	clients, clientNats := []*Client{}, []*RemoteUserNatClient{}
+	self.addClient = func() (*Client, *RemoteUserNatClient) {
+		client := newClient()
+		client.ContractManager().AddNoContractPeer(exit.ClientId())
+		exit.ContractManager().AddNoContractPeer(client.ClientId())
+		out, in := newRoutes(client)
+		self.stateLock.Lock()
+		self.clientRoutes[client.ClientId()] = in
+		self.stateLock.Unlock()
+		line(out, func([]byte) Route { return exitIn }, func([]byte) time.Duration { return 0 })
+		clientNat := NewRemoteUserNatClient(client, self.receive, []MultiHopId{RequireMultiHopId(exit.ClientId())}, protocol.ProvideMode_Public)
+		clients, clientNats = append(clients, client), append(clientNats, clientNat)
+		return client, clientNat
+	}
+	self.client, self.clientNat = self.addClient()
 
 	t.Cleanup(func() {
 		cancel()
@@ -116,14 +150,20 @@ func newExitPageFixture(t *testing.T, bytesPerSecond int) *exitPageFixture {
 		}
 		self.stateLock.Unlock()
 		lines.Wait()
-		self.clientNat.Close()
+		for _, clientNat := range clientNats {
+			clientNat.Close()
+		}
 		provider.Close()
-		for _, close := range []func(context.Context) error{self.exitNat.CloseAndWait, idleNat.CloseAndWait, self.client.CloseAndWait, exit.CloseAndWait} {
+		closes := []func(context.Context) error{self.exitNat.CloseAndWait, idleNat.CloseAndWait}
+		for _, client := range clients {
+			closes = append(closes, client.CloseAndWait)
+		}
+		for _, close := range append(closes, exit.CloseAndWait) {
 			if err := close(context.Background()); err != nil {
 				t.Error(err)
 			}
 		}
-		for _, route := range []Route{clientOut, clientIn, exitOut, exitIn} {
+		for _, route := range routes {
 			for len(route) != 0 {
 				MessagePoolReturn(<-route)
 			}
@@ -166,15 +206,26 @@ func (self *exitPageFixture) receive(_ TransferPath, _ protocol.ProvideMode, _ *
 			flow.receiveNext += uint32(len(tcp.payload))
 			self.receivedByteCounts[int(tcp.destinationPort)] += int64(len(tcp.payload))
 		}
-		ack = flow.packet(tcpFlagAck, 101, flow.receiveNext, nil)
+		if !flow.silent {
+			ack = flow.packet(tcpFlagAck, 101, flow.receiveNext, nil)
+		}
 	}()
 	if ack != nil {
 		self.send(ack)
 	}
 }
 
+// Sends an app's packet through its client, the first one unless its source port
+// is another's.
 func (self *exitPageFixture) send(packet []byte) {
-	if !self.clientNat.SendPacket(SourceId(self.client.ClientId()), protocol.ProvideMode_Network, packet, 0) {
+	client, clientNat := self.client, self.clientNat
+	sourcePort := int(binary.BigEndian.Uint16(packet[Ipv4HeaderSizeWithoutExtensions:]))
+	self.stateLock.Lock()
+	if other := self.otherClients[sourcePort]; other != nil {
+		client, clientNat = other, self.otherClientNats[sourcePort]
+	}
+	self.stateLock.Unlock()
+	if !clientNat.SendPacket(SourceId(client.ClientId()), protocol.ProvideMode_Network, packet, 0) {
 		MessagePoolReturn(packet)
 	}
 }
@@ -218,6 +269,77 @@ func (self *exitPageFixture) open(sourcePort int) *natScriptedTcpFlow {
 	return flow
 }
 
+// As open, through one more client.
+func (self *exitPageFixture) openThroughAnotherClient(sourcePort int) *natScriptedTcpFlow {
+	self.t.Helper()
+	client, clientNat := self.addClient()
+	self.stateLock.Lock()
+	self.otherClients[sourcePort], self.otherClientNats[sourcePort] = client, clientNat
+	self.stateLock.Unlock()
+	return self.open(sourcePort)
+}
+
+// The flow's app acknowledges nothing until acknowledge.
+func (self *exitPageFixture) keepSilent(flow *natScriptedTcpFlow) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	flow.silent = true
+}
+
+// The flow's app acknowledges all that it has, and what comes from now on.
+func (self *exitPageFixture) acknowledge(flow *natScriptedTcpFlow) {
+	self.stateLock.Lock()
+	flow.silent = false
+	ack := flow.packet(tcpFlagAck, 101, flow.receiveNext, nil)
+	self.stateLock.Unlock()
+	self.send(ack)
+}
+
+// The flow's app sends the packets after what its site has, and behind each one an
+// acknowledgement alone, all in messages of their own.
+func (self *exitPageFixture) upload(flow *natScriptedTcpFlow, site *natGapUpstream, packetCount int) {
+	const payloadByteCount = 1200
+	next := 101 + uint32(len(site.bytes()))
+	send := func(payload []byte) {
+		self.stateLock.Lock()
+		packet := flow.packet(tcpFlagAck, next, flow.receiveNext, payload)
+		self.stateLock.Unlock()
+		self.send(packet)
+		next += uint32(len(payload))
+		time.Sleep(time.Millisecond)
+	}
+	for range packetCount {
+		send(make([]byte, payloadByteCount))
+		send(nil)
+	}
+}
+
+// The flow's app uploads without an end and has at most packetCount packets under way.
+// Behind each one it sends an acknowledgement alone.
+func (self *exitPageFixture) uploadUnderWay(flow *natScriptedTcpFlow, site *natGapUpstream, packetCount int) {
+	go func() {
+		const payloadByteCount = 1200
+		start := site.byteCount()
+		for sent := 0; ; {
+			select {
+			case <-self.ctx.Done():
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if packetCount*payloadByteCount <= start+sent-site.byteCount() {
+				continue
+			}
+			for _, payload := range [][]byte{make([]byte, payloadByteCount), nil} {
+				self.stateLock.Lock()
+				packet := flow.packet(tcpFlagAck, 101+uint32(start+sent), flow.receiveNext, payload)
+				self.stateLock.Unlock()
+				self.send(packet)
+				sent += len(payload)
+			}
+		}
+	}()
+}
+
 // The flow's site sends without an end.
 func (self *exitPageFixture) download(flow *natScriptedTcpFlow) {
 	go func() {
@@ -228,6 +350,17 @@ func (self *exitPageFixture) download(flow *natScriptedTcpFlow) {
 			}
 		}
 	}()
+}
+
+// The phone's other work leaves so much of the exit's ledger until it is over.
+func (self *exitPageFixture) leaveFree(byteCount ByteCount) (over func()) {
+	self.t.Helper()
+	synctest.Wait()
+	others := self.budget.Available() - byteCount
+	if others <= 0 || !self.budget.TryReserve(others) {
+		self.t.Fatal("the phone has no room for its other work")
+	}
+	return func() { self.budget.Release(others) }
 }
 
 // Takes so much of the exit's ledger that it is just short of the room for one

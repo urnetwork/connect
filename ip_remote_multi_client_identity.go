@@ -3,6 +3,8 @@ package connect
 import (
 	"context"
 	"sync"
+
+	"github.com/urnetwork/connect/protocol"
 )
 
 // Window identity persistence (PROXYDRAIN1.md §3.5).
@@ -17,8 +19,10 @@ import (
 // A `MultiClientIdentityStore` closes that gap: the generator records each
 // live (window client identity, destination) pair as it forms, and a
 // restarted process restores the pairs — reusing the SAME client id,
-// jwt, and instance id against the SAME destination, so the provider's
-// flows resume instead of orphaning. The store is provided by the embedding
+// jwt, instance id and provide secret keys against the SAME destination, so
+// the provider's flows resume instead of orphaning. A store that leaves out the
+// keys (an app's file) restores the destinations alone: each gets a new client,
+// and the one before it is retired. The store is provided by the embedding
 // host (e.g. the proxy service persists per hosted device in redis with a
 // short ttl); with no store set, behavior is exactly as before.
 
@@ -35,6 +39,25 @@ type WindowClientIdentity struct {
 	// provider shows where it is without discovery. nil when unknown: a fixed
 	// destination, or an identity stored before locations were kept.
 	Location *ProviderLocation
+	// LocationMatch is the level discovery found the destination provider at,
+	// so a restored identity outside the requested location is still known to
+	// be (ip_remote_multi_client_strict_location.go). Exact in an identity
+	// stored before levels were kept, and from a store that leaves it out.
+	LocationMatch LocationMatch
+	// ProvideSecretKeys are this client's own, by provide mode, so pages load
+	// right away when it comes back. Kept beside ByJwt and treated like it.
+	// Shared between copies of an identity and never changed. Empty in an
+	// identity from a store that leaves them out, or stored before they were
+	// kept.
+	ProvideSecretKeys map[protocol.ProvideMode][]byte
+}
+
+// The keys of a new window client, one for each mode NewClientContext enables.
+func newWindowProvideSecretKeys() map[protocol.ProvideMode][]byte {
+	return map[protocol.ProvideMode][]byte{
+		protocol.ProvideMode_Network: newProvideSecretKey(),
+		protocol.ProvideMode_Stream:  newProvideSecretKey(),
+	}
 }
 
 // MultiClientIdentityStore persists the live window identities across a
@@ -118,7 +141,9 @@ type windowIdentityState struct {
 	// carry SEVERAL identities (the window may run more than one client to
 	// the same destination, e.g. a racy initial double-expand), so each
 	// take pops one. Consumed at most once: a failed reuse falls back to
-	// minting, never to a second restore.
+	// minting, never to a second restore. Only one that is left behind for a
+	// new client comes back when that client cannot be registered
+	// (PutBackRestored).
 	restored map[MultiHopId][]*WindowClientIdentity
 	// the live pairs, by client id, mirrored to the store on every change
 	live map[Id]*WindowClientIdentity
@@ -335,6 +360,19 @@ func (self *windowIdentityState) RestoredLocation(destination MultiHopId) *Provi
 	return nil
 }
 
+// The level a restored identity for the destination was found at, exact when
+// none pending reuse was found outside the requested location.
+func (self *windowIdentityState) RestoredLocationMatch(destination MultiHopId) LocationMatch {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	for _, identity := range self.restored[destination] {
+		if identity != nil && identity.LocationMatch != LocationMatchExact {
+			return identity.LocationMatch.Normalize()
+		}
+	}
+	return LocationMatchExact
+}
+
 // TakeRestored consumes one restored identity for a destination, if any.
 func (self *windowIdentityState) TakeRestored(destination MultiHopId) *WindowClientIdentity {
 	identity, _ := self.TakeRestoredContext(self.ctx, destination)
@@ -359,6 +397,14 @@ func (self *windowIdentityState) TakeRestoredContext(ctx context.Context, destin
 		self.restored[destination] = identities[1:]
 	}
 	return identity, nil
+}
+
+// PutBackRestored makes a taken identity pending again: its destination got no
+// client. The store has it until the next client is recorded.
+func (self *windowIdentityState) PutBackRestored(identity *WindowClientIdentity) {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	self.restored[identity.Destination] = append(self.restored[identity.Destination], identity)
 }
 
 // ForgetRestored drops every identity still pending reuse for a destination

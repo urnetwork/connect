@@ -33,6 +33,8 @@ type tcpSynRetryRequest struct {
 	openingOverflow        bool
 	openingRaceWinner      *multiClientAffinitySelection
 	openingRaceWinnerEpoch uint64
+	// The exit a silent exit hedge added (addedExitField), nil otherwise.
+	addedClient *multiClientChannel
 }
 
 // The flow lock guards cache/queue references. Packet and credit remain live
@@ -63,6 +65,8 @@ type tcpSynRetry struct {
 	retryLineage uint64
 	references   uint32
 	queued       bool
+	// The exit that had the SYN went without an answer, so the next one gets it.
+	exitGone bool
 	// Weak index links are detached before final credit release. Cache or
 	// queued/in-flight references own the struct throughout membership.
 	publicationPrevious, publicationNext *tcpSynRetry
@@ -70,8 +74,11 @@ type tcpSynRetry struct {
 	publicationRetired                   atomic.Bool
 	// Queue-local token; the dispatcher snapshots it before releasing the lock.
 	raceOrder uint64
-	next      *tcpSynRetry
-	released  *tcpSynRetry
+	// The exit a silent exit hedge added while the flow waited, for its retries
+	// (offerAddedExit); guarded by the flow lock.
+	addedClient *multiClientChannel
+	next        *tcpSynRetry
+	released    *tcpSynRetry
 }
 
 func (self *parsedPacketGroup) isSynRetry() bool {
@@ -196,8 +203,8 @@ func (self *parsedPacketGroup) noteSynRetryControlMaterializedWithLock(index int
 			return
 		}
 	}
-	if update.synRetryMaterializedOrder < order || update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex < index {
-		update.synRetryMaterializedOrder, update.synRetryMaterializedIndex = order, index
+	if update.synRetryMaterializedOrder < order || update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex < int32(index) {
+		update.synRetryMaterializedOrder, update.synRetryMaterializedIndex = order, int32(index)
 		if owner := update.synRetry; owner != nil && self.isSynRetry() &&
 			owner.serial == self.synRetry.serial && owner.openingSerial == self.synRetry.openingSerial &&
 			owner.openingSerial == update.synOpeningSerial {
@@ -212,7 +219,7 @@ func (self *parsedPacketGroup) noteSynRetryControlMaterializedWithLock(index int
 func (self *parsedPacketGroup) currentSynRetryControlMaterializationWithLock(index int) bool {
 	update := self.collapseAdmission.update
 	order := self.collapseOrder()
-	return order != 0 && update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex == index
+	return order != 0 && update.synRetryMaterializedOrder == order && update.synRetryMaterializedIndex == int32(index)
 }
 
 // Materialization has already published source control. These actual borrowed
@@ -315,6 +322,7 @@ func (self sendGroupDisposition) retainSynRetry(source *SendSequence, frames []*
 		}
 		if continuous {
 			owner.retryLineage = previous.retryLineage
+			owner.addedClient = previous.addedClient
 			count := min(len(previous.refusedRemoteIds), cap(owner.refusedRemoteIds))
 			owner.refusedRemoteIds = append(owner.refusedRemoteIds, previous.refusedRemoteIds[:count]...)
 			owner.remoteRefusalOverflow = previous.remoteRefusalOverflow || count != len(previous.refusedRemoteIds)
@@ -366,7 +374,7 @@ func (self *multiClientChannelUpdate) releaseSynRetryMemory() {
 			parent.removeSynPublicationOwner(owner)
 		}
 		owner.packet, owner.credit, owner.update, owner.next, owner.readiness = nil, nil, nil, nil, nil
-		owner.openingSelection = nil
+		owner.openingSelection, owner.addedClient = nil, nil
 		owner.refusedRemoteIds, owner.remoteRefusalOverflow = nil, false
 		if ready != nil {
 			ready.closed.Store(true)
@@ -638,13 +646,14 @@ func (self *RemoteUserNatMultiClient) dispatchSynRetry(owner *tcpSynRetry, order
 	packet := MessagePoolShareReadOnly(owner.packet)
 	openingSerial := owner.openingSerial
 	openingSelection := owner.openingSelection
+	addedClient := owner.addedClient
 	update.stateLock.Unlock()
 	path, payload, err := ParseIpPathWithPayload(packet)
 	if err != nil {
 		MessagePoolReturn(packet)
 		return
 	}
-	request := &tcpSynRetryRequest{source: owner.source, provideMode: owner.provideMode, pin: owner.pin, update: update, serial: owner.serial, raceOrder: order, openingSerial: openingSerial, openingSelection: openingSelection}
+	request := &tcpSynRetryRequest{source: owner.source, provideMode: owner.provideMode, pin: owner.pin, update: update, serial: owner.serial, raceOrder: order, openingSerial: openingSerial, openingSelection: openingSelection, addedClient: addedClient}
 	group := &parsedPacketGroup{
 		ipPath: path, pinAppId: owner.pin.appId, pinSite: owner.pin.site, byteCount: ByteCount(len(packet)), synRetry: request,
 		affinitySynReuse: openingSerial != 0 && openingSelection != nil,

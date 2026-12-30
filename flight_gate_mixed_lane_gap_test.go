@@ -220,9 +220,6 @@ type mixedLaneOptions struct {
 	slowStepAfter              time.Duration
 	slowSerializationAfterStep time.Duration
 	slowQueueFrames            int
-	// reliableAdmissionUnbounded turns off FLIGHTGATEFIX §22's delivery
-	// bound, which is the arm the reproduction measured before it existed.
-	reliableAdmissionUnbounded bool
 	// Historical queue-depth controls need a constant send window and no H1
 	// service pacing, independently of the process's shipping default.
 	constantSendWindow bool
@@ -230,9 +227,6 @@ type mixedLaneOptions struct {
 	applicationPacing bool
 	// resendBudget overrides ResendQueueMaxByteCount; zero keeps the default.
 	resendBudget ByteCount
-	// deferredItemIsLateForTheScoreboard turns on FLIGHTGATEFIX §23.2's
-	// narrowing, which is off in the landed tree.
-	deferredItemIsLateForTheScoreboard bool
 	// deferTimeoutResendBackoffOff turns off FLIGHTGATEFIX §24.3's deferral
 	// backoff, which is the shape the campaign's storm runs measured.
 	deferTimeoutResendBackoffOff bool
@@ -241,16 +235,6 @@ type mixedLaneOptions struct {
 	// (2.75 to 2.9 s without a cumulative advance) (FLIGHTGATEFIX §25.1).
 	slowStallAfter time.Duration
 	slowStallFor   time.Duration
-	// slowStallAfterFrames starts the stall behind that many frames of the
-	// slow lane instead of at a time since the harness began, so it falls in
-	// the same place of a transfer however loaded the machine is.
-	slowStallAfterFrames int64
-	// reliableTimerUsesDeviation turns on FLIGHTGATEFIX §25.2's RFC 6298
-	// timer, off in the landed tree.
-	reliableTimerUsesDeviation bool
-	// reliableLaneProvenRecovery turns on FLIGHTGATEFIX §26.2's lane rule,
-	// off in the landed tree.
-	reliableLaneProvenRecovery bool
 	// fastFlightMessageLimit bounds what the direct lane's unreliable flight
 	// admits, so a test can vary the healing rate the flight allows
 	// (FLIGHTGATEFIX §29.4). Zero keeps the carrier's own limit.
@@ -362,16 +346,8 @@ func newMixedLaneHarnessWithOptions(
 		settings.ReceiveBufferSettings.IdleTimeout = 120 * time.Second
 		settings.SendBufferSettings.DeferTimeoutResendWhileCumulativeProgress =
 			options.deferTimeoutResend
-		settings.SendBufferSettings.ReliableAdmissionBoundedByDelivery =
-			!options.reliableAdmissionUnbounded
-		settings.SendBufferSettings.DeferredItemIsLateForTheScoreboard =
-			options.deferredItemIsLateForTheScoreboard
 		settings.SendBufferSettings.DeferTimeoutResendBackoff =
 			!options.deferTimeoutResendBackoffOff
-		settings.SendBufferSettings.ReliableTimerUsesDeviation =
-			options.reliableTimerUsesDeviation
-		settings.SendBufferSettings.ReliableLaneProvenRecovery =
-			options.reliableLaneProvenRecovery
 		if 0 < options.receiveQueueMaxByteCount {
 			settings.ReceiveBufferSettings.ReceiveQueueMaxByteCount =
 				options.receiveQueueMaxByteCount
@@ -690,18 +666,12 @@ func newMixedLaneHarnessWithOptions(
 			},
 		}
 		if 0 < serialization {
-			slowFrames := int64(0)
 			settings.serialization = func() time.Duration {
 				pace := serialization
 				if stepped := slowSerializationNow(); to == receiverInSlow && 0 < stepped {
 					pace = stepped
 				}
-				if to == receiverInSlow && 0 < options.slowStallAfterFrames {
-					// the lane sends one frame at a time, so all behind this one wait with it
-					if slowFrames += 1; slowFrames == options.slowStallAfterFrames {
-						pace += options.slowStallFor
-					}
-				} else if to == receiverInSlow && 0 < options.slowStallFor {
+				if to == receiverInSlow && 0 < options.slowStallFor {
 					since := time.Since(harnessStart)
 					if options.slowStallAfter <= since &&
 						since < options.slowStallAfter+options.slowStallFor {

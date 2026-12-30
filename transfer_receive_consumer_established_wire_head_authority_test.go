@@ -12,19 +12,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func testConsumerEstablishedFullHeadAuthority(t *testing.T, expired bool) bool {
+func testConsumerEstablishedFullHeadAuthority(t *testing.T, expired bool, grouped bool) bool {
 	t.Helper()
 	fault := "bad-mac"
 	if expired {
 		fault = "expired"
 	}
-	return testConsumerEstablishedProofAuthority(t, fault, false)
+	return testConsumerEstablishedProofAuthority(t, fault, false, grouped)
 }
 
 // Negative wires retain the public sender's identity, payload and signed
 // contract. The non-Head arm changes only the shape before the selected fault;
 // the public successor-switch regression separately proves that shape's origin.
-func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead bool) bool {
+func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead bool, grouped bool) bool {
 	t.Helper()
 	expired, wrongSource := fault == "expired", fault == "source"
 	if fault != "bad-mac" && !expired && !wrongSource {
@@ -70,6 +70,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 			deadline = time.Now().Add(time.Second)
 		}
 		fixture, log, forward, reverse := newConsumerEstablishedWireHeadFixture(t, false, rx, recovery, packBudget, deadline, stage)
+		fixture.receiver.settings.ReceiveBufferSettings.SuppressGroupedAck = !grouped
 		last := map[uint32]uint64{}
 		warm := consumerEstablishedWireHeadWrite(t, fixture, last)
 		fixture.forward(warm, fixture.receiverIn)
@@ -86,6 +87,7 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 		foreignTail := consumerForeignHeadWrite(t, fixture, last, 1)
 		foreign := consumerForeignHeadSequence(t, fixture, foreignHead)
 		fixture.forward(foreignTail, fixture.receiverIn)
+		fixture.wantNoPromise(grouped, foreignTail)
 		foreignId := RequireIdFromBytes(foreignTail.pack.MessageId)
 		foreignOwner := foreign.receiveQueue.GetByMessageId(foreignId)
 		if foreignOwner == nil || foreignOwner.committed || foreignOwner.memoryBudget != rx || foreignOwner.QueueByteCount() != foreignBytes ||
@@ -249,7 +251,11 @@ func testConsumerEstablishedProofAuthority(t *testing.T, fault string, nonHead b
 }
 
 func TestReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac(t *testing.T) {
-	funded := testConsumerEstablishedFullHeadAuthority(t, false)
+	withBothAckForms(t, testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac)
+}
+
+func testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac(t *testing.T, grouped bool) {
+	funded := testConsumerEstablishedFullHeadAuthority(t, false, grouped)
 	if t.Failed() {
 		return
 	}
@@ -260,7 +266,11 @@ func TestReceiveConsumerEstablishedFullHeadPaidStorageDoesNotVerifyBadMac(t *tes
 }
 
 func TestReceiveConsumerEstablishedFullHeadPaidStorageDoesNotExtendSignedExpiry(t *testing.T) {
-	funded := testConsumerEstablishedFullHeadAuthority(t, true)
+	withBothAckForms(t, testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotExtendSignedExpiry)
+}
+
+func testReceiveConsumerEstablishedFullHeadPaidStorageDoesNotExtendSignedExpiry(t *testing.T, grouped bool) {
+	funded := testConsumerEstablishedFullHeadAuthority(t, true, grouped)
 	if t.Failed() {
 		return
 	}

@@ -26,58 +26,58 @@ const (
 // diagnostics. Flow counts describe first packets; socket counts can be larger
 // when a dial retries. Reads are concurrent-safe, not an atomic multi-field view.
 type EgressRealismStats struct {
-	TcpFlowCount             uint64
-	UdpFlowCount             uint64
-	ShadowFlowCount          uint64
-	MirrorFlowCount          uint64
-	InvalidTtlFlowCount      uint64
-	PreConnectSocketCount    uint64
-	PostConnectSocketCount   uint64
-	SocketUnavailableCount   uint64
-	TtlMatchCount            uint64
-	TtlMismatchCount         uint64
-	TtlReadErrorCount        uint64
-	TtlApplyCount            uint64
-	TtlApplyErrorCount       uint64
+	TcpFlowCount           uint64
+	UdpFlowCount           uint64
+	ShadowFlowCount        uint64
+	MirrorFlowCount        uint64
+	InvalidTtlFlowCount    uint64
+	PreConnectSocketCount  uint64
+	PostConnectSocketCount uint64
+	SocketUnavailableCount uint64
+	TtlMatchCount          uint64
+	TtlMismatchCount       uint64
+	TtlReadErrorCount      uint64
+	TtlApplyCount          uint64
+	TtlApplyErrorCount     uint64
+
+	// Deprecated: always 0. Removed with the next module path.
 	KeepAliveApplyErrorCount uint64
 }
 
 // Shared across the owning NAT's protocols, families, and dispatch shards.
 type egressRealismCounters struct {
-	tcpFlowCount             atomic.Uint64
-	udpFlowCount             atomic.Uint64
-	shadowFlowCount          atomic.Uint64
-	mirrorFlowCount          atomic.Uint64
-	invalidTtlFlowCount      atomic.Uint64
-	preConnectSocketCount    atomic.Uint64
-	postConnectSocketCount   atomic.Uint64
-	socketUnavailableCount   atomic.Uint64
-	ttlMatchCount            atomic.Uint64
-	ttlMismatchCount         atomic.Uint64
-	ttlReadErrorCount        atomic.Uint64
-	ttlApplyCount            atomic.Uint64
-	ttlApplyErrorCount       atomic.Uint64
-	keepAliveApplyErrorCount atomic.Uint64
+	tcpFlowCount           atomic.Uint64
+	udpFlowCount           atomic.Uint64
+	shadowFlowCount        atomic.Uint64
+	mirrorFlowCount        atomic.Uint64
+	invalidTtlFlowCount    atomic.Uint64
+	preConnectSocketCount  atomic.Uint64
+	postConnectSocketCount atomic.Uint64
+	socketUnavailableCount atomic.Uint64
+	ttlMatchCount          atomic.Uint64
+	ttlMismatchCount       atomic.Uint64
+	ttlReadErrorCount      atomic.Uint64
+	ttlApplyCount          atomic.Uint64
+	ttlApplyErrorCount     atomic.Uint64
 }
 
 // Returns this NAT's bounded aggregate counters without retaining flow details.
 func (self *LocalUserNat) EgressRealismStats() EgressRealismStats {
 	c := &self.egressRealism
 	return EgressRealismStats{
-		TcpFlowCount:             c.tcpFlowCount.Load(),
-		UdpFlowCount:             c.udpFlowCount.Load(),
-		ShadowFlowCount:          c.shadowFlowCount.Load(),
-		MirrorFlowCount:          c.mirrorFlowCount.Load(),
-		InvalidTtlFlowCount:      c.invalidTtlFlowCount.Load(),
-		PreConnectSocketCount:    c.preConnectSocketCount.Load(),
-		PostConnectSocketCount:   c.postConnectSocketCount.Load(),
-		SocketUnavailableCount:   c.socketUnavailableCount.Load(),
-		TtlMatchCount:            c.ttlMatchCount.Load(),
-		TtlMismatchCount:         c.ttlMismatchCount.Load(),
-		TtlReadErrorCount:        c.ttlReadErrorCount.Load(),
-		TtlApplyCount:            c.ttlApplyCount.Load(),
-		TtlApplyErrorCount:       c.ttlApplyErrorCount.Load(),
-		KeepAliveApplyErrorCount: c.keepAliveApplyErrorCount.Load(),
+		TcpFlowCount:           c.tcpFlowCount.Load(),
+		UdpFlowCount:           c.udpFlowCount.Load(),
+		ShadowFlowCount:        c.shadowFlowCount.Load(),
+		MirrorFlowCount:        c.mirrorFlowCount.Load(),
+		InvalidTtlFlowCount:    c.invalidTtlFlowCount.Load(),
+		PreConnectSocketCount:  c.preConnectSocketCount.Load(),
+		PostConnectSocketCount: c.postConnectSocketCount.Load(),
+		SocketUnavailableCount: c.socketUnavailableCount.Load(),
+		TtlMatchCount:          c.ttlMatchCount.Load(),
+		TtlMismatchCount:       c.ttlMismatchCount.Load(),
+		TtlReadErrorCount:      c.ttlReadErrorCount.Load(),
+		TtlApplyCount:          c.ttlApplyCount.Load(),
+		TtlApplyErrorCount:     c.ttlApplyErrorCount.Load(),
 	}
 }
 
@@ -236,25 +236,5 @@ func (self *providerEgressTarget) apply(raw syscall.RawConn, ipv6 bool) {
 		}
 	}); err != nil && c != nil {
 		c.socketUnavailableCount.Add(1)
-	}
-}
-
-// An explicit provider override is independent of the control-plane recovery
-// cadence. Nil preserves all existing settings, including custom host dials.
-func configureProviderKeepAlive(conn net.Conn, config *net.KeepAliveConfig, counters *egressRealismCounters) {
-	if config == nil {
-		return
-	}
-	setter, ok := conn.(interface {
-		SetKeepAliveConfig(net.KeepAliveConfig) error
-	})
-	if !ok {
-		if counters != nil {
-			counters.keepAliveApplyErrorCount.Add(1)
-		}
-		return
-	}
-	if err := setter.SetKeepAliveConfig(*config); err != nil && counters != nil {
-		counters.keepAliveApplyErrorCount.Add(1)
 	}
 }

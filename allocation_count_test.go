@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
+	"runtime/metrics"
 	"strings"
 	"testing"
 	"time"
@@ -24,18 +26,23 @@ const allocationCountForeignEnv = "URNETWORK_TEST_ALLOCATION_COUNT_FOREIGN"
 // during the runs. The child runs this test alone, with the existing
 // same-binary, exact-root re-execution pattern (messagePoolSnapshotInFreshProcess).
 // Besides the test, its only goroutines are the testing framework's, waiting
-// for the test, and glog's flush daemon, asleep on a 30 s ticker started with
-// the process. So the count is the measured code's alone, exact as
-// AllocsPerRun reports it. The live heap, the goroutine stacks and the memory
-// profile are the process's too, so a test that reads them as its owners'
-// cost runs here for the same reason. It has one processor, as AllocsPerRun
-// sets for its runs: with many, the live heap reads now and then a few KiB more
-// than the test holds.
+// for the test, and those that start with the process (glog's flush daemon, the
+// refresh of a provider's local networks), which allocate in their first turn and
+// then wait: they have had it when the body begins. So the count is the measured
+// code's alone, exact as AllocsPerRun reports it. The live heap, the goroutine
+// stacks and the memory profile are the process's too, so a test that reads them
+// as its owners' cost runs here for the same reason. It has one processor, as
+// AllocsPerRun sets for its runs: with many, the live heap reads now and then a
+// few KiB more than the test holds.
 func allocationsInFreshProcess(t *testing.T) bool {
 	t.Helper()
 	if root := os.Getenv(allocationCountRootEnv); root != "" {
 		if root != t.Name() {
 			t.Fatalf("allocation count child selected %q, running %q", root, t.Name())
+		}
+		runnable := []metrics.Sample{{Name: "/sched/goroutines/runnable:goroutines"}}
+		for metrics.Read(runnable); 0 < runnable[0].Value.Uint64(); metrics.Read(runnable) {
+			runtime.Gosched()
 		}
 		return false
 	}

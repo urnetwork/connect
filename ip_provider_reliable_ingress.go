@@ -46,14 +46,14 @@ func (s *receiveCapacitySignal) notify() {
 // A denied security policy is an intentional consume/reset, not congestion.
 //
 // Decode workspace is transient and shared by every source: the data budget,
-// then one prepaid fallback slot per kind. No workspace now is not a failure
-// of this frame, whose receipt would cancel this source's whole sequence
-// because another source was decoding. The frame is deferred on its receipt
-// instead, and this sequence's worker retries it on either workspace's
-// capacity edge. Later data of the sequence queues behind deferred data, so
-// each flow reaches the NAT in arrival order. A small control never queues:
-// as at final admission it may pass pending data, which it can release. A
-// frame of a source that finds every place taken
+// then one prepaid fallback slot per kind, one after the other
+// (awaitIngressSlot). A frame that only the data budget can hold, which has no
+// room now, does not fail: its receipt would cancel this source's whole
+// sequence. It is deferred on its receipt instead, and this sequence's worker
+// retries it on the budget's capacity edge. Later data of the sequence queues
+// behind deferred data, so each flow reaches the NAT in arrival order. A small
+// control never queues behind it: as at final admission it may pass pending
+// data, which it can release. A frame of a source that finds every place taken
 // (acquireSourceLifecycleOrFull) is deferred the same way.
 func (self *RemoteUserNatProvider) receiveReliableFrames(source TransferPath, frames []*protocol.Frame, peer Peer) {
 	for _, frame := range frames {
@@ -120,10 +120,10 @@ func (self *RemoteUserNatProvider) receiveReliableFrame(source TransferPath, fra
 			}
 			return receiveDeliveryWaiting
 		}
-		memory, admitted = reserveNatMemory(fallback, fallbackBytes)
+		memory, admitted = self.awaitIngressSlot(fallback, fallbackBytes)
 		if !admitted {
 			self.memoryOperations.finish()
-			return receiveDeliveryWaiting
+			return receiveDeliveryRejected
 		}
 	}
 	defer self.finishMemoryOperation(&memory)
@@ -204,8 +204,8 @@ type providerReliablePacket struct {
 
 // How long a connect that finds no room is held for some, and behind how many
 // separate ranges of messages delivered early (receiveImmediateHistory), as a
-// part of what the history holds. The messages behind a held one stay without a
-// cumulative receipt, so it is held for a moment only.
+// part of the deliveries that its sequence has open at once. The messages behind a
+// held one stay without a cumulative receipt, so it is held for a moment only.
 const (
 	providerOpeningHoldTime         = 1 * time.Second
 	providerOpeningHoldRangeDivisor = 2
@@ -226,7 +226,8 @@ func (owner *providerReliablePacket) waitForRoom() receiveDeliveryAttempt {
 		operation.roomNanos = now
 		operation.roomTimer = time.AfterFunc(providerOpeningHoldTime, queue.notify)
 	}
-	if now-operation.roomNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(providerOpeningHoldRangeDivisor) {
+	if now-operation.roomNanos < int64(providerOpeningHoldTime) && !queue.sequence.immediateDeliveryHistory.Load().filled(
+		min(receiveImmediateDeliveryMaxCount, queue.maxCount), providerOpeningHoldRangeDivisor) {
 		return receiveDeliveryWaiting
 	}
 	owner.provider.localUserNat.flowCounters.tcp.openingDropped()
@@ -244,25 +245,32 @@ func (self *RemoteUserNatProvider) queueReliablePacket(source TransferPath, peer
 		return
 	}
 	owner := &providerReliablePacket{provider: self, source: source, peer: peer, packet: packet}
+	budget := self.localUserNat.settings.MemoryBudget
+	// an acknowledgement takes no reservation (enterNat): counted, never refused
+	countedByteCount := ByteCount(0)
+	if budget != nil && protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, packet) {
+		countedByteCount = natSendPacketsMemoryByteCount([][]byte{packet})
+		budget.Count(countedByteCount)
+	}
 	owner.operation = peer.deliveryReceipt().operation(flow, smallNatControlPacket(packet),
 		self.localUserNat.reliableCapacity.subscribe, owner.enterNat, func() {
 			MessagePoolReturn(owner.packet)
 			owner.packet = nil
 			owner.credit.release()
 			owner.memory.release()
+			budget.Uncount(countedByteCount)
 			self.releaseSourceLifecycle(source.SourceId, lifecycle)
 		})
 	if owner.operation == nil {
 		MessagePoolReturn(packet)
+		budget.Uncount(countedByteCount)
 		self.releaseSourceLifecycle(source.SourceId, lifecycle)
 		return
 	}
 	owner.operation.pipelined = true
 	// All sources are subscribed by the sequence worker before attempting.
 	owner.operation.contexts = []<-chan struct{}{self.ctx.Done(), self.localUserNat.ctx.Done(), lifecycle.ctx.Done()}
-	if budget := self.localUserNat.settings.MemoryBudget; budget != nil {
-		owner.operation.budget = budget
-	}
+	owner.operation.budget = budget
 }
 
 // Source retirement is terminal even before its asynchronous NAT tombstone.
@@ -286,9 +294,6 @@ func (owner *providerReliablePacket) enterNat() receiveDeliveryAttempt {
 	protocolOnly := protocolOnlyFrame(protocol.MessageType_IpIpPacketToProvider, true, owner.packet)
 	if !protocolOnly && owner.memory.budget == nil && nat.settings.MemoryBudget != nil {
 		if result, taken := owner.takeNatMemory(); !taken {
-			if result == receiveDeliveryWaiting {
-				return owner.waitForRoom()
-			}
 			return result
 		}
 	}
@@ -320,18 +325,19 @@ func (owner *providerReliablePacket) takeNatMemory() (receiveDeliveryAttempt, bo
 	var accepted bool
 	owner.memory, owner.operation.packetPrepaid, accepted = owner.peer.deliveryReceipt().takePacketCredit(budget, bytes)
 	if !accepted {
-		return receiveDeliveryWaiting, false
+		return owner.waitForRoom(), false
 	}
 	return receiveDeliveryInFlight, true
 }
 
-// Gives the packet's charge on its nat's ledger back, holding none of it, while
-// it waits for a return chunk (natFlowUploads). A charge takePacketCredit moved
-// out of the receive item's prepaid delivery credit goes back to that credit,
-// and the packet takes it again by the same move, with no new room. Released
-// instead, the packet had to take new room on the ledger's root, which a cut
-// of the root below the receive hold refuses for as long as the cut lasts, and
-// the hold, this packet among it, keeps the root full
+// Gives the packet's charge on its nat's ledger back, holding none of it,
+// while it waits for its flow's earlier packets or for a return chunk
+// (natFlowUploads). A charge takePacketCredit moved out of the receive item's
+// prepaid delivery credit goes back to that credit, and the packet takes it
+// again by the same move, with no new room. Released instead, the packet had
+// to take new room on the ledger's root, which a cut of the root below the
+// receive hold refuses for as long as the cut lasts, and the hold, this packet
+// among it, keeps the root full
 // (TestReceiveRootCutProviderTcpTailWaitingForAReturnChunkKeepsItsPrepaidCredit).
 // Any other charge is released.
 func (owner *providerReliablePacket) giveBackNatMemory() {
@@ -361,8 +367,9 @@ func (r *receiveDeliveryReceipt) takePacketCredit(target *TransferMemoryBudget, 
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 	item := r.item
-	// This is explicit *additional* downstream credit prepaid before SACK,
-	// never an inferred slice of the retained receive-root charge.
+	// The packet's credit was prepaid before SACK, its bytes with the item's own.
+	// The item has given those back by now (returnPackets), so the charge goes
+	// with the only bytes that are left.
 	if item != nil && item.memoryBudget != nil && bytes <= item.deliveryPrepaid &&
 		item.memoryBudget.admissionRoot() == target.admissionRoot() {
 		if !item.memoryBudget.tryMoveReservation(target, bytes) {
@@ -444,9 +451,9 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			return
 		}
 	}
-	// whether the packet gave its charge back to wait for its nat's ledger
-	// (natFlowUploads)
-	waitingForReturnChunk := false
+	// whether the packet gave its charge back to wait for its flow's earlier
+	// packets or for its nat's ledger (natFlowUploads)
+	waitingWithoutCharge := false
 	// what a connect that found no room needs, zero for any other packet
 	waitingFlowByteCount := ByteCount(0)
 	finalAttempt := func() receiveDeliveryAttempt {
@@ -454,16 +461,22 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			return receiveDeliveryRejected
 		}
 		if !owner.operation.previousDataSecured() {
+			// It waits for its flow's earlier packets holding none of the
+			// ledger, a prepaid charge back in the receive item's credit.
+			if owner.memory.budget != nil {
+				owner.giveBackNatMemory()
+				waitingWithoutCharge = true
+			}
 			return receiveDeliveryWaiting
 		}
-		if waitingForReturnChunk {
+		if waitingWithoutCharge {
 			// Its flow's held uploads, or the ledger's room beside them, wake
 			// it as they go back. Taking a charge only to give it back would
 			// wake it again at once.
 			nat := owner.provider.localUserNat
 			bytes := providerReliablePacketByteCount + natPacketMemoryByteCount(owner.packet)
 			if holdsUploads() && nat.settings.MemoryBudget.Available() < bytes+natReturnChunkByteCount(natTcpMtu(nat.settings)) {
-				return receiveDeliveryWaiting
+				return owner.waitForRoom()
 			}
 			if result, taken := owner.takeNatMemory(); !taken {
 				return result
@@ -472,7 +485,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			if owner.credit, valid = owner.memory.split(natPacketMemoryByteCount(owner.packet)); !valid {
 				return receiveDeliveryRejected
 			}
-			waitingForReturnChunk = false
+			waitingWithoutCharge = false
 		}
 		settings := owner.provider.localUserNat.settings.TcpBufferSettings
 		if 0 < waitingFlowByteCount && !natFlowMemoryFits(settings.flowLedger(), waitingFlowByteCount, settings.flowRoom()) {
@@ -490,7 +503,7 @@ func (owner *providerReliablePacket) enterTcp(tcp4 *Tcp4Buffer, tcp6 *Tcp6Buffer
 			// beside this packet's: wait for the ledger holding none of it,
 			// a prepaid charge back in the receive item's credit.
 			owner.giveBackNatMemory()
-			waitingForReturnChunk = true
+			waitingWithoutCharge = true
 			return receiveDeliveryWaiting
 		}
 		if err == errReliableIngressObsoleteFlow {

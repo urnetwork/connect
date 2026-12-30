@@ -48,7 +48,6 @@ func TestStreamForwardingProviderTcpSynAckAndDeliveryReceiptWithoutPlatform(t *t
 		settings.beforeClientKeyPublishForTest = func() { <-ctx.Done() }
 		settings.ContractManagerSettings.NetworkEventTimeEnableContracts = time.Unix(1, 0)
 		settings.ContractManagerSettings.NetworkEventTimeChangeHmac = time.Unix(1, 0)
-		settings.ContractManagerSettings.LegacyCreateContract = false
 		settings.ReceiveBufferSettings.AckCompressTimeout = 0
 		device := NewClient(ctx, deviceId, &forgedSourceRecordingOob{}, settings)
 		h1Receive, h1Ack, p2pReceive, p2pAck := make(Route, 16), make(Route, 32), make(Route, 16), make(Route, 32)

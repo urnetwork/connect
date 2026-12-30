@@ -38,6 +38,7 @@ func buildEquivalentTransferFrame(m *sendPackFrame) *protocol.TransferFrame {
 		CompanionContract: m.companionContract,
 		LogicalLane:       m.logicalLane,
 		ContractAhead:     m.contractAhead,
+		GroupedAck:        m.groupedAck,
 		PlaintextHeard:    m.plaintextHeard,
 	}
 	if m.contractId != nil {
@@ -268,6 +269,7 @@ func TestFrameCodecRandomized(t *testing.T) {
 		if mathrandv2.IntN(2) == 0 {
 			m.plaintextHeard = mathrandv2.Uint32()
 		}
+		m.groupedAck = mathrandv2.IntN(2) == 0
 
 		assertCodecMatches(t, m)
 	}
@@ -326,6 +328,9 @@ func buildEquivalentAckFrame(m *sendAckFrame) *protocol.TransferFrame {
 	if m.immediateSequenceNumberSet {
 		ordinal := m.immediateSequenceNumber
 		ack.ImmediateSequenceNumber = &ordinal
+	}
+	if m.held != nil {
+		ack.Held = m.held.protocol()
 	}
 	tf := &protocol.TransferFrame{
 		TransferPath: m.path.ToProtobuf(),
@@ -404,7 +409,7 @@ func TestAckCodecEdgeCases(t *testing.T) {
 			logicalLaneVersion: transferLogicalLaneVersion,
 			contractAhead:      true,
 		},
-		// field 18, which a receiver restarted in place sets on the selective
+		// field 21, which a receiver restarted in place sets on the selective
 		// ack of the first Pack it holds (QD-1232)
 		"nothing delivered": {
 			path:             TransferPath{DestinationId: idA, SourceId: idB},
@@ -646,6 +651,9 @@ func TestAckCodecRandomized(t *testing.T) {
 		m.receiverAckDelaySet = mathrandv2.IntN(2) == 0
 		m.receiverAckDelayMicros = mathrandv2.Uint32()
 		m.nothingDelivered = mathrandv2.IntN(2) == 0
+		if mathrandv2.IntN(2) == 0 {
+			m.held = &heldMessages{receiver: mathrandv2.Uint32(), order: mathrandv2.Uint64(), ranges: []byte{2, 1}}
+		}
 		assertAckCodecMatches(t, m)
 	}
 }
@@ -1602,7 +1610,10 @@ func TestOwnedAckDecodeCopiesCompactQueueValueBeforeRelease(t *testing.T) {
 	encoded := marshalSendAckTransferFrame(m)
 	defer MessagePoolReturn(encoded)
 
+	// as Client.run reads it
+	var ackHeld decodedHeldMessages
 	decoded := inboundDecodedTransferFrames.take()
+	decoded.ackHeld = &ackHeld
 	if !unmarshalOwnedTransferFrame(encoded, decoded, true) {
 		inboundDecodedTransferFrames.put(decoded)
 		t.Fatal("owned ACK decode failed")
@@ -1611,7 +1622,7 @@ func TestOwnedAckDecodeCopiesCompactQueueValueBeforeRelease(t *testing.T) {
 	if ack != &decoded.ack ||
 		&ack.MessageId[0] != &decoded.ackIds[0][0] ||
 		&ack.SequenceId[0] != &decoded.ackIds[1][0] ||
-		&ack.MissingContractId[0] != &decoded.ackIds[2][0] ||
+		&ack.MissingContractId[0] != &ackHeld.missingContractId[0] ||
 		ack.Tag != &decoded.ackTag {
 		inboundDecodedTransferFrames.put(decoded)
 		t.Fatal("owned ACK fields do not use inline decoder storage")
@@ -1622,6 +1633,7 @@ func TestOwnedAckDecodeCopiesCompactQueueValueBeforeRelease(t *testing.T) {
 		t.Fatalf("copy compact ACK: %s", err)
 	}
 	inboundDecodedTransferFrames.put(decoded)
+	ackHeld = decodedHeldMessages{}
 
 	if receiveAck.messageId != messageId ||
 		receiveAck.sequenceId != sequenceId ||
@@ -1674,9 +1686,11 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	// that now allocates only for that wire form. The ceiling is unchanged.
 	// The ACK's optional fixed-bounded predecessor field adds one generated
 	// byte-slice descriptor. Both the 704-byte cap and pool count stay fixed.
-	// Queued opening feedback adds only the optional generated message pointer.
+	// Queued opening feedback adds only the optional generated message pointer,
+	// and so does a grouped acknowledgement. Where its reader keeps that is
+	// one more, and there the missing contract's id is too, not in here.
 	// The ACK's list of numbers without a sealed Pack adds one slice descriptor.
-	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
+	if want := uintptr(680+immediateDecodeWrapperStateByteCount+24+24+8+8+8-16+24) - unsafe.Sizeof(protocol.Frame{}); size != want || size+8 > 704 || decodedTransferFramePoolCapacity != 256 {
 		t.Fatalf("decoded TransferFrame owner=%d expected=%d, header-inclusive limit704, fixed pool256", size, want)
 	}
 	t.Logf(
@@ -1687,9 +1701,10 @@ func TestDecodedTransferFramePoolRetainedSizeStaysSmall(t *testing.T) {
 	ackSize := unsafe.Sizeof(receiveAckMessage{})
 	// The existing 104-byte compact handoff gains exactly the declared
 	// Immediate ordinal/flags/alignment state, not a new queue or count.
+	// A grouped acknowledgement adds the pointer to what is held.
 	// Keep the separately accounted wrapper class and fixed 1-KiB Pack envelope.
-	if want := uintptr(104 + immediateAckOrdinalStateByteCount); ackSize != want {
-		t.Fatalf("compact receive ACK size = %d, want exact baseline plus Immediate receipt state, %d", ackSize, want)
+	if want := uintptr(104 + immediateAckOrdinalStateByteCount + groupedAckHeldStateByteCount); ackSize != want {
+		t.Fatalf("compact receive ACK size = %d, want exact baseline plus Immediate receipt and grouped answer state, %d", ackSize, want)
 	}
 	t.Logf("compact receive ACK=%d bytes", ackSize)
 }

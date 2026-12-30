@@ -342,19 +342,6 @@ func (self *sendFlightController) reduceForLoss() bool {
 	return reduced
 }
 
-// atFloor reports whether loss reductions have pinned the unreliable flight
-// limit to its minimum: the carrier is currently proving unable to sustain
-// more than the floor, so striping an ordered stream onto it only reorders it.
-func (self *sendFlightController) atFloor() bool {
-	if !self.limited || self.slowStart {
-		return false
-	}
-	if self.byteLimit <= self.activeMinimumByteCount {
-		return true
-	}
-	return 0 < self.messageLimit && self.messageLimit <= self.activeMinimumMessageCount
-}
-
 // forget removes one tracked message from the flight without treating it as
 // delivered: the byte and message counts drop, the flow reserve it may hold
 // is released, and no limit grows. A timeout is the opposite of delivery

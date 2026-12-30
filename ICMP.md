@@ -179,10 +179,10 @@ Beyond the parse gate, three behavioral changes:
   and the new case gives raw-ip pings per-host consistency instead of one
   shared bucket. Exemption would cost the same one case and forfeit the
   domain branch.
-- `sendPacketDetailed` (`ip_remote_multi_client.go:4485`): add icmp to the
-  udp case so it rides unacked under `UdpCollapsePrevention`. Ping is a
-  measurement tool; unacked transfer lets tunnel loss show honestly as ping
-  loss instead of being retransmitted away.
+- `sendPacketDetailed` (`ip_remote_multi_client.go:4485`): icmp is
+  acknowledged by Transfer except on a direct-capable client
+  (`ipPacketTransferAckRequired`), so on the platform path tunnel loss is
+  retransmitted away instead of showing as ping loss.
 - `clientReceive` (`ip_remote_multi_client.go:5573`): the return-path parse
   failure is a fully silent drop. Add a sparse counter/log alongside the
   icmp case — it is the site that gates icmp replies reaching the client

@@ -3,7 +3,6 @@
 package connect
 
 import (
-	"bytes"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -98,7 +97,7 @@ func testImmediateReceiptDataHoldPromise(t *testing.T, count int) {
 			t.Fatalf("one real hole has phantom protocol credit: promise=%d original=%d", receiver.holdPromise.reservedByteCount, held.queueByteCount)
 		}
 		ack := f.take(f.receiverOut)
-		if ack.ack == nil || !ack.ack.Selective || !bytes.Equal(ack.ack.MessageId, tailId[:]) {
+		if ack.ack == nil || !ackHolds(t, ack.ack, tail.pack) {
 			t.Fatal("held DATA did not get its actual selective receipt")
 		}
 		f.forward(ack, f.senderIn)

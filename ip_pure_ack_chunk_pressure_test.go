@@ -138,8 +138,8 @@ func pureAckEncryptedCarrier(t *testing.T, f *privateProviderEncryptedAckFixture
 	}
 }
 
-// Signed/encrypted feedback retains its actual decoded roots and per-frame
-// claims with full RX callback ownership and an independent full TX DATA
+// Signed/encrypted feedback gives its decoded roots back with the callback and
+// retains per-frame claims with full RX callback ownership and an independent full TX DATA
 // permission reservation; every native ACK still arrives once.
 func TestPureTcpAckDenseChunkPreservesEncryptedPressureCustody(t *testing.T) {
 	assertMessagePoolOwnership(t)
@@ -239,7 +239,7 @@ func TestPureTcpAckDenseChunkPreservesEncryptedPressureCustody(t *testing.T) {
 				claimBytes := ByteCount(unsafe.Sizeof(receiveDeliveryReceipt{})) + ByteCount(cap(q.items))*ByteCount(unsafe.Sizeof((*receiveDeliveryReceipt)(nil))) + ByteCount(cap(q.operations))*ByteCount(unsafe.Sizeof((*receiveDeliveryOperation)(nil))) + ByteCount(batch)*(ByteCount(unsafe.Sizeof(receiveDeliveryClaim{}))+ByteCount(unsafe.Sizeof(receiveDeliveryOperation{}))+ByteCount(unsafe.Sizeof(providerReliablePacket{}))+ByteCount(unsafe.Sizeof(TcpSendItem{})))
 				q.mutex.Unlock()
 				cost := pureAckReceivedItemCost(t, receivedItem)
-				if cost.frames != batch || cost.pointerCapacity < batch || cost.metadataEnvelope < decodedPackOwnerQueueByteCount || cost.uniqueBackingBytes <= 0 || offer.callbacks != 0 || source.immediateSendCount != 1 {
+				if cost.frames != batch || cost.pointerCapacity < batch || cost.metadataEnvelope < decodedPackOwnerQueueByteCount || cost.uniqueBackingBytes != 0 || offer.callbacks != 0 || source.immediateSendCount != 1 {
 					t.Fatal("encrypted cost cut lost actual root/descriptor/custody ownership")
 				}
 				decodedBacking += cost.uniqueBackingBytes

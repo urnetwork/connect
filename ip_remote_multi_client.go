@@ -494,7 +494,14 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		// of its full window's candidates: a lead candidate that has not
 		// answered in a second is the slow tail the cold hold's hedge covers
 		// (UserTrafficCarried, which apps leave nil, turns the hold on)
-		ColdHoldHedgeTimeout:           time.Second,
+		ColdHoldHedgeTimeout: time.Second,
+		// after the first SYN's repeat at 3 s went unanswered for longer than
+		// a round trip through a distant exit takes
+		SilentExitHedgeTimeout: 4 * time.Second,
+		// an added exit that answers has done so by now
+		SilentExitSecondHedgeTimeout: 8 * time.Second,
+		// several candidates' evaluations
+		SilentExitHedgeBuildTimeout:    8 * time.Second,
 		DiscoveryDemandListingsPerPass: 3,
 		DiscoveryDemandListingInterval: time.Second,
 		// long enough for a slow-but-alive platform API round trip; a hung
@@ -640,7 +647,6 @@ func DefaultMultiClientSettings() *MultiClientSettings {
 		DownloadStartWindowByteCount: kib(256),
 
 		TcpCollapsePrevention:   true,
-		UdpCollapsePrevention:   false,
 		UdpTransferNoAck:        true,
 		EnableIcmp:              false,
 		IcmpEchoLimit:           DefaultIcmpEchoLimitSettings(),
@@ -1152,6 +1158,23 @@ type MultiClientSettings struct {
 	// request does not wait out one candidate's evaluation (see
 	// ip_remote_multi_client_cold_hold.go). Nonpositive builds no hedge.
 	ColdHoldHedgeTimeout time.Duration
+	// How long after its first TCP SYN a device the cold hold holds waits for
+	// an answer to any of its flows before its lead window adds one exit (see
+	// ip_remote_multi_client_silent_exit_hedge.go). Nonpositive adds none.
+	SilentExitHedgeTimeout time.Duration
+	// The same wait before the other normal window adds one too, counted from
+	// the same SYN. Nonpositive adds none.
+	SilentExitSecondHedgeTimeout time.Duration
+	// How long a window tries to find the exit its hedge adds; then it adds
+	// none for the device's life. Nonpositive adds none.
+	SilentExitHedgeBuildTimeout time.Duration
+	// What bounds the exits those hedges add over all of a host's devices. A
+	// host that runs many devices in one process sets one instance on all of
+	// them. Nil, as apps keep it, adds none.
+	SilentExitHedgeBudget *SilentExitHedgeBudget
+	// When set, counts how the devices that share it start (see
+	// ip_remote_multi_client_cold_start_stats.go). Nil counts nothing.
+	ColdStartStats *ColdStartStats
 	// When set, the process's counters of what the windows do with their
 	// window clients (see
 	// ip_remote_multi_client_window_client_stats.go). A host that runs many
@@ -1842,9 +1865,14 @@ type MultiClientSettings struct {
 	// received so far, up to the app's own window (limitDownloadStart). Zero
 	// leaves the app's window as it is.
 	DownloadStartWindowByteCount ByteCount
+	// EgressMaxOutstandingByteCount is how much of the apps' packets the device
+	// lets out at once, all lanes together, as
+	// MessagePoolDeviceTunEgressOutstandingByteCount counts it. The uploads are
+	// told windows that fit (limitUpload). Zero is no such limit; the lanes' own
+	// windows and their memory limit the uploads in any case.
+	EgressMaxOutstandingByteCount ByteCount
 
 	TcpCollapsePrevention bool
-	UdpCollapsePrevention bool
 	// UdpTransferNoAck defaults to true and keeps an established UDP flow off
 	// Transfer's reliable resend path, including direct-capable routes. Set the
 	// provider's matching UdpTransferNoAck field to the same value for a symmetric
@@ -2377,6 +2405,9 @@ type MultiClientSettings struct {
 	SecurityPolicyStatsSettings SecurityPolicyStatsSettings
 
 	RemoteUserNatMultiClientMonitorSettings
+
+	// Deprecated: has no effect any more. Removed with the next module path.
+	UdpCollapsePrevention bool
 }
 
 type WindowSizeSettings struct {
@@ -2551,6 +2582,7 @@ type tcpControlObservation struct {
 	valid              bool
 	syn                bool
 	windowScaleEnabled bool
+	windowScale        uint8
 	// TCP ownership may complete ahead of a return gap without exit-health credit.
 	aheadOfGap bool
 	// The returned frame came from this channel's selected peer.
@@ -2578,6 +2610,7 @@ func tcpControlFromIpPath(ipPath *IpPath) tcpControlObservation {
 		valid:                true,
 		syn:                  ipPath.Syn,
 		windowScaleEnabled:   ipPath.TcpWindowScaleEnabled,
+		windowScale:          ipPath.TcpWindowScale,
 		aheadOfGap:           ipPath.receiveAheadOfGap,
 		reliableReceiveToken: ipPath.receiveReliableToken,
 	}
@@ -2586,6 +2619,10 @@ func tcpControlFromIpPath(ipPath *IpPath) tcpControlObservation {
 type RemoteUserNatMultiClient struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// the uploads of all lanes, which share the memory for unconfirmed messages
+	// and MultiClientSettings.EgressMaxOutstandingByteCount
+	uploads uploadCount
 
 	generator MultiClientGenerator
 
@@ -2596,6 +2633,10 @@ type RemoteUserNatMultiClient struct {
 	// an exit labelled to carry them (server FP2-PROTOCOL.md §7.7); see
 	// replyUdpNoRoute.
 	udpNoRouteCount atomic.Uint64
+	// The device's first TCP SYN and its answer, for the silent exit hedge and
+	// the host's counters (ip_remote_multi_client_silent_exit_hedge.go). Set at
+	// construction; nil when the settings ask for neither.
+	coldStart *deviceColdStart
 	// The limited window's size fraction in force, as math.Float64bits:
 	// MultiClientSettings.LimitedWindowSizeFraction until
 	// SetLimitedWindowSizeFraction overrides it.
@@ -2638,9 +2679,10 @@ type RemoteUserNatMultiClient struct {
 	// without a policy block, duplicate, or terminal transport error.
 	nativeAdmissionRefusalCount atomic.Uint64
 	// the tunnel's own packets that wait beyond the places of the exits' lanes,
-	// and the apps' closes that do
+	// the apps' closes that do, and what of the uploads waits for a place
 	tunnelPackBound tunnelPackBound
 	closePackBound  tunnelPackBound
+	uploadLineBound uploadLineBound
 	// the generations the flow table's cap retired
 	// (ip_remote_multi_client_flow_table_cap.go)
 	flowTableCapRetiredCount atomic.Uint64
@@ -3067,7 +3109,8 @@ type MultiClientMemorySnapshot struct {
 
 	// Aggregate existing per-Client Transfer counters without installing a
 	// packet observer. These distinguish a full receive/ACK handoff from
-	// upstream route variance in physical low-memory measurements.
+	// upstream route variance in physical low-memory measurements. DepthGrow,
+	// Deepened and AdaptiveMax are always 0 (ClientReceiveStatsSnapshot).
 	PackHandoffDropCount            uint64
 	PackHandoffDropByteCount        uint64
 	PackHandoffWaitCount            uint64
@@ -3130,16 +3173,6 @@ func addMultiClientTransferMemorySnapshot(
 			receive.PackHandoffMaxByteCount,
 		)
 		snapshot.PackHandoffSaturationCount += receive.PackHandoffSaturationCount
-		snapshot.PackHandoffDepthGrowCount += receive.PackHandoffDepthGrowCount
-		snapshot.PackHandoffDeepenedFlows += receive.PackHandoffDeepenedFlows
-		snapshot.PackHandoffAdaptiveMaxDepth = max(
-			snapshot.PackHandoffAdaptiveMaxDepth,
-			receive.PackHandoffAdaptiveMaxDepth,
-		)
-		snapshot.PackHandoffAdaptiveMaxByteCount = max(
-			snapshot.PackHandoffAdaptiveMaxByteCount,
-			receive.PackHandoffAdaptiveMaxByteCount,
-		)
 		snapshot.AckHandoffDropCount += receive.AckHandoffDropCount
 		snapshot.AckHandoffQueueFullCount += receive.AckHandoffQueueFullCount
 		snapshot.AckHandoffMissCount += receive.AckHandoffMissCount
@@ -3866,6 +3899,8 @@ func NewRemoteUserNatMultiClient(
 		removalReceiveDone:           make(chan struct{}),
 		removalTeardownWake:          make(chan struct{}, 1),
 	}
+	_, fixedStart := generator.FixedDestinationSize()
+	multiClient.coldStart = newDeviceColdStart(settings, fixedStart)
 	if localUserNat == nil {
 		log.Warningf("[multi]local nat refused by its ledger; the local route drops until the ledger has room\n")
 		multiClient.localUserNatAdmission = newMultiClientLocalNatAdmission(
@@ -4070,8 +4105,11 @@ func NewRemoteUserNatMultiClient(
 	// the lead's (ip_remote_multi_client_cold_hold.go)
 	if settings.UserTrafficCarried != nil {
 		coldHoldHooks := &windowColdHoldHooks{
-			exitHeld:       multiClient.coldHoldExitHeld,
-			providerFailed: multiClient.coldHoldProviderFailed,
+			exitHeld:         multiClient.coldHoldExitHeld,
+			providerFailed:   multiClient.coldHoldProviderFailed,
+			coldStart:        multiClient.coldStart,
+			offerAddedExit:   multiClient.offerAddedExit,
+			heldDestinations: multiClient.heldDestinations,
 		}
 		for _, window := range multiClient.windows {
 			window.coldHoldHooks.Store(coldHoldHooks)
@@ -5593,17 +5631,14 @@ func (self *RemoteUserNatMultiClient) scoredPlacementReorder(candidates []*multi
 	// field capture without paying flood cost; the throttle's own suppressed
 	// counter is folded in so the capture also shows how much was elided.
 	// Emitted for every call (including ClassUnknown) so a capture can also
-	// show the classifier declining to name a class, not just its hits.
+	// show the classifier declining to name a class, not just its hits. The
+	// line says whether an app the user pinned owns the flow, and neither
+	// which app that is nor where the flow goes.
 	if ok, suppressed := classifyLogThrottle.Allow(time.Now()); ok {
-		port := 0
-		if ipPath != nil {
-			port = ipPath.DestinationPort
-		}
 		loggerOrDefault(self.log).Infof("%s\n", relEvent(
 			"classify",
 			"class", class,
-			"app", flowClass.AppId,
-			"port", port,
+			"pinned", flowClass.AppId != "",
 			"suppressed", suppressed,
 		))
 	}
@@ -7160,6 +7195,8 @@ func (self *RemoteUserNatMultiClient) updateClient(update *multiClientChannelUpd
 // fail-fast rst is correct), unestablished flows (no proven connection to
 // migrate; their own re-race already covers them), and rebindable flows with
 // no live under-cap replacement -- keeps the teardown-with-signal behavior.
+// A tcp connection that the exit has not answered yet has no remote end there:
+// it goes on with the next exit (leaveUnansweredToNextExitWithLock).
 func (self *RemoteUserNatMultiClient) removeClient(client *multiClientChannel) {
 	self.takeFlowsOffClient(client, true)
 }
@@ -7196,6 +7233,7 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 	// or a new one (the app re-dialed).
 	reboundFlows := []reboundFlow{}
 	reboundReplacementCount := 0
+	unansweredCount := 0
 
 	func() {
 		self.stateLock.Lock()
@@ -7291,6 +7329,11 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 
 		for _, update := range teardownUpdates {
 			update.stateLock.Lock()
+			if update.leaveUnansweredToNextExitWithLock() {
+				update.stateLock.Unlock()
+				unansweredCount += 1
+				continue
+			}
 			update.discoveryAttemptStamp.Add(1)
 			update.sourceReset.Store(true)
 			update.invalidateNativeAckRetryWithLock()
@@ -7330,6 +7373,9 @@ func (self *RemoteUserNatMultiClient) takeFlowsOffClient(client *multiClientChan
 
 	for _, update := range synRetryReleases {
 		update.releaseSynRetryMemory()
+	}
+	if 0 < unansweredCount {
+		self.wakePublishedSynRetries()
 	}
 
 	// recorded outside stateLock -- the metrics take their own lock, and
@@ -9856,6 +9902,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 			// cancellation under that lock before acquiring any new owner.
 			switch len(orderedClients) {
 			case 0:
+				sendPacketGroup.noteNativeSynOpeningWithoutExit(self)
 				return
 			case 1:
 				client := orderedClients[0]
@@ -9995,9 +10042,7 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				}
 				update.commitSequenceGroupForClient(sendPacketGroup, client, committedSelection)
 				if connectSucceeded {
-					client.addConnectSuccess(update.ipPath.Version)
-					self.clearDestinationServiceFailure(client, update.ipPath)
-					self.logSmtpProviderOutcome(update.ipPath, client, "connected")
+					self.noteFlowConnected(client, update.ipPath)
 				}
 				self.bindClientFlow(update, client)
 				self.resetRaceLosers(update, abandonedClients)
@@ -10273,6 +10318,11 @@ func (self *RemoteUserNatMultiClient) sendParsedPacketGroupAttempt(
 				!sendPacketGroup.pin().pinned() && !update.receivedInbound.Load()
 			need := flowNeedOf(ipPath)
 			synRetry := sendPacketGroup.isSynRetry()
+			if synRetry {
+				if addedExitClients := self.addedExitField(update, sendPacketGroup.synRetry.addedClient); 0 < len(addedExitClients) {
+					return addedExitClients
+				}
+			}
 			var failedFallback, benchedFallback []*multiClientChannel
 			for _, windowType := range self.selectWindowTypes(firstPacket, sendPacketGroup.pinAppId) {
 				if window, ok := self.windows[windowType]; ok {
@@ -11820,10 +11870,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePackets(
 			// first-answer resolve path below commits provider ownership under
 			// that same lock.
 			if update.markReceivedInbound(sourceClient, tcpControl) {
-				sourceClient.addConnectSuccess(update.ipPath.Version)
-				self.clearDestinationServiceFailure(sourceClient, update.ipPath)
-				self.logSmtpProviderOutcome(update.ipPath, sourceClient, "connected")
+				self.noteFlowConnected(sourceClient, update.ipPath)
 			}
+			update.limitUpload(sourceClient, tcpControl, packet)
 			if self.tunnelNatIngressFragment(ipPath, packet) {
 				batchPackets = append(batchPackets, packet)
 			}
@@ -12166,9 +12215,7 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 	// channel; it resets the dial-strike window (dialStarved requires zero
 	// successes). recorded outside every lock held above.
 	if connectSucceeded {
-		sourceClient.addConnectSuccess(connectPath.Version)
-		self.clearDestinationServiceFailure(sourceClient, connectPath)
-		self.logSmtpProviderOutcome(connectPath, sourceClient, "connected")
+		self.noteFlowConnected(sourceClient, connectPath)
 	}
 	// a race won from the receive path commits the flow without the send path
 	// ever noticing a change, so this is the only place the bookkeeping can be
@@ -12178,6 +12225,9 @@ func (self *RemoteUserNatMultiClient) clientReceivePacketResolve(
 		self.resetRaceLosers(resolvedUpdate, abandonedClients)
 		completed := false
 		for _, p := range receivePackets {
+			if p.generation != nil {
+				p.generation.limitUpload(sourceClient, p.tcpControl, p.Packet)
+			}
 			if self.deliverAffinityReceivePacket(p) && resolvedUpdate != nil &&
 				resolvedUpdate.observeTcpControl(p.tcpControl, true) {
 				completed = true
@@ -12813,9 +12863,7 @@ func (self *RemoteUserNatMultiClient) completeRace(
 		}
 	})
 	if connectSucceeded {
-		connectClient.addConnectSuccess(connectPath.Version)
-		self.clearDestinationServiceFailure(connectClient, connectPath)
-		self.logSmtpProviderOutcome(connectPath, connectClient, "connected")
+		self.noteFlowConnected(connectClient, connectPath)
 	}
 	// the race completion commits the flow with no send-path transition to
 	// notice it, so this is the only place its bookkeeping can be recorded
@@ -13243,6 +13291,7 @@ func (self *RemoteUserNatMultiClient) Close() {
 	}
 	self.probePasses().close()
 	self.blockActionCache.close()
+	self.coldStart.close()
 	self.cancel()
 	self.egressIpv4Fragments.close()
 
@@ -13642,7 +13691,9 @@ type multiClientChannelUpdate struct {
 	sequenceParent         *RemoteUserNatMultiClient
 	// Only a scalar close barrier spans a SYN offer; no packet or descriptor
 	// is linked before admission. The existing public-send defer releases it.
-	sequenceSynOffers int
+	sequenceSynOffers int32
+	// Beside synRetryMaterializedOrder, here where it takes no room.
+	synRetryMaterializedIndex int32
 	// Latest accepted control state is independent of materialized coverage.
 	// A pending older zero-window/ack state cannot suppress a later transition.
 	sequenceAdmissionAck       uint32
@@ -13654,7 +13705,6 @@ type multiClientChannelUpdate struct {
 	// Successful source controls, independent of attempted/refused offers.
 	// The ordered pair survives cache refusal and same-ISN generation reuse.
 	synRetryMaterializedOrder  uint64
-	synRetryMaterializedIndex  int
 	sequenceCommittedRaceOrder uint64
 	sequenceControlOrder       uint64
 	sequenceResetOrder         uint64
@@ -13663,6 +13713,9 @@ type multiClientChannelUpdate struct {
 	// The largest window field that left through limitDownloadStart, 0xffff once
 	// it limits no more. Two bytes that alignment leaves behind the flag above.
 	downloadStartWindow uint16
+	// What an upload was told; nil until the connection has sent some of it
+	// (ip_remote_multi_client_upload_window.go).
+	upload *uploadWindow
 
 	// TCP close observations let the shared reaper retire a completed flow
 	// immediately instead of retaining its route, affinity entries, context,
@@ -13968,6 +14021,9 @@ func (self *multiClientChannelUpdate) resetSynGenerationWithLock(sequence uint32
 	}
 	self.sequenceRecovery.clear()
 	self.downloadStartWindow = 0
+	if self.upload != nil {
+		*self.upload = uploadWindow{}
+	}
 	self.egressFinSequence, self.ingressFinSequence = 0, 0
 	self.egressAckSequence, self.ingressAckSequence = 0, 0
 	self.egressFinSeen, self.ingressFinSeen = false, false
@@ -16434,7 +16490,8 @@ func (self *multiClientWindow) removeLateClientArgs(clientArgs *MultiClientGener
 }
 
 // The exclusions of one discovery round: the destinations of the exits the
-// window holds that take new flows or are reserved for a service refresh, the
+// window holds that take new flows or are reserved for a service refresh, those
+// a silent exit hedge must not repeat (hedgeHeldDestinations), the
 // service refresh's refusals, and the providers cooling off unless the
 // starvation escape skips them (ip_remote_multi_client_cooloff.go). For the
 // escape the window holds a provider while one of its exits does
@@ -16455,6 +16512,9 @@ func (self *multiClientWindow) discoveryRoundExclusions(probeOnly bool, demandRe
 		}
 	}
 	self.stateLock.Unlock()
+	for _, destination := range self.hedgeHeldDestinations() {
+		windowDestinations[destination] = true
+	}
 	self.addServiceRefreshExclusions(windowDestinations)
 	cooloffExcluded, cooloffListing := self.addCooloffExclusions(windowDestinations, heldCount, self.cooloffRoundAsksThePool(probeOnly, demandRead))
 	return windowDestinations, cooloffExcluded, cooloffListing
@@ -17019,6 +17079,7 @@ func (self *multiClientWindow) resize() {
 	defer func() {
 		windowClientStats.moveWindowState(self.windowType, publishedWindowState, windowStateNone)
 		windowClientStats.moveClientLabels(self.windowType, self.publishedClientLabels, windowClientLabelCounts{})
+		self.settings.ColdStartStats.moveHeldExits(self.publishedClientLabels, windowClientLabelCounts{})
 	}()
 	warningTransitions := windowWarningTransitions{}
 	for {
@@ -17947,6 +18008,10 @@ func (self *multiClientWindow) resize() {
 					)
 				},
 			}
+			if 0 < coldHold.added {
+				// the hedge gives up then
+				expandPass.requestEndTime = coldHold.hedgeTime
+			}
 			windowClientStats.addExpandPass(self.windowType, expandPass.state)
 			neededCount := min(targetWindowSize-len(clients), strictCapacity)
 			plannedAdmitCount, _ := multiClientExpandPlan(
@@ -18095,6 +18160,7 @@ func (self *multiClientWindow) resize() {
 			// replacing what the last pass published
 			clientLabels := self.clientLabelCounts()
 			windowClientStats.moveClientLabels(self.windowType, self.publishedClientLabels, clientLabels)
+			self.settings.ColdStartStats.moveHeldExits(self.publishedClientLabels, clientLabels)
 			self.publishedClientLabels = clientLabels
 		}
 
@@ -18157,6 +18223,9 @@ type windowExpandPassPlan struct {
 	// Publishes the window's fill as each exit is admitted
 	// (ip_remote_multi_client_fill.go). Nil in bare fixtures.
 	publishFill func()
+	// When the pass stops asking for candidates, if before WindowExpandTimeout
+	// is over: the end of a silent exit hedge. Zero for none.
+	requestEndTime time.Time
 }
 
 // multiClientExpandStepMax bounds every object-producing expansion pass, not
@@ -18415,11 +18484,15 @@ func (self *multiClientWindow) expand(
 				// here, under the same lock as the install, either the
 				// removal's cut finds the installed client or this read finds
 				// the removal, whatever the generator excludes
-				// (ip_remote_multi_client_removed_providers.go). A fixed
+				// (ip_remote_multi_client_removed_providers.go). The same for
+				// a provider outside the location the user kept the
+				// connection to meanwhile
+				// (ip_remote_multi_client_strict_location.go). A fixed
 				// generator's deferred destination is never excluded at
 				// runtime.
 				if !args.deferredClientArgs &&
 					(exclusionsOk && exclusions.excludesDestination(args.Destination) ||
+						self.strictLocationRefuses(args) ||
 						self.removedProviders.refuses(args.Destination, args.removedProviderListing)) {
 					excluded = true
 					return
@@ -18591,6 +18664,7 @@ func (self *multiClientWindow) expand(
 		if self.clientAddCallback != nil {
 			self.clientAddCallback(client)
 		}
+		self.noteColdStartExit(client)
 		self.noteRecentExitAdmitted(args)
 		if strictHandover == nil {
 			windowClientStats.addCandidate(self.windowType, pass.state, windowCandidateAdmitted)
@@ -18822,9 +18896,13 @@ func (self *multiClientWindow) expand(
 		}
 	}()
 
+	requestTimeout := self.settings.WindowExpandTimeout
+	if !pass.requestEndTime.IsZero() {
+		requestTimeout = min(requestTimeout, time.Until(pass.requestEndTime))
+	}
 	requestEndTime, passEndTime := multiClientExpandDeadlines(
 		time.Now(),
-		self.settings.WindowExpandTimeout,
+		requestTimeout,
 		self.settings.clientSetupTimeout(),
 		self.settings.PingTimeout,
 	)
@@ -19059,6 +19137,7 @@ requestCandidates:
 			}
 			// the pass tries a provider (see expandPassOnlyRefusedMints)
 			self.expandCandidateCount.Add(1)
+			self.noteColdStartCandidate(fixedDestination)
 			// the candidate's carrier rides with its channel from here, as
 			// does its name
 			args.carrierRelease = pendingCarrierRelease
@@ -23144,7 +23223,6 @@ func (self *multiClientChannel) ipPacketTransferAckRequired(ipPath *IpPath) bool
 	return ipPacketTransferAckRequired(
 		ipPath,
 		allowDirect,
-		self.settings.UdpCollapsePrevention,
 		self.settings.UdpTransferNoAck,
 	)
 }
@@ -23152,29 +23230,20 @@ func (self *multiClientChannel) ipPacketTransferAckRequired(ipPath *IpPath) bool
 // TCP always retains end-to-end Transfer acknowledgement. A reliable carrier
 // only guarantees delivery for its own lifetime, not across route replacement.
 // A bound UDP flow defaults to datagram semantics; initial provider races
-// explicitly override this policy with ACK-required sends. ICMP retains its
-// existing direct/collapse setting.
+// explicitly override this policy with ACK-required sends. ICMP is
+// acknowledged except on a direct-capable client.
 func ipPacketTransferAckRequired(
 	ipPath *IpPath,
 	allowDirect bool,
-	udpCollapsePrevention bool,
 	udpTransferNoAck bool,
 ) bool {
 	if ipPacketTransferAckForRequest(ipPath, false) {
 		return true
 	}
 	if ipPath.Protocol == IpProtocolUdp {
-		return !udpTransferNoAck && !udpCollapsePrevention
+		return !udpTransferNoAck
 	}
-	if allowDirect {
-		return false
-	}
-	switch ipPath.Protocol {
-	case IpProtocolIcmp:
-		return !udpCollapsePrevention
-	default:
-		return true
-	}
+	return !allowDirect
 }
 
 // Applies the non-negotiable part of IP recovery policy at the final

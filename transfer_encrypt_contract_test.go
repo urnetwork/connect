@@ -228,7 +228,6 @@ func TestSendReceiveEncryptedWithContracts(t *testing.T) {
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 		s.EncryptionSettings.Mode = EncryptionModeOpportunistic
 		s.EncryptionSettings.TlsTimeout = 30 * time.Second
 		// Exercise the symmetric (non-companion) EncryptedControl path.
@@ -389,7 +388,6 @@ func TestSendReceiveEncryptedPeerWithoutEncryption(t *testing.T) {
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 		if encrypt {
 			s.EncryptionSettings.Mode = EncryptionModeOpportunistic
 		} else {
@@ -574,7 +572,6 @@ func TestRequiredEncryptionEstablishesAndDelivers(t *testing.T) {
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 		s.EncryptionSettings.Mode = EncryptionModeRequired
 		s.EncryptionSettings.TlsTimeout = 30 * time.Second
 		// The production default: the server-role EC reply carrier rides a
@@ -774,7 +771,6 @@ func TestRequiredEncryptionFailsClosedAgainstPlaintextPeer(t *testing.T) {
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 		s.EncryptionSettings.Mode = mode
 		// short establishment bound so the parked send's blocked event (fired
 		// when a wait crosses TlsTimeout) lands inside the watch window
@@ -1030,7 +1026,6 @@ func TestEncryptedCompanionSessionsCreateSeparateContracts(t *testing.T) {
 		s.ReceiveBufferSettings.GapTimeout = 60 * time.Second
 		s.ReceiveBufferSettings.IdleTimeout = 60 * time.Second
 		s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
-		s.ContractManagerSettings.LegacyCreateContract = false
 		s.EncryptionSettings.Mode = EncryptionModeOpportunistic
 		s.EncryptionSettings.TlsTimeout = 30 * time.Second
 		// Server reply carriers ride regular (non-companion) contracts. This is

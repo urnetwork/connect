@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // An api generator whose find-providers2 requests go to a local discovery that
@@ -195,5 +197,54 @@ func TestApiGeneratorExitFilterObservesTheAnswers(t *testing.T) {
 	}
 	if _, observations := fixture.take(); len(observations) != 0 {
 		t.Fatalf("an unfiltered request was observed: %+v", observations)
+	}
+}
+
+// The user drops a filter that no provider on offer meets. The window asks at
+// once without it, whether it searches, with the old filter's empty answer in
+// hand, or waits out the backoff of its empty searches.
+func TestExitFilterChangeAsksAtOnce(t *testing.T) {
+	GetMessagePoolAggregateStats()
+	for _, searching := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			// what the generator's filter leaves out, it does not list
+			var generator *nearbyTestGenerator
+			harness := newReraceHarnessFormingExits(t, []reraceExitSpec{
+				{name: "filtered", tier: 0},
+			}, exitStallWindowSettings(2, nil), func(inner *reraceGenerator) MultiClientGenerator {
+				generator = newNearbyTestGenerator(inner, "filtered")
+				generator.setStrict(true)
+				return generator
+			}, nil, 0)
+			window := harness.multiClient.windows[WindowTypeQuality]
+			if searching {
+				select {
+				case <-generator.listed:
+				case <-time.After(time.Minute):
+					t.Fatal("the window never searched")
+				}
+				synctest.Wait()
+			} else {
+				deadline := time.Now().Add(time.Minute)
+				for deferred := false; !deferred; _, deferred = window.discoveryExpandDeferral(time.Now()) {
+					if deadline.Before(time.Now()) {
+						t.Fatal("an empty search did not put the next one off")
+					}
+					harness.sleep(time.Second)
+				}
+				// by a minute at least
+				for range 8 {
+					window.noteDiscoveryExpandUnproductive(time.Now())
+				}
+			}
+			requireStrictLocationExit(t, harness, "filtered", nil)
+
+			generator.setStrict(false)
+			harness.multiClient.SyncExitFilter()
+			harness.sleep(5 * time.Second)
+			if exitStallChannel(harness, "filtered") == nil {
+				t.Fatalf("searching %t: the window did not ask at once without the filter", searching)
+			}
+		})
 	}
 }

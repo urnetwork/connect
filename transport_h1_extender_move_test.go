@@ -319,10 +319,14 @@ func TestATransportThatWasHeldWhileItWaitedConnectsOnAQuietPhone(t *testing.T) {
 // waits, so nobody has seen that tcp works by now, and the new one cannot look for it.
 // One that an extender carries does. The new one used to have no connection for as long
 // as the others had theirs.
+//
+// What the others leave is less than an H1 connection claims. The phone has 8,388,608 less
+// the withheld claims, and a transport that an extender carries has 1,758,312 over quic and
+// 922,728 over tcp.
 func TestANewTransportConnectsBesideThoseThatExtendersCarry(t *testing.T) {
 	runLastTransportOnAQuietPhone(t, lastTransportIsNew,
 		leaseTestDeviceOptions{transportCount: 5, relayedCount: 5, withheldCount: 2},
-		leaseTestDeviceOptions{transportCount: 8, relayedCount: 8, withheldCount: 2, tcpExtender: true},
+		leaseTestDeviceOptions{transportCount: 9, relayedCount: 9, withheldCount: 1, tcpExtender: true},
 		leaseTestDeviceOptions{transportCount: 10, relayedCount: 10, tcpExtender: true},
 	)
 }
@@ -425,9 +429,13 @@ func (self *leaseTestDevice) wakes(t *testing.T, duration time.Duration) (wakeCo
 // begins to wait wakes the others. Those that wait are not admitted then either, and do
 // not wake each other in turn. The phone sleeps for the hour, and one more that begins
 // to wait wakes it a few times and no more: each wake costs it battery.
+//
+// Those that are connected leave less than an H1 connection claims: 2 without an extender
+// and 4 with one over quic, at 1,758,312, or 7 with one over tcp, at 922,728, of 8,388,608.
 func TestAFullPhoneOnWhichTransportsWaitSleeps(t *testing.T) {
+	const directCount = 2
 	for _, tcpExtender := range []bool{false, true} {
-		options := leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, extenderOnlyCount: 9, heldCount: 1, tcpExtender: tcpExtender}
+		options := leaseTestDeviceOptions{transportCount: 12, relayedCount: 12, extenderOnlyCount: 11 - directCount, heldCount: 1, tcpExtender: tcpExtender}
 		runLeaseTestDevice(t, options, func(t *testing.T, device *leaseTestDevice) {
 			waits := func() (waitingCount int, proven bool) {
 				device.budget.root.mutex.Lock()
@@ -442,8 +450,8 @@ func TestAFullPhoneOnWhichTransportsWaitSleeps(t *testing.T) {
 			device.h3Blocked.Store(true)
 			device.tcpWorks.Store(true)
 			// before the extenders have room for no more than their own
-			device.wait(t, "the two that may dial without an extender connect", time.Minute, func() bool {
-				return device.h1Count() == 2
+			device.wait(t, "those that may dial without an extender connect", time.Minute, func() bool {
+				return device.h1Count() == directCount
 			})
 			device.extenderWorks.Store(true)
 			device.wakes(t, 20*time.Minute)

@@ -117,7 +117,6 @@ func TestReceiveCarrierBatchAndItemCallbacks(t *testing.T) {
 	sequence := q.sequence
 	sequence.client = &Client{}
 	sequence.log = NewNoopLogger()
-	sequence.peerAudit = &SequencePeerAudit{}
 	sequence.receiveBufferSettings = DefaultReceiveBufferSettings()
 	type delivery struct {
 		count   int

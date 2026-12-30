@@ -16,9 +16,12 @@ func TestReceiveGapTimeoutCountsTheAcknowledgementsItWithdraws(t *testing.T) {
 		budget := NewTransferMemoryBudget(ByteCount(math.MaxInt32))
 		fixture := newReceiveHoldPromiseFixture(t, budget)
 		receiveSequence, gap := fillReceiveHoldPromise(t, fixture, budget, 4, 3, 12)
+		// read under the queue's lock, which the exit takes before it gives the
+		// items back
+		_, _, acknowledged := receiveSequence.receiveQueue.QueueSizeAndSummary(func(held *receiveItem) any { return held.committed })
 		committed := 0
-		for _, held := range receiveSequence.receiveQueue.AscendingItems(nil) {
-			if held.committed {
+		for _, held := range acknowledged {
+			if held.(bool) {
 				committed += 1
 			}
 		}

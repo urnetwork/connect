@@ -421,6 +421,15 @@ class SpecTest(unittest.TestCase):
                 description = " ".join(self.spec["paths"][path]["post"]["description"].split())
                 self.assertIn("sold beside any plan that is not a card plan", description)
 
+    def test_gamma_codes_and_gifts_take_no_client_jwt(self):
+        # server controller/gamma_controller.go gammaCodesDeviceRefusal
+        code = self.spec["components"]["schemas"]["GammaPaymentError"]["properties"]["code"]
+        self.assertIn("sign_in_required", code["enum"])
+        self.assertIn("`sign_in_required`", code["description"])
+        for path in ["/pay/gamma/intent", "/pay/gift/gamma-intent"]:
+            with self.subTest(path=path):
+                self.assertIn("`sign_in_required`", self.spec["paths"][path]["post"]["description"])
+
     def test_gamma_documents_the_second_purchase_and_the_deletion_refusal(self):
         # server controller/gamma_controller.go: a Gamma plan is sold beside
         # another Pro plan and starts after its paid days (the owner,
@@ -1095,26 +1104,6 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(
             ["welcome", "trial", "data"], schemas["UpsellOutOfDataOffer"]["enum"]
         )
-
-    def test_admin_reengagement_results_include_nullable_team_answer_counts(self):
-        operation = self.spec["paths"]["/admin/reengagement/results"]["get"]
-        self.assertTrue(operation["x-internal"])
-        self.assertEqual([{"AdminBearerAuth": []}], operation["security"])
-        content = operation["responses"]["200"]["content"]["application/json"]
-        schemas = self.spec["components"]["schemas"]
-        self.assertEqual("#/components/schemas/ReengagementResultsPage", content["schema"]["$ref"])
-        page = schemas["ReengagementResultsPage"]
-        self.assertIn("min_exposures", page["required"])
-        self.assertEqual("#/components/schemas/ReengagementResultsRow", page["properties"]["rows"]["items"]["$ref"])
-        row = schemas["ReengagementResultsRow"]
-        example = content["examples"]["page"]["value"]["rows"][0]
-        for key in ("answers_bill", "answers_labs"):
-            with self.subTest(key=key):
-                self.assertIn(key, row["required"])
-                count = row["properties"][key]
-                self.assertEqual(["integer", "null"], count["type"])
-                self.assertEqual(0, count["minimum"])
-                self.assertIsNone(example[key])
 
     def test_client_events_take_the_in_app_reengagement_events(self):
         # server model/onboarding_event_schema.go (since 2026-11-30); the

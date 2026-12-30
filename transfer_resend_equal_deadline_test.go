@@ -183,8 +183,8 @@ func TestResendEqualDeadlineKeepsEarlierTimesAndUnsignedOrder(t *testing.T) {
 }
 
 // A deadline tie is not permission to alter an ordinary ACK expiry or enroll
-// a deferred/recovered item again. Each sequence retains its own heap.
-func TestResendEqualDeadlineKeepsLifetimesAndDeferredKinds(t *testing.T) {
+// a recovered item again. Each sequence retains its own heap.
+func TestResendEqualDeadlineKeepsLifetimesAndRecoveredKinds(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	sequence, items, now := newEqualDeadlineRecoverySequence(t)
 	ordinary := items[1]
@@ -192,10 +192,6 @@ func TestResendEqualDeadlineKeepsLifetimesAndDeferredKinds(t *testing.T) {
 	ordinary.ackTimeout = 20 * time.Second
 	sequence.ackLifetimes.update(ordinary)
 	ordinaryDeadline := ordinary.sendTime.Add(ordinary.ackTimeout)
-	deferred := items[2]
-	deferred.deferralOutstanding = true
-	sequence.sendBufferSettings.DeferredItemIsLateForTheScoreboard = true
-	sequence.setResendTime(deferred, now.Add(time.Second))
 	alreadyRecovered := items[3]
 	alreadyRecovered.selectiveGapRecovered = true
 	alreadyRecovered.recoveryKind = sendRecoveryAckTailProbe
@@ -204,9 +200,8 @@ func TestResendEqualDeadlineKeepsLifetimesAndDeferredKinds(t *testing.T) {
 		sequence.ackLifetimes.items[0].at != ordinaryDeadline || ordinary.ackLifetimeIndex == 0 {
 		t.Fatal("retry ordering changed independent ordinary lifetime")
 	}
-	if deferred.selectiveGapRecovered || deferred.recoveryKind != sendRecoveryNone || !deferred.deferralOutstanding ||
-		deferred.resendTime != now.Add(time.Second) || alreadyRecovered.recoveryKind != sendRecoveryAckTailProbe {
-		t.Fatal("tie ordering bypassed deferred or already-recovered policy")
+	if alreadyRecovered.recoveryKind != sendRecoveryAckTailProbe {
+		t.Fatal("tie ordering bypassed already-recovered policy")
 	}
 	other, otherItems, _ := newEqualDeadlineRecoverySequence(t)
 	if other.resendQueue == sequence.resendQueue || otherItems[0].messageId == items[0].messageId || other.sequenceId == sequence.sequenceId {

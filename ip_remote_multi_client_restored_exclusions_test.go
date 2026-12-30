@@ -114,6 +114,8 @@ func testingRestoredIdentity(destination MultiHopId, byJwt string) *WindowClient
 		ByJwt:       byJwt,
 		InstanceId:  NewId(),
 		Destination: destination,
+
+		ProvideSecretKeys: newWindowProvideSecretKeys(),
 	}
 }
 

@@ -165,12 +165,16 @@ message Pack {
     // notification and a typed pre-dial cancellation receipt.
     bool queued_opening_feedback = 16;
 
+    // The sender reads Ack.held. On every Pack, so any arrival tells the receiver, which
+    // keeps it for this sequence. Without it, each held message gets an Ack of its own.
+    bool grouped_ack = 17;
+
     // Answers `Ack.plaintext_sequence_ranges`: the sender has read which
     // numbers below `sequence_number + 1 - plaintext_heard` the receiver went
     // past without a sealed Pack, and the receiver leaves them out of its later
     // receipts. Only a sealed Pack says so. Zero is a sender with nothing to
     // answer, and older peers.
-    uint32 plaintext_heard = 17;
+    uint32 plaintext_heard = 18;
 }
 
 // Identifies a provider's accepted original opening in its authenticated
@@ -318,11 +322,12 @@ message Ack {
     // Older receivers omit this field and preserve ordered reliable custody.
     bool delivered_immediately = 13;
 
-    // On a selective acknowledgement, and on a request for a compact head's
-    // contract (missing_contract_id): the receiver has delivered no frame of
-    // this sequence, so beyond what it has acknowledged it holds nothing below
-    // the Pack named by message_id, and, lacking the contract, it lost the
-    // sequence's state. A receiver restarted in place is the case (QD-1232):
+    // On a selective acknowledgement, on one that names what is held (held),
+    // and on a request for a compact head's contract (missing_contract_id): the
+    // receiver has delivered no frame of this sequence, so beyond what it has
+    // acknowledged it holds nothing below the Pack named by message_id, or
+    // below the last one that held names, and, lacking the contract, it lost
+    // the sequence's state. A receiver restarted in place is the case (QD-1232):
     // its new receive sequence starts at the first Pack that reaches it and
     // that it can read, often the answer to its first open, a resent head, or
     // a head that carries only the contract, while the Packs its previous
@@ -334,12 +339,11 @@ message Ack {
     // through the restart; each Pack is written so at most once, and the write
     // spends none of its backoff. False, or absent, on every other
     // acknowledgement and from a legacy receiver, and a legacy sender does not
-    // read it, so either side alone keeps today's recovery. Field 19: 13 is
-    // delivered_immediately's, 17 connected_race_reset_predecessors' and 18
-    // queued_opening_cancellation's. Declared beside delivered_immediately so
-    // the generated struct packs the two flags into one word, as main's
-    // decoded-frame size allows.
-    bool nothing_delivered = 19;
+    // read it, so either side alone keeps today's recovery. Field 21: the
+    // numbers between have other fields. Declared beside delivered_immediately
+    // so the generated struct packs the two flags into one word, as the
+    // decoded frame's size allows.
+    bool nothing_delivered = 21;
 
     // Optional evidence that the named reliable prefix includes a requested
     // reset that canceled its own already-connected upstream TCP generation.
@@ -368,6 +372,12 @@ message Ack {
     // its own reset before the dial-start transition.
     optional QueuedOpeningCancellation queued_opening_cancellation = 18;
 
+    // Everything that has arrived, in one Ack. Only to a sender that set Pack.grouped_ack.
+    // message_id is then the newest message through which nothing is missing, also when that
+    // is unchanged. Before the first there is none: then selective is set, and message_id is
+    // one that is held.
+    HeldMessages held = 19;
+
     // On a sealed cumulative acknowledgement, between two peers that agreed in
     // their handshake to seal receipts: the sequence numbers up to message_id
     // that the receiver went past without a sealed Pack, as pairs of a first
@@ -377,6 +387,33 @@ message Ack {
     // delivered. Repeated until `Pack.plaintext_heard` answers. A
     // sender reads it in sealed receipts only; older peers ignore it.
     repeated uint64 plaintext_sequence_ranges = 20;
+}
+
+// What a receiver has of a sequence beyond a missing message. All of it every time that it
+// fits (more), so an Ack that is lost or late leaves nothing open. It acknowledges nothing for
+// good: a message that a later complete Ack does not name is gone, and has to be sent again.
+// One that was delivered ahead of its order (Pack.deliver_immediately) has an Ack of its own
+// and is not named here.
+message HeldMessages {
+    // A random number that each receiver of the sequence draws once. A receiver that lost its
+    // state is another one.
+    fixed32 receiver = 1;
+
+    // Counts this receiver's Acks. The sender takes only the newest, for an older one can name
+    // a message that is gone since.
+    uint64 order = 2;
+
+    // Sequence number of the message that is answered, if it is not that of message_id. It is
+    // held, or was turned away. The Ack's tag, if there is one, is then this message's.
+    optional uint64 arrival = 3;
+
+    // Varints in pairs: how many sequence numbers are not held since the end of the last pair,
+    // first since zero, and how many follow that are held. Only the first of all can be zero.
+    // They are read where they are, so an Ack with many ranges takes no memory.
+    bytes ranges = 4;
+
+    // The ranges are incomplete: more is held than fits. What is not named may still be held.
+    bool more = 5;
 }
 
 // Absolute ordinals in the acknowledged sequence and the same provider

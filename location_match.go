@@ -5,8 +5,9 @@ import (
 )
 
 // location_match.go — the find-providers2 location fallback as the window sees
-// it. When the city or region a client asks for holds no admitted provider,
-// the platform answers from the target's region, then its country (never
+// it. When the city or region a client asks for holds no admitted provider, or
+// none the client has not ruled out itself (`ExcludeClientIds`), the platform
+// answers from the target's region, then its country (never
 // another country), and marks each provider found there with
 // `FindProvidersProvider.Match`. Discovery normalizes the marker into
 // `DestinationStats.LocationMatch`, every provider event of a window client
@@ -15,11 +16,16 @@ import (
 // reads to say "no providers in <city>; showing <region>".
 //
 // The empty `LocationMatch` is exact: a provider of the requested target
-// itself, a provider named by client id, a fixed or restored destination, a
-// strict request, and every provider of a server that predates the marker. An
-// older server therefore never produces a fallback notice. A level this build
-// does not know, as a newer server could send, is kept apart as the internal
-// other level, which the window counts neither as exact nor as a fallback.
+// itself, a fixed destination, a strict request, and every provider of a
+// server that predates the marker. An older server therefore never produces a
+// fallback notice. A provider asked for again by client id, and one restored
+// with its identity after a restart, keep the level discovery found them at.
+// A level this build does not know, as a newer server could send, is kept
+// apart as the internal other level, which the window counts neither as exact
+// nor as a fallback.
+//
+// The user can opt out of the fallback: every request is then strict, and the
+// exits it found leave (ip_remote_multi_client_strict_location.go).
 
 // The level find-providers2 found a provider at.
 type LocationMatch string
@@ -28,8 +34,8 @@ const (
 	// The zero value: the provider is in the requested location, or no level
 	// was reported.
 	LocationMatchExact LocationMatch = ""
-	// Found in the requested city's region because the city had no admitted
-	// provider.
+	// Found in the requested city's region because the city had no provider
+	// for the client.
 	LocationMatchRegion LocationMatch = "region"
 	// Found in the requested city's or region's country because the region
 	// had none either.

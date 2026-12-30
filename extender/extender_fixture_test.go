@@ -203,8 +203,17 @@ func newDestination(t *testing.T) *destination {
 				func() {
 					dest.wsLock.Lock()
 					defer dest.wsLock.Unlock()
-					dest.wsConns = append(dest.wsConns, ws)
+					// refused since the check above: the client may have its
+					// upgrade already, and only a close ends that connection
+					refused = dest.wsRefused
+					if !refused {
+						dest.wsConns = append(dest.wsConns, ws)
+					}
 				}()
+				if refused {
+					ws.Close()
+					return
+				}
 				for {
 					if _, _, err := ws.ReadMessage(); err != nil {
 						ws.Close()

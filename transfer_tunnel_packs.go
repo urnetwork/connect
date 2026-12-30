@@ -22,6 +22,9 @@
 // kept the connection half open until the app's tcp sent it again, 0.2 s later and
 // then twice as long each time. A tcp sends its reset only once: a refused one left
 // the server's end open until the server gave it up.
+//
+// An upload's packets don't take this way. They wait in line for the places
+// (transfer_upload_line.go), so a question or a close has only the places before it.
 package connect
 
 import (
@@ -57,11 +60,12 @@ func (self *tunnelPackBound) release() {
 }
 
 // The Packs that wait for their sequence beside its channel, which has room for
-// one Pack in each place only: those beyond the places, and the datagrams of a flow
-// that share one. Once one waits here the next ones of its connection follow it,
-// whether or not they have a place, so none passes an earlier one: also a new
-// connect from the same port, which the last connection's reset would end. The zero
-// value is ready. Safe for concurrent use.
+// one Pack in each place only: those beyond the places, the datagrams of a flow that
+// share one, and any that finds the channel full, since uploads have places of their
+// own. Once one waits here the next ones of its connection follow it, whether or not
+// they have a place, so none passes an earlier one: also a new connect from the same
+// port, which the last connection's reset would end. The zero value is ready. Safe for
+// concurrent use.
 type tunnelPackQueue struct {
 	stateLock sync.Mutex
 	packs     []*SendPack
@@ -82,9 +86,19 @@ func (self *tunnelPackQueue) push(sendPack *SendPack) bool {
 	}) {
 		return false
 	}
+	self.addWithLock(sendPack)
+	return true
+}
+
+func (self *tunnelPackQueue) add(sendPack *SendPack) {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	self.addWithLock(sendPack)
+}
+
+func (self *tunnelPackQueue) addWithLock(sendPack *SendPack) {
 	self.packs = append(self.packs, sendPack)
 	self.count.Store(int32(len(self.packs)))
-	return true
 }
 
 // Gives up every waiting Pack, in order.
@@ -163,6 +177,15 @@ func (self *parsedPacketGroup) closesTcp() bool {
 	return closes
 }
 
+// Reports whether the group has data of an open connection. An opening may carry data
+// too, and a reset, but neither is what an upload sends.
+func (self *parsedPacketGroup) hasTcpData() bool {
+	return slices.ContainsFunc(self.packets, func(packet parsedPacket) bool {
+		path := packet.ipPath
+		return path.Protocol == IpProtocolTcp && !path.Syn && !path.Rst && path.TcpPayloadByteCount != 0
+	})
+}
+
 // Reports whether a close or a reset of the connection may wait beyond the places.
 // The server has answered the connection, and closing goes to the exit that
 // carries it: a reset of one that is still being opened, or at an exit that lost
@@ -201,21 +224,26 @@ func (self *multiClientChannelUpdate) mayCloseBeyondPlaces(closing *parsedPacket
 }
 
 // Has a refused Pack wait beyond the places of admission when it is one of the
-// tunnel's or an app's close. Its place in the bound ends with releaseAdmission.
-func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission) bool {
+// tunnel's or an app's close, or in line for a place when it is of an upload
+// (enterUploadLine). Its place in the bound ends with releaseAdmission.
+func (self *SendPack) enterBeyondPlaces(admission *sendPackAdmission, admissionKey sendSchedulingKey) bool {
 	group, ok := self.ackTarget.(*parsedPacketGroup)
 	if !ok {
 		return false
 	}
 	bound := group.beyondPlacesBound()
-	if bound == nil || !bound.take() {
+	if bound == nil {
+		return self.enterUploadLine(admission, admissionKey, group)
+	}
+	if !bound.take() {
 		return false
 	}
 	if !admission.enterBeyond() {
 		bound.release()
 		return false
 	}
-	self.admission = admission
+	admissionKey.upload = false
+	self.admission, self.admissionKey = admission, admissionKey
 	self.tunnelPackBound = bound
 	return true
 }
@@ -226,9 +254,19 @@ func (self *SendSequence) handOffTunnelPack(sendPack *SendPack) bool {
 	if !self.tunnelPacks.push(sendPack) {
 		return false
 	}
+	self.wakeForTunnelPacks()
+	return true
+}
+
+// Has a Pack that found the channel full wait beside it.
+func (self *SendSequence) waitBesideChannel(sendPack *SendPack) {
+	self.tunnelPacks.add(sendPack)
+	self.wakeForTunnelPacks()
+}
+
+func (self *SendSequence) wakeForTunnelPacks() {
 	select {
 	case self.retainedAdmissionWake <- struct{}{}:
 	default:
 	}
-	return true
 }

@@ -1,8 +1,8 @@
 // Ack.nothing_delivered and Ack.connected_race_reset_predecessors were each
 // given field 17 on a branch of its own. The predecessors kept 17 and
 // nothing_delivered took 18; main then gave 18 to queued_opening_cancellation,
-// so nothing_delivered took 19 (main-merge-core-1216): one Ack carries both,
-// and a peer that does not know 19 reads the rest of the Ack as it was sent.
+// and later 19 to held, so nothing_delivered has 21: one Ack carries both, and
+// a peer that does not know 21 reads the rest of the Ack as it was sent.
 package connect
 
 import (
@@ -83,16 +83,16 @@ func TestAckCarriesNothingDeliveredAndResetPredecessorsTogether(t *testing.T) {
 			if wireType != protowire.BytesType || n < 0 || !bytes.Equal(value, raw) {
 				t.Fatalf("field 17 (wire type %d) is not the reset predecessors", wireType)
 			}
-		case 19:
+		case 21:
 			value, n := protowire.ConsumeVarint(rest)
 			if wireType != protowire.VarintType || n < 0 || !protowire.DecodeBool(value) {
-				t.Fatalf("field 19 (wire type %d) is not nothing_delivered", wireType)
+				t.Fatalf("field 21 (wire type %d) is not nothing_delivered", wireType)
 			}
 		}
 		rest = rest[valueByteCount:]
 	}
-	if counts[17] != 1 || counts[19] != 1 {
-		t.Fatalf("the ack wrote field 17 %d times and field 19 %d times, want each once", counts[17], counts[19])
+	if counts[17] != 1 || counts[21] != 1 {
+		t.Fatalf("the ack wrote field 17 %d times and field 21 %d times, want each once", counts[17], counts[21])
 	}
 
 	var decodedByProtobuf protocol.TransferFrame
@@ -119,7 +119,7 @@ func TestAckCarriesNothingDeliveredAndResetPredecessorsTogether(t *testing.T) {
 	}
 }
 
-// A peer without field 19, or without 17 and 19, skips what it does not know
+// A peer without field 21, or without 17 and 21, skips what it does not know
 // and reads every other field as it was sent.
 func TestAckFieldsAnOldPeerDoesNotKnowAreIgnored(t *testing.T) {
 	frame, _ := ackWithNothingDeliveredAndResetPredecessors()
@@ -129,7 +129,7 @@ func TestAckFieldsAnOldPeerDoesNotKnowAreIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	deterministic := proto.MarshalOptions{Deterministic: true}
-	for _, unknown := range [][]int32{{19}, {17, 19}} {
+	for _, unknown := range [][]int32{{21}, {17, 21}} {
 		// the old peer's schema: today's without the fields it does not know
 		descriptor := protodesc.ToFileDescriptorProto(protocol.File_transfer_proto)
 		removed := 0

@@ -489,7 +489,7 @@ func TestReceiveMemoryPressureNeverPreemptsCommittedOwners(t *testing.T) {
 		}
 		acks := fixture.takeAcknowledgements()
 		for _, ack := range acks {
-			if !ack.ack.Selective || len(ack.ack.EvictedSequenceNumbers) != 0 {
+			if !ackHolds(t, ack.ack, tail2.pack) && !ackHolds(t, ack.ack, tail3.pack) || len(ack.ack.EvictedSequenceNumbers) != 0 {
 				t.Fatal("premise did not publish genuine selective acknowledgements")
 			}
 			fixture.forward(ack, fixture.senderIn)

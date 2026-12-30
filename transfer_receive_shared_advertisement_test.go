@@ -17,6 +17,10 @@ import (
 // grant. Real parked owners, one a sequence, can exhaust RX below every learned
 // window.
 func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
+	withBothAckForms(t, testReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx)
+}
+
+func testReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T, grouped bool) {
 	GetMessagePoolAggregateStats()
 	synctest.Test(t, func(t *testing.T) {
 		assertMessagePoolOwnership(t)
@@ -72,6 +76,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 					return
 				}
 				receive := settings.ReceiveBufferSettings
+				receive.SuppressGroupedAck = !grouped
 				receive.AdvertiseReceiveWindow = true
 				if receive.AdvertisedReceiveWindowMaxByteCount != 0 {
 					t.Fatal("default advertisement witness inherited an optional cap")
@@ -220,6 +225,7 @@ func TestReceiveSharedEncodedAdvertisementsCanExhaustPhysicalRx(t *testing.T) {
 		before := fixture.receiver.ReceiveStats()
 		copy := &windowRoundFrame{bytes: MessagePoolCopy(refused.frame.bytes), pack: refused.frame.pack}
 		fixture.forward(copy, fixture.receiverIn)
+		fixture.wantNoPromise(grouped, copy)
 		after := fixture.receiver.ReceiveStats()
 		if after.PackHandoffDropCount != before.PackHandoffDropCount+1 ||
 			after.ReceiveQueueDropCount != before.ReceiveQueueDropCount || refused.acked.Load() ||

@@ -74,7 +74,8 @@ func (self *ClientStrategy) prepareReplacementH1(ctx context.Context, endpoint s
 		self.mutex.Unlock()
 		return nil
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, settings.HandshakeTimeout)
+	// the prepared socket is the transport's own (PlatformTransport.dialContext)
+	dialCtx, cancel := context.WithTimeout(withTcpSocketBuffer(ctx, transportSettings.TcpSocketBuffer), settings.HandshakeTimeout)
 	preparation := &replacementH1Preparation{
 		strategy: self, dialer: direct, address: address,
 		networkGeneration: self.findProvidersNetworkGeneration,

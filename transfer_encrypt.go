@@ -905,6 +905,20 @@ type EncryptionSettings struct {
 	// to the default.
 	UnknownWrapNackRestartCooldown time.Duration
 
+	// KeepSendsOnPeerSessionLoss, under EncryptionModeRequired, keeps what is
+	// under way to a peer that says it holds no session with this client, as one
+	// that restarted: a new handshake starts at once, and what waited is sealed
+	// again under it and arrives, in its sequence. It asks for a peer that
+	// answers a ClientHello ahead of its order
+	// (`optimisticallyDeliverClientHelloForEpoch`).
+	//
+	// False, the default, ends it at once with an error. The next send opens a
+	// new sequence, whose head is the new handshake, so a peer of any version
+	// answers. The nacks of the first UnknownWrapNackRestartCooldown after a
+	// session establishes end nothing. No effect in the other modes, which keep
+	// what is under way.
+	KeepSendsOnPeerSessionLoss bool
+
 	// Paces the named ClientHellos a responder session that requires
 	// encryption and holds no established epoch takes from the receive loop
 	// (`optimisticallyDeliverClientHelloForEpoch`): once EarlyClientHelloBurst
@@ -4495,6 +4509,9 @@ func (self *peerEncryptionSession) markEstablishedWithLock(e *tlsHandshakeEpoch)
 	if self.stickyRequired != nil {
 		self.stickyRequired.seal()
 	}
+	if self.endsSendsOnPeerSessionLoss() {
+		self.nextUnknownWrapNackRestartTime = time.Now().Add(self.unknownWrapNackRestartCooldown())
+	}
 	self.clearInitialHandshakeFailureWithLock()
 	self.notifyRequiredCipherChangedWithLock()
 }
@@ -6623,12 +6640,16 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 //     active-injection resistance — Required exists for that.
 //   - Required: the entry gate holds new application packs at cipher-nil and
 //     the write backstop refuses sequenced backlog, so nothing is ever
-//     plaintext; the handshake controls lead the recovery and application
-//     flow resumes sealed under the fresh epoch. A forged nack costs a
-//     rate-limited re-handshake, never a downgrade.
+//     plaintext. The backlog fails at once, and the next send opens a
+//     sequence and a handshake of its own. One nack is honoured per
+//     cooldown. A nack never leads to a downgrade.
+//   - Required with `EncryptionSettings.KeepSendsOnPeerSessionLoss`: nothing is
+//     ever plaintext either. The backlog waits; the handshake controls lead
+//     the recovery, and application flow resumes sealed under the fresh epoch.
+//     A forged nack costs a rate-limited re-handshake, never a downgrade.
 //   - Opportunistic with `EncryptionSettings.StickyRequired`: this session's
-//     peer has sealed, so it is latched and the Required case holds. The nack
-//     wins no plaintext.
+//     peer has sealed, so it is latched, and it is as in the case before. The
+//     nack wins no plaintext.
 //
 // Restarting the handshake WITHOUT demoting cannot work here: rekey
 // continuity would keep sealing the backlog under the dead epoch, the
@@ -6638,7 +6659,7 @@ func (self *peerEncryptionSession) sendPendingUnknownWrapNack() {
 // that never fills (the §8.1 head-of-line shape; both observed directly).
 // Client-role only: in TLS only the client can initiate.
 //
-// Under Required the demoted backlog cannot fill that gap either, since it is
+// Under Required a backlog that is kept cannot fill that gap either, since it is
 // never resent in plaintext, and a restarted peer never saw the sequence's
 // head. The recovery reaches such a peer anyway (QD-1176): its responder takes
 // the recovery ClientHello from the receive loop
@@ -6670,79 +6691,17 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 	if !self.resumePriorEpochForNack(nackEpochId) {
 		nackEpochId = Id{}
 	}
-	self.oweResealForNack(nackEpochId)
-	demoted := func() bool {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		if self.role != sequenceTlsRoleClient {
-			return false
+	demoted := false
+	if self.endsSendsOnPeerSessionLoss() {
+		demoted = self.endSendsOfLostPeer(nackEpochId)
+		if !demoted {
+			self.oweResealForNack(nackEpochId)
 		}
-		if self.establishedEpoch == nil {
-			// pre-establishment retries are owned by the initial-retry machinery
-			return false
-		}
-		if nackEpochId != (Id{}) {
-			// The peer reports a REAL readable epoch. Whether it matches our
-			// established epoch (corruption in flight / stale-or-forged nack) or
-			// is an older client-minted generation (the peer is transiently
-			// lagging an in-flight rekey), the peer is alive and on a generation
-			// we minted, and the new epoch's ClientHello is already riding the
-			// reliable EncryptedControl sequence toward it, or, when the peer
-			// did not take the new epoch in its time, this side has just gone
-			// back to the one it names (resumePriorEpochForNack) — convergence
-			// is guaranteed without a demotion. Demoting here is not just
-			// redundant, it MOVES THE TARGET: it tears down the healthy new
-			// epoch and starts a newer one, so the peer's in-flight catch-up is
-			// now itself stale. Under a slow transport (QUIC-over-DNS) that
-			// oscillates into repeated rehandshakes and occasionally overruns a
-			// first-attempt deadline (the Dns*Encrypted Required retry pattern).
-			// Only an EMPTY nacked epoch — the peer has NO established epoch, so
-			// no ClientHello is coming and it cannot converge on its own — earns
-			// a demote-and-rehandshake below.
-			return false
-		}
-		now := time.Now()
-		if now.Before(self.nextUnknownWrapNackRestartTime) {
-			// a recovery is (still) in progress; give it the full cooldown
-			// before escalating with a fresh demote+handshake
-			return false
-		}
-		self.nextUnknownWrapNackRestartTime = now.Add(self.unknownWrapNackRestartCooldown())
-		if self.client != nil && self.client.log.V(1).Enabled() {
-			self.client.log.Infof(
-				"[tls]%s unknown-wrap nack (peer epoch %s vs established %s): demoting dead epoch and re-handshaking\n",
-				self.logTag, nackEpochId, self.establishedEpoch.epochId,
-			)
-		}
-		// demote everything the peer provably cannot read; the peer lost (or
-		// never had) the state to decrypt these epochs, so their decrypt
-		// direction is equally dead
-		if self.epoch != nil && self.epoch != self.establishedEpoch {
-			self.epoch.cancel()
-		}
-		if self.priorEstablishedEpoch != nil {
-			self.priorEstablishedEpoch.cancel()
-			self.priorEstablishedEpoch = nil
-		}
-		demotedEpoch := self.epoch
-		self.establishedEpoch.cancel()
-		self.establishedEpoch = nil
-		self.establishedSealGeneration.Store(0)
-		self.peerSealsEstablished.Store(false)
-		self.buildAndStartEpochWithLock()
-		// Every attempt minted before the new one is dropped, so are its handshake
-		// records still queued or retransmittable: a peer that lost its session
-		// would answer a stale ClientHello, and meet a stale second flight or proof
-		// with no ClientHello of it, before the new ClientHello reached it.
-		if self.epoch != demotedEpoch && self.epoch != nil && self.epoch.epochId != (Id{}) {
-			self.staleHandshakeRecordsBefore = self.epoch.epochId
-			self.staleHandshakeRecordsSet.Store(true)
-			if self.staleHandshakeRecordsForTest != nil {
-				self.staleHandshakeRecordsForTest(self.epoch.epochId)
-			}
-		}
-		return true
-	}()
+	} else {
+		// while the epoch the peer cannot read still stands
+		self.oweResealForNack(nackEpochId)
+		demoted = self.rehandshakeWithLostPeer(nackEpochId)
+	}
 	// The peer holds no session with this client: it restarted, or lost its
 	// state. Reported outside the session lock, as every event is.
 	if demoted && self.manager != nil {
@@ -6752,6 +6711,124 @@ func (self *peerEncryptionSession) handleUnknownWrapNack(nackEpochId Id) {
 			Reason: "the peer holds no session with this client",
 		})
 	}
+}
+
+// Whether what this session's send sequences have under way ends when a nack
+// demotes its epochs: under Required, unless
+// `EncryptionSettings.KeepSendsOnPeerSessionLoss` keeps it.
+func (self *peerEncryptionSession) endsSendsOnPeerSessionLoss() bool {
+	return self.settings != nil && self.settings.Mode == EncryptionModeRequired && !self.settings.KeepSendsOnPeerSessionLoss
+}
+
+// Demotes this session's epochs for a peer that lost them, and ends every send
+// sequence of the session. The next send opens a sequence and a handshake of its
+// own. Answers whether the nack was admitted (`demoteForNackWithLock`).
+func (self *peerEncryptionSession) endSendsOfLostPeer(nackEpochId Id) bool {
+	var backlog *SendBuffer
+	if self.client != nil && self.client.sendBuffer != nil {
+		// the backlog ends with its epochs in one step: no send finds or opens
+		// a sequence in between
+		backlog = self.client.sendBuffer
+		backlog.mutex.Lock()
+		defer backlog.mutex.Unlock()
+	}
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	if !self.demoteForNackWithLock(nackEpochId) {
+		return false
+	}
+	self.epoch = nil
+	self.notifyRequiredCipherChangedWithLock()
+	if backlog != nil {
+		backlog.cancelSessionSendSequencesWithLock(self)
+	}
+	return true
+}
+
+// Demotes this session's epochs for a peer that lost them, and starts a new
+// handshake at once, which what is under way waits for. Answers whether the nack
+// was admitted (`demoteForNackWithLock`).
+func (self *peerEncryptionSession) rehandshakeWithLostPeer(nackEpochId Id) bool {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	demotedEpoch := self.epoch
+	if !self.demoteForNackWithLock(nackEpochId) {
+		return false
+	}
+	self.buildAndStartEpochWithLock()
+	// Every attempt minted before the new one is dropped, so are its handshake
+	// records still queued or retransmittable: a peer that lost its session
+	// would answer a stale ClientHello, and meet a stale second flight or proof
+	// with no ClientHello of it, before the new ClientHello reached it.
+	if self.epoch != demotedEpoch && self.epoch != nil && self.epoch.epochId != (Id{}) {
+		self.staleHandshakeRecordsBefore = self.epoch.epochId
+		self.staleHandshakeRecordsSet.Store(true)
+		if self.staleHandshakeRecordsForTest != nil {
+			self.staleHandshakeRecordsForTest(self.epoch.epochId)
+		}
+	}
+	return true
+}
+
+// Cancels the epochs that a peer without a session cannot read, and answers
+// whether it did: only a nack that names no epoch says that of the peer of a
+// client-role session, and one is honoured per cooldown. Caller holds stateLock.
+func (self *peerEncryptionSession) demoteForNackWithLock(nackEpochId Id) bool {
+	if self.role != sequenceTlsRoleClient {
+		return false
+	}
+	if self.establishedEpoch == nil {
+		// pre-establishment retries are owned by the initial-retry machinery
+		return false
+	}
+	if nackEpochId != (Id{}) {
+		// The peer reports a REAL readable epoch. Whether it matches our
+		// established epoch (corruption in flight / stale-or-forged nack) or
+		// is an older client-minted generation (the peer is transiently
+		// lagging an in-flight rekey), the peer is alive and on a generation
+		// we minted, and the new epoch's ClientHello is already riding the
+		// reliable EncryptedControl sequence toward it, or, when the peer
+		// did not take the new epoch in its time, this side has just gone
+		// back to the one it names (resumePriorEpochForNack) — convergence
+		// is guaranteed without a demotion. Demoting here is not just
+		// redundant, it MOVES THE TARGET: it tears down the healthy new
+		// epoch and starts a newer one, so the peer's in-flight catch-up is
+		// now itself stale. Under a slow transport (QUIC-over-DNS) that
+		// oscillates into repeated rehandshakes and occasionally overruns a
+		// first-attempt deadline (the Dns*Encrypted Required retry pattern).
+		// Only an EMPTY nacked epoch — the peer has NO established epoch, so
+		// no ClientHello is coming and it cannot converge on its own — earns
+		// a demote-and-rehandshake below.
+		return false
+	}
+	now := time.Now()
+	if now.Before(self.nextUnknownWrapNackRestartTime) {
+		// a recovery is (still) in progress; give it the full cooldown
+		// before escalating with a fresh demote+handshake
+		return false
+	}
+	self.nextUnknownWrapNackRestartTime = now.Add(self.unknownWrapNackRestartCooldown())
+	if self.client != nil && self.client.log.V(1).Enabled() {
+		self.client.log.Infof(
+			"[tls]%s unknown-wrap nack (peer epoch %s vs established %s): demoting dead epoch and re-handshaking\n",
+			self.logTag, nackEpochId, self.establishedEpoch.epochId,
+		)
+	}
+	// demote everything the peer provably cannot read; the peer lost (or
+	// never had) the state to decrypt these epochs, so their decrypt
+	// direction is equally dead
+	if self.epoch != nil && self.epoch != self.establishedEpoch {
+		self.epoch.cancel()
+	}
+	if self.priorEstablishedEpoch != nil {
+		self.priorEstablishedEpoch.cancel()
+		self.priorEstablishedEpoch = nil
+	}
+	self.establishedEpoch.cancel()
+	self.establishedEpoch = nil
+	self.establishedSealGeneration.Store(0)
+	self.peerSealsEstablished.Store(false)
+	return true
 }
 
 // Whether a nack that names nackEpochId is from a peer that will not take the

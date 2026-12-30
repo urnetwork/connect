@@ -5,10 +5,11 @@
 //
 //	receiver  From the first sealed Pack of a sequence on, each of its receipts goes sealed. The sender holds the key: it
 //	          sealed that Pack. A Pack that came in plaintext gets a receipt in plaintext beside it, which names that
-//	          Pack, for a sender that has lost the key since (sequenceAckWindow.sealReceipts).
+//	          Pack, for a sender that has lost the key since (sequenceAckWindow.sealReceipts). A grouped receipt
+//	          (transfer_ack_grouped.go) is one of the sealed ones and names what came either way.
 //	sender    Where it must seal, only a sealed receipt acknowledges what it has only ever written sealed. One in
 //	          plaintext counts for what it wrote in plaintext: the handshake controls, which share the sequence's numbers
-//	          (SendSequence.plaintextReceipt).
+//	          (SendSequence.plaintextReceipt). The same holds of each message that one in plaintext names as held.
 //	numbers   A sealed cumulative receipt lists what the receiver went past without a sealed Pack (plaintextNumbers), again
 //	          and again until a sealed Pack answers it. A Pack on that list that its sender wrote only sealed was not
 //	          delivered, and ends with errSendNotDelivered. Those that follow take the numbers after the list.
@@ -241,6 +242,7 @@ func (self *ReceiveSequence) noteListedNumbers(wire []uint64) {
 // plaintext. A cumulative one then says nothing of a sealed Pack below it, so with one outstanding it is of its own alone.
 // A receiver writes the receipt of its sealed Packs first and the one in plaintext right after it, so both can come before
 // the send loop applies either: what ackWindow holds as acknowledged is not outstanding, though the resend queue still has it.
+// The caller has taken what a grouped one holds (acceptHeld), and is left with the receipt of its message.
 func (self *SendSequence) plaintextReceipt(ackWindow *sequenceAckWindow, ack receiveAckMessage) (receiveAckMessage, bool) {
 	acknowledgedBefore := ackWindow.acknowledgedBefore()
 	queue := self.resendQueue
@@ -254,6 +256,10 @@ func (self *SendSequence) plaintextReceipt(ackWindow *sequenceAckWindow, ack rec
 	}
 	if !readable {
 		return ack, false
+	}
+	if ack.grouped() {
+		ack, _ = ack.of(ack.messageId, number, ack.selective, sequenceTag{})
+		ack.held = nil
 	}
 	if ack.selective || ack.contractMissing || !self.sealedOutstandingWithLock(acknowledgedBefore, number) {
 		return ack, true

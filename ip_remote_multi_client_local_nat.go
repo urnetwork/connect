@@ -19,8 +19,9 @@ import (
 // copied, never written. Every profile gets the client's own rules: no
 // per-source cap, since every local flow is this client's and a per-source cap
 // would only lower the global one; the client's log when the settings have
-// none; the client's local dial seam when set; and no egress when the client
-// has no local route.
+// none; the client's local dial seam when set; a tcp window that fits the
+// flow's queue, since the client's apps are on this host; and no egress when
+// the client has no local route.
 func multiClientLocalUserNatSettings(settings *MultiClientSettings, log Logger) *LocalUserNatSettings {
 	localUserNatSettings := DefaultLocalUserNatSettings()
 	if owner := settings.LocalUserNatSettings; owner != nil {
@@ -38,6 +39,7 @@ func multiClientLocalUserNatSettings(settings *MultiClientSettings, log Logger) 
 	}
 	localUserNatSettings.UdpBufferSettings.UserLimit = 0
 	localUserNatSettings.TcpBufferSettings.UserLimit = 0
+	localUserNatSettings.TcpBufferSettings.WindowFitsQueue = true
 	if localUserNatSettings.Log == nil {
 		localUserNatSettings.Log = log
 	}

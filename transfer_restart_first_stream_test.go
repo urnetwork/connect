@@ -639,6 +639,7 @@ func restartFirstStreamClientSettings(settings *restartFirstStreamTestSettings) 
 	s.ForwardBufferSettings.IdleTimeout = 1 * time.Second
 	s.ContractManagerSettings.LegacyCreateContract = false
 	s.EncryptionSettings.Mode = EncryptionModeRequired
+	s.EncryptionSettings.KeepSendsOnPeerSessionLoss = true
 	s.EncryptionSettings.TlsTimeout = settings.TlsTimeout
 	return s
 }

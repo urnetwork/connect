@@ -2,7 +2,6 @@ package connect
 
 import (
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -49,9 +48,12 @@ func TestProviderReturnContendedSlowSourceThatAcknowledgesIsNotReleased(t *testi
 		refusals := f.client.SendRecoveryStats().ResendBudgetRefusalCount
 		slowReceived := slow.receivedByteCount(slowFlow)
 		for step := 1; step <= stepCount; step++ {
-			f.clockOffset.Add(int64(contendedTimeout / 4))
-			if !slow.deliverOneHeld() {
-				t.Fatalf("step %d: the slow source had nothing to acknowledge", step)
+			time.Sleep(contendedTimeout / 4)
+			// what was sent again in the meantime brings nothing new
+			for before := slow.receivedByteCount(slowFlow); slow.receivedByteCount(slowFlow) == before; synctest.Wait() {
+				if !slow.deliverOneHeld() {
+					t.Fatalf("step %d: the slow source had nothing to acknowledge", step)
+				}
 			}
 			b.deliverHeld()
 			synctest.Wait()
@@ -90,10 +92,7 @@ func TestProviderReturnContendedReleaseNeedsALiveContender(t *testing.T) {
 			settings.ReturnSendAbandonTimeout = time.Hour
 			settings.ReturnSendContendedAbandonTimeout = contendedTimeout
 		})
-		var clockOffset atomic.Int64
-		provider.returnSendNowForTest = func() time.Time {
-			return silentSourceEvidenceNow().Add(time.Duration(clockOffset.Load()))
-		}
+		provider.returnSendNowForTest = silentSourceEvidenceNow
 		provider.backendDegradedForTest = func() bool { return false }
 		provider.hasActiveTransportForTest = func() bool { return true }
 		var releaseLock sync.Mutex
@@ -110,7 +109,7 @@ func TestProviderReturnContendedReleaseNeedsALiveContender(t *testing.T) {
 		}
 
 		silentId := NewId()
-		installAdmittingProviderReturnSequence(t, provider, client, silentId)
+		sequence := installAdmittingProviderReturnSequence(t, provider, client, silentId)
 		nat := observeUnreachableSourceNat(t, localUserNat, silentId)
 		admitted := startUnreachableProviderReturn(t, provider, silentId)
 		synctest.Wait()
@@ -121,7 +120,9 @@ func TestProviderReturnContendedReleaseNeedsALiveContender(t *testing.T) {
 		if !closedProviderTestChannel(admitted) || live || evidence == nil || evidence.outstanding.Load() != 1 {
 			t.Fatal("premise: the source's one return was admitted, its producer returned and its gate was reclaimed")
 		}
-		clockOffset.Store(int64(3 * contendedTimeout))
+		// it was written, and nothing came back
+		sequence.unansweredTime.Store(int64(monotonicTimeOf(time.Now())))
+		time.Sleep(3 * contendedTimeout)
 		t.Cleanup(func() {
 			client.resendBudgetBoundChanged(silentId, false)
 		})

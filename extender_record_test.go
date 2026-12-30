@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -424,4 +425,18 @@ func (self *sliceReader) Read(b []byte) (int, error) {
 	copy(b[0:n], self.data[0:n])
 	self.data = self.data[n:]
 	return n, nil
+}
+
+// The error of a seed that is not hex holds no part of the seed.
+func TestParseExtenderKeySeedHexErrorHoldsNoPartOfTheSeed(t *testing.T) {
+	for _, seedHex := range []string{
+		strings.Repeat("ab", 31) + "Zq",
+		strings.Repeat("ab", 31) + "%a",
+		strings.Repeat("ab", 31) + "\u00e9",
+	} {
+		_, err := ParseExtenderKeySeedHex(seedHex)
+		if err == nil || err.Error() != "extender key seed is not hex" {
+			t.Errorf("the error is %v", err)
+		}
+	}
 }
