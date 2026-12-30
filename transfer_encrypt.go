@@ -711,6 +711,11 @@ type EncryptionSettings struct {
 	// The receive side dedups verified proofs. Zero or negative disables
 	// resends.
 	IdentityProofResendInterval time.Duration
+	// UnreadProbeInterval is how soon the oldest message that the peer said it
+	// could not open goes again while the peer has yet to seal under the
+	// session's key; each further time comes after twice as long (unreadProbe).
+	// Zero or negative leaves the message to its own timer.
+	UnreadProbeInterval time.Duration
 	// The establishment window the identity proof resends run for when
 	// TlsTimeout is not positive and so ends no establishment: about as long as
 	// a peer that bounds its own waits for the proof. A positive TlsTimeout is
@@ -1093,6 +1098,7 @@ func defaultEncryptionSettingsWithMemoryTarget(memoryTargetByteCount ByteCount) 
 		// instead of pinning the broken flight.
 		TlsTimeout:                    60 * time.Second,
 		IdentityProofResendInterval:   2 * time.Second,
+		UnreadProbeInterval:           100 * time.Millisecond,
 		TlsInitialRetryInterval:       60 * time.Second,
 		TlsInitialRetryStagger:        60 * time.Second,
 		TlsInitialRetryMaxInterval:    5 * time.Minute,
@@ -2780,6 +2786,8 @@ func (self *peerEncryptionSession) markIdentityProofHandedOff(e *tlsHandshakeEpo
 	}()
 	if generation != 0 {
 		self.requestReseal(generation)
+	} else {
+		self.probeUnread()
 	}
 	// Establishment may have woken the outbound exporter reader too early.
 	if outboundReady && self.manager != nil {
@@ -3076,6 +3084,7 @@ func (self *peerEncryptionSession) maybeVerifyPendingPeerIdentityProof(e *tlsHan
 		self.manager.peerIdentityChanged()
 		self.manager.notifySessionSealed(self)
 		self.manager.endInitialRetryWaits(self)
+		self.probeUnread()
 		if sealed && self.settings != nil && self.settings.afterEpochEstablishedForTest != nil {
 			self.settings.afterEpochEstablishedForTest(self.peerId, self.role)
 		}
@@ -6901,6 +6910,10 @@ func (self *peerEncryptionSession) resumePriorEpochForNack(nackEpochId Id) bool 
 // sealed before the peer was seen sealing under it are written again, so
 // repeated or forged nacks cost a lock each once that is done, and each Pack
 // goes at most once more for a lost peer.
+//
+// A peer that has nothing of its own to send seals nothing before it has opened
+// something. While the reseal waits for its seal, the oldest Pack that it may
+// not have read goes again after a short time (`unreadProbe`).
 func (self *peerEncryptionSession) oweResealForNack(nackEpochId Id) {
 	lostPeer := false
 	generation := func() uint8 {
@@ -6926,6 +6939,8 @@ func (self *peerEncryptionSession) oweResealForNack(nackEpochId Id) {
 	}()
 	if generation != 0 {
 		self.requestReseal(generation)
+	} else {
+		self.probeUnread()
 	}
 	if lostPeer {
 		self.requestLostPeerRewrite()
