@@ -18,10 +18,11 @@ import (
 // the 18-byte pt header followed by packet bytes, under one of the carrier
 // tlds, plus an edns0 opt record in the additional section. A response is an
 // authoritative answer that repeats the question of the request it is paired
-// with (RFC 1035 section 4.1.2), and whose TXT records carry the base64 of
-// the pt header and packet bytes, under a name that encodes the request
-// header it is paired with, plus an opt record when the paired request
-// carried one (RFC 6891 section 7).
+// with and copies its recursion desired bit (RFC 1035 section 4.1.1), and
+// whose TXT records carry the base64 of the pt header and packet bytes, under
+// a name that encodes the request header it is paired with, plus an opt
+// record when the paired request carried one (RFC 6891 section 7). A response
+// no request is left for asks for the name its records are under.
 //
 // Until 2026-10 a request set the aa bit and carried a second "pump"
 // question that only repeated the header, which RFC 9619 makes malformed
@@ -35,8 +36,9 @@ import (
 // Until 2026-12-29 a response repeated no question and had a ttl of 0. Every
 // client skips the question section and never read the ttl, so a response
 // decodes on each of them as before. Since then a client also reads an answer
-// under the question's own name, as a name server writes it. No server writes
-// that yet, since the clients from before refuse it.
+// under the question's own name, whatever that name encodes. A server writes
+// it only where the name is a header's too, which every client reads: the
+// clients from before refuse any other.
 
 // the edns0 udp payload size a request advertises and a response repeats.
 // 1232 is the fragmentation-safe size the dns community settled on (dns flag
@@ -52,6 +54,11 @@ const dnsCarrierAnswerTtl = 60
 func newDnsQueryId() uint16 {
 	return uint16(mathrand.Uint32())
 }
+
+// Where a message's header has its recursion desired bit (RFC 1035 section
+// 4.1.1). No carrier client sets it.
+const dnsHeaderFlagsIndex = 2
+const dnsHeaderRecursionDesired = 0x01
 
 // returns the number of passes of encode needed for the packet and tld
 func encodeDnsRequestCount(packet []byte, tld []byte) int {
@@ -337,9 +344,9 @@ func encodeDnsResponseCount(packet []byte, tld []byte) int {
 // returns number of bytes read from packet, output buffer, error.
 // edns adds the opt record a request that carried one must be answered with;
 // a client from before the single-question shape sent none and gets none.
-// question is the paired request's. With nil, for a peer with no request to
-// answer, the response repeats what a header-only request under pumpHeader
-// asks.
+// question is the paired request's. With nil, for a response no request is
+// left for, the response asks for the name its records are under, which they
+// point at.
 // out is a slice of buf, valid until the caller reuses buf.
 func encodeDnsResponse(id uint16, question *dnsmessage.Question, pumpHeader [18]byte, header [18]byte, packet []byte, buf []byte, tld []byte, edns bool) (n int, out []byte, err error) {
 	enc := base32.StdEncoding.WithPadding(base64.NoPadding)
@@ -360,19 +367,23 @@ func encodeDnsResponse(id uint16, question *dnsmessage.Question, pumpHeader [18]
 	if err != nil {
 		return
 	}
-	headerName := func(enc *base32.Encoding) (name dnsmessage.Name) {
-		nameBuf := name.Data[:0]
-		nameBuf = enc.AppendEncode(nameBuf, pumpHeader[:])
-		nameBuf = append(nameBuf, []byte(".")...)
-		nameBuf = append(nameBuf, tld...)
-		name.Length = uint8(len(nameBuf))
-		return
-	}
+
+	name := dnsmessage.Name{}
+	nameBuf := name.Data[:0]
+	nameBuf = enc.AppendEncode(nameBuf, pumpHeader[:])
+	nameBuf = append(nameBuf, []byte(".")...)
+	nameBuf = append(nameBuf, tld...)
+	name.Length = uint8(len(nameBuf))
+
 	if question != nil {
 		err = b.Question(*question)
+		// after the question, which keeps its long name out of the compression
+		// table: the table would copy it for a few bytes less on the wire
+		b.EnableCompression()
 	} else {
+		b.EnableCompression()
 		err = b.Question(dnsmessage.Question{
-			Name:  headerName(base32.HexEncoding.WithPadding(base32.NoPadding)),
+			Name:  name,
 			Type:  dnsmessage.TypeTXT,
 			Class: dnsmessage.ClassINET,
 		})
@@ -380,15 +391,10 @@ func encodeDnsResponse(id uint16, question *dnsmessage.Question, pumpHeader [18]
 	if err != nil {
 		return
 	}
-	// after the question, which keeps its long name out of the compression
-	// table: the table would copy it for a few bytes less on the wire
-	b.EnableCompression()
 	err = b.StartAnswers()
 	if err != nil {
 		return
 	}
-
-	name := headerName(enc)
 
 	n = min(len(packet), 191-len(header)-len(tld))
 
@@ -454,11 +460,14 @@ func encodeDnsResponse(id uint16, question *dnsmessage.Question, pumpHeader [18]
 	return
 }
 
+// An answer under a name whose first label is not a header's.
+var errDnsResponseHeaderLength = errors.New("invalid DNS response pump header length")
+
 // The client decoder reads the answers, so a response with or without the
 // opt record decodes the same; a server from before the single-question
-// shape answers without one. An answer is under the name of the paired
-// request's header, or under the name of the question the response repeats,
-// whose first label starts with that header.
+// shape answers without one. An answer is under the name of a header, which
+// pumpHeader is, or under the name of the question the response repeats. When
+// that is no header's name, as a request's with data, pumpHeader says nothing.
 // out is a slice of buf, valid until the caller reuses buf.
 func decodeDnsResponse(packet []byte, buf []byte, tlds [][]byte) (id uint16, pumpHeader [18]byte, header [18]byte, out []byte, err error) {
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -524,29 +533,18 @@ func decodeDnsResponse(packet []byte, buf []byte, tlds [][]byte) (id uint16, pum
 			}
 		}
 
-		if questionErr == nil && a.Header.Name == question.Name {
-			// the most bytes a label of 63 characters holds
-			var label [39]byte
-			qEnc := base32.HexEncoding.WithPadding(base32.NoPadding)
-			var m int
-			m, err = qEnc.Decode(label[:], a.Header.Name.Data[:j])
-			if err != nil {
-				return
-			}
-			if m < len(pumpHeader) {
-				err = errors.New("invalid DNS response question header length")
-				return
-			}
-			pumpHeader = [18]byte(label[:len(pumpHeader)])
-		} else {
-			if j != enc.EncodedLen(len(pumpHeader)) {
-				err = errors.New("invalid DNS response pump header length")
-				return
-			}
+		if j == enc.EncodedLen(len(pumpHeader)) {
 			_, err = enc.Decode(pumpHeader[:], a.Header.Name.Data[:j])
-			if err != nil {
+		} else {
+			err = errDnsResponseHeaderLength
+		}
+		if err != nil {
+			if questionErr != nil || a.Header.Name != question.Name {
 				return
 			}
+			// under the question's own name, which needs no header in it
+			pumpHeader = [18]byte{}
+			err = nil
 		}
 
 		for _, txt := range a.Body.(*dnsmessage.TXTResource).TXT {

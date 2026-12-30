@@ -286,10 +286,11 @@ type pumpItem struct {
 	id     uint16
 	header [18]byte
 	tld    []byte
-	// what the request asked, which the response paired with it repeats. A
-	// synthesized item takes the latest real request's, as it does its id.
-	// Never written once the item is made
-	question *dnsmessage.Question
+	// what the request asked, which the response paired with it repeats, and
+	// whether it set the recursion desired bit, which that response copies. A
+	// synthesized item has neither. Never written once the item is made
+	question         *dnsmessage.Question
+	recursionDesired bool
 	// the request carried an edns0 opt record, so the response paired with
 	// it carries one too (rfc 6891 section 7). A synthesized item takes the
 	// latest real request's capability from its peer's bounded state.
@@ -303,14 +304,11 @@ type pumpItem struct {
 	maxHeapIndex int
 }
 
-// The latest real request's capability outlives its consumable pump header,
-// and so does what it asked, for a synthesized reply to answer again.
+// The latest real request's capability outlives its consumable pump header.
 // The queue owns this state, its hard peer bound, expiry and shutdown cleanup.
 type pumpPeerState struct {
-	addrKey  string
-	id       uint16
-	question *dnsmessage.Question
-	edns     bool
+	addrKey string
+	edns    bool
 	// the tld the latest request was encoded under, one of the settings' own
 	// DnsTlds, so a synthesized reply is named under a tld the peer decodes
 	tld        []byte
@@ -393,9 +391,8 @@ func (self *pumpQueue) RemoveLastN(addr net.Addr, n int) []*pumpItem {
 }
 
 // Takes up to n paired headers and one coherent snapshot of the latest request
-// for every synthesized tail: its id, question, edns bit and tld, all zero
-// when the peer has no request in the state timeout. An older queued request
-// retains its own.
+// for every synthesized tail: its edns bit and tld, zero when the peer has no
+// request in the state timeout. An older queued request retains its own.
 func (self *pumpQueue) RemoveAvailable(addr net.Addr, n int) (items []*pumpItem, latest pumpPeerState) {
 	addrKey := addr.String()
 	self.stateLock.Lock()
@@ -509,7 +506,6 @@ func (self *pumpQueue) rememberPeerWithLock(addrKey string, item *pumpItem, now 
 		self.peerStateEntries[addrKey] = entry
 	}
 	state := entry.Value.(*pumpPeerState)
-	state.id, state.question = item.id, item.question
 	state.edns, state.tld, state.updateTime = item.edns, item.tld, now
 }
 

@@ -4053,23 +4053,24 @@ question.
 Q7. A response repeats the question of the request it is paired with (RFC
 1035 section 4.1.2), under the request's number, and its records have a ttl of
 60 (`dnsCarrierAnswerTtl`). For a request of the two question shape that is the
-data question. A synthesized decode53 pump item answers the peer's latest
-request again, number and question, from the same snapshot as its tld and its
-opt record. A peer with no request in the state timeout gets a random number
-and the question a header-only request would have asked. The number of a
+data question. The response copies the request's recursion desired bit (RFC
+1035 section 4.1.1), which no carrier client sets. A response no request is
+left for, a synthesized decode53 pump item's, has a random number and asks for
+the name its own records are under, which costs it 6 bytes. The number of a
 request is random too (`newDnsQueryId`); nothing pairs by it. Every client
 since the first skips the question section and reads no ttl, so nothing has to
-be deployed first. A response grows by the question, to about 800 bytes at
-most under a 7-byte tld, within the 1232 a request advertises, and carries as
-many packet bytes as before. The question is the parsed one the pump item keeps, so
+be deployed first. A paired response grows by the question, to about 800 bytes
+at most under a 7-byte tld, within the 1232 a request advertises, and carries
+as many packet bytes as before. The question is the parsed one the pump item keeps, so
 an answer costs no further allocation, and what is kept is bounded by
 `DnsMaxPumpHosts`. Tests: `transport_pt_answer_shape_test.go`, with frozen
 readers of the first release and of the last one before this change.
 
-Q8. A client reads an answer under the question's own name as well as under the
-name of the paired header (`decodeDnsResponse`). No server writes the first:
-the clients from before Q8 refuse it, so a server may write it only to a client
-that says it reads it, which is a change of its own.
+Q8. A client reads an answer under the question's own name, whatever that name
+encodes, as well as under the name of a header (`decodeDnsResponse`). A server
+writes the first only where the question's name is a header's too (Q7). The
+clients from before Q8 refuse any other, so a server may write it only to a
+client that says it reads it, which is a change of its own.
 
 ### R. Directory tiers: the sacrificial open tier, the gated tier, canaries (2026-10-07)
 

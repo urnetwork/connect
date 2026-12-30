@@ -610,28 +610,24 @@ func (self *packetTranslation) encodeDns() {
 				} else {
 					var latest pumpPeerState
 					pumpItems, latest = self.dnsPumpQueue.RemoveAvailable(p.addr, c)
-					// All synthesized fragments answer the peer's latest request
-					// again, from one snapshot of it, even when its paired header
-					// was consumed by an earlier write. Its tld is one the peer
-					// decodes, since the peer encoded with it. A peer with no
-					// request in the state timeout gets the first tld, which a
-					// listener lists as the one every client decodes
-					// (DefaultDnsListenerTlds); a tld at random would lose to an
-					// old client every reply named under a tld it does not know.
-					// It has no question to repeat either (encodeDnsResponse).
+					// All synthesized fragments use one snapshot of the peer's
+					// latest request, even when its paired header was consumed by
+					// an earlier write. Its tld is one the peer decodes, since the
+					// peer encoded with it. A peer with no request in the state
+					// timeout gets the first tld, which a listener lists as the
+					// one every client decodes (DefaultDnsListenerTlds); a tld at
+					// random would lose to an old client every reply named under a
+					// tld it does not know. No request is left for them, so they
+					// repeat no question of the peer's (encodeDnsResponse).
 					if latest.tld == nil {
 						latest.tld = self.settings.DnsTlds[0]
 					}
 					for len(pumpItems) < c {
 						item := &pumpItem{
-							id:       latest.id,
-							header:   self.newHeader(),
-							tld:      latest.tld,
-							question: latest.question,
-							edns:     latest.edns,
-						}
-						if item.question == nil {
-							item.id = newDnsQueryId()
+							id:     newDnsQueryId(),
+							header: self.newHeader(),
+							tld:    latest.tld,
+							edns:   latest.edns,
 						}
 						pumpItems = append(pumpItems, item)
 					}
@@ -662,6 +658,9 @@ func (self *packetTranslation) encodeDns() {
 					n += m
 					if err != nil {
 						return self.dropServerWrite(err)
+					}
+					if item.recursionDesired {
+						packetData[dnsHeaderFlagsIndex] |= dnsHeaderRecursionDesired
 					}
 
 					// fmt.Printf("PACKET WRITE TO: %v\n", string(packetData))
@@ -1091,6 +1090,8 @@ func (self *packetTranslation) decodeDns() {
 				tld:      tld,
 				question: question,
 				edns:     edns,
+
+				recursionDesired: packetData[dnsHeaderFlagsIndex]&dnsHeaderRecursionDesired != 0,
 			}
 
 			select {

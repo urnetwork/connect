@@ -363,11 +363,27 @@ func requireDnsAnswerReads(t *testing.T, label string, msg []byte, tld []byte, h
 	}
 }
 
+// Fails unless the datagram asks for the name each of its records is under.
+func requireDnsAnswerAsksForItsName(t *testing.T, label string, msg []byte) {
+	t.Helper()
+	shape := readDnsAnswerShape(t, label, msg)
+	if len(shape.answers) == 0 {
+		t.Fatalf("%s: no answers", label)
+	}
+	name := shape.answers[0].Header.Name
+	requireDnsAnswerRepeats(t, label, msg, dnsmessage.Question{Name: name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
+	for i, answer := range shape.answers {
+		if answer.Header.Name != name {
+			t.Errorf("%s: record %d is under %s, expected %s", label, i, answer.Header.Name, name)
+		}
+	}
+}
+
 // The answers of a server repeat the question of the request each is paired
-// with, under its number. The ones no request is left for answer the peer's
-// latest request again, and one to a peer that asked nothing in the state
-// timeout repeats a question of the same form. A request of the two question
-// shape has its data question repeated. Every client reads all of them.
+// with, under its number. The ones no request is left for, and the ones to a
+// peer that asked nothing in the state timeout, ask for the name their records
+// are under. A request of the two question shape has its data question
+// repeated. Every client reads all of them.
 func TestDnsAnswersRepeatTheirQuestion(t *testing.T) {
 	const fragmentCount = 3
 	for _, edns := range []bool{true, false} {
@@ -421,32 +437,22 @@ func TestDnsAnswersRepeatTheirQuestion(t *testing.T) {
 			return datagrams
 		}
 
-		for i, datagram := range respond("paired") {
-			// the latest request, the one before it, and the latest again
-			request := []int{1, 0, 1}[i]
-			shape := requireDnsAnswerRepeats(t, "paired", datagram, asked[request])
+		paired := respond("paired")
+		// the latest request, then the one before it
+		for i, request := range []int{1, 0} {
+			shape := requireDnsAnswerRepeats(t, "paired", paired[i], asked[request])
 			if shape.id != uint16(0x5100+request) {
 				t.Errorf("edns %t: fragment %d has number %#x, expected its request's", edns, i, shape.id)
 			}
 		}
-		for i, datagram := range respond("no request left") {
-			shape := requireDnsAnswerRepeats(t, "no request left", datagram, asked[1])
-			if shape.id != 0x5101 {
-				t.Errorf("edns %t: fragment %d has number %#x, expected the latest request's", edns, i, shape.id)
-			}
+		requireDnsAnswerAsksForItsName(t, "beside the paired ones", paired[2])
+		for _, datagram := range respond("no request left") {
+			requireDnsAnswerAsksForItsName(t, "no request left", datagram)
 		}
 		// past the state timeout the server has no request of the peer's
 		server.translation.dnsPumpQueue.RemoveOlder(time.Now())
 		for _, datagram := range respond("nothing asked") {
-			_, pumpHeader, _, _, err := decodeDnsResponse(datagram, make([]byte, dnsCarrierCodecByteCount), [][]byte{server.tld})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, request, err := encodeDnsRequest(1, pumpHeader, nil, make([]byte, dnsCarrierCodecByteCount), server.tld)
-			if err != nil {
-				t.Fatal(err)
-			}
-			requireDnsAnswerRepeats(t, "nothing asked", datagram, parseDnsQueryFacts(t, "header only", request).firstQuestion)
+			requireDnsAnswerAsksForItsName(t, "nothing asked", datagram)
 		}
 	}
 }
@@ -503,8 +509,80 @@ func TestDnsAnswersOfEarlierServersRead(t *testing.T) {
 	}
 }
 
-// Repeating the question costs the write loop no allocation, however long the
-// question is.
+// An answer copies the recursion desired bit of the request it is paired with,
+// and has none when that request has none or no request is left for it. Every
+// client reads it either way.
+func TestDnsAnswerCopiesTheRecursionDesiredBit(t *testing.T) {
+	server := newDnsEdnsTestServer(t, 0)
+	peer := server.peer(t, 40000)
+	capacity := 191 - 18 + 160 - len(server.tld)
+	response := dnsCarrierTestPacket(capacity+1, 0x2e)
+	for i, recursionDesired := range []bool{true, false} {
+		_, datagram, err := encodeDnsRequest(uint16(0x5200+i), dnsCarrierTestHeader(byte(0x71+i), 0, 0), nil, make([]byte, dnsCarrierCodecByteCount), server.tld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recursionDesired {
+			// the low bit of the header's third byte
+			datagram[2] |= 0x01
+		}
+		if _, err := peer.WriteTo(datagram, server.conn.addr); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-server.pumpAdded:
+		case <-time.After(dnsCarrierTestWait):
+			t.Fatal("the request did not reach the pump queue")
+		}
+		if _, err := server.translation.WriteTo(response, peer.addr); err != nil {
+			t.Fatal(err)
+		}
+		header := server.translation.newHeaderWithContentAddress(response)
+		header[16] = 2
+		// the paired fragment, then one no request is left for
+		for j, expected := range []bool{recursionDesired, false} {
+			datagram := server.conn.nextWrite(t, "answer")
+			var parser dnsmessage.Parser
+			answerHeader, err := parser.Start(datagram)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if answerHeader.RecursionDesired != expected || answerHeader.RecursionAvailable {
+				t.Errorf("request %d, fragment %d: header %v, expected recursion desired %t", i, j, answerHeader, expected)
+			}
+			header[17] = uint8(j)
+			requireDnsAnswerReads(t, "answer", datagram, server.tld, header, response[j*capacity:min((j+1)*capacity, len(response))])
+		}
+	}
+}
+
+// An answer no request is left for is 6 bytes longer than one without a
+// question: its records point at the name it asks for.
+func TestDnsAnswerWithoutARequestStaysShort(t *testing.T) {
+	const questionByteCount = 6
+	pumpHeader, header := dnsCarrierTestHeader(0x38, 1, 0), dnsCarrierTestHeader(0x39, 1, 0)
+	for _, tld := range [][]byte{[]byte("a.example."), []byte("pt.carrier.example.")} {
+		for _, size := range []int{1, 100, 191 - 18 + 160 - len(tld)} {
+			packet := dnsCarrierTestPacket(size, 0x3a)
+			_, bare, err := bareEncodeDnsResponse(6, pumpHeader, header, packet, make([]byte, dnsCarrierCodecByteCount), tld, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, answer, err := encodeDnsResponse(6, nil, pumpHeader, header, packet, make([]byte, dnsCarrierCodecByteCount), tld, true)
+			if err != nil || n != size {
+				t.Fatalf("n %d err %v", n, err)
+			}
+			if len(answer) != len(bare)+questionByteCount {
+				t.Errorf("tld %s: %d bytes of data in an answer of %d bytes, %d without a question", tld, size, len(answer), len(bare))
+			}
+			requireDnsAnswerAsksForItsName(t, "answer", answer)
+			requireDnsAnswerReads(t, "answer", answer, tld, header, packet)
+		}
+	}
+}
+
+// Asking costs the write loop no allocation, whether the answer repeats a long
+// question or asks for its own name.
 func TestDnsAnswerQuestionAllocatesNothing(t *testing.T) {
 	tld := []byte("pt.example.")
 	packet := dnsCarrierTestPacket(300, 0x31)
@@ -515,18 +593,20 @@ func TestDnsAnswerQuestionAllocatesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	question := parseDnsQueryFacts(t, "request", request).firstQuestion
-	allocs := testing.AllocsPerRun(100, func() {
-		if _, _, err := encodeDnsResponse(1, &question, header, header, packet, buf, tld, true); err != nil {
-			t.Fatal(err)
-		}
-	})
 	bareAllocs := testing.AllocsPerRun(100, func() {
 		if _, _, err := bareEncodeDnsResponse(1, header, header, packet, buf, tld, true); err != nil {
 			t.Fatal(err)
 		}
 	})
-	if bareAllocs < allocs {
-		t.Errorf("%.0f allocations an answer, %.0f before it repeated the question", allocs, bareAllocs)
+	for _, asked := range []*dnsmessage.Question{&question, nil} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, _, err := encodeDnsResponse(1, asked, header, header, packet, buf, tld, true); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if bareAllocs < allocs {
+			t.Errorf("own name %t: %.0f allocations an answer, %.0f without a question", asked == nil, allocs, bareAllocs)
+		}
 	}
 }
 
@@ -640,9 +720,9 @@ func TestDnsAnswerUnderTheQuestionsNameReads(t *testing.T) {
 			return renamed
 		}
 
-		id, readPumpHeader, readHeader, out, err := decodeDnsResponse(under(question.Name), make([]byte, dnsCarrierCodecByteCount), tlds)
-		if err != nil || id != 9 || readPumpHeader != pumpHeader || readHeader != header || !slices.Equal(out, packet) {
-			t.Errorf("request of %d bytes: number %d, pump header %x, header %x, %d bytes, err %v", len(requestPacket), id, readPumpHeader, readHeader, len(out), err)
+		id, _, readHeader, out, err := decodeDnsResponse(under(question.Name), make([]byte, dnsCarrierCodecByteCount), tlds)
+		if err != nil || id != 9 || readHeader != header || !slices.Equal(out, packet) {
+			t.Errorf("request of %d bytes: number %d, header %x, %d bytes, err %v", len(requestPacket), id, readHeader, len(out), err)
 		}
 		if 0 < len(requestPacket) {
 			if _, _, _, _, err := headerNameDecodeDnsResponse(under(question.Name), make([]byte, dnsCarrierCodecByteCount), tlds); err == nil {
