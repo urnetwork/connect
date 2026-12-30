@@ -1,3 +1,5 @@
+//go:build !js
+
 package connect
 
 // Two peers without a direct path negotiate each setup over the platform route
