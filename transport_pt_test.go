@@ -1220,8 +1220,19 @@ func TestPacketTranslationDeliversOtherDnsQueries(t *testing.T) {
 		t.Fatal("the query was not delivered to the hook")
 	}
 
-	// a txt query under the encoding tld is the translation, not an other query
-	if _, err := clientConn.Write(newQuery("aaaa.pt.example.", dnsmessage.TypeTXT)); err != nil {
+	// a query of the translation, whose name encodes a carrier header, is not an
+	// other query
+	_, carrierQueryBytes, err := encodeDnsRequest(
+		0x4243,
+		[18]byte{},
+		[]byte("carried"),
+		make([]byte, dnsCarrierCodecByteCount),
+		settings.DnsTlds[0],
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientConn.Write(carrierQueryBytes); err != nil {
 		t.Fatal(err)
 	}
 	// the next other query is a barrier: it can only be delivered after the
