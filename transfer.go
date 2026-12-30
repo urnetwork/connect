@@ -9032,6 +9032,13 @@ type SendSequence struct {
 	// (rewritePlaintextForLostPeer). Every item below lostPeerRewrittenBelow
 	// has been made due so, each at most once; owned by the send worker.
 	lostPeerRewriteRequested atomic.Bool
+	// Set by the session when it owes the peer a reseal that only the peer's own
+	// seal would bring (peerEncryptionSession.probeUnread). The rest is the send
+	// worker's: the probe under way, nil for none, and the seal generation of the
+	// latest epoch that had one.
+	unreadProbeRequested   atomic.Bool
+	unreadProbedGeneration uint8
+	unreadProbe            *unreadProbe
 	// While the peer's receipts list numbers it went past without a sealed Pack,
 	// the number after the last of them, which this side's Packs answer
 	// (hearPlaintextNumbers). Zero when they list none.
@@ -12218,6 +12225,7 @@ sendSequenceLoop:
 		if self.resealRequested.Swap(false) {
 			self.resealUnreadable(time.Now())
 		}
+		self.probeUnread(time.Now())
 		self.observeSendHole(ackSnapshot, time.Now())
 		if self.sendBuffer != nil && self.sendBuffer.afterApplyAckSnapshotForTest != nil {
 			self.sendBuffer.afterApplyAckSnapshotForTest(self.id())

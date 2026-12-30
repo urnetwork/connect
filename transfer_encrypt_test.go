@@ -2334,6 +2334,8 @@ func TestSessionEpochChangesWhenThePeerRestarts(t *testing.T) {
 		s.EncryptionSettings.TlsTimeout = 30 * time.Second
 		s.EncryptionSettings.EncryptionControlUseCompanion = true
 		s.EncryptionSettings.ExposeVerifiedPeerClientKey = true
+		// as a sidecar has it: what waits for a peer that restarted reaches its new session
+		s.EncryptionSettings.KeepBacklogOnPeerSessionLoss = true
 		return s
 	}
 	var a, b *Client
