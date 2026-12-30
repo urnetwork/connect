@@ -157,6 +157,10 @@ func ExtenderDnsTlds(advertisedTld string) []string {
 	return dnsTlds
 }
 
+// The most bytes of a serialized extender header, request and response alike (A3):
+// ExtenderFormatSettings.MaxHeaderByteCount's default.
+const ExtenderMaxHeaderByteCount = 1024
+
 // The extender protocol's limits (A3): the protocol's values, which the client
 // and the extender share. Changing one is a protocol change no deployment makes
 // on one side alone, so each side's settings carry this one object, the
@@ -178,7 +182,7 @@ type ExtenderFormatSettings struct {
 // sharing nothing mutable with any other.
 func DefaultExtenderFormatSettings() *ExtenderFormatSettings {
 	return &ExtenderFormatSettings{
-		MaxHeaderByteCount: 1024,
+		MaxHeaderByteCount: ExtenderMaxHeaderByteCount,
 	}
 }
 
@@ -1300,8 +1304,9 @@ func ReadExtenderResponseFrame(formatSettings *ExtenderFormatSettings, reader io
 	if _, err := io.ReadFull(reader, lengthBytes); err != nil {
 		return nil, err
 	}
-	responseByteCount := int(binary.BigEndian.Uint32(lengthBytes))
-	if formatSettings.MaxHeaderByteCount < responseByteCount {
+	// compared as the unsigned length it is, whatever the size of an int
+	responseByteCount := binary.BigEndian.Uint32(lengthBytes)
+	if uint64(formatSettings.MaxHeaderByteCount) < uint64(responseByteCount) {
 		return nil, fmt.Errorf("extender response is %d bytes, at most %d", responseByteCount, formatSettings.MaxHeaderByteCount)
 	}
 	responseBytes := make([]byte, responseByteCount)

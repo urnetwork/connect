@@ -2,19 +2,29 @@ package connect
 
 import (
 	"iter"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
 )
 
+// The number of addresses with this many host bits, in 64 bits whatever the
+// size of an int. 64 host bits and more count as the largest number, which is
+// more than a walk takes.
+func hostAddrCount(hostBits int) uint64 {
+	if 64 <= hostBits {
+		return math.MaxUint64
+	}
+	return uint64(1) << hostBits
+}
+
 func IpsInNet(ipNet *net.IPNet) iter.Seq[net.IP] {
 	return func(yield func(net.IP) bool) {
 		ip := ipNet.IP.Mask(ipNet.Mask)
 		ones, bits := ipNet.Mask.Size()
-		n := 0x01 << (bits - ones)
 
 		// big endian counting from lowest bit
-		for k := 0; k < n; k += 1 {
+		for range hostAddrCount(bits - ones) {
 			j := len(ip) - 1
 			ip[j] += 1
 			// propagate the overflow bit up
@@ -50,20 +60,20 @@ func AddrsInPrefix(prefix netip.Prefix) iter.Seq[netip.Addr] {
 // bits) steps. Not safe for concurrent use.
 type addrCounter struct {
 	ip        []byte
-	remaining int
+	remaining uint64
 }
 
 func newAddrCounter(prefix netip.Prefix) *addrCounter {
 	a := prefix.Masked().Addr()
 	return &addrCounter{
 		ip:        a.AsSlice(),
-		remaining: 0x01 << (a.BitLen() - prefix.Bits()),
+		remaining: hostAddrCount(a.BitLen() - prefix.Bits()),
 	}
 }
 
 // The next address, false once the walk has taken every step.
 func (self *addrCounter) next() (netip.Addr, bool) {
-	if self.remaining <= 0 {
+	if self.remaining == 0 {
 		return netip.Addr{}, false
 	}
 	self.remaining -= 1

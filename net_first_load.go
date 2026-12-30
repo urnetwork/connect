@@ -10,6 +10,11 @@ package connect
 // emits one compact log line per completed measurement, so a slow first load
 // attributes to a stage instead of being one opaque delay.
 //
+// A log line has the place of the lookup or the flow among those of the
+// connect, the times of its stages, and the kind of the lookup and its answer
+// or the ip version of the flow. It has no name and no address: a log is what
+// somebody sends with a report. Those stay in the samples, in the process.
+//
 // Cost discipline: the hooks sit on the device's hottest paths (every egress
 // and ingress packet), so the inactive fast path is a single atomic load and
 // branch. The timeline deactivates itself once the flow budget is spent or
@@ -55,6 +60,8 @@ type firstLoadFlowKey struct {
 
 // firstLoadFlow is one tracked flow's timestamps (zero until observed).
 type firstLoadFlow struct {
+	// its place among the tracked flows, from 1
+	place         int
 	synTime       time.Time
 	synAckTime    time.Time
 	firstByteTime time.Time
@@ -79,11 +86,14 @@ type FirstLoadSample struct {
 	FirstByteMillis int64
 }
 
+// One log line. It has no field for what was looked up or reached.
 type firstLoadLogEvent struct {
-	kind            string
+	kind string
+	// from 1, among the lookups or the flows of the connect
+	place           int
 	recordType      string
-	target          string
 	status          string
+	ipVersion       int
 	startSeconds    float64
 	dnsMillis       int64
 	synAckMillis    int64
@@ -93,12 +103,19 @@ type firstLoadLogEvent struct {
 func (self firstLoadLogEvent) emit(log Logger) {
 	switch self.kind {
 	case "dns":
-		log.Infof("[firstload]dns %s %s %dms %s (t+%.1fs)\n",
-			self.recordType, self.target, self.dnsMillis, self.status, self.startSeconds)
+		log.Infof("[firstload]dns %d %s %dms %s (t+%.1fs)\n",
+			self.place, self.recordType, self.dnsMillis, self.status, self.startSeconds)
 	case "tcp":
-		log.Infof("[firstload]tcp %s synack %dms firstbyte %dms (t+%.1fs)\n",
-			self.target, self.synAckMillis, self.firstByteMillis, self.startSeconds)
+		log.Infof("[firstload]tcp %d ipv%d synack %dms firstbyte %dms (t+%.1fs)\n",
+			self.place, self.ipVersion, self.synAckMillis, self.firstByteMillis, self.startSeconds)
 	}
+}
+
+// A lookup without its answer yet.
+type firstLoadDnsStart struct {
+	// its place among the measured lookups, from 1
+	place     int
+	startTime time.Time
 }
 
 type firstLoadLogRequest struct {
@@ -155,7 +172,7 @@ type firstLoadTimeline struct {
 	// trackedFlowCount / dnsCount are the lifetime budgets spent
 	trackedFlowCount int
 	dnsCount         int
-	dnsStarts        map[DohKey]time.Time
+	dnsStarts        map[DohKey]firstLoadDnsStart
 	samples          []*FirstLoadSample
 }
 
@@ -164,7 +181,7 @@ func newFirstLoadTimeline(log Logger) *firstLoadTimeline {
 		log:       loggerOrDefault(log),
 		startTime: time.Now(),
 		flows:     map[firstLoadFlowKey]*firstLoadFlow{},
-		dnsStarts: map[DohKey]time.Time{},
+		dnsStarts: map[DohKey]firstLoadDnsStart{},
 	}
 	startFirstLoadLogDispatcher()
 	self.active.Store(true)
@@ -232,7 +249,7 @@ func (self *firstLoadTimeline) dnsStart(key DohKey) {
 		return
 	}
 	self.dnsCount += 1
-	self.dnsStarts[key] = now
+	self.dnsStarts[key] = firstLoadDnsStart{place: self.dnsCount, startTime: now}
 }
 
 // dnsDone marks the end of a dns resolution pipeline (answer delivered, or
@@ -247,17 +264,17 @@ func (self *firstLoadTimeline) dnsDone(key DohKey, ok bool) {
 		self.lock.Unlock()
 		return
 	}
-	startTime, tracked := self.dnsStarts[key]
+	start, tracked := self.dnsStarts[key]
 	if !tracked {
 		self.lock.Unlock()
 		return
 	}
 	delete(self.dnsStarts, key)
-	dnsMillis := now.Sub(startTime).Milliseconds()
+	dnsMillis := now.Sub(start.startTime).Milliseconds()
 	self.samples = append(self.samples, &FirstLoadSample{
 		Kind:            "dns",
 		Target:          key.Domain,
-		StartMillis:     startTime.Sub(self.startTime).Milliseconds(),
+		StartMillis:     start.startTime.Sub(self.startTime).Milliseconds(),
 		DnsMillis:       dnsMillis,
 		SynAckMillis:    -1,
 		FirstByteMillis: -1,
@@ -268,10 +285,10 @@ func (self *firstLoadTimeline) dnsDone(key DohKey, ok bool) {
 	}
 	self.enqueueLogLocked(firstLoadLogEvent{
 		kind:         "dns",
+		place:        start.place,
 		recordType:   key.RecordType,
-		target:       key.Domain,
 		status:       status,
-		startSeconds: startTime.Sub(self.startTime).Seconds(),
+		startSeconds: start.startTime.Sub(self.startTime).Seconds(),
 		dnsMillis:    dnsMillis,
 	})
 	self.doneCheckLocked()
@@ -313,7 +330,7 @@ func (self *firstLoadTimeline) observeSend(packet []byte) {
 		return
 	}
 	self.trackedFlowCount += 1
-	self.flows[key] = &firstLoadFlow{synTime: now}
+	self.flows[key] = &firstLoadFlow{place: self.trackedFlowCount, synTime: now}
 	self.flowsLru = append(self.flowsLru, key)
 	self.expireFlowsLocked(now)
 }
@@ -383,6 +400,10 @@ func (self *firstLoadTimeline) recordFlowLocked(key firstLoadFlowKey, flow *firs
 		firstByteMillis = flow.firstByteTime.Sub(flow.synTime).Milliseconds()
 	}
 	target := netip.AddrPortFrom(key.remoteAddr, key.remotePort).String()
+	ipVersion := 4
+	if key.remoteAddr.Unmap().Is6() {
+		ipVersion = 6
+	}
 	self.samples = append(self.samples, &FirstLoadSample{
 		Kind:            "tcp",
 		Target:          target,
@@ -393,7 +414,8 @@ func (self *firstLoadTimeline) recordFlowLocked(key firstLoadFlowKey, flow *firs
 	})
 	self.enqueueLogLocked(firstLoadLogEvent{
 		kind:            "tcp",
-		target:          target,
+		place:           flow.place,
+		ipVersion:       ipVersion,
 		startSeconds:    flow.synTime.Sub(self.startTime).Seconds(),
 		synAckMillis:    synAckMillis,
 		firstByteMillis: firstByteMillis,

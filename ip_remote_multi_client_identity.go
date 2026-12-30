@@ -39,6 +39,11 @@ type WindowClientIdentity struct {
 	// provider shows where it is without discovery. nil when unknown: a fixed
 	// destination, or an identity stored before locations were kept.
 	Location *ProviderLocation
+	// LocationMatch is the level discovery found the destination provider at,
+	// so a restored identity outside the requested location is still known to
+	// be (ip_remote_multi_client_strict_location.go). Exact in an identity
+	// stored before levels were kept, and from a store that leaves it out.
+	LocationMatch LocationMatch
 	// ProvideSecretKeys are this client's own, by provide mode, so pages load
 	// right away when it comes back. Kept beside ByJwt and treated like it.
 	// Shared between copies of an identity and never changed. Empty in an
@@ -353,6 +358,19 @@ func (self *windowIdentityState) RestoredLocation(destination MultiHopId) *Provi
 		}
 	}
 	return nil
+}
+
+// The level a restored identity for the destination was found at, exact when
+// none pending reuse was found outside the requested location.
+func (self *windowIdentityState) RestoredLocationMatch(destination MultiHopId) LocationMatch {
+	self.mutex.Lock()
+	defer self.mutex.Unlock()
+	for _, identity := range self.restored[destination] {
+		if identity != nil && identity.LocationMatch != LocationMatchExact {
+			return identity.LocationMatch.Normalize()
+		}
+	}
+	return LocationMatchExact
 }
 
 // TakeRestored consumes one restored identity for a destination, if any.
