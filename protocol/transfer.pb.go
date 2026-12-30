@@ -4489,7 +4489,8 @@ const file_transfer_proto_rawDesc = "" +
 	"\rgeneration_id\x18\x03 \x01(\fR\fgenerationId\"_\n" +
 	"\fFilteredPack\x12<\n" +
 	"\x0econtract_frame\x18\a \x01(\v2\x10.bringyour.FrameH\x00R\rcontractFrame\x88\x01\x01B\x11\n" +
-	"\x0f_contract_frame\"\xe8\n\n" +
+	"\x0f_contract_frame\"\xe8\n" +
+	"\n" +
 	"\x03Ack\x12\x1d\n" +
 	"\n" +
 	"message_id\x18\x01 \x01(\fR\tmessageId\x12\x1f\n" +
