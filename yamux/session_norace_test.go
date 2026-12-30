@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -47,6 +48,16 @@ func TestSession_PingOfDeath(t *testing.T) {
 	wg.Wait()
 }
 
+// The bytes that have come, as they come.
+type arrivedBytes struct{ count *atomic.Int64 }
+
+func (self arrivedBytes) Write(b []byte) (int, error) {
+	self.count.Add(int64(len(b)))
+	return len(b), nil
+}
+
+// How long 16 GiB take is the machine's to say, and 20 seconds were too few for one that also ran other tests: only a
+// session that stands still for that long has failed.
 func TestSendData_VeryLarge(t *testing.T) {
 	client, server := testClientServer()
 	defer client.Close()
@@ -57,6 +68,7 @@ func TestSendData_VeryLarge(t *testing.T) {
 
 	wg := &sync.WaitGroup{}
 	wg.Add(workers * 2)
+	arrived := &atomic.Int64{}
 
 	for i := 0; i < workers; i++ {
 		go func() {
@@ -79,7 +91,7 @@ func TestSendData_VeryLarge(t *testing.T) {
 				return
 			}
 
-			recv, err := io.Copy(io.Discard, stream)
+			recv, err := io.Copy(arrivedBytes{count: arrived}, stream)
 			if err != nil {
 				t.Errorf("err: %v", err)
 				return
@@ -124,13 +136,24 @@ func TestSendData_VeryLarge(t *testing.T) {
 		wg.Wait()
 		close(doneCh)
 	}()
-	select {
-	case <-doneCh:
-	case <-time.After(20 * time.Second):
-		server.Close()
-		client.Close()
-		wg.Wait()
-		t.Fatal("timeout")
+	start := time.Now()
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for before := int64(0); ; {
+		select {
+		case <-doneCh:
+			t.Logf("%d MiB in %s", arrived.Load()>>20, time.Since(start).Round(time.Millisecond))
+			return
+		case <-ticker.C:
+		}
+		now := arrived.Load()
+		if now == before {
+			server.Close()
+			client.Close()
+			wg.Wait()
+			t.Fatalf("nothing came for 20 seconds, after %d MiB", now>>20)
+		}
+		before = now
 	}
 }
 
