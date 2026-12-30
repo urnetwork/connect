@@ -501,11 +501,20 @@ func TestNackEchoingCurrentEpochIsIgnored(t *testing.T) {
 // this bounds the forged-nack blast radius under Required to handshake
 // churn: never an outage, never plaintext.
 func TestForgedNackCausesNoOutage(t *testing.T) {
+	for _, keepsBacklog := range []bool{false, true} {
+		requireForgedNackCausesNoOutage(t, keepsBacklog)
+	}
+}
+
+func requireForgedNackCausesNoOutage(t *testing.T, keepsBacklog bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	a, b, _, bClientId, _, receivesB := requiredGatePair(
-		ctx, EncryptionModeRequired, EncryptionModeRequired, nil, true)
+		ctx, EncryptionModeRequired, EncryptionModeRequired, func(settings *ClientSettings) {
+			settings.EncryptionSettings.KeepBacklogOnPeerSessionLoss = keepsBacklog
+		}, true)
 	defer a.Cancel()
 	defer b.Cancel()
 
@@ -684,11 +693,20 @@ func TestNackStormDuringRecoveryConverges(t *testing.T) {
 // the cooldown stamp: stamped once at the admitted demote and untouched by
 // every subsequent flood call inside the window.
 func TestNackDemoteChurnIsBounded(t *testing.T) {
+	for _, keepsBacklog := range []bool{false, true} {
+		requireNackDemoteChurnIsBounded(t, keepsBacklog)
+	}
+}
+
+func requireNackDemoteChurnIsBounded(t *testing.T, keepsBacklog bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	a, b, _, bClientId, _, receivesB := requiredGatePair(
-		ctx, EncryptionModeRequired, EncryptionModeRequired, nil, true)
+		ctx, EncryptionModeRequired, EncryptionModeRequired, func(settings *ClientSettings) {
+			settings.EncryptionSettings.KeepBacklogOnPeerSessionLoss = keepsBacklog
+		}, true)
 	defer a.Cancel()
 	defer b.Cancel()
 
