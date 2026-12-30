@@ -1220,8 +1220,19 @@ func TestPacketTranslationDeliversOtherDnsQueries(t *testing.T) {
 		t.Fatal("the query was not delivered to the hook")
 	}
 
-	// a txt query under the encoding tld is the translation, not an other query
-	if _, err := clientConn.Write(newQuery("aaaa.pt.example.", dnsmessage.TypeTXT)); err != nil {
+	// a query of the translation, whose name encodes a carrier header, is not an
+	// other query
+	_, carrierQueryBytes, err := encodeDnsRequest(
+		0x4243,
+		[18]byte{},
+		[]byte("carried"),
+		make([]byte, dnsCarrierCodecByteCount),
+		settings.DnsTlds[0],
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientConn.Write(carrierQueryBytes); err != nil {
 		t.Fatal(err)
 	}
 	// the next other query is a barrier: it can only be delivered after the
@@ -1432,5 +1443,52 @@ func TestDnsCarrierReadsQuestionsOnly(t *testing.T) {
 		case <-timeout:
 			t.Fatal("the question did not reach the hook")
 		}
+	}
+}
+
+// A TXT query under the encoding tld whose name encodes no carrier header, in
+// letters the encoding has not or in too few bytes, 17 at most, reaches the
+// hook as it was sent. A header-only request of the carrier does not, and neither does a
+// datagram that is no query (EXTENDER.md A6).
+func TestPacketTranslationDeliversTxtQueriesUnderTheTldToTheHook(t *testing.T) {
+	server := newDnsEdnsTestServer(t, 0)
+	otherQueries := make(chan []byte, 16)
+	// set before any datagram reaches the read loop, as pumpAddedForTest is
+	server.translation.settings.DnsOtherHandler = func(queryBytes []byte, addr net.Addr) {
+		otherQueries <- queryBytes
+	}
+	peer := server.peer(t, 40000)
+	for _, label := range []string{"mail", "AA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {
+		if _, err := peer.WriteTo([]byte("no dns message at all"), server.conn.addr); err != nil {
+			t.Fatal(err)
+		}
+		server.request(t, peer, true)
+		query, err := (&dnsmessage.Message{
+			Header: dnsmessage.Header{ID: 0x7171, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName(label + "." + string(server.tld)),
+				Type:  dnsmessage.TypeTXT,
+				Class: dnsmessage.ClassINET,
+			}},
+		}).Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peer.WriteTo(query, server.conn.addr); err != nil {
+			t.Fatal(err)
+		}
+		// the read loop takes the datagrams in order, so the first the hook
+		// gets is the query's
+		select {
+		case delivered := <-otherQueries:
+			if !bytes.Equal(delivered, query) {
+				t.Errorf("%s: delivered %x, expected %x", label, delivered, query)
+			}
+		case <-time.After(dnsCarrierTestWait):
+			t.Fatalf("%s: the query was not delivered to the hook", label)
+		}
+	}
+	if len(otherQueries) != 0 {
+		t.Errorf("%d further datagrams reached the hook", len(otherQueries))
 	}
 }

@@ -18,6 +18,16 @@ import (
 // newTestDnsQuery with an OPT record (UDP size 1232) when edns is set.
 func newTestDnsQueryWithEdns(t *testing.T, id uint16, name string, qType dnsmessage.Type, edns bool) []byte {
 	t.Helper()
+	if edns {
+		return newTestDnsQueryWithUdpPayload(t, id, name, qType, 1232)
+	}
+	return newTestDnsQueryWithUdpPayload(t, id, name, qType, 0)
+}
+
+// newTestDnsQuery with an OPT record that advertises payloadByteCount, or
+// without one when that is 0.
+func newTestDnsQueryWithUdpPayload(t *testing.T, id uint16, name string, qType dnsmessage.Type, payloadByteCount int) []byte {
+	t.Helper()
 	message := dnsmessage.Message{
 		Header: dnsmessage.Header{ID: id, RecursionDesired: true},
 		Questions: []dnsmessage.Question{{
@@ -26,9 +36,9 @@ func newTestDnsQueryWithEdns(t *testing.T, id uint16, name string, qType dnsmess
 			Class: dnsmessage.ClassINET,
 		}},
 	}
-	if edns {
+	if 0 < payloadByteCount {
 		var optHeader dnsmessage.ResourceHeader
-		if err := optHeader.SetEDNS0(1232, dnsmessage.RCodeSuccess, false); err != nil {
+		if err := optHeader.SetEDNS0(payloadByteCount, dnsmessage.RCodeSuccess, false); err != nil {
 			t.Fatal(err)
 		}
 		message.Additionals = []dnsmessage.Resource{{Header: optHeader, Body: &dnsmessage.OPTResource{}}}

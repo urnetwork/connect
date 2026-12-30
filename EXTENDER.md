@@ -221,9 +221,12 @@ mux does). An answer to another question is not sent. Per-source limit 10
 queries per second with burst 20, total 500
 per second with the same burst, one in-flight query per source address, a
 bounded worker pool of 64 so the translation's read loop never blocks,
-a 5 s forward timeout, and a response cap of 4096 bytes with the TC bit
-set when exceeded. No recursion of its own. A TXT query outside every
-encoding tld is a forwarder query, not a translation query.
+a 5 s forward timeout, and a response cap with the TC bit set when exceeded:
+512 bytes for a query without an OPT record (RFC 1035), else what the record
+advertises (RFC 6891), and at most 1232 (`DnsMaxResponseByteCount`). No
+recursion of its own. A TXT query outside every encoding tld is a forwarder
+query, not a translation query, and so is one under an encoding tld whose name
+encodes no carrier header, under the same limits (`errDnsRequestNotCarrier`).
 
 A7. Family match. The forward dial and the reverse proxy transport use
 `tcp4` or `tcp6` by the family of the client's outer socket, so name
@@ -4037,7 +4040,8 @@ in-memory packet network with the server in require-pump mode, so a
 response proves the pairing, with the opt record echoed for a new client
 and absent for a legacy one; and edns detection that reads the opt record,
 not arcount. A1's forwarder split (A6) is unchanged: a TXT question
-outside every encoding tld is still a forwarder query.
+outside every encoding tld is still a forwarder query, and so is one under a
+tld that encodes no carrier header.
 
 Q5. Decisions. The query keeps rd clear, and so does the response. The
 question a response repeats came later (Q7). No version field and no
