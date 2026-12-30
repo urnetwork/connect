@@ -25850,6 +25850,7 @@ components:
             - reliability_warming_up
             - reliability_low
             - not_eligible
+            - country_unconfirmed
             - egress_no_success
             - egress_low_success
             - egress_unprobed
@@ -25872,7 +25873,7 @@ components:
             display order. The mode-level numbers (`weight_*`, `tier_*`) are
             left out when the provider is in no pool (not_providing,
             client_limit, not_connected, location_invalid, not_eligible,
-            egress_no_success, egress_low_success).
+            country_unconfirmed, egress_no_success, egress_low_success).
           type: array
           items:
             $ref: "#/components/schemas/ProviderRankingNumber"
@@ -26001,7 +26002,9 @@ components:
           the client limit closed its connection because it failed its network
           checks and the account had no free client slot (`client_limit`).
         - `location_invalid`: the device connects from more than one
-          address, or its location is unknown (`location_invalid`).
+          address, or its location is unknown (`location_invalid`), or its
+          network measurements don't fit the country its internet address is
+          listed in (`country_unconfirmed`).
         - `network_only`: the device provides only to the network's own
           devices; choose Always to share with everyone (`network_only`).
         - `warming_up`: a measurement is still accruing (reliability
@@ -26210,6 +26213,7 @@ components:
             - reliability_warming_up
             - reliability_low
             - not_eligible
+            - country_unconfirmed
             - egress_no_success
             - egress_low_success
             - egress_unprobed
