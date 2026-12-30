@@ -4395,6 +4395,128 @@ paths:
         "422":
           $ref: "#/components/responses/IdempotencyKeyReused"
 
+  /early-access:
+    get:
+      tags: [Network]
+      summary: Get where a network stands with early access
+      description: |
+        Where the signed-in network stands with a program that isn't open to
+        everybody yet, and its place in line while it waits. `sidecar` is the
+        beta of Burner and Bot.
+
+        Refused, with `error.code`: `not_sign_in_token` (only the network's
+        sign-in token may read it) and `closed` (the program takes no requests).
+      operationId: getEarlyAccess
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: program
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [sidecar]
+      responses:
+        "200":
+          description: Where the network stands, or `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EarlyAccessResult"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+
+  /early-access/request:
+    post:
+      tags: [Network]
+      summary: Ask for early access
+      description: |
+        Puts the signed-in network on a program's waitlist. A network that waits
+        or is in already stays as it is.
+
+        Refused, with `error.code`: `not_sign_in_token` and `closed` as for
+        `GET /early-access`, `guest` (the account has no sign-in method, so
+        nobody could come back to its place) and `rate_limited` (more than 10
+        times in an hour).
+      operationId: requestEarlyAccess
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EarlyAccessArgs"
+      responses:
+        "200":
+          description: Where the network stands now, or `error`.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EarlyAccessResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+
+  /early-access/leave:
+    post:
+      tags: [Network]
+      summary: Leave the early access waitlist
+      description: |
+        Takes the signed-in network off a program's waitlist. Asking again joins
+        at the end. A network that isn't on the list stays as it is.
+
+        Refused, with `error.code`: `not_sign_in_token`, `closed` and
+        `rate_limited` as for `POST /early-access/request`, and `admitted` for a
+        network that is in: only the waitlist can be left.
+      operationId: leaveEarlyAccess
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/UrIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EarlyAccessArgs"
+      responses:
+        "200":
+          description: Where the network stands now, or `error`.
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/IdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EarlyAccessResult"
+        "400":
+          $ref: "#/components/responses/IdempotencyKeyInvalid"
+        "401":
+          description: Missing or invalid bearer token.
+        "403":
+          $ref: "#/components/responses/ClientJwtRefused"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+
   /services/contact-sales:
     post:
       tags: [Other]
@@ -20317,6 +20439,47 @@ components:
         feedback_id:
           description: udid
           type: string
+
+    EarlyAccessArgs:
+      type: object
+      required: [program]
+      properties:
+        program:
+          type: string
+          enum: [sidecar]
+          description: The program. `sidecar` is the beta of Burner and Bot.
+
+    EarlyAccessResult:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [not_sign_in_token, closed, guest, rate_limited, admitted]
+            message:
+              type: string
+              description: For people; it may change.
+        state:
+          type: string
+          enum: [out, guest, waitlisted, admitted]
+          description: |
+            `out` may ask, `guest` has to create an account first, `waitlisted`
+            waits and `admitted` is in. Absent beside `error`.
+        request_time:
+          type: string
+          format: date-time
+          description: When the network asked. Absent for one that didn't.
+        position:
+          type: integer
+          minimum: 1
+          description: The network's place in line, 1 at the front. Only while it waits.
+        waiting:
+          type: integer
+          minimum: 1
+          description: How many networks wait in all. Only while it waits.
 
     ServicesContactSalesArgs:
       type: object
