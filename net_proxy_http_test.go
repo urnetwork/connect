@@ -320,6 +320,35 @@ func TestHttpConnectProxyCarriesApiAndPlatformDials(t *testing.T) {
 	}
 }
 
+// A tunnel closes its writing direction alone, as a direct dial does, so an
+// upload can end while its answer still comes.
+func TestHttpConnectProxyTunnelClosesOneDirection(t *testing.T) {
+	server := newTestHttpConnectServer(t, testHttpConnectApiName)
+	connectProxy := newTestHttpConnectProxy(t, server.address(), testHttpConnectAccept)
+	settings := server.strategySettings(&ProxySettings{
+		Address:  connectProxy.address(),
+		Protocol: ProxyProtocolHttpConnect,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testHttpConnectTimeout)
+	defer cancel()
+	conn, err := settings.ConnectSettings.DialContext(ctx, "tcp", net.JoinHostPort(testHttpConnectApiName, "443"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if tcpConnBelow(conn) == nil {
+		t.Errorf("a tunnel (%T) hides the connection to its proxy", conn)
+	}
+	closeWriter, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("a tunnel (%T) can't close its writing direction alone", conn)
+	}
+	if err := closeWriter.CloseWrite(); err != nil {
+		t.Errorf("the close of the writing direction: %v", err)
+	}
+}
+
 // Auth goes to the proxy as Basic credentials, and to nobody else.
 func TestHttpConnectProxyCarriesBasicCredentials(t *testing.T) {
 	server := newTestHttpConnectServer(t, testHttpConnectApiName)

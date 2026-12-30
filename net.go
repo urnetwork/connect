@@ -501,6 +501,11 @@ func (self *ConnectSettings) proxyDialContext(forward *net.Dialer) DialContextFu
 		if err != nil {
 			return nil, err
 		}
+		if conn == forwardConn {
+			// an HTTP CONNECT tunnel is the connection to the proxy itself, which
+			// closes one direction alone where a wrapped one can't
+			return conn, nil
+		}
 		return &proxiedConn{Conn: conn, forwardConn: forwardConn}, nil
 	}
 }
