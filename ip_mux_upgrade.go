@@ -2588,6 +2588,10 @@ func (self *UpgradeMux) handleDns(source TransferPath, provideMode protocol.Prov
 	if err != nil {
 		return false
 	}
+	if header.Response {
+		// not a question: claimed as every message to the port is, with no reply
+		return true
+	}
 	question, err := parser.Question()
 	if err != nil {
 		return false

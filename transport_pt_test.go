@@ -1341,3 +1341,86 @@ func TestPacketTranslationDeliversTxtQueriesToTheHook(t *testing.T) {
 		t.Fatal("the txt query was not delivered to the hook")
 	}
 }
+
+// A decode53 socket reads questions only. A message with the answer bit, under
+// the encoding tld or another name, queues no pump item and reaches neither the
+// reader nor the hook; the same message without the bit does.
+func TestDnsCarrierReadsQuestionsOnly(t *testing.T) {
+	server := newDnsEdnsTestServer(t, 0)
+	otherQueries := make(chan []byte, 4)
+	// set before any datagram reaches the read loop, as pumpAddedForTest is
+	server.translation.settings.DnsOtherHandler = func(queryBytes []byte, addr net.Addr) {
+		otherQueries <- queryBytes
+	}
+	peer := server.peer(t, 40000)
+	write := func(datagram []byte) {
+		t.Helper()
+		if _, err := peer.WriteTo(datagram, server.conn.addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// one request of the carrier and one question for another name
+	newQuestions := func(id uint16, data []byte) [][]byte {
+		t.Helper()
+		_, request, err := encodeDnsRequest(id, dnsCarrierTestHeader(byte(id), 1, 0), data, make([]byte, dnsCarrierCodecByteCount), server.tld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := (&dnsmessage.Message{
+			Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName("host.example."),
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+			}},
+		}).Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return [][]byte{request, other}
+	}
+
+	for _, message := range newQuestions(0x2201, dnsCarrierTestPacket(100, 0x21)) {
+		message[2] |= 0x80
+		write(message)
+	}
+	const questionId = 0x2202
+	data := dnsCarrierTestPacket(100, 0x22)
+	questions := newQuestions(questionId, data)
+	for _, question := range questions {
+		write(question)
+	}
+
+	// the read loop takes the datagrams in order, so whatever comes before a
+	// question's is from a message with the bit
+	timeout := time.After(dnsCarrierTestWait)
+	for read := false; !read; {
+		select {
+		case item := <-server.pumpAdded:
+			read = item.id == questionId
+			if !read {
+				t.Errorf("a message with the answer bit queued pump item %#x", item.id)
+			}
+		case <-timeout:
+			t.Fatal("the request queued no pump item")
+		}
+	}
+	for read := false; !read; {
+		packet, _ := readTranslatedPacket(t, "server", server.translation)
+		read = bytes.Equal(packet, data)
+		if !read {
+			t.Errorf("a message with the answer bit reached the reader, %d bytes", len(packet))
+		}
+	}
+	for read := false; !read; {
+		select {
+		case query := <-otherQueries:
+			read = bytes.Equal(query, questions[1])
+			if !read {
+				t.Error("a message with the answer bit reached the hook")
+			}
+		case <-timeout:
+			t.Fatal("the question did not reach the hook")
+		}
+	}
+}

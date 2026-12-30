@@ -186,6 +186,10 @@ func decodeDnsRequest(packet []byte, buf []byte, tlds [][]byte) (id uint16, head
 	if err != nil {
 		return
 	}
+	if h.Response {
+		err = errors.New("DNS message is not a question")
+		return
+	}
 	id = h.ID
 
 	n := 0
