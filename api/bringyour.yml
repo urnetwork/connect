@@ -4619,9 +4619,9 @@ paths:
         which are active and in good health.
         This allows random iteration by using the exclude input to mark
         visited providers.
-        A city or region the platform holds no admitted provider for, or
-        whose every provider the request's `exclude_client_ids` rules out, is
-        answered from its region, then its country, unless `strict` is set;
+        A city or region without a provider that can serve the request, as
+        when `exclude_client_ids` rules out every one, is answered from its
+        region, then its country, unless `strict` is set;
         each provider found that way carries `match`. To walk through the
         providers of one place with the exclude input, set `strict`: the
         walk then ends where the place does, and doesn't go on into its
@@ -4885,6 +4885,29 @@ paths:
         set when the network has more, and `total_clients` says how many it
         has.
 
+        Read every provider client a page at a time with `limit` or
+        `cursor`: the statuses in `client_id` order, at most `limit` a page,
+        with the caller's own client in its place in that order. Pass the
+        returned `next_cursor` as `cursor` to read the next page; it is
+        absent on the last page. A walk from the first page reads each
+        provider client once: one added behind the cursor during the walk is
+        read by the next walk. A cursor is opaque and belongs to the network
+        it was returned to. A page is read fresh. It has no `truncated`,
+        `total_clients` or network `provided`.
+
+        With `counts=true`, the network's answer or the page also has
+        `counts`: how many of the network's provider clients have each
+        `reason_code`, over the whole network and not only the providers
+        listed. The numbers are the tally of the codes the providers' own
+        statuses give, and add up to `counts.providers`. At most 10000
+        provider clients are counted, the first in `client_id` order;
+        `counts.truncated` is set when the network has more. A network is
+        counted at most once in about 5 minutes. A count that takes long
+        goes on after the answer: until it is done the answer has the
+        network's last count, whose `evaluate_time` says when it started,
+        or no `counts` when there is none yet. Ask again later for it. For
+        the counts with little else, send `counts=true&limit=1`.
+
         With `client_id`, the answer is the status of that one client: a
         provider client of the caller's network, or the caller's own
         client. Its admission and ranking are cached per client for about 5
@@ -4899,8 +4922,13 @@ paths:
         Without a query, the answer is unchanged.
 
         A refused query answers 200 with no providers and `error.message`:
-        "Invalid client_id." for a `client_id` that is not a uuid, and
-        "Invalid format." for a `format` other than `full` or `compact`.
+        "Invalid client_id." for a `client_id` that is not a uuid,
+        "Invalid format." for a `format` other than `full` or `compact`,
+        "Invalid limit." for a `limit` that is not a number from 1 to 100,
+        "Invalid cursor." for a `cursor` this list did not return to the
+        network, "Invalid counts." for a `counts` other than `true` or
+        `false`, and "client_id can't be combined with limit, cursor or
+        counts."
 
         Every 200 answer, a refused query's included, carries an `ETag`: a
         digest of the caller's network, the query and the exact body, so it
@@ -4929,10 +4957,37 @@ paths:
           description: |
             One client to answer for: a provider client of the caller's
             network, or the caller's own client. Without it, the answer is
-            the network's provider clients.
+            the network's provider clients. Not with `limit`, `cursor` or
+            `counts`.
           schema:
             type: string
             format: uuid
+        - in: query
+          name: cursor
+          required: false
+          description: The `next_cursor` from the previous page; omit for the first page.
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          description: |
+            The page size. Without `limit` and `cursor`, the answer is not a
+            page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 100
+        - in: query
+          name: counts
+          required: false
+          description: |
+            `true` adds `counts`, how many of the network's provider clients
+            have each `reason_code`.
+          schema:
+            type: boolean
+            default: false
         - in: query
           name: format
           required: false
@@ -20874,9 +20929,9 @@ components:
             locations. Unset, as a client before the field sends it, a
             `location_id` target that is a city or a region is answered from
             its region, then from its country if the region has none either,
-            and never from another country, in two cases: the platform holds
-            no admitted provider for it, or the request's
-            `exclude_client_ids` rules out every one it holds. Every filter
+            and never from another country, when it has no provider that can
+            serve the request: none at all, or only ones the request's
+            `exclude_client_ids` or its other filters rule out. Every filter
             of the request applies there, `exclude_client_ids` included, and
             each provider found that way carries `match`. A target with a
             provider that `exclude_destinations` removed is not widened,
@@ -25628,7 +25683,7 @@ components:
         - providers
       properties:
         providers:
-          description: the caller's own client first when it is a provider, then the network's other provider clients in client id order; with `client_id`, that one client; empty for a refused query
+          description: the caller's own client first when it is a provider, then the network's other provider clients in client id order; with `limit` or `cursor`, one page of all of them in client id order; with `client_id`, that one client; empty for a refused query
           type: array
           items:
             $ref: "#/components/schemas/ProviderStatus"
@@ -25642,11 +25697,16 @@ components:
             counted up to 10000. With `truncated`, all but the first 32 in
             client id order are left out, except the caller's own client,
             which is listed first. Only in the network's answer: absent with
-            `client_id`, whose answer is one client and never truncated, and
-            for a refused query.
+            `client_id`, whose answer is one client and never truncated, on
+            a page, and for a refused query.
           type: integer
         provided:
           $ref: "#/components/schemas/ProviderStatusNetworkProvided"
+        next_cursor:
+          description: the `cursor` of the next page; only on a page, and absent on the last one
+          type: string
+        counts:
+          $ref: "#/components/schemas/ProviderStatusCounts"
         error:
           description: a refused query, which has no providers
           type: object
@@ -25656,8 +25716,10 @@ components:
             message:
               description: |
                 "Provider client not found in this network." for every
-                `client_id` the caller does not read, "Invalid client_id." or
-                "Invalid format."
+                `client_id` the caller does not read, "Invalid client_id.",
+                "Invalid format.", "Invalid limit.", "Invalid cursor.",
+                "Invalid counts." or "client_id can't be combined with limit,
+                cursor or counts."
               type: string
 
     GetProviderStatusCompactResult:
@@ -25682,6 +25744,11 @@ components:
           type: integer
         provided:
           $ref: "#/components/schemas/ProviderStatusNetworkProvided"
+        next_cursor:
+          description: as `GetProviderStatusResult.next_cursor`
+          type: string
+        counts:
+          $ref: "#/components/schemas/ProviderStatusCounts"
         error:
           description: a refused query, which has no providers; as `GetProviderStatusResult.error`
           type: object
@@ -25690,6 +25757,37 @@ components:
           properties:
             message:
               type: string
+
+    ProviderStatusCounts:
+      description: |
+        How many of the network's provider clients have each `reason_code`.
+        Only with `counts=true`, and absent while no count is ready.
+      type: object
+      required:
+        - providers
+        - truncated
+        - reason_codes
+        - evaluate_time
+      properties:
+        providers:
+          description: how many provider clients were counted, the sum of `reason_codes`
+          type: integer
+        truncated:
+          description: the network has more provider clients than were counted; the first 10000 in client id order are
+          type: boolean
+        reason_codes:
+          description: |
+            Each `reason_code` a status can give, those no provider client has
+            included, to how many provider clients have it. `withheld` is one
+            number for every anti-abuse check.
+          type: object
+          additionalProperties:
+            x-additionalPropertiesName: reason_code
+            type: integer
+        evaluate_time:
+          description: when the count started
+          type: string
+          format: date-time
 
     ProviderStatus:
       type: object

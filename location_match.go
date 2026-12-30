@@ -16,11 +16,16 @@ import (
 // reads to say "no providers in <city>; showing <region>".
 //
 // The empty `LocationMatch` is exact: a provider of the requested target
-// itself, a provider named by client id, a fixed or restored destination, a
-// strict request, and every provider of a server that predates the marker. An
-// older server therefore never produces a fallback notice. A level this build
-// does not know, as a newer server could send, is kept apart as the internal
-// other level, which the window counts neither as exact nor as a fallback.
+// itself, a fixed destination, a strict request, and every provider of a
+// server that predates the marker. An older server therefore never produces a
+// fallback notice. A provider asked for again by client id, and one restored
+// with its identity after a restart, keep the level discovery found them at.
+// A level this build does not know, as a newer server could send, is kept
+// apart as the internal other level, which the window counts neither as exact
+// nor as a fallback.
+//
+// The user can opt out of the fallback: every request is then strict, and the
+// exits it found leave (ip_remote_multi_client_strict_location.go).
 
 // The level find-providers2 found a provider at.
 type LocationMatch string

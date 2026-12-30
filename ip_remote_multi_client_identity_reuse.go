@@ -256,7 +256,7 @@ func (self *ApiMultiClientGenerator) reuseParkedIdentity(parked *WindowClientIde
 	identity.InstanceId = NewId()
 	if identity.Destination != destination {
 		identity.Destination = destination
-		identity.Location = self.destinationLocations.get(destination)
+		identity.Location, identity.LocationMatch = self.destinationLocations.get(destination)
 	}
 	self.identityState.Record(&identity)
 	args := self.identityClientArgs(&identity)
