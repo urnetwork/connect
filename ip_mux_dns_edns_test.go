@@ -248,6 +248,36 @@ func TestUpgradeMuxForwardedResponseHasOptOnlyForEdnsClients(t *testing.T) {
 	}
 }
 
+// The mux reads questions only over UDP/53: a message with the answer bit is
+// claimed, gets no reply and does not go upstream, and the question for the same
+// name behind it gets the one reply.
+func TestUpgradeMuxDnsReadsQuestionsOnly(t *testing.T) {
+	mux, rec := newTestingDnsOptMux(t)
+	const messageId, questionId = 0x6896, 0x6897
+	message := testingDnsClientQuery(t, "bit.example.", dnsmessage.TypeA, messageId, false)
+	message[2] |= 0x80
+	packet := ipOosPacket(&IpPath{
+		Version:         4,
+		Protocol:        IpProtocolUdp,
+		SourceIp:        net.ParseIP("169.254.9.9"),
+		SourcePort:      44444,
+		DestinationIp:   net.ParseIP("10.0.0.1"),
+		DestinationPort: 53,
+	}, message)
+	if !mux.SendPacket(TransferPath{}, protocol.ProvideMode_Network, packet, 0) {
+		t.Error("the message was not claimed")
+	}
+	// a reply to the message would come before the question's, which joins its
+	// lookup or reads its answer from the cache
+	reply := testingDnsUdpExchange(t, mux, rec, testingDnsClientQuery(t, "bit.example.", dnsmessage.TypeA, questionId, false))
+	if _, answerCount := testingDnsReplyOpt(t, reply, questionId); answerCount != 1 {
+		t.Errorf("the question got %d answers, want 1", answerCount)
+	}
+	if upstream, received := rec.counts(); upstream != 0 || received != 1 {
+		t.Errorf("%d packets went upstream and %d replies came, want 0 and 1", upstream, received)
+	}
+}
+
 // The parsed address path synthesizes its reply and adds no OPT record, so a
 // client that sent none gets none.
 func TestUpgradeMuxParsedResponseHasNoOptForNonEdnsClient(t *testing.T) {
