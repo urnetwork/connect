@@ -21398,6 +21398,14 @@ components:
             - google
             - microsoft
             - x
+        sign_in_secret:
+          description: |
+            Optional. A random secret the client makes for one sign-in with
+            `auth_jwt`, at most 256 characters. Send the same secret with every
+            request that carries the same `auth_jwt`: the sign-in, the network
+            create after it, or an added sign-in. Once a token was sent with a
+            secret, it is accepted again only with that secret.
+          type: string
         wallet_auth:
           $ref: "#/components/schemas/WalletAuthArgs"
         seedphrase:
@@ -21777,6 +21785,14 @@ components:
             - google
             - microsoft
             - x
+        sign_in_secret:
+          description: |
+            Optional. A random secret the client makes for one sign-in with
+            `auth_jwt`, at most 256 characters. Send the same secret with every
+            request that carries the same `auth_jwt`: the sign-in, the network
+            create after it, or an added sign-in. Once a token was sent with a
+            secret, it is accepted again only with that secret.
+          type: string
         password:
           type: string
         network_name:
@@ -29277,6 +29293,14 @@ components:
             - google
             - microsoft
             - x
+        sign_in_secret:
+          description: |
+            Optional. A random secret the client makes for one sign-in with
+            `auth_jwt`, at most 256 characters. Send the same secret with every
+            request that carries the same `auth_jwt`: the sign-in, the network
+            create after it, or an added sign-in. Once a token was sent with a
+            secret, it is accepted again only with that secret.
+          type: string
         password:
           type: string
         wallet_auth:
