@@ -121,6 +121,7 @@ func TestExtenderQuicCertificateFailureIsTheHandshakes(t *testing.T) {
 // relay returns.
 func TestExtenderDatagramRelayFailureEndsItsRelay(t *testing.T) {
 	server, _ := newTestErrorServer(t, nil, func(settings *ExtenderSettings) {
+		settings.DialPacketContext = (&net.Dialer{}).DialContext
 		testFailFirstReport(settings, "datagram relay read client")
 	})
 	destination, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
