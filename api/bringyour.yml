@@ -30,6 +30,10 @@ info:
     Outside of IP translation like taptun/utun,
     clients are typically addressed via their clientId.
 
+    An id is taken as a UDID with its dashes or as its 32 hex digits, in either
+    case, and is answered as a lower case UDID with dashes where a field says
+    udid.
+
     Unless otherwise specified, time/date strings will be formatted
     in the Go default `2006-01-02 15:04:05.999999999 -0700 MST` (RFC 3339).
 
@@ -21398,6 +21402,14 @@ components:
             - google
             - microsoft
             - x
+        sign_in_secret:
+          description: |
+            Optional. A random secret the client makes for one sign-in with
+            `auth_jwt`, at most 256 characters. Send the same secret with every
+            request that carries the same `auth_jwt`: the sign-in, the network
+            create after it, or an added sign-in. Once a token was sent with a
+            secret, it is accepted again only with that secret.
+          type: string
         wallet_auth:
           $ref: "#/components/schemas/WalletAuthArgs"
         seedphrase:
@@ -21777,6 +21789,14 @@ components:
             - google
             - microsoft
             - x
+        sign_in_secret:
+          description: |
+            Optional. A random secret the client makes for one sign-in with
+            `auth_jwt`, at most 256 characters. Send the same secret with every
+            request that carries the same `auth_jwt`: the sign-in, the network
+            create after it, or an added sign-in. Once a token was sent with a
+            secret, it is accepted again only with that secret.
+          type: string
         password:
           type: string
         network_name:
@@ -29309,6 +29329,14 @@ components:
             - google
             - microsoft
             - x
+        sign_in_secret:
+          description: |
+            Optional. A random secret the client makes for one sign-in with
+            `auth_jwt`, at most 256 characters. Send the same secret with every
+            request that carries the same `auth_jwt`: the sign-in, the network
+            create after it, or an added sign-in. Once a token was sent with a
+            secret, it is accepted again only with that secret.
+          type: string
         password:
           type: string
         wallet_auth:
