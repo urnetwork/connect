@@ -266,6 +266,25 @@ func TestUpgradeMuxDnsDoh(t *testing.T) {
 	})
 }
 
+// A mux whose tun got no local v6 address still answers its client's questions
+// over DoH.
+func TestUpgradeMuxDnsDohWithoutALocalIpv6Address(t *testing.T) {
+	testNoLocalIpv6Addresses(t)
+	resolved := testDocAddr(4, 45)
+	dohServer := newFamilyHttptestTlsServer(t, 4, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeDohWire(w, r, []netip.Addr{resolved}, 60, false)
+	}))
+	defer dohServer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	h := newDnsClientHarness(t, ctx, 4, localDohTlsResolverSettings(4, dohServer))
+	defer h.close()
+	addrs, err := h.resolver().LookupHost(ctx, "host.example.test")
+	if err != nil || !slices.Contains(addrs, resolved.String()) {
+		t.Fatalf("LookupHost = %v, %v, want to contain %s", addrs, err, resolved)
+	}
+}
+
 // DNS over TCP/53, which the mux intercepts and answers on both families
 // (IPV6.md C5): one listener per family the tun has an address for.
 func TestUpgradeMuxDnsTcpFallback(t *testing.T) {

@@ -499,7 +499,7 @@ func (self *WebRtcExtenderCarrier) Answer(
 	}
 
 	started = true
-	go func() {
+	go HandleError(func() {
 		// the stream owns the peer connection once it exists; until then,
 		// and when the channel never opens, this goroutine releases it
 		released := false
@@ -524,7 +524,7 @@ func (self *WebRtcExtenderCarrier) Answer(
 		case <-ctx.Done():
 		case <-self.ctx.Done():
 		}
-	}()
+	})
 	return *peerConnection.LocalDescription(), nil
 }
 

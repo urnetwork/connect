@@ -588,6 +588,7 @@ type ExtenderServer struct {
 	connectionCount        int
 	sourceConnectionCounts map[string]int
 	connectionRefusals     extenderConnectionRefusals
+	connectionFailureCount atomic.Int64
 
 	// the relayed traffic of O1, summed over every carrier and cumulative for
 	// the life of the server. They are taken at the relay copy of each
@@ -1014,7 +1015,9 @@ func (self *ExtenderServer) startConnection(connection net.Conn) {
 			self.endConnection(connection.RemoteAddr())
 			self.workers.Done()
 		}()
-		self.HandleExtenderConnection(self.ctx, connection)
+		self.containConnection(func() {
+			self.HandleExtenderConnection(self.ctx, connection)
+		})
 	}()
 }
 
@@ -1381,7 +1384,12 @@ func (self *ExtenderServer) serveQuicCarrier(
 		// this same socket, so a prober of udp 53 gets a working resolver (A6)
 		forwarder := newExtenderDnsForwarder(self, packetConn)
 		defer forwarder.close()
-		ptSettings.DnsOtherHandler = forwarder.handleQuery
+		ptSettings.DnsOtherHandler = func(queryBytes []byte, addr net.Addr) {
+			// it runs on the read loop of the whole carrier
+			self.containConnection(func() {
+				forwarder.handleQuery(queryBytes, addr)
+			})
+		}
 		translation, err := connect.NewPacketTranslation(
 			self.ctx,
 			connect.PacketTranslationModeDecode53,
@@ -1419,7 +1427,7 @@ func (self *ExtenderServer) serveQuicCarrier(
 
 	tlsConfig := &tls.Config{
 		// never an identity leaf for a measurement name (lag.dev/PLAN.md M1)
-		GetCertificate: self.carrierCertificate,
+		GetCertificate: self.quicCarrierCertificate,
 		NextProtos:     []string{http3.NextProtoH3},
 	}
 	quicConfig := &quic.Config{
@@ -1433,11 +1441,17 @@ func (self *ExtenderServer) serveQuicCarrier(
 	}
 	// a subnet past its refusals is refused on its Initial packet, before the
 	// handshake (A12)
-	quicConfig.GetConfigForClient = func(info *quic.ClientInfo) (*quic.Config, error) {
-		if self.closedAtAccept(info.RemoteAddr) {
-			return nil, extenderFixedError("the source is past its admission refusals")
-		}
-		return quicConfig, nil
+	quicConfig.GetConfigForClient = func(info *quic.ClientInfo) (clientConfig *quic.Config, err error) {
+		// it runs on the transport's own goroutine, which serves every connection
+		err = extenderFixedError("a failure ended the connection")
+		self.containConnection(func() {
+			if self.closedAtAccept(info.RemoteAddr) {
+				err = extenderFixedError("the source is past its admission refusals")
+				return
+			}
+			clientConfig, err = quicConfig, nil
+		})
+		return clientConfig, err
 	}
 	listener, err := quicTransport.Listen(tlsConfig, quicConfig)
 	if err != nil {
@@ -1484,7 +1498,7 @@ func (self *ExtenderServer) serveQuicCarrier(
 				self.endConnection(quicConn.RemoteAddr())
 				self.endWorker()
 			}()
-			connect.HandleError(func() {
+			self.containConnection(func() {
 				if err := self.h3Server.ServeQUICConn(quicConn); err != nil {
 					self.reportError("h3 serve", err)
 				}
@@ -2021,7 +2035,9 @@ func (self *ExtenderServer) HandleWebRtcExtenderStream(ctx context.Context, conn
 	// the carrier has no name and negotiates no protocol: http/1.1, the one
 	// the extender's own client speaks (A3)
 	conn.SetDeadline(time.Now().Add(self.settings.HeaderTimeout))
-	self.serveTerminatedConnection(handleCtx, handleCancel, conn, "", "")
+	self.containConnection(func() {
+		self.serveTerminatedConnection(handleCtx, handleCancel, conn, "", "")
+	})
 }
 
 // Serves one terminated stream from its first bytes: a v1 length-prefixed
@@ -2086,7 +2102,11 @@ func (self *ExtenderServer) serveHttpConnection(
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		self.httpServer.Serve(listener)
+		if !self.containConnection(func() {
+			self.httpServer.Serve(listener)
+		}) {
+			requestConn.Close()
+		}
 	}()
 	select {
 	case <-requestConn.Closed():

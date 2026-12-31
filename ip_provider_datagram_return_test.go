@@ -107,6 +107,23 @@ func TestProviderDatagramReturnReliableOwnerSurvivesFlowRetirement(t *testing.T)
 	})
 }
 
+// Every flow's datagrams leave through one goroutine: its failure ends the
+// provider it belongs to and nothing else.
+func TestProviderDatagramSenderFailureEndsItsProviderAlone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// a provider without its settings, which the sender reads first
+	sender := newProviderDatagramSender(&RemoteUserNatProvider{ctx: ctx, cancel: cancel})
+	select {
+	case <-sender.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the failed sender did not end")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the failed sender left its provider running")
+	}
+}
+
 func TestProviderDatagramReadCreditCoversMinimumMtuFragmentation(t *testing.T) {
 	assertMessagePoolOwnership(t)
 	for _, version := range []int{4, 6} {
