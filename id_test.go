@@ -2,8 +2,52 @@ package connect
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
+
+// One id in every spelling that is taken, and texts near them that are not.
+func TestParseIdTakesTwoForms(t *testing.T) {
+	const digits = "0123456789abcdeffedcba9876543210"
+	const dashed = "01234567-89ab-cdef-fedc-ba9876543210"
+	want := Id{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}
+	for _, text := range []string{digits, dashed, strings.ToUpper(digits), strings.ToUpper(dashed), "01234567-89AB-cdef-FEDC-ba9876543210"} {
+		if id, err := ParseId(text); err != nil || id != want {
+			t.Errorf("%q reads as %s, %v", text, id, err)
+		}
+		id := Id{}
+		if err := json.Unmarshal([]byte(`"`+text+`"`), &id); err != nil || id != want {
+			t.Errorf("%q in JSON reads as %s, %v", text, id, err)
+		}
+	}
+	for _, text := range []string{
+		"", digits[1:], digits + "0", " " + digits, digits + " ", "{" + digits + "}", "0x" + digits[2:], "g" + digits[1:],
+		dashed[1:], dashed + "0", "g" + dashed[1:], strings.ReplaceAll(dashed, "-", "_"), strings.ReplaceAll(dashed, "-", "0"),
+		"01234567x89ab-cdef-fedc-ba9876543210", "01234567-89abxcdef-fedc-ba9876543210",
+		"01234567-89ab-cdefxfedc-ba9876543210", "01234567-89ab-cdef-fedcxba9876543210",
+		"0123456-789ab-cdef-fedc-ba9876543210", "01234567-89ab-cdef-fedcba9876543210", "0123456789abcdef-fedcba9876543210",
+	} {
+		if id, err := ParseId(text); err == nil {
+			t.Errorf("%q reads as %s", text, id)
+		}
+		encoded, err := json.Marshal(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(encoded, new(Id)); err == nil {
+			t.Errorf("%q reads in JSON", text)
+		}
+	}
+	for _, src := range []string{
+		`null`, `12345678901234567890123456789012345678`, `1234567890123456789012345678901234`,
+		`x` + dashed + `x`, `"` + dashed + `x`, `x` + digits + `"`, `"` + digits[:26] + `\u0030"`,
+	} {
+		id := Id{7}
+		if err := id.UnmarshalJSON([]byte(src)); err == nil || id != (Id{7}) {
+			t.Errorf("%s reads as %s", src, id)
+		}
+	}
+}
 
 func TestIdOrder(t *testing.T) {
 	// ulids are ordered by create time
