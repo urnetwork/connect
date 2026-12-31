@@ -7,9 +7,9 @@ import (
 )
 
 // ExtenderConnectionStats is what the connection limits of one extender hold
-// and have refused (A9). The open counts are the ones the limits are counted
-// against right now; the refused counts are cumulative for the life of the
-// server. Nothing here says who was refused.
+// and have refused (A9), and the connections a failure ended. The open counts are
+// the ones the limits are counted against right now; the others are cumulative for
+// the life of the server. Nothing here says who was refused.
 type ExtenderConnectionStats struct {
 	// open over every carrier
 	OpenCount int
@@ -21,6 +21,9 @@ type ExtenderConnectionStats struct {
 	// the minute (A12). A quic client that sends its first packet again is
 	// counted again
 	RefusedAtAcceptCount int64
+	// connections a failure of this program ended (containConnection), a query of
+	// the dns forwarder and a direction of a datagram relay each counted as one
+	FailedCount int64
 
 	// open in the reverse proxy (A5)
 	ProxyOpenCount int
@@ -52,6 +55,7 @@ func (self *ExtenderServer) ConnectionStats() ExtenderConnectionStats {
 		RefusedBySourceCount:            self.connectionRefusals.bySourceCount.Load(),
 		RefusedByTotalCount:             self.connectionRefusals.byTotalCount.Load(),
 		RefusedAtAcceptCount:            self.connectionRefusals.atAcceptCount.Load(),
+		FailedCount:                     self.connectionFailureCount.Load(),
 		ProxyOpenCount:                  self.proxy.openCount(),
 		ProxyRefusedBySourceCount:       self.connectionRefusals.proxyBySourceCount.Load(),
 		ProxyRefusedByTotalCount:        self.connectionRefusals.proxyByTotalCount.Load(),

@@ -50,7 +50,12 @@ type providerDatagramReturn struct {
 
 func newProviderDatagramSender(provider *RemoteUserNatProvider) *providerDatagramSender {
 	sender := &providerDatagramSender{provider: provider, arrived: make(chan struct{}, 1), wake: make(chan struct{}, 1), done: make(chan struct{})}
-	go func() { defer close(sender.done); sender.run() }()
+	// every flow's datagrams leave through this one goroutine: a failure ends the
+	// provider, as one of the nat's shards does, and nothing else of the process
+	go func() {
+		defer close(sender.done)
+		HandleError(sender.run, provider.cancel)
+	}()
 	return sender
 }
 

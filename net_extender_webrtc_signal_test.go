@@ -329,6 +329,60 @@ func TestWebRtcExtenderSignalingCountsAFailedAnswer(t *testing.T) {
 	}
 }
 
+// An answerer whose first answer fails by unwinding.
+type testFailFirstOfferAnswerer struct {
+	*testOfferAnswerer
+	failed atomic.Bool
+}
+
+func (self *testFailFirstOfferAnswerer) AnswerWebRtcExtenderOffer(
+	ctx context.Context,
+	offer webrtc.SessionDescription,
+) (webrtc.SessionDescription, error) {
+	if self.failed.CompareAndSwap(false, true) {
+		panic(errors.New("the test's failure"))
+	}
+	return self.testOfferAnswerer.AnswerWebRtcExtenderOffer(ctx, offer)
+}
+
+// One offer's failure stays its own: it is counted, its worker is free again and
+// the next offer is answered.
+func TestWebRtcExtenderSignalingOfferFailureStaysItsOwn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bridge := newTestSignalBridge()
+	dialer, dialerId := bridge.newManager(t, ctx, nil)
+	extender, extenderId := bridge.newManager(t, ctx, func(settings *WebRtcSettings) {
+		settings.ExtenderCarrierAnswerConcurrency = 1
+	})
+	extender.SetExtenderCarrierAnswerer(&testFailFirstOfferAnswerer{testOfferAnswerer: newTestOfferAnswerer()})
+
+	released := make(chan struct{}, 2)
+	extender.extenderCarrier.afterAnswerForTest = func() { released <- struct{}{} }
+	frame := webRtcExtenderSignalFrame(NewId(), protocol.SignalType_SdpOffer, []byte(`{"type":"offer","sdp":"v=0"}`))
+	defer MessagePoolReturn(frame.MessageBytes)
+	if err := extender.ReceiveSignal(TransferPath{SourceId: dialerId}, TransferKey{}, frame); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-released:
+	case <-ctx.Done():
+		t.Fatal("the failed offer kept its worker")
+	}
+
+	answer, err := dialer.ExtenderCarrierExchanger(extenderId).ExchangeOffer(ctx, testOffer)
+	if err != nil || answer.Type != webrtc.SDPTypeAnswer {
+		t.Fatalf("the next offer: answer = %+v, err = %v", answer, err)
+	}
+	for extender.ExtenderCarrierSignalingStats().FailedAnswerCount != 1 {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("extender stats = %+v, want one failed answer", extender.ExtenderCarrierSignalingStats())
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 // A dial waiting on an answer ends when its manager closes, not on its
 // context alone.
 func TestWebRtcExtenderSignalingEndsADialWhenTheManagerCloses(t *testing.T) {
