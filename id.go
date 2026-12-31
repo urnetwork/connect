@@ -92,6 +92,9 @@ func RequireIdFromBytes(idBytes []byte) Id {
 	return id
 }
 
+// ParseId is the one reader of an id's text: 32 hex digits, or 36 characters
+// with a dash after the 8th, 12th, 16th and 20th digit, in either case, and
+// nothing else. String writes the form with dashes.
 func ParseId(idStr string) (Id, error) {
 	return parseUuid(idStr)
 }
@@ -144,9 +147,13 @@ func (self Id) MarshalJSON() ([]byte, error) {
 	return b, nil
 }
 
+// A JSON string of ParseId's two forms. Any other value is refused.
 func (self *Id) UnmarshalJSON(src []byte) error {
-	if len(src) != 38 {
+	if len(src) != 34 && len(src) != 38 {
 		return fmt.Errorf("invalid length for UUID: %v", len(src))
+	}
+	if src[0] != '"' || src[len(src)-1] != '"' {
+		return errors.New("cannot parse UUID: not a string")
 	}
 	buf, err := parseUuid(string(src[1 : len(src)-1]))
 	if err != nil {
@@ -159,11 +166,13 @@ func (self *Id) UnmarshalJSON(src []byte) error {
 func parseUuid(src string) (dst [16]byte, err error) {
 	switch len(src) {
 	case 36:
+		if src[8] != '-' || src[13] != '-' || src[18] != '-' || src[23] != '-' {
+			return dst, fmt.Errorf("cannot parse UUID %v", src)
+		}
 		src = src[0:8] + src[9:13] + src[14:18] + src[19:23] + src[24:]
 	case 32:
-		// dashes already stripped, assume valid
+		// without dashes
 	default:
-		// assume invalid.
 		return dst, fmt.Errorf("cannot parse UUID %v", src)
 	}
 
