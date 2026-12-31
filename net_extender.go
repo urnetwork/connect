@@ -1149,7 +1149,13 @@ func openExtenderPacketConn(
 		return nil, ErrExtenderPacketCarrierUnavailable
 	}
 	udpNetwork, wildcard := udpWildcardForFamily(udpAddrFamily(udpAddr))
-	return net.ListenUDP(udpNetwork, wildcard)
+	udpConn, err := net.ListenUDP(udpNetwork, wildcard)
+	if err != nil {
+		// a nil *net.UDPConn would be a non-nil net.PacketConn, which the
+		// caller owns and closes
+		return nil, err
+	}
+	return udpConn, nil
 }
 
 // The A3 response body: a 4-byte big-endian length and the serialized
