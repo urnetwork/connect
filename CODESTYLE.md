@@ -186,6 +186,8 @@ Every app handles each situation below the same way. "Held" means the user's tra
 | The tunnel carries nothing (no inbound, no exit) | Held. A watchdog may reconnect in place, with backoff. It never ends the session to the ordinary route. |
 | Out of data or balance, or the client limit is reached | Held, as before, until data, a plan or a slot is available. |
 | No usable network (Wi-Fi drops, airplane mode) | The session is kept and traffic is held. The network coming back re-dials. |
+| The separate `ur tun` helper cannot restore a required route or rule | Report the failure and keep the remaining routes and socket bindings for retry. Require coverage of every enabled address family before confirming default traffic again. An upstream route can appear before the next refresh. |
+| The Windows `ur tun` helper loses its packet reader or pipe writer | End the failed session, release its adapter and notify the caller through the closed pipe. The caller can no longer rely on that session for capture. |
 | Captive portal (hotel or airport Wi-Fi login) | The portal can't load while connected. The user presses Disconnect, signs in, and connects again. |
 | The app or service restarts itself: watchdog, SDK not answering, storm guard, egress or DNS repair, lost GUI-to-service link, Retry, a settings or key change, a version mismatch, another sign-in | Held across the restart. The floor goes in before routes come down, so there is no gap. The session is restarted in place where the platform allows. |
 | Held session that no app comes back for within 2 minutes (for example the app was force-quit while the service restarted itself) | Treated as the app having quit: follows the kill switch, as in the next table. |
