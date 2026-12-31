@@ -300,6 +300,9 @@ func (self *ApiOutOfBandControl) SendControlWithCtx(
 	if self.localControl == nil && !self.probeClaimed && len(frames) == 1 &&
 		frames[0].GetMessageType() == protocol.MessageType_TransferCreateContract && !frames[0].GetRaw() {
 		ctx = context.WithValue(ctx, contractControlPostKey{}, true)
+		if isIdentifiedCreateContract(frames[0]) {
+			ctx = withIdentifiedControlPost(ctx)
+		}
 		operation := &verifiedHttpOperation{strategy: self.api.clientStrategy, endpoint: contractControlHttpEndpoint}
 		ctx = context.WithValue(ctx, contractControlHttpOperationKey{}, operation)
 		resultCallback := callback
