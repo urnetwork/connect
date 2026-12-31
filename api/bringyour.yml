@@ -30,6 +30,10 @@ info:
     Outside of IP translation like taptun/utun,
     clients are typically addressed via their clientId.
 
+    An id is taken as a UDID with its dashes or as its 32 hex digits, in either
+    case, and is answered as a lower case UDID with dashes where a field says
+    udid.
+
     Unless otherwise specified, time/date strings will be formatted
     in the Go default `2006-01-02 15:04:05.999999999 -0700 MST` (RFC 3339).
 
