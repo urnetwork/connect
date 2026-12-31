@@ -12,7 +12,9 @@ package connect
 // gVisor refuses to emit IPv6 on a link narrower than the protocol's minimum
 // MTU (1280, RFC 8200 §5). A tun with DisableIpv6 set or settings.Mtu below
 // tunIpv6MinimumMtu keeps IPv4 only: no v6 address, no v6 route, and v6 dials
-// and writes fail with EAFNOSUPPORT. See Ipv6Enabled.
+// and writes fail with EAFNOSUPPORT. So does one made while no local v6 address
+// is left, since v4 alone still carries its lookups and connections. See
+// Ipv6Enabled.
 
 import (
 	// "bytes"
@@ -657,8 +659,8 @@ type Tun struct {
 	localIpv4AddressAllocator *LocalIpv4AddressAllocator
 	localIpv6AddressAllocator *LocalIpv6AddressAllocator
 	// ipv6Enabled is whether the stack carries IPv6: a v6 address and default
-	// route exist. False when DisableIpv6 is set or settings.Mtu is below
-	// tunIpv6MinimumMtu.
+	// route exist. False when DisableIpv6 is set, settings.Mtu is below
+	// tunIpv6MinimumMtu, or no local v6 address was left.
 	ipv6Enabled bool
 	// mtu                 int
 	// registeredAddresses map[netip.Addr]bool
@@ -1039,11 +1041,9 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 	ipv6Enabled := !settings.DisableIpv6 && tunIpv6MinimumMtu <= settings.Mtu
 	var localIpv6Address netip.Addr
 	if ipv6Enabled {
-		localIpv6Address, ok = localIpv6AddressAllocator.TakeAddr()
-		if !ok {
-			localIpv4AddressAllocator.ReturnAddr(localIpv4Address)
-			cancel()
-			return nil, fmt.Errorf("No more local ipv6 addresses")
+		localIpv6Address, ipv6Enabled = localIpv6AddressAllocator.TakeAddr()
+		if !ipv6Enabled {
+			loggerOrDefault(settings.Log).Errorf("[tun]no local ipv6 address is left: this tun carries ipv4 only\n")
 		}
 	}
 
@@ -1147,7 +1147,7 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 	} else if tun.log.V(1).Enabled() {
 		if settings.DisableIpv6 {
 			tun.log.Infof("[tun]ipv6 disabled by settings\n")
-		} else {
+		} else if settings.Mtu < tunIpv6MinimumMtu {
 			tun.log.Infof("[tun]ipv6 disabled: mtu %d is below the ipv6 minimum %d\n", settings.Mtu, tunIpv6MinimumMtu)
 		}
 	}
@@ -1159,7 +1159,8 @@ func CreateTunWithResolver(ctx context.Context, settings *TunSettings, dnsResolv
 
 // Ipv6Enabled reports whether this tun carries IPv6: a v6 local address and
 // default route exist, so v6 packets are accepted and v6 dials are made.
-// False when DisableIpv6 is set or the link mtu is below tunIpv6MinimumMtu.
+// False when DisableIpv6 is set, the link mtu is below tunIpv6MinimumMtu, or no
+// local v6 address was left when it was made.
 func (self *Tun) Ipv6Enabled() bool {
 	return self.ipv6Enabled
 }

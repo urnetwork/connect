@@ -164,6 +164,40 @@ func TestTunIpv6DisabledBelowMinimumMtu(t *testing.T) {
 	}
 }
 
+// Leaves the tuns the test makes no local v6 address.
+func testNoLocalIpv6Addresses(t *testing.T) {
+	t.Helper()
+	allocator := NewLocalIpv6AddressAllocator(netip.PrefixFrom(LocalIpv6Prefix.Addr(), 128), 0)
+	if _, ok := allocator.TakeAddr(); !ok {
+		t.Fatal("no address to take")
+	}
+	previousAllocator := defaultLocalIpv6AddressAllocator
+	defaultLocalIpv6AddressAllocator = func() *LocalIpv6AddressAllocator { return allocator }
+	t.Cleanup(func() { defaultLocalIpv6AddressAllocator = previousAllocator })
+}
+
+// With no local v6 address left the tun is made and carries IPv4 alone, as one
+// below the IPv6 minimum mtu does.
+func TestTunWithoutALocalIpv6AddressCarriesIpv4(t *testing.T) {
+	testNoLocalIpv6Addresses(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tun, err := CreateTunWithDefaults(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Close()
+	if tun.Ipv6Enabled() {
+		t.Fatal("a tun without a v6 address carries IPv6")
+	}
+	if addrs := tun.LocalAddresses(); len(addrs) != 1 || !addrs[0].Is4() {
+		t.Fatalf("local addresses = %v, want one IPv4 address", addrs)
+	}
+	if conn, dialErr := tun.dialContext(ctx, "tcp6", "[2001:db8::25]:465"); conn != nil || dialErr != syscall.EAFNOSUPPORT {
+		t.Fatalf("v6 dial = %v, %v, want %v", conn, dialErr, syscall.EAFNOSUPPORT)
+	}
+}
+
 // A v6 packet injected into a dual-stack tun is accepted and its creator
 // reference released, exactly like a v4 one.
 func TestTunWriteAcceptsIpv6WhenEnabled(t *testing.T) {

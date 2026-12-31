@@ -123,9 +123,44 @@ func (self *ExtenderServer) reportHandlerPanic(r any) {
 	if r == http.ErrAbortHandler || connect.IsDoneError(r) {
 		return
 	}
-	// past this function and the deferred call that called it
+	connect.DefaultLogger().Errorf("[extender] a request's handler panicked at %s\n", extenderPanicLocations())
+	self.reportError("handler panic", extenderFixedError("the handler panicked"))
+}
+
+// Runs what serves one connection, one direction of its relay or one query. A
+// failure that unwinds it stays its own, and false is returned: it is logged,
+// counted (ConnectionStats) and reported, none of which names the connection's
+// address, and the connection ends by its own deferred releases while every other
+// one goes on. Safe for concurrent use.
+func (self *ExtenderServer) containConnection(serve func()) (served bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			self.reportConnectionFailure(r)
+		}
+	}()
+	serve()
+	return true
+}
+
+// What is left of a failure containConnection ends, as reportHandlerPanic leaves it.
+func (self *ExtenderServer) reportConnectionFailure(r any) {
+	if r == http.ErrAbortHandler || connect.IsDoneError(r) {
+		return
+	}
+	self.connectionFailureCount.Add(1)
+	connect.DefaultLogger().Errorf("[extender] a connection ended on a failure at %s\n", extenderPanicLocations())
+	// an owner's handler that fails here has nothing left to contain it
+	connect.HandleError(func() {
+		self.reportError("connection failure", extenderFixedError("a failure ended the connection"))
+	})
+}
+
+// Where a panic happened, innermost first. Called by the function a recovering
+// deferred call hands the panic to.
+func extenderPanicLocations() string {
+	// past this function, its caller and the deferred call that called that
 	programCounters := make([]uintptr, 32)
-	frames := runtime.CallersFrames(programCounters[:runtime.Callers(3, programCounters)])
+	frames := runtime.CallersFrames(programCounters[:runtime.Callers(4, programCounters)])
 	locations := []string{}
 	for more := true; more && len(locations) < extenderPanicLocationCount; {
 		var frame runtime.Frame
@@ -134,8 +169,7 @@ func (self *ExtenderServer) reportHandlerPanic(r any) {
 			locations = append(locations, fmt.Sprintf("%s:%d", path.Base(frame.File), frame.Line))
 		}
 	}
-	connect.DefaultLogger().Errorf("[extender] a request's handler panicked at %s\n", strings.Join(locations, " < "))
-	self.reportError("handler panic", extenderFixedError("the handler panicked"))
+	return strings.Join(locations, " < ")
 }
 
 // The class of a failure, which is the only thing about it that leaves here. Each
