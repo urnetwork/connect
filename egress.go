@@ -27,10 +27,12 @@ import (
 // into the tunnel, `not fwmark <mark> lookup <table>` as wg-quick installs it,
 // passes this process's own sockets by and they keep the host's route. It
 // follows no interface, so a roam needs nothing (QD-800; ur tun under exits).
+// The mark takes CAP_NET_ADMIN. A daemon without it, whose tunnel another
+// program opened, sets the interface indexes instead, which take no right.
 //
 // The binding is a no-op unless an egress index or mark is set. The index is a
-// no-op on every platform except Windows and macOS, and the mark on every
-// platform except Linux, so ordinary mobile and app builds remain inert.
+// no-op on every platform except Windows, macOS and Linux, and the mark on
+// every platform except Linux, so ordinary mobile and app builds remain inert.
 
 var egressInterfaceIndex4 atomic.Uint32
 var egressInterfaceIndex6 atomic.Uint32
@@ -39,7 +41,7 @@ var egressMark atomic.Uint32
 // SetEgressInterfaceIndex binds connect's outbound sockets to the given
 // physical interface indices (IPv4 and IPv6). Pass 0 for a family to leave that
 // family unbound. Safe to call repeatedly, e.g. from a network-change handler.
-// Only takes effect on Windows and macOS.
+// Only takes effect on Windows, macOS and Linux.
 func SetEgressInterfaceIndex(index4 uint32, index6 uint32) {
 	egressInterfaceIndex4.Store(index4)
 	egressInterfaceIndex6.Store(index6)

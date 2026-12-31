@@ -88,8 +88,8 @@ func TestApplyEgressInterfaceMarksTheSocket(t *testing.T) {
 		}
 		return value
 	}
-	// no mark: nothing set, and the interface indexes stay inert on Linux
-	AssertEqual(t, applyEgressInterface(uintptr(fd), 7, 7, 0), nil)
+	// no mark and no index: nothing set
+	AssertEqual(t, applyEgressInterface(uintptr(fd), 0, 0, 0), nil)
 	AssertEqual(t, read(), 0)
 	err = applyEgressInterface(uintptr(fd), 0, 0, mark)
 	if testEgressMarkPermitted(t) {
@@ -103,6 +103,45 @@ func TestApplyEgressInterfaceMarksTheSocket(t *testing.T) {
 	}
 	if err := applyEgressInterface(^uintptr(0), 0, 0, mark); err == nil {
 		t.Fatal("an invalid socket was marked")
+	}
+}
+
+// A socket of each family is bound to its family's interface, without any right, and read back. One that is bound already
+// is refused without CAP_NET_RAW, which is an error and never a socket that goes by its old interface.
+func TestApplyEgressInterfaceBindsTheSocket(t *testing.T) {
+	loopback, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skip("no loopback interface")
+	}
+	index := uint32(loopback.Index)
+	for _, c := range []struct {
+		family         int
+		index4, index6 uint32
+		want           int
+	}{
+		{family: unix.AF_INET, index4: index, want: loopback.Index},
+		{family: unix.AF_INET6, index6: index, want: loopback.Index},
+		{family: unix.AF_INET, index6: index, want: 0},
+		{family: unix.AF_INET6, index4: index, want: 0},
+	} {
+		fd, err := unix.Socket(c.family, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			// a kernel without that family
+			continue
+		}
+		bound := func() int {
+			value, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_BINDTOIFINDEX)
+			AssertEqual(t, err, nil)
+			return value
+		}
+		AssertEqual(t, applyEgressInterface(uintptr(fd), c.index4, c.index6, 0), nil)
+		AssertEqual(t, bound(), c.want)
+		if c.want != 0 && os.Geteuid() != 0 {
+			err := applyEgressInterface(uintptr(fd), index+1, index+1, 0)
+			AssertEqual(t, errors.Is(err, unix.EPERM), true)
+			AssertEqual(t, bound(), c.want)
+		}
+		unix.Close(fd)
 	}
 }
 
