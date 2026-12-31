@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,6 +87,9 @@ func captureTestProcessLog(t *testing.T) *testProcessLog {
 	return processLog
 }
 
+// What the extender logs as it begins to listen on a port of its own.
+var testListenLine = regexp.MustCompile(`(?m)^.*\[extender\] listen (tcp|udp) [0-9]+( \([^)]*\))?$`)
+
 // Fails the test if the logs hold any of the text. A line a server writes after what the
 // client saw gets a moment to arrive; that wait can only find more, and never fails a log
 // that holds none of it.
@@ -94,8 +98,10 @@ func testExpectLogHoldsNone(t *testing.T, processLog *testProcessLog, notHeard .
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for {
 		text := processLog.text()
+		// the ports the extender itself listens on are no client's, and one may have the number of a client's
+		heard := testListenLine.ReplaceAllString(text, "")
 		for _, forbidden := range notHeard {
-			if strings.Contains(text, forbidden) {
+			if strings.Contains(heard, forbidden) {
 				t.Fatalf("the log holds %q:\n%s", forbidden, text)
 			}
 		}
