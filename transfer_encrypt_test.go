@@ -1809,6 +1809,32 @@ func TestResponderOpensAnOlderAttemptOnceTheCurrentOneEnds(t *testing.T) {
 	}
 }
 
+// An attempt that was answered stays answered once a newer one has come and ended: its ClientHello comes once more where a
+// later receive sequence reads what the one before it had acknowledged to nobody, with the second flight to the first
+// answer right behind it. A second answer would meet that flight, a bad record MAC.
+func TestResponderAnswersNoAttemptAgainAfterANewerOneEnded(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		sess, cleanup := newTestEncryptionSession(t, sequenceTlsRoleServer)
+		answeredId, newerId := NewId(), NewId()
+		sess.deliverHandshake(testAttemptClientHello(1), answeredId)
+		if _, attemptId, answered := testCurrentAttempt(sess); attemptId != answeredId || !answered {
+			t.Fatalf("the first attempt opened %s (answered=%t)", attemptId, answered)
+		}
+		if completed {
+			injectTestAttemptEpoch(sess, answeredId, testAttemptClientHello(1), true, nil)
+		}
+		sess.deliverHandshake(testAttemptClientHello(2), newerId)
+		newer := injectTestAttemptEpoch(sess, newerId, testAttemptClientHello(2), true, nil)
+
+		sess.deliverHandshake(testAttemptClientHello(1), answeredId)
+		sess.deliverHandshake(testAttemptSecondFlight(), answeredId)
+		if current, attemptId, _ := testCurrentAttempt(sess); current != newer || testInboxByteCount(newer) != 0 {
+			t.Errorf("completed=%t: an attempt answered before was answered again: the session is at %s, want %s", completed, attemptId, newerId)
+		}
+		cleanup()
+	}
+}
+
 // TLS 1.3's one second ClientHello, after a HelloRetryRequest, is fed while
 // the attempt is in flight, once. Any other ClientHello of the attempt is not.
 func TestResponderFeedsOneHelloRetryClientHello(t *testing.T) {

@@ -174,6 +174,10 @@ type sequenceTlsTransport struct {
 // of an unread attempt cannot accumulate application-sized input indefinitely.
 const sequenceHandshakeInboxLimit = 512 * 1024
 
+// How many of the attempts a responder answered before the current one it remembers. An initiator has one attempt at a time,
+// and a receive sequence holds the ClientHellos of a few.
+const answeredAttemptMaxCount = 32
+
 func newSequenceTlsTransport(ctx context.Context) *sequenceTlsTransport {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	return &sequenceTlsTransport{
@@ -1693,6 +1697,9 @@ type peerEncryptionSession struct {
 	// The greatest attempt a restarted client's replaced in flight though that reads older, zero for none
 	// (`handshakeCarrier.followsEpochWithLock`). Guarded by stateLock.
 	setBackEpochId Id
+	// The attempts this responder answered before the current one, the latest last, answeredAttemptMaxCount at most: none
+	// is answered again. Guarded by stateLock.
+	answeredAttemptIds []Id
 	// The attempt the latest nack demotion started (see
 	// `handleUnknownWrapNack`). Every attempt this session minted before it was
 	// dropped there, and their handshake records still queued or retransmittable
@@ -2137,6 +2144,12 @@ func (self *peerEncryptionSession) buildAndStartEpochWithLock() {
 	}
 	if self.establishHoldStart.IsZero() {
 		self.establishHoldStart = time.Now()
+	}
+	if e := self.epoch; e != nil && e.clientHelloAnswered {
+		if answeredAttemptMaxCount <= len(self.answeredAttemptIds) {
+			self.answeredAttemptIds = slices.Delete(self.answeredAttemptIds, 0, 1+len(self.answeredAttemptIds)-answeredAttemptMaxCount)
+		}
+		self.answeredAttemptIds = append(self.answeredAttemptIds, e.epochId)
 	}
 	if self.epoch != nil && self.epoch != self.establishedEpoch {
 		self.epoch.cancel()
@@ -3462,7 +3475,9 @@ func (self *peerEncryptionSession) deliverHandshakeFromCarrier(payload []byte, e
 //     dropped, never fed again and never a reset, whether that handshake is in
 //     flight, failed or established. The one exception is the different
 //     second ClientHello TLS 1.3 sends after a HelloRetryRequest, fed while
-//     the attempt's handshake is in flight.
+//     the attempt's handshake is in flight. So is one of the attempts answered
+//     before the current one: a later receive sequence can read it again, with
+//     the second flight to the first answer right behind it.
 //   - Any other handshake record, the initiator's second flight, is fed only
 //     to the epoch that answered its attempt's ClientHello, and opens none.
 //     With no such epoch it belongs to an attempt this responder never
@@ -3550,6 +3565,10 @@ func (self *peerEncryptionSession) deliverAttemptHandshake(payload []byte, epoch
 			// no epoch, an unnamed one, or one of an older attempt
 			if !clientHello {
 				dropReason = "no epoch answered its attempt"
+				return
+			}
+			if slices.Contains(self.answeredAttemptIds, epochId) {
+				dropReason = "a retransmit of a ClientHello answered before the current attempt's"
 				return
 			}
 			if carrier.passed && self.servesPastAttemptWithLock(epochId, carrier) {
