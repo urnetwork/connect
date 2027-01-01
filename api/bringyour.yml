@@ -18742,7 +18742,7 @@ components:
 
     NetworkEmbedRequest:
       type: object
-      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes, requested_at]
+      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes, requested_at, country_code, contact_email]
       properties:
         app_name:
           type: string
@@ -18761,6 +18761,12 @@ components:
           description: When the network first asked; an edit keeps it.
           type: string
           format: date-time
+        country_code:
+          description: ISO 3166-1 alpha-2, lowercase; empty on a request made before the field.
+          type: string
+        contact_email:
+          description: Where to ask about the request; empty on a request made before the field.
+          type: string
 
     NetworkEmbedOffer:
       type: object
@@ -18814,7 +18820,7 @@ components:
 
     NetworkEmbedRequestArgs:
       type: object
-      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes]
+      required: [app_name, website, use_case, expected_monthly_users, expected_monthly_bytes, country_code, contact_email]
       properties:
         app_name:
           type: string
@@ -18836,6 +18842,16 @@ components:
           format: int64
           minimum: 0
           maximum: 1000000000000000000
+        country_code:
+          description: The country the requester or their company is based in, ISO 3166-1 alpha-2 in either case.
+          type: string
+          minLength: 2
+          maxLength: 2
+        contact_email:
+          description: An email address for a question about the request; used for nothing else.
+          type: string
+          format: email
+          maxLength: 254
 
     NetworkEmbedAcceptArgs:
       type: object
