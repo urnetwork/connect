@@ -3477,6 +3477,13 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		}
 	}
 
+	// a contract request that the platform knows by its id, whose copies have
+	// rules of their own (net_http_contract_copy.go)
+	identifiedControl := isIdentifiedControlPost(ctx)
+	// whether an answer to one attempt is none while the other is out
+	leavesToOther := func(result *evalResult) bool {
+		return httpIdempotencyInProgress(result) || identifiedControl && controlAnswerPending(result)
+	}
 	// One serial attempt on a route that has been silent, under the
 	// silent-route hedge: eval on dialer at once, and when it has no answer at
 	// the head start while the route stays silent (watch), a copy on the first
@@ -3590,10 +3597,16 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 		// a caller with less time left than the head start keeps the
 		// attempts' share of it, as the GET hedge does
 		hedgeDelay := self.settings.SilentRouteHedgeDelay
+		if identifiedControl {
+			// the link's own answer time counts too (net_http_contract_copy.go)
+			hedgeDelay = dialer.controlCopyDelay(hedgeDelay)
+		}
 		if deadline, ok := handleCtx.Deadline(); ok {
 			hedgeDelay = min(hedgeDelay, max(time.Duration(0), time.Until(deadline)/time.Duration(attemptCount+1)))
 		}
 		headStart := time.After(hedgeDelay)
+		// an identified control POST has waited its head start three times over
+		overdue := false
 		var winner *evalResult
 		for winner == nil && 0 < pending {
 			var copySlotChannel chan struct{}
@@ -3605,8 +3618,12 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 				launchCopy(true)
 			case <-headStart:
 				headStart = nil
-				if preferredPending && watch.silent() {
+				if preferredPending && (watch.silent() || overdue) {
 					startCopy()
+				} else if preferredPending && identifiedControl {
+					// the socket lives, and this answer may be lost all the same
+					overdue = true
+					headStart = time.After(2 * hedgeDelay)
 				}
 			case outcome := <-outcomes:
 				pending -= 1
@@ -3619,7 +3636,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 				}
 				if outcome.dialer == dialer {
 					preferredPending = false
-					if answered && !(0 < pending && httpIdempotencyInProgress(outcomeResult)) {
+					if answered && !(0 < pending && leavesToOther(outcomeResult)) {
 						winner = outcomeResult
 					} else {
 						// no answer, or in progress while a copy is out: the
@@ -3630,7 +3647,7 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 					continue
 				}
 				if answered {
-					if !preferredPending || !httpIdempotencyInProgress(outcomeResult) {
+					if !preferredPending || !leavesToOther(outcomeResult) {
 						winner = outcomeResult
 						continue
 					}
@@ -3776,7 +3793,11 @@ func (self *ClientStrategy) serialEvalWithAttemptContext(
 			var silentWatch *silentRouteWatch
 			if hedge && 0 < self.settings.SilentRouteHedgeDelay {
 				// the route as it stands before the attempt goes out
-				silentWatch = self.watchSilentRoute(dialer)
+				if identifiedControl {
+					silentWatch = self.watchControlRoute(dialer)
+				} else {
+					silentWatch = self.watchSilentRoute(dialer)
+				}
 			}
 			var result *evalResult
 			if silentWatch != nil {
@@ -4142,6 +4163,7 @@ func (self *ClientStrategy) httpSerial(
 	self.applyExtraHeaders(request.Header)
 	self.applyExtraHeaders(helloRequest.Header)
 	causes := newHttpRequestCauses(request.Context())
+	identifiedControl := isIdentifiedControlPost(request.Context())
 
 	// js/wasm: one fetch, no dialer strategies (net_http_platform_js.go)
 	if result, ok, err := self.httpPlatformDirect(request); ok {
@@ -4205,6 +4227,10 @@ func (self *ClientStrategy) httpSerial(
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		// a PQ-on client asks the platform to prove itself (platform_auth.go)
 		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
+		answerTimer := &controlAnswerTimer{}
+		if identifiedControl {
+			attemptRequest = attemptRequest.WithContext(answerTimer.trace(attemptRequest.Context()))
+		}
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
@@ -4223,6 +4249,9 @@ func (self *ClientStrategy) httpSerial(
 		}
 
 		dialer.Update(handleCtx, err)
+		if err == nil {
+			answerTimer.answered(dialer)
+		}
 
 		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
@@ -4254,6 +4283,10 @@ func (self *ClientStrategy) httpSerial(
 		}
 		attemptRequest, contractDial := armContractControlDial(attemptRequest, dialer, httpClient)
 		attemptRequest, platformAuthAttempt := self.PlatformAuthPolicy().armHttpRequest(attemptRequest, dialer)
+		answerTimer := &controlAnswerTimer{}
+		if identifiedControl {
+			attemptRequest = attemptRequest.WithContext(answerTimer.trace(attemptRequest.Context()))
+		}
 		sendTime := extenderCamouflageLocalNow()
 		response, err := httpClientForRequest(httpClient, attemptRequest).Do(attemptRequest)
 		contractDial.disarm()
@@ -4271,6 +4304,9 @@ func (self *ClientStrategy) httpSerial(
 		}
 
 		dialer.Update(handleCtx, err)
+		if err == nil {
+			answerTimer.answered(dialer)
+		}
 
 		result := newEvalResultFromHttpResponseWithLedger(response, err, self.settings.MaxHttpResponseBodyBytes, self.responseBodyLedger())
 		result.dialer = dialer
@@ -5072,6 +5108,9 @@ type clientDialer struct {
 	// the silent-route hedge's holdoff of this route after its copies lost
 	// to its own answer (ClientStrategy.noteSilentRouteCopies)
 	silentCopyHold silentRouteCopyHold
+	// the longest time the route lately took to answer a contract request or
+	// its hello, zero for none (noteAnswerTime)
+	answerDuration time.Duration
 
 	httpClient      *http.Client
 	httpPool        *clientHttpPool
@@ -5591,6 +5630,7 @@ func (self *clientDialer) Close() {
 		self.httpClient = nil
 		self.httpPool = nil
 		self.silentCopyHold = silentRouteCopyHold{}
+		self.answerDuration = 0
 		return httpPool
 	}()
 	if httpPool != nil {

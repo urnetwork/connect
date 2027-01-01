@@ -1272,6 +1272,8 @@ func openExtenderPacketConn(
 	udpNetwork, wildcard := udpWildcardForFamily(udpAddrFamily(udpAddr))
 	udpConn, err := listenEgressUdp(ctx, udpNetwork, wildcard, udpAddr)
 	if err != nil {
+		// a nil *net.UDPConn would be a non-nil net.PacketConn, which the
+		// caller owns and closes
 		return nil, err
 	}
 	return udpConn, nil
